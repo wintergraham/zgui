@@ -149,6 +149,8 @@ mod window_control_examples {}
 /// The GPU's adapter, presentation and faults this run, for an app's reports.
 pub use zgx_gpu::diagnostics as gpu_diagnostics;
 pub use zgx_gpu::text::FontData;
+/// The interface language that picks fallback faces for text (`zgx_gpu::set_text_locale`).
+pub use zgx_gpu::set_text_locale;
 
 mod file_drop;
 mod gpu_stats;
