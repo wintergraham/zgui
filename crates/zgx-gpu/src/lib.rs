@@ -2801,6 +2801,12 @@ impl GpuRenderer {
     pub fn context(&self) -> GpuContext {
         self.context.clone()
     }
+    /// Whether it draws on `context`'s device. A renderer kept beside one
+    /// made again for a lost device (an overlay, a popup's) is left on the
+    /// dead device, failing every frame, until it is made again too.
+    pub fn is_on(&self, context: &GpuContext) -> bool {
+        self.context.shares_device(context)
+    }
     /// An offscreen renderer `width` by `height` physical pixels on `context`.
     pub fn new_with_context(
         width: u32,

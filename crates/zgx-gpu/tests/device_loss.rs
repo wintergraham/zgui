@@ -37,8 +37,11 @@ fn a_lost_device_fails_frames_and_a_new_context_draws() {
     assert!(error.is_device_lost(), "{error}");
     assert!(gpu.present().unwrap_err().is_device_lost());
     assert!(gpu.readback().unwrap_err().is_device_lost());
-    // A new context: the frame draws again.
+    // A new context: the frame draws again, and a renderer kept on the lost
+    // one knows it is not on it.
+    let lost = gpu;
     let mut gpu = GpuRenderer::new(64, 64).unwrap();
+    assert!(lost.is_on(&context) && !lost.is_on(&gpu.context()));
     gpu.render(&scene, &full).unwrap();
     let pixels = gpu.readback().unwrap();
     assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
