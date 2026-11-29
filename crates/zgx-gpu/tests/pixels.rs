@@ -734,62 +734,121 @@ fn layer_over_the_texture_budget_renders_coarser_or_fails_and_recovers() {
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
     let mut scene = Scene::new(8., 8.);
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+    // About 36 MiB each: one fits the budget, two don't.
+    let huge = || Style {
+        flex_shrink: 0.,
+        ..fixed(3000., 3000.)
+    };
+    let first = scene.append(scene.root(), NodeKind::Container(Layout::Overlay), huge());
+    let second = scene.append(scene.root(), NodeKind::Container(Layout::Overlay), huge());
+    scene.set_isolated(first, true);
+    scene.set_isolated(second, true);
+    let d = scene.flush().damage;
+    assert!(gpu.render(&scene, &d).unwrap_err().0.contains("64 MiB"));
+    assert!(gpu.debug_cache_stats().layer_bytes < 64 * 1024 * 1024);
+    scene.remove(second);
+    scene.flush();
+    // As the app does after a failed frame: the whole window.
+    gpu.render(&scene, &[scene.bounds(scene.root())]).unwrap();
+    assert!(gpu.readback().unwrap().iter().all(|p| *p == 0));
+}
+
+/// One layer over the budget alone renders coarser, as one longer than a
+/// texture does, instead of failing every frame.
+#[test]
+fn layer_over_the_budget_alone_renders_coarser() {
+    let _gpu_fixture = gpu_fixture();
+    let mut gpu = GpuRenderer::new(8, 8).unwrap();
+    let mut scene = Scene::new(8., 8.);
     let huge = scene.append(
         scene.root(),
-        NodeKind::Container(Layout::Overlay),
+        NodeKind::Rect(Color(255, 0, 0, 255)),
         Style {
             flex_shrink: 0.,
             ..fixed(4096., 4096.)
         },
     );
     scene.set_isolated(huge, true);
-    // 64 MiB at full scale: it draws coarser rather than failing the frame.
     let d = scene.flush().damage;
     gpu.render(&scene, &d).unwrap();
-    let bytes = gpu.debug_cache_stats().layer_bytes;
-    assert!(bytes > 0 && bytes <= 64 << 20, "{bytes}");
-    // Past the budget even at the coarsest scale: the frame fails, before allocating.
-    scene.set_style(
-        huge,
-        Style {
-            flex_shrink: 0.,
-            ..fixed(17_000., 17_000.)
-        },
-    );
-    scene.flush();
-    // (Its visible part didn't change: the whole window, as after a failed frame.)
-    let whole = [scene.bounds(scene.root())];
-    assert!(gpu.render(&scene, &whole).unwrap_err().is_over_texture_budget());
-    scene.remove(huge);
-    scene.flush();
-    gpu.render(&scene, &whole).unwrap();
-    assert!(gpu.readback().unwrap().iter().all(|p| *p == 0));
+    let stats = gpu.debug_cache_stats();
+    assert_eq!(stats.layer_textures, 1);
+    assert!(stats.layer_bytes <= 64 * 1024 * 1024);
+    // (Inside its edge, which its coarser texels soften.)
+    let at = (4 * 8 + 4) * 4;
+    assert_eq!(gpu.readback().unwrap()[at..at + 4], [255, 0, 0, 255]);
 }
 
+/// A layer whose texel border and grid alignment take it a texel past the
+/// device's texture size renders (coarser), rather than failing every frame
+/// with "isolated layer exceeds GPU texture dimensions" (Sentry ASK-9).
 #[test]
-fn a_frame_failed_on_the_layer_budget_leaves_no_effect_jobs_behind() {
-    // A blurred layer inside one over the budget: the failed frame planned
-    // the blur's job, and the next must not draw it once its layer is gone.
+fn layer_a_texel_past_the_texture_size_renders() {
+    let _gpu_fixture = gpu_fixture();
+    // One of these is the device's limit, whatever it is.
+    for limit in [2048., 4096., 8192., 16384., 32768.] {
+        let mut gpu = GpuRenderer::new(8, 8).unwrap();
+        let mut scene = Scene::new(8., 8.);
+        let column = scene.append(
+            scene.root(),
+            NodeKind::Container(Layout::Column),
+            Style {
+                flex_shrink: 0.,
+                ..Default::default()
+            },
+        );
+        // Half a pixel down: its origin goes on the grid a texel up.
+        scene.append(
+            column,
+            NodeKind::Container(Layout::Overlay),
+            Style {
+                flex_shrink: 0.,
+                ..fixed(8., 0.5)
+            },
+        );
+        let strip = scene.append(
+            column,
+            NodeKind::Rect(Color(255, 0, 0, 255)),
+            Style {
+                flex_shrink: 0.,
+                ..fixed(8., limit - 2.25)
+            },
+        );
+        scene.set_isolated(strip, true);
+        let d = scene.flush().damage;
+        gpu.render(&scene, &d)
+            .unwrap_or_else(|error| panic!("{limit}: {error}"));
+        assert_eq!(gpu.debug_cache_stats().layer_textures, 1, "{limit}");
+    }
+}
+
+/// A layer too large to draw at any scale draws nothing, and the rest of
+/// the window draws.
+#[test]
+fn layer_too_large_at_any_scale_draws_nothing_and_the_rest_draws() {
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
     let mut scene = Scene::new(8., 8.);
-    let huge = scene.append(
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+    scene.append(
         scene.root(),
-        NodeKind::Container(Layout::Overlay),
+        NodeKind::Rect(Color(0, 0, 255, 255)),
+        fixed(8., 8.),
+    );
+    let endless = scene.append(
+        scene.root(),
+        NodeKind::Rect(Color(255, 0, 0, 255)),
         Style {
             flex_shrink: 0.,
-            ..fixed(17_000., 17_000.)
+            ..fixed(8., 1e12)
         },
     );
-    scene.set_isolated(huge, true);
-    let blurred = scene.append(huge, NodeKind::Container(Layout::Overlay), fixed(4., 4.));
-    scene.set_filter_blur(blurred, 2.);
+    scene.set_isolated(endless, true);
     let d = scene.flush().damage;
-    assert!(gpu.render(&scene, &d).unwrap_err().is_over_texture_budget());
-    scene.remove(huge);
-    scene.flush();
-    gpu.render(&scene, &[scene.bounds(scene.root())]).unwrap();
-    assert!(gpu.readback().unwrap().iter().all(|p| *p == 0));
+    gpu.render(&scene, &d).unwrap();
+    assert_eq!(gpu.debug_cache_stats().layer_textures, 0);
+    assert_eq!(gpu.readback().unwrap()[..4], [0, 0, 255, 255]);
 }
 
 /// A frame failed over the layer budget after planning a blurred layer's
