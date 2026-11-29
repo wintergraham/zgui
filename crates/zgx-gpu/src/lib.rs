@@ -9,6 +9,7 @@ use zgx::scene::{Color, NodeId, NodeKind, Rect, Scene};
 
 #[cfg(all(windows, feature = "composition"))]
 mod composition;
+pub mod diagnostics;
 #[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]
@@ -2319,6 +2320,7 @@ impl GpuContext {
         }
         let (instance, adapter) = found?;
         let info = adapter.get_info();
+        diagnostics::opened(&info);
         // CPU-written vertex buffers avoid a GPU copy per frame; only worth it
         // where CPU and GPU share memory.
         let mappable = adapter
@@ -2380,6 +2382,7 @@ impl GpuContext {
             device.set_device_lost_callback(move |reason, message| {
                 let mut slot = lost.lock().unwrap_or_else(|p| p.into_inner());
                 if slot.is_none() {
+                    diagnostics::device_lost();
                     if message.is_empty() {
                         eprintln!("zgx: the GPU device was lost ({reason:?})");
                     } else {
@@ -2487,6 +2490,11 @@ impl GpuContext {
         let mut lost = self.inner.lost.lock().unwrap_or_else(|p| p.into_inner());
         lost.get_or_insert_with(|| "destroyed for a test".into());
     }
+    /// The largest texture side its device makes, in pixels: renderer
+    /// targets and layers are kept within it.
+    pub fn max_texture_dimension(&self) -> u32 {
+        self.inner.device.limits().max_texture_dimension_2d
+    }
     /// Whether `other` is this context (a clone of it), on the same device.
     pub fn shares_device(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.inner, &other.inner)
@@ -2501,6 +2509,26 @@ impl GpuContext {
     }
 }
 const TEXTURE_BUDGET: &str = "texture budget: ";
+/// A target `width` by `height` the device can make: at least a pixel (a
+/// minimized window reports none), at most its largest texture (a window
+/// spanning several high-density displays can pass it). Past it the window
+/// shows its frame stretched, where a target too large fails every frame.
+fn target_size(device: &wgpu::Device, width: u32, height: u32) -> (u32, u32) {
+    let max = device.limits().max_texture_dimension_2d.max(1);
+    (width.clamp(1, max), height.clamp(1, max))
+}
+/// How a window renderer presents, for `diagnostics`.
+fn presentation(own_surfaces: bool, config: &wgpu::SurfaceConfiguration) -> String {
+    let through = if own_surfaces {
+        "a swap chain of zgx's own"
+    } else {
+        "wgpu's surface"
+    };
+    format!(
+        "{through}, {:?}, {:?} alpha, {:?}",
+        config.format, config.alpha_mode, config.present_mode
+    )
+}
 impl GpuError {
     /// The device was lost (`GpuContext::lost`): `reason` says why.
     pub fn device_lost(reason: &str) -> Self {
@@ -2809,6 +2837,12 @@ impl GpuRenderer {
     pub fn context(&self) -> GpuContext {
         self.context.clone()
     }
+    /// Whether it draws on `context`'s device. A renderer kept beside one
+    /// made again for a lost device (an overlay, a popup's) is left on the
+    /// dead device, failing every frame, until it is made again too.
+    pub fn is_on(&self, context: &GpuContext) -> bool {
+        self.context.shares_device(context)
+    }
     /// An offscreen renderer `width` by `height` physical pixels on `context`.
     pub fn new_with_context(
         width: u32,
@@ -2944,8 +2978,7 @@ impl GpuRenderer {
                 "surface is incompatible with the shared GPU adapter".into(),
             ));
         }
-        let width = width.max(1);
-        let height = height.max(1);
+        let (width, height) = target_size(&device, width, height);
         // Windows: a swap chain of the renderer's own, whose buffers are the
         // retained frame (dxgi_present.rs); wgpu's surface then stays
         // unconfigured. Without one, wgpu's.
@@ -3039,6 +3072,9 @@ impl GpuRenderer {
         });
         #[cfg(not(windows))]
         let _ = translucent_alpha;
+        if let Some(c) = &config {
+            diagnostics::presenting(presentation(own_surfaces, c));
+        }
         let copy_present = !own_surfaces
             && config
                 .as_ref()
@@ -3313,6 +3349,7 @@ impl GpuRenderer {
         }
         if let Some(config) = &mut self.config {
             config.alpha_mode = self.translucent_alpha;
+            diagnostics::presenting(presentation(self.layer_present.is_some(), config));
         }
         // Its own swap chain is made again with alpha, before a buffer of it
         // becomes the target (`begin_layer_frame`).
@@ -3371,6 +3408,9 @@ impl GpuRenderer {
         } else {
             1.
         };
+        if self.presents() {
+            diagnostics::scaled(scale);
+        }
         if self.scale != scale {
             self.flush_pending();
             self.recycle_atlas();
@@ -3382,7 +3422,7 @@ impl GpuRenderer {
     }
     /// Whether the size changed.
     pub fn resize(&mut self, width: u32, height: u32) -> bool {
-        let (width, height) = (width.max(1), height.max(1));
+        let (width, height) = target_size(&self.device, width, height);
         if (width, height) == (self.width, self.height) {
             return false;
         }
