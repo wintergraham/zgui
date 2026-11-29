@@ -114,7 +114,7 @@ pub mod accessibility;
 pub mod application;
 pub use application::{
     Application, FrameMode, PresentStats, TaskSpawner, WindowContext, WindowFactory, WindowHandle,
-    WindowOptions,
+    WindowOptions, panic_is_contained,
 };
 
 #[cfg(windows)]
@@ -142,6 +142,8 @@ mod presentation_retry;
 #[doc = include_str!("../../../docs/window-controls.md")]
 mod window_control_examples {}
 
+/// The GPU's adapter, presentation and faults this run, for an app's reports.
+pub use zgx_gpu::diagnostics as gpu_diagnostics;
 pub use zgx_gpu::text::FontData;
 
 mod file_drop;

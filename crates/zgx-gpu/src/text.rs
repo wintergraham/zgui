@@ -200,6 +200,10 @@ pub fn set_buffer_text(
         buffer.set_rich_text(spans, &base, Shaping::Advanced, alignment(font));
     }
 }
+/// The metadata of a truncated text's ellipsis glyphs (`truncated`): they
+/// stand for the text cut, and their clusters are bytes of the cut text
+/// with "…" in place of the rest, not of the text itself.
+const ELLIPSIS: usize = usize::MAX;
 /// A caret position in shaped text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextCursor {
@@ -364,8 +368,15 @@ impl ShapedText {
     /// The caret position at `x`, `y`, if the text has one there.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<TextCursor> {
         let cursor = self.buffer.hit(x, y)?;
+        let mut byte_index = self.line_offsets.get(cursor.line)? + cursor.index;
+        // On a truncated text's ellipsis, a byte of its own: the text's
+        // end at most, on a boundary of the text's characters.
+        byte_index = byte_index.min(self.text.len());
+        while !self.text.is_char_boundary(byte_index) {
+            byte_index -= 1;
+        }
         Some(TextCursor {
-            byte_index: (self.line_offsets.get(cursor.line)? + cursor.index).min(self.text.len()),
+            byte_index,
             affinity: cursor.affinity,
         })
     }
@@ -381,7 +392,7 @@ impl ShapedText {
             if run.glyphs.is_empty() && cursor.byte_index == offset {
                 return Some(Rect::new(0., run.line_top, 1., run.line_height));
             }
-            for glyph in run.glyphs {
+            for glyph in run.glyphs.iter().filter(|g| g.metadata != ELLIPSIS) {
                 let start = offset + glyph.start;
                 let end = offset + glyph.end;
                 if cursor.byte_index < start || cursor.byte_index > end {
@@ -423,7 +434,7 @@ impl ShapedText {
             let offset = self.line_offsets[run.line_i];
             let mut spans = Vec::new();
             for glyph in run.glyphs {
-                if glyph.metadata == usize::MAX {
+                if glyph.metadata == ELLIPSIS {
                     continue;
                 }
                 let cluster_start = offset + glyph.start;
@@ -563,7 +574,9 @@ impl zgx::text_layout::TextLayout for ShapedText {
             let mut clusters: Vec<(usize, usize, f32, f32, bool)> = run
                 .glyphs
                 .iter()
+                .filter(|g| g.metadata != ELLIPSIS)
                 .map(|g| (offset + g.start, offset + g.end, g.x, g.w, g.level.is_rtl()))
+                .filter(|c| self.text.get(c.0..c.1).is_some())
                 .collect();
             #[cfg(test)]
             GLYPH_STEPS.with(|steps| steps.set(steps.get() + clusters.len()));
@@ -628,14 +641,12 @@ impl zgx::text_layout::TextLayout for ShapedText {
         let mut clusters: Vec<(usize, usize, f32, f32, bool)> = Vec::new();
         for run in self.buffer.layout_runs() {
             let offset = self.line_offsets[run.line_i];
-            for glyph in run.glyphs {
-                clusters.push((
-                    offset + glyph.start,
-                    offset + glyph.end,
-                    glyph.x,
-                    glyph.w,
-                    glyph.level.is_rtl(),
-                ));
+            for glyph in run.glyphs.iter().filter(|g| g.metadata != ELLIPSIS) {
+                let (start, end) = (offset + glyph.start, offset + glyph.end);
+                if self.text.get(start..end).is_none() {
+                    continue;
+                }
+                clusters.push((start, end, glyph.x, glyph.w, glyph.level.is_rtl()));
             }
         }
         #[cfg(test)]
@@ -731,6 +742,7 @@ impl zgx::text_layout::TextLayout for ShapedText {
         let start = run
             .glyphs
             .iter()
+            .filter(|glyph| glyph.metadata != ELLIPSIS)
             .map(|glyph| glyph.start)
             .min()
             .unwrap_or(0)
@@ -738,6 +750,7 @@ impl zgx::text_layout::TextLayout for ShapedText {
         let end = run
             .glyphs
             .iter()
+            .filter(|glyph| glyph.metadata != ELLIPSIS)
             .map(|glyph| glyph.end)
             .max()
             .unwrap_or(0)
@@ -1794,7 +1807,7 @@ pub(crate) fn rich_buffer_unshaped(
                 run.font.line_height.resolve(run.font_size.max(1.)),
             ))
             .metadata(if Some(index) == ellipsis_run {
-                usize::MAX
+                ELLIPSIS
             } else {
                 index
             });
@@ -1835,6 +1848,67 @@ mod rich_tests {
             db.push_face_info(alias);
         }
         FontSystem::new_with_locale_and_db("en-US".into(), db)
+    }
+    /// A truncated text's ellipsis glyph has bytes of the cut text plus "…",
+    /// past the text's end or inside one of its characters: lines, carets,
+    /// hits and selections are the text's alone (accessibility walks them).
+    #[test]
+    fn an_ellipsis_past_the_texts_end_leaves_its_lines_and_carets_in_the_text() {
+        use zgx::text_layout::{TextLayout, TextOptions, TextOverflow, TextPosition};
+        let mut fonts = bundled_test_fonts();
+        for text in [
+            "abcdefghij",
+            "abcdefghijk",
+            "été à côté",
+            "日本語のテキスト",
+        ] {
+            let rich = RichText::new(
+                text,
+                vec![TextRun {
+                    range: 0..text.len(),
+                    font_size: 20.,
+                    font: FontStyle {
+                        family: "zgx test first".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+            )
+            .unwrap()
+            .with_options(TextOptions {
+                overflow: TextOverflow::Ellipsis,
+                line_clamp: None,
+            });
+            for width in (20..120).step_by(3) {
+                let layout = ShapedText::with_runs(&mut fonts, &rich, Some(width as f32));
+                let lines = layout.line_carets(text).expect("lines");
+                for line in &lines {
+                    let shown = text.get(line.range.clone());
+                    assert!(shown.is_some(), "{text:?} at {width}: {:?}", line.range);
+                    assert_eq!(
+                        line.carets.len(),
+                        shown.unwrap().graphemes(true).count() + 1
+                    );
+                }
+                let offsets: Vec<usize> = (0..=text.len()).collect();
+                layout.carets_x(&offsets);
+                for at in 0..=text.len() + 4 {
+                    layout.caret_position(TextPosition {
+                        byte_offset: at,
+                        ..Default::default()
+                    });
+                    layout.visual_line_range(TextPosition {
+                        byte_offset: at,
+                        ..Default::default()
+                    });
+                }
+                for x in 0..width + 20 {
+                    let hit = layout.hit_test(x as f32, 5.).expect("a hit");
+                    assert!(text.is_char_boundary(hit.byte_index), "{text:?}: {hit:?}");
+                }
+                layout.selection(0..text.len());
+            }
+        }
     }
     #[test]
     fn display_line_clamp_shapes_ellipsis_and_excludes_hidden_link_geometry() {

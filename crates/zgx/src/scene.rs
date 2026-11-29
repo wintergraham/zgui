@@ -4329,9 +4329,14 @@ impl Scene {
                 affinity: TextAffinity::After,
             });
             let range = first.byte_offset.max(start)..last.byte_offset.max(start);
+            // A layout's line outside the text (shaped from other text):
+            // the lines found so far.
+            let Some(shown) = text.get(range.clone()) else {
+                break;
+            };
             // Every character's place in one pass over the line, not a caret
             // each from the text's start (quadratic in its length).
-            let starts: Vec<usize> = text[range.clone()]
+            let starts: Vec<usize> = shown
                 .grapheme_indices(true)
                 .map(|(offset, _)| range.start + offset)
                 .collect();
@@ -4353,9 +4358,10 @@ impl Scene {
                 carets,
             });
             // On past the line's break, or where it wrapped.
-            let next = if text[range.end..].starts_with("\r\n") {
+            let rest = &text[range.end..]; // (a boundary: `get` above)
+            let next = if rest.starts_with("\r\n") {
                 range.end + 2
-            } else if text[range.end..].starts_with(['\n', '\r']) {
+            } else if rest.starts_with(['\n', '\r']) {
                 range.end + 1
             } else {
                 range.end
@@ -4391,7 +4397,9 @@ impl Scene {
         let line = lines
             .iter()
             .find(|line| line.range.start <= at && at <= line.range.end)?;
-        let index = text[line.range.start..at.min(line.range.end)]
+        // (None for an offset inside a character.)
+        let index = text
+            .get(line.range.start..at.min(line.range.end))?
             .graphemes(true)
             .count();
         let x = *line.carets.get(index)?;

@@ -1993,10 +1993,16 @@ impl Host {
             self.recover_renderer();
         }
         match self.draw_frame() {
+            // Whatever failed while the device is lost (a swap chain call
+            // that reported the loss its own way) is the loss too.
             Err(error)
                 if error
                     .downcast_ref::<zgx_gpu::GpuError>()
-                    .is_some_and(zgx_gpu::GpuError::is_device_lost) =>
+                    .is_some_and(zgx_gpu::GpuError::is_device_lost)
+                    || self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|renderer| renderer.context().lost().is_some()) =>
             {
                 eprintln!("zgx: {error}; making a new renderer");
                 self.recover_renderer();
@@ -6191,14 +6197,15 @@ impl WindowManager {
     /// banner, and the app keeps running; zgx's state stays consistent
     /// across an unwind (its borrows, subscriptions and focus recover).
     /// Panics that keep coming (20 within a second) end the app instead.
+    /// On macOS, so does an Objective-C exception AppKit raises under it
+    /// (`catch_turn`).
     fn contain(
         &mut self,
         event_loop: &ActiveEventLoop,
         token: Option<u64>,
         turn: impl FnOnce(&mut Self),
     ) {
-        let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| turn(self)))
-        else {
+        let Err(payload) = catch_turn(|| turn(self)) else {
             return;
         };
         let message = payload
@@ -6235,6 +6242,41 @@ impl WindowManager {
             }
         }
     }
+}
+thread_local! {
+    /// Turns running on this thread (`catch_turn`): a panic now is contained.
+    static CONTAINED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// Whether a panic on this thread now would be contained: the event loop's
+/// turn would drop it and the app keep running (`Application::run` contains
+/// each turn's panic until they come 20 in a second). For an app's panic
+/// hook, which still runs first: a panic it sees with this true is worth
+/// reporting, but did not end the app, so it is not why the app last closed.
+pub fn panic_is_contained() -> bool {
+    CONTAINED.get() > 0
+}
+/// Run `turn`, catching its panic. On macOS an Objective-C exception raised
+/// under it (AppKit's, for one) is caught too, as AppKit's own event loop
+/// catches one, and raised again as a panic, which the panic hook reports:
+/// Rust can't catch a foreign unwind, and `catch_unwind` meeting one aborts
+/// the process (`__rust_foreign_exception`), every window with it.
+fn catch_turn<R>(turn: impl FnOnce() -> R) -> std::thread::Result<R> {
+    /// Its turn ended, unwound or not.
+    struct Contained;
+    impl Drop for Contained {
+        fn drop(&mut self) {
+            CONTAINED.set(CONTAINED.get() - 1);
+        }
+    }
+    CONTAINED.set(CONTAINED.get() + 1);
+    let _contained = Contained;
+    #[cfg(target_os = "macos")]
+    let turn = || match objc2::exception::catch(std::panic::AssertUnwindSafe(turn)) {
+        Ok(value) => value,
+        Err(Some(exception)) => panic!("an Objective-C {exception:?}"),
+        Err(None) => panic!("an Objective-C exception (nil)"),
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(turn))
 }
 /// The layout inspector's toggle, with I: Ctrl+Option+Cmd on macOS (no
 /// system or AppKit shortcut uses it), Ctrl+Alt+Shift elsewhere (where the
@@ -6745,6 +6787,33 @@ fn spring_delay() -> Option<std::time::Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A turn's panic is caught, its message kept for the banner, and
+    /// said to be contained while it runs.
+    #[test]
+    fn a_turns_panic_is_caught() {
+        assert!(!panic_is_contained());
+        assert_eq!(catch_turn(|| 7).unwrap(), 7);
+        assert!(catch_turn(panic_is_contained).unwrap());
+        assert!(!panic_is_contained());
+        let payload = catch_turn(|| panic!("{}", zgx::scene::STALE_NODE)).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some(zgx::scene::STALE_NODE)
+        );
+        assert!(!panic_is_contained(), "and not after it unwound");
+    }
+    /// An Objective-C exception raised under a turn is caught as a panic,
+    /// not the abort `catch_unwind` alone makes of it (Sentry ASK-Z).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_objective_c_exception_under_a_turn_is_caught_as_a_panic() {
+        use objc2::{exception::Exception, rc::Retained, runtime::NSObject};
+        let object = NSObject::new();
+        let exception: Retained<Exception> = unsafe { Retained::cast_unchecked(object) };
+        let payload = catch_turn(|| objc2::exception::throw(exception)).unwrap_err();
+        let message = payload.downcast_ref::<String>().expect("a message");
+        assert!(message.starts_with("an Objective-C exception"), "{message}");
+    }
 
     #[test]
     fn presses_scrolls_and_gestures_act_and_a_passing_pointer_does_not() {

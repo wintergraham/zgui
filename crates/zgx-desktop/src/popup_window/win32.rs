@@ -445,7 +445,8 @@ impl Panel {
     }
     /// Its renderer, made for `scale` (again for a new one).
     fn renderer(&mut self, context: &GpuContext, scale: f32) -> Result<&mut GpuRenderer, GpuError> {
-        if self.scale != scale {
+        // A renderer on a lost device (the window's was made again) is too.
+        if self.scale != scale || self.renderer.as_ref().is_some_and(|r| !r.is_on(context)) {
             self.renderer = None;
         }
         if self.renderer.is_none() {

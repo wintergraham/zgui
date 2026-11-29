@@ -9,6 +9,7 @@ use zgx::scene::{Color, NodeId, NodeKind, Rect, Scene};
 
 #[cfg(all(windows, feature = "composition"))]
 mod composition;
+pub mod diagnostics;
 #[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]
@@ -1022,6 +1023,10 @@ struct LayerCache {
 /// repainting into a new allocation. The scene keeps counting the node's
 /// layer revision meanwhile, so the pixels are known current.
 const LAYER_PARK_FRAMES: u64 = 60;
+/// What isolated layers' textures may take together, and one alone.
+const LAYER_BUDGET: usize = 64 * 1024 * 1024;
+/// The coarsest a layer renders (`step_scale`: 1/65536 of the device's).
+const MIN_LAYER_STEP: i32 = -32;
 /// Raster scales a layer renders at, in √2 steps from the device's: half
 /// to four times. Beyond, a texture grows faster than detail shows.
 const RASTER_STEPS: std::ops::RangeInclusive<i32> = -2..=4;
@@ -2315,6 +2320,7 @@ impl GpuContext {
         }
         let (instance, adapter) = found?;
         let info = adapter.get_info();
+        diagnostics::opened(&info);
         // CPU-written vertex buffers avoid a GPU copy per frame; only worth it
         // where CPU and GPU share memory.
         let mappable = adapter
@@ -2376,6 +2382,7 @@ impl GpuContext {
             device.set_device_lost_callback(move |reason, message| {
                 let mut slot = lost.lock().unwrap_or_else(|p| p.into_inner());
                 if slot.is_none() {
+                    diagnostics::device_lost();
                     if message.is_empty() {
                         eprintln!("zgx: the GPU device was lost ({reason:?})");
                     } else {
@@ -2483,6 +2490,11 @@ impl GpuContext {
         let mut lost = self.inner.lost.lock().unwrap_or_else(|p| p.into_inner());
         lost.get_or_insert_with(|| "destroyed for a test".into());
     }
+    /// The largest texture side its device makes, in pixels: renderer
+    /// targets and layers are kept within it.
+    pub fn max_texture_dimension(&self) -> u32 {
+        self.inner.device.limits().max_texture_dimension_2d
+    }
     /// Whether `other` is this context (a clone of it), on the same device.
     pub fn shares_device(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.inner, &other.inner)
@@ -2497,6 +2509,26 @@ impl GpuContext {
     }
 }
 const TEXTURE_BUDGET: &str = "texture budget: ";
+/// A target `width` by `height` the device can make: at least a pixel (a
+/// minimized window reports none), at most its largest texture (a window
+/// spanning several high-density displays can pass it). Past it the window
+/// shows its frame stretched, where a target too large fails every frame.
+fn target_size(device: &wgpu::Device, width: u32, height: u32) -> (u32, u32) {
+    let max = device.limits().max_texture_dimension_2d.max(1);
+    (width.clamp(1, max), height.clamp(1, max))
+}
+/// How a window renderer presents, for `diagnostics`.
+fn presentation(own_surfaces: bool, config: &wgpu::SurfaceConfiguration) -> String {
+    let through = if own_surfaces {
+        "a swap chain of zgx's own"
+    } else {
+        "wgpu's surface"
+    };
+    format!(
+        "{through}, {:?}, {:?} alpha, {:?}",
+        config.format, config.alpha_mode, config.present_mode
+    )
+}
 impl GpuError {
     /// The device was lost (`GpuContext::lost`): `reason` says why.
     pub fn device_lost(reason: &str) -> Self {
@@ -2548,6 +2580,8 @@ pub struct GpuRenderer {
     node_ramps: FxHashMap<NodeId, RampKey>,
     /// SVG sources that failed to draw, reported once each.
     failed_svgs: rustc_hash::FxHashSet<u64>,
+    /// A canvas or decoration that won't raster was said to (once).
+    failed_canvas_logged: bool,
     /// The viewport of the target currently being rendered.
     viewport_bind: Option<wgpu::BindGroup>,
     /// Reused upload memory for per-frame vertices; `write_buffer` would
@@ -2760,6 +2794,8 @@ pub struct GpuRenderer {
     effect_pipelines: Option<effects::EffectPipelines>,
     /// Slots the next `render_flat` draws before compositing them.
     effect_jobs: Vec<effects::Job>,
+    /// A layer too large to draw at any scale was said to be.
+    unrasterizable_logged: bool,
     /// Shader fills' pipelines by shader id (`None`: it failed to compile),
     /// and the shaders, for frames drawn with Metal directly.
     fill_pipelines: FxHashMap<u64, Option<wgpu::RenderPipeline>>,
@@ -2800,6 +2836,12 @@ impl GpuRenderer {
     /// Its context, to share with other renderers.
     pub fn context(&self) -> GpuContext {
         self.context.clone()
+    }
+    /// Whether it draws on `context`'s device. A renderer kept beside one
+    /// made again for a lost device (an overlay, a popup's) is left on the
+    /// dead device, failing every frame, until it is made again too.
+    pub fn is_on(&self, context: &GpuContext) -> bool {
+        self.context.shares_device(context)
     }
     /// An offscreen renderer `width` by `height` physical pixels on `context`.
     pub fn new_with_context(
@@ -2936,8 +2978,7 @@ impl GpuRenderer {
                 "surface is incompatible with the shared GPU adapter".into(),
             ));
         }
-        let width = width.max(1);
-        let height = height.max(1);
+        let (width, height) = target_size(&device, width, height);
         // Windows: a swap chain of the renderer's own, whose buffers are the
         // retained frame (dxgi_present.rs); wgpu's surface then stays
         // unconfigured. Without one, wgpu's.
@@ -3031,6 +3072,9 @@ impl GpuRenderer {
         });
         #[cfg(not(windows))]
         let _ = translucent_alpha;
+        if let Some(c) = &config {
+            diagnostics::presenting(presentation(own_surfaces, c));
+        }
         let copy_present = !own_surfaces
             && config
                 .as_ref()
@@ -3127,6 +3171,7 @@ impl GpuRenderer {
             ramps: FxHashMap::default(),
             node_ramps: FxHashMap::default(),
             failed_svgs: Default::default(),
+            failed_canvas_logged: false,
             viewport_bind: None,
             belt: RefCell::new(wgpu::util::StagingBelt::new(device.clone(), 256 * 1024)),
             mapped: context
@@ -3243,6 +3288,7 @@ impl GpuRenderer {
             effects: None,
             effect_pipelines: None,
             effect_jobs: Vec::new(),
+            unrasterizable_logged: false,
             fill_pipelines: FxHashMap::default(),
             filter_pipelines: FxHashMap::default(),
             blend_pipelines: FxHashMap::default(),
@@ -3303,6 +3349,7 @@ impl GpuRenderer {
         }
         if let Some(config) = &mut self.config {
             config.alpha_mode = self.translucent_alpha;
+            diagnostics::presenting(presentation(self.layer_present.is_some(), config));
         }
         // Its own swap chain is made again with alpha, before a buffer of it
         // becomes the target (`begin_layer_frame`).
@@ -3361,6 +3408,9 @@ impl GpuRenderer {
         } else {
             1.
         };
+        if self.presents() {
+            diagnostics::scaled(scale);
+        }
         if self.scale != scale {
             self.flush_pending();
             self.recycle_atlas();
@@ -3372,7 +3422,7 @@ impl GpuRenderer {
     }
     /// Whether the size changed.
     pub fn resize(&mut self, width: u32, height: u32) -> bool {
-        let (width, height) = (width.max(1), height.max(1));
+        let (width, height) = target_size(&self.device, width, height);
         if (width, height) == (self.width, self.height) {
             return false;
         }
@@ -3533,6 +3583,11 @@ impl GpuRenderer {
                 {
                     self.reset_atlas((self.atlas_size * 2).min(MAX_ATLAS))
                 }
+                // Glyphs that don't fit the largest atlas fail this frame
+                // alone, as any over its budget does, not the app.
+                Err(error) if error.0 == "glyph atlas capacity exceeded in one frame" => {
+                    return Err(GpuError::over_texture_budget(&error.0));
+                }
                 result => return result,
             }
         }
@@ -3541,6 +3596,10 @@ impl GpuRenderer {
         // A frame deferred but never presented draws into the retained target
         // before this one prunes images or layers it may reference.
         self.flush_pending();
+        // Effect jobs a failed frame planned and never drew name layers
+        // this frame may have dropped: their slots draw again when wanted.
+        let stale = std::mem::take(&mut self.effect_jobs);
+        self.forget_effects(&stale);
         if self.scene_identity != Some(scene.identity()) {
             self.scene_identity = Some(scene.identity());
             self.layers.clear();
@@ -3823,18 +3882,24 @@ impl GpuRenderer {
         let content = scene.layer_bounds(id);
         let limit = self.device.limits().max_texture_dimension_2d;
         // Magnified past what the texture limits or the budget allow, a
-        // layer renders at the finest scale that fits. One longer than a
-        // texture at the device's scale (a strip of thousands of rows, say)
-        // renders coarser instead of failing every frame.
+        // layer renders at the finest scale that fits. One larger than a
+        // texture or the budget at the device's scale (a strip of thousands
+        // of rows, say) renders coarser instead of failing every frame.
         let pixels = |step: i32| {
             let scale = self.scale * step_scale(step);
             (content.width + 2. / scale) * scale * (content.height + 2. / scale) * scale
         };
-        let too_long = |step: i32| {
-            (content.width.max(content.height) + 2.) * self.scale * step_scale(step) > limit as f32
+        // Its texels at most, as made below: the content's, a texel of
+        // border each side, and one more where its origin goes on the grid.
+        let fits = |step: i32| {
+            let scale = self.scale * step_scale(step);
+            let (width, height) = (content.width * scale + 4., content.height * scale + 4.);
+            width <= limit as f32
+                && height <= limit as f32
+                && width * height * 4. <= LAYER_BUDGET as f32
         };
-        while (step > 0 && (too_long(step) || pixels(step) * 4. > 16. * 1024. * 1024.))
-            || (step > -32 && too_long(step))
+        while (step > 0 && (!fits(step) || pixels(step) * 4. > 16. * 1024. * 1024.))
+            || (step > MIN_LAYER_STEP && !fits(step))
         {
             step -= 1;
         }
@@ -3864,6 +3929,17 @@ impl GpuRenderer {
         let width = (bounds.width * scale).ceil().max(1.) as u32;
         let height = (bounds.height * scale).ceil().max(1.) as u32;
         let bounds = Rect::new(x, y, width as f32 / scale, height as f32 / scale);
+        // Too large for a texture at any scale (or not finite): it draws
+        // nothing, rather than failing every frame (`render_flat` skips an
+        // isolated item with no layer).
+        if !fits(step) || width > limit || height > limit {
+            self.layers.remove(&id);
+            if !std::mem::replace(&mut self.unrasterizable_logged, true) {
+                eprintln!("zgx: a layer of {content:?} is too large to draw at any scale");
+            }
+            return Ok(());
+        }
+        let bytes = width as usize * height as usize * 4;
         let mut items = scene.layer_items(Some(id));
         self.plane_filter(&mut items);
         for item in &items {
@@ -3871,12 +3947,10 @@ impl GpuRenderer {
                 self.prepare_layer(scene, item.id, magnification, stats)?;
             }
         }
-        self.prepare_effects(scene, &items)?;
-        let bytes = width as usize * height as usize * 4;
         let mut existing = self.layers.get(&id).map_or(0, |l| l.bytes);
         let mut used: usize = self.layers.values().map(|l| l.bytes).sum();
         let over = |count: usize, used: usize, existing: usize, known: bool| {
-            (!known && count >= 1024) || used - existing + bytes > 64 * 1024 * 1024
+            (!known && count >= 1024) || used - existing + bytes > LAYER_BUDGET
         };
         if over(
             self.layers.len(),
@@ -3895,16 +3969,14 @@ impl GpuRenderer {
                 "isolated layers exceed 1024 texture limit",
             ));
         }
-        if bytes > 64 * 1024 * 1024 || used - existing + bytes > 64 * 1024 * 1024 {
+        if used - existing + bytes > LAYER_BUDGET {
             return Err(GpuError::over_texture_budget(
                 "isolated layers exceed 64 MiB budget",
             ));
         }
-        if width > limit || height > limit {
-            return Err(GpuError::over_texture_budget(
-                "isolated layer exceeds GPU texture dimensions",
-            ));
-        }
+        // Its effect layers' jobs, for the `render_flat` just below: planned
+        // once nothing can fail before it takes them (`render_once`).
+        self.prepare_effects(scene, &items)?;
         // Animated layers change size every frame: round allocations up and
         // reuse any texture that fits without wasting more than half of it.
         let (alloc_w, alloc_h) = (
@@ -5262,6 +5334,15 @@ impl GpuRenderer {
             let Some(clip) = node_clip.intersection(viewport) else {
                 continue;
             };
+            // An isolated item's layer, as `prepare_layer` left it: none for
+            // one too large to draw at any scale, which draws nothing.
+            let layer_bounds = match item.isolated {
+                true => match self.layers.get(&item.id) {
+                    Some(layer) => Some(layer.bounds),
+                    None => continue,
+                },
+                false => None,
+            };
 
             // A transformed layer's matrix, from this target's origin.
             let matrix = item.projective().map(|matrix| {
@@ -5291,8 +5372,7 @@ impl GpuRenderer {
             .flatten();
             if !damage.iter().any(|d| {
                 d.intersects(clip)
-                    && d.intersects(if item.isolated {
-                        let b = self.layers[&item.id].bounds;
+                    && d.intersects(if let Some(b) = layer_bounds {
                         let b = Rect::new(
                             b.x - self.layer_origin.0,
                             b.y - self.layer_origin.1,
@@ -5318,8 +5398,9 @@ impl GpuRenderer {
             let start = quads.len() as u32;
             // A shader fill's draw uses its pipeline.
             let mut fill_shading = None;
-            if item.isolated {
-                let layer = self.layers.get(&item.id).expect("prepared layer");
+            if item.isolated
+                && let Some(layer) = self.layers.get(&item.id)
+            {
                 let bounds = Rect::new(
                     layer.bounds.x - self.layer_origin.0,
                     layer.bounds.y - self.layer_origin.1,
@@ -5449,28 +5530,35 @@ impl GpuRenderer {
                     } else {
                         let before = self.canvases.rasterizations();
                         let (width, height, scale) = (bounds.width, bounds.height, self.scale);
-                        let id = self.canvas_texture(item.id, &mut stats, |cache| {
+                        let raster = self.canvas_texture(item.id, &mut stats, |cache| {
                             cache.get_viewed(item.id, canvas, view, width, height, scale)
                         })?;
                         stats.canvas_rasterizations +=
                             (self.canvases.rasterizations() - before) as usize;
-                        canvas_image = Some(id);
-                        quads.push(Quad {
-                            rect: fade,
-                            uv: [0., 0., 1., 1.],
-                            color: [1., 1., 1., item.effects.opacity],
-                            fade,
-                            options: [item.effects.edge_fade, 2., 0., 0.],
-                            shape: [0.; 4],
-                            border: [0.; 4],
-                            mask: NO_MASK,
-                        });
+                        if let Some(id) = raster {
+                            canvas_image = Some(id);
+                            quads.push(Quad {
+                                rect: fade,
+                                uv: [0., 0., 1., 1.],
+                                color: [1., 1., 1., item.effects.opacity],
+                                fade,
+                                options: [item.effects.edge_fade, 2., 0., 0.],
+                                shape: [0.; 4],
+                                border: [0.; 4],
+                                mask: NO_MASK,
+                            });
+                        }
                     }
                 }
                 NodeKind::Rect(color) => quads.push(rect_quad(*color, fade, item.effects)),
                 NodeKind::Quad(style) | NodeKind::Panel { quad: style, .. } => {
+                    // More shadows than a panel draws: the content's fault,
+                    // not the frame's, so it alone shows nothing.
                     if style.shadows().len() > 32 {
-                        return Err(GpuError("panel exceeds 32 shadows".into()));
+                        if !std::mem::replace(&mut self.failed_canvas_logged, true) {
+                            eprintln!("zgx: a panel doesn't draw: it has over 32 shadows");
+                        }
+                        continue;
                     }
                     // A solid border (any widths per side, any radii) is a
                     // ring the quad shader draws; dashed ones rasterize with
@@ -5698,22 +5786,24 @@ impl GpuRenderer {
                             };
                             let before = self.canvases.rasterizations();
                             let (width, height, scale) = (bounds.width, bounds.height, self.scale);
-                            let id = self.canvas_texture(item.id, &mut stats, |cache| {
+                            let raster = self.canvas_texture(item.id, &mut stats, |cache| {
                                 cache.get_decoration(item.id, &drawn, width, height, scale)
                             })?;
                             stats.canvas_rasterizations +=
                                 (self.canvases.rasterizations() - before) as usize;
-                            canvas_image = Some(id);
-                            quads.push(Quad {
-                                rect: fade,
-                                uv: [0., 0., 1., 1.],
-                                color: [1., 1., 1., opacity],
-                                fade,
-                                options: [edge_fade, 2., 0., 0.],
-                                shape: [0.; 4],
-                                border: [0.; 4],
-                                mask: NO_MASK,
-                            });
+                            if let Some(id) = raster {
+                                canvas_image = Some(id);
+                                quads.push(Quad {
+                                    rect: fade,
+                                    uv: [0., 0., 1., 1.],
+                                    color: [1., 1., 1., opacity],
+                                    fade,
+                                    options: [edge_fade, 2., 0., 0.],
+                                    shape: [0.; 4],
+                                    border: [0.; 4],
+                                    mask: NO_MASK,
+                                });
+                            }
                         } else {
                             push_panel(
                                 &mut quads,
@@ -6504,7 +6594,9 @@ impl GpuRenderer {
         });
         let needed = quads.len() * std::mem::size_of::<Quad>();
         if needed > VERTEX_BUDGET {
-            return Err(GpuError("frame geometry exceeds 32 MiB budget".into()));
+            return Err(GpuError::over_texture_budget(
+                "frame geometry exceeds 32 MiB budget",
+            ));
         }
         // A clean filter elsewhere in the retained target needs no replay and
         // must not force every unrelated quad into its own render pass.
@@ -8236,25 +8328,46 @@ impl GpuRenderer {
     }
     /// The texture of `node`'s canvas raster, uploaded if it is new; the
     /// cache then keeps no pixels. A lost texture rasterizes again.
+    /// `node`'s raster's image, uploaded if new. None for one that won't
+    /// raster (an invalid gradient, a raster over its budget): the
+    /// content's fault, not the frame's, so it alone shows nothing. Only
+    /// the upload fails the frame (over the image budget).
     fn canvas_texture(
         &mut self,
         node: NodeId,
         stats: &mut GpuStats,
         mut raster: impl FnMut(&mut canvas::CanvasCache) -> Result<canvas::Raster, GpuError>,
-    ) -> Result<u64, GpuError> {
-        let mut found = raster(&mut self.canvases)?;
+    ) -> Result<Option<u64>, GpuError> {
+        let mut rasterize = |this: &mut Self| match raster(&mut this.canvases) {
+            Ok(found) => Some(found),
+            Err(error) => {
+                if !std::mem::replace(&mut this.failed_canvas_logged, true) {
+                    eprintln!("zgx: a canvas or decoration doesn't draw: {}", error.0);
+                }
+                None
+            }
+        };
+        let Some(mut found) = rasterize(self) else {
+            return Ok(None);
+        };
         self.retire_node_image(node, found.id);
         if !self.images.contains_key(&found.id) {
             if found.pixels.is_none() {
                 self.canvases.forget(node);
-                found = raster(&mut self.canvases)?;
+                let Some(fresh) = rasterize(self) else {
+                    return Ok(None);
+                };
+                found = fresh;
             }
-            let pixels = found.pixels.expect("fresh raster");
+            let Some(pixels) = found.pixels else {
+                debug_assert!(false, "a fresh raster without pixels");
+                return Ok(None);
+            };
             self.upload_image(&pixels)?;
             stats.image_uploads += 1;
         }
         self.canvases.uploaded(node);
-        Ok(found.id)
+        Ok(Some(found.id))
     }
     fn upload_image(&mut self, image: &zgx::image::ImageData) -> Result<(), GpuError> {
         let bytes = image.pixels().len();

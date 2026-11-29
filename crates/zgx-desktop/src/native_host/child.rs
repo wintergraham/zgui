@@ -288,7 +288,10 @@ impl Surfaces {
         let Some(composition) = &mut self.composition else {
             return;
         };
-        let wanted = rect.map(|rect| ((rect.x * scale).floor(), (rect.y * scale).floor()));
+        // The box is snapped to device pixels (`set_plane_rect`): round, as
+        // flooring its f32 product can land a pixel short (at 175%), and the
+        // plane then shows a pixel off the base under it.
+        let wanted = rect.map(|rect| ((rect.x * scale).round(), (rect.y * scale).round()));
         if wanted == composition.shown {
             return;
         }

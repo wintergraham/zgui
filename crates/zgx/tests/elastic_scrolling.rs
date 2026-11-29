@@ -279,3 +279,34 @@ fn the_trackpads_phase_follows_its_gestures() {
     }
     assert_eq!(*seen.borrow(), [momentum, fingers, None]);
 }
+
+/// A scroll whose handler removes what it went to (a row scrolled out of a
+/// list, a view rebuilt) leaves nothing to stretch, not a removed node to
+/// walk up from.
+#[test]
+fn a_scroll_that_removes_its_target_stretches_nothing() {
+    let mut ui = Ui::new(300., 200.);
+    ui.set_elastic_scrolling(true);
+    let offset = ui.signal(0.);
+    let scene = ui.scene.clone();
+    let removed = Rc::new(RefCell::new(false));
+    let seen = removed.clone();
+    let view = ui.mount(
+        scroll(offset.clone())
+            .w(200.)
+            .h(100.)
+            .child(div().h(400.).on_event(move |cx| {
+                if matches!(cx.event, InputEvent::Scroll { .. }) && !*seen.borrow() {
+                    *seen.borrow_mut() = true;
+                    scene.borrow_mut().remove(cx.current_target);
+                }
+            })),
+    );
+    ui.prepare_frame();
+    let content = content(&ui, view.node());
+    phase(&mut ui, ScrollGesture::Began);
+    scroll_by(&mut ui, -40.);
+    assert!(*removed.borrow(), "the handler ran");
+    assert_eq!(shift(&ui, content, &offset), 0.);
+    assert_eq!(offset.get(), 0.);
+}

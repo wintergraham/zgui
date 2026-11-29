@@ -345,7 +345,11 @@ impl NativeHost {
         }
         // The overlay plane: made for the first paint over a native view,
         // kept, and made again for a new display scale (its layer's too).
-        if self.overlay.is_some() && self.overlay_scale != scale {
+        // Made again for a new scale, or once the window's renderer was made
+        // again on a new device: one left on a lost device fails every frame.
+        if self.overlay.as_ref().is_some_and(|overlay| {
+            self.overlay_scale != scale || !overlay.is_on(&renderer.context())
+        }) {
             self.overlay = None;
             self.overlay_live = false;
         }
@@ -529,7 +533,11 @@ impl NativeHost {
         if surfaces.cut_outs(scene, &self.input, &split) {
             self.pending = true;
         }
-        if self.overlay.is_some() && self.overlay_scale != scale {
+        // Made again for a new scale, or once the window's renderer was made
+        // again on a new device: one left on a lost device fails every frame.
+        if self.overlay.as_ref().is_some_and(|overlay| {
+            self.overlay_scale != scale || !overlay.is_on(&renderer.context())
+        }) {
             self.overlay = None;
             self.overlay_live = false;
         }

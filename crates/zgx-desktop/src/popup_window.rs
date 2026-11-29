@@ -702,7 +702,8 @@ mod macos {
             context: &GpuContext,
             scale: f32,
         ) -> Result<&mut GpuRenderer, GpuError> {
-            if self.scale != scale {
+            // A renderer on a lost device (the window's was made again) is too.
+            if self.scale != scale || self.renderer.as_ref().is_some_and(|r| !r.is_on(context)) {
                 self.renderer = None;
             }
             if self.renderer.is_none() {
@@ -2240,6 +2241,11 @@ mod x11 {
                     .find(|(shown, _)| *shown == root)
                     .expect("pushed above")
                     .1;
+                // A kept renderer on a lost device (the window's was made
+                // again) is made again with it.
+                if popup.renderer.as_ref().is_some_and(|r| !r.is_on(context)) {
+                    popup.renderer = None;
+                }
                 if popup.renderer.is_none() {
                     popup.renderer = Some(GpuRenderer::for_window_with_context(
                         popup.window.clone(),
