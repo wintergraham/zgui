@@ -730,7 +730,7 @@ fn isolated_overflow_and_fractional_translation_reuse_content() {
 }
 
 #[test]
-fn layer_texture_budget_fails_before_allocation_and_recovers_after_removal() {
+fn layer_over_the_texture_budget_renders_coarser_or_fails_and_recovers() {
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
     let mut scene = Scene::new(8., 8.);
@@ -743,12 +743,52 @@ fn layer_texture_budget_fails_before_allocation_and_recovers_after_removal() {
         },
     );
     scene.set_isolated(huge, true);
-    let d = scene.flush().damage;
-    assert!(gpu.render(&scene, &d).unwrap_err().0.contains("64 MiB"));
-    assert_eq!(gpu.debug_cache_stats().layer_bytes, 0);
-    scene.remove(huge);
+    // 64 MiB at full scale: it draws coarser rather than failing the frame.
     let d = scene.flush().damage;
     gpu.render(&scene, &d).unwrap();
+    let bytes = gpu.debug_cache_stats().layer_bytes;
+    assert!(bytes > 0 && bytes <= 64 << 20, "{bytes}");
+    // Past the budget even at the coarsest scale: the frame fails, before allocating.
+    scene.set_style(
+        huge,
+        Style {
+            flex_shrink: 0.,
+            ..fixed(17_000., 17_000.)
+        },
+    );
+    scene.flush();
+    // (Its visible part didn't change: the whole window, as after a failed frame.)
+    let whole = [scene.bounds(scene.root())];
+    assert!(gpu.render(&scene, &whole).unwrap_err().is_over_texture_budget());
+    scene.remove(huge);
+    scene.flush();
+    gpu.render(&scene, &whole).unwrap();
+    assert!(gpu.readback().unwrap().iter().all(|p| *p == 0));
+}
+
+#[test]
+fn a_frame_failed_on_the_layer_budget_leaves_no_effect_jobs_behind() {
+    // A blurred layer inside one over the budget: the failed frame planned
+    // the blur's job, and the next must not draw it once its layer is gone.
+    let _gpu_fixture = gpu_fixture();
+    let mut gpu = GpuRenderer::new(8, 8).unwrap();
+    let mut scene = Scene::new(8., 8.);
+    let huge = scene.append(
+        scene.root(),
+        NodeKind::Container(Layout::Overlay),
+        Style {
+            flex_shrink: 0.,
+            ..fixed(17_000., 17_000.)
+        },
+    );
+    scene.set_isolated(huge, true);
+    let blurred = scene.append(huge, NodeKind::Container(Layout::Overlay), fixed(4., 4.));
+    scene.set_filter_blur(blurred, 2.);
+    let d = scene.flush().damage;
+    assert!(gpu.render(&scene, &d).unwrap_err().is_over_texture_budget());
+    scene.remove(huge);
+    scene.flush();
+    gpu.render(&scene, &[scene.bounds(scene.root())]).unwrap();
     assert!(gpu.readback().unwrap().iter().all(|p| *p == 0));
 }
 
