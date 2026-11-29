@@ -2227,6 +2227,9 @@ fn styled(
     if node.keep_focus {
         view = view.keeps_focus(true);
     }
+    if node.secondary_passes {
+        view = view.secondary_passes(true);
+    }
     if let Some(handler) = &node.events().click {
         let (handler, vm, actions) = (handler.clone(), vm.clone(), low.actions.clone());
         // Told the keys held: `{ shift, ctrl, alt, meta }` (a ⌘-click).

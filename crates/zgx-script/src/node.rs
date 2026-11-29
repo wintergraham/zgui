@@ -51,6 +51,9 @@ pub(crate) struct Node {
     pub focusable: Option<bool>,
     /// `keep_focus = true`: pressing the node leaves focus where it is.
     pub keep_focus: bool,
+    /// `secondary_passes = true`: a right-click (a control-click on macOS)
+    /// passes through the node to what is under it.
+    pub secondary_passes: bool,
     /// `pointer_events = "none"`: the pointer passes through. A literal, a
     /// state or a function (true or `"auto"` stops it, false or `"none"`
     /// lets it through).
@@ -492,6 +495,7 @@ impl Node {
             events: None,
             focusable: None,
             keep_focus: false,
+            secondary_passes: false,
             pointer_events: None,
             inert: None,
             disabled: None,
@@ -2514,6 +2518,7 @@ fn fill_from(
             },
             "focusable" => node.focusable = Some(lua.unpack(value)?),
             "keep_focus" => node.keep_focus = lua.unpack(value)?,
+            "secondary_passes" => node.secondary_passes = lua.unpack(value)?,
             "inert" => node.inert = Some(source(lua, Ty::Bool, "inert", value)?),
             "window_drag" => node.window_drag = lua.unpack(value)?,
             "selectable" => node.selectable = lua.unpack(value)?,

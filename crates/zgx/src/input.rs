@@ -569,6 +569,11 @@ pub struct NodeInput {
     /// passes through it as through `pass_through` (a presence's box over a
     /// page whose content is hidden).
     pub hollow: bool,
+    /// A secondary press (or a control-click on macOS) passes through it as
+    /// through `pass_through`, to what is under it: a scrim that closes an
+    /// open menu on a press, where a right-click elsewhere should open the
+    /// menu of what it lands on instead.
+    pub secondary_passes: bool,
 }
 impl NodeInput {
     /// Whether the pointer passes through `id`, which takes input as these
@@ -2252,6 +2257,11 @@ impl InputDispatcher {
         None
     }
     fn hit_target(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
+        self.hit_target_for(scene, x, y, false)
+    }
+    /// What a press at `x`, `y` reaches; `secondary` for a secondary press,
+    /// which passes through `secondary_passes` nodes.
+    fn hit_target_for(&self, scene: &Scene, x: f32, y: f32, secondary: bool) -> Option<NodeId> {
         let mut fallback = None;
         'hits: for hit in scene.hit_test_all(x, y) {
             if !self.receives_pointer(scene, hit) {
@@ -2260,7 +2270,7 @@ impl InputDispatcher {
             let mut node = Some(hit);
             while let Some(id) = node {
                 let options = self.options(id);
-                if options.is_some_and(|options| options.passes(scene, id)) {
+                if options.is_some_and(|options| options.passes(scene, id) || (secondary && options.secondary_passes)) {
                     continue 'hits;
                 }
                 if options.is_some_and(|options| options.disabled) {
@@ -2366,12 +2376,22 @@ impl InputDispatcher {
                 _ => {}
             }
         }
+        // A secondary press, or a control-click on macOS: what opens a
+        // context menu, and passes through `secondary_passes` nodes.
+        let secondary = match &event {
+            InputEvent::PointerDown { button: PointerButton::Secondary, .. }
+            | InputEvent::PointerUp { button: PointerButton::Secondary, .. } => true,
+            InputEvent::PointerDown { button: PointerButton::Primary, .. } => {
+                cfg!(target_os = "macos") && modifiers.is_some_and(|m| m.control)
+            }
+            _ => false,
+        };
         if let InputEvent::PointerDown { x, y, .. } = &event
             && self.captured().is_none()
         {
             let scene = scene.borrow();
             let hit = self.hover_hit(&scene, *x, *y);
-            let target = self.hit_target(&scene, *x, *y);
+            let target = self.hit_target_for(&scene, *x, *y, secondary);
             let mut state = self.state.borrow_mut();
             state.press_hit = hit;
             state.press_target = target;
@@ -2522,7 +2542,7 @@ impl InputDispatcher {
             | InputEvent::FileDrop { x, y, .. }
             | InputEvent::FilesDrop { x, y, .. }
             | InputEvent::FilesDropRejected { x, y, .. } => {
-                self.hit_target(&scene.borrow(), *x, *y)
+                self.hit_target_for(&scene.borrow(), *x, *y, secondary)
             }
             _ => None,
         };

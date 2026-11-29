@@ -1822,6 +1822,7 @@ export type Props = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -2128,6 +2129,7 @@ export type Props_variants = (Variants | ((choice: any) -> Variants))?
 export type Props_ref = (Ref | { Ref })?
 export type Props_focusable = boolean?
 export type Props_keep_focus = boolean?
+export type Props_secondary_passes = boolean?
 export type Props_role = AriaRole?
 export type Props_heading = number?
 export type Props_selected = (boolean | Readable<boolean> | (() -> boolean))?
@@ -2363,6 +2365,7 @@ export type ContainerProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -2700,6 +2703,7 @@ export type ScrollProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -3044,6 +3048,7 @@ export type TextProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -3380,6 +3385,7 @@ export type MarkdownViewProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -3771,6 +3777,7 @@ export type RichProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -4101,6 +4108,7 @@ export type ImageProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -4441,6 +4449,7 @@ export type SvgProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -4773,6 +4782,7 @@ export type CanvasProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -5135,6 +5145,7 @@ export type CheckboxProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -5473,6 +5484,7 @@ export type InputProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -5875,6 +5887,7 @@ export type ProgressProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -6206,6 +6219,7 @@ export type SliderProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -6550,6 +6564,7 @@ export type SegmentedProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -6890,6 +6905,7 @@ export type StepperProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -7231,6 +7247,7 @@ export type DisclosureProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -7571,6 +7588,7 @@ export type AccordionProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -7899,6 +7917,7 @@ export type SectionProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -8238,6 +8257,7 @@ export type SeparatorProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -8574,6 +8594,7 @@ export type TabsProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -8918,6 +8939,7 @@ export type TreeProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -9272,6 +9294,7 @@ export type DataGridProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -9622,6 +9645,7 @@ export type CalendarProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -9964,6 +9988,7 @@ export type DatePickerProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -10304,6 +10329,7 @@ export type TimeFieldProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -10643,6 +10669,7 @@ export type ComboboxProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -10991,6 +11018,7 @@ export type CommandPaletteProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -11327,6 +11355,7 @@ export type SelectProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -11666,6 +11695,7 @@ export type SplitProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -12017,6 +12047,7 @@ export type ListProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -12407,6 +12438,7 @@ export type LayerProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -12743,6 +12775,7 @@ export type ModalProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -13094,6 +13127,7 @@ export type PopoverProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -13450,6 +13484,7 @@ export type MenuItemProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -13785,6 +13820,7 @@ export type SubmenuProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -14126,6 +14162,7 @@ export type NativeProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -14457,6 +14494,7 @@ export type WebViewProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -14810,6 +14848,7 @@ export type TerminalProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -15141,6 +15180,7 @@ export type SlotProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -15477,6 +15517,7 @@ export type EachOptions = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -15816,6 +15857,7 @@ export type PresenceOptions = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: Props_keep_focus,
+	secondary_passes: Props_secondary_passes,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.

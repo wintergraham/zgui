@@ -367,6 +367,8 @@ pub(crate) struct Rare {
     /// The pointer passes through it while nothing it holds is displayed
     /// (`hollow`).
     hollow: bool,
+    /// A secondary press passes through it (`secondary_passes`).
+    secondary_passes: bool,
     scrollbar: Option<bool>,
     follow_end: Option<bool>,
     /// `View::report_stretch`: where a scroll view reports its stretch.
@@ -461,6 +463,7 @@ impl Rare {
         }
         inner.keeps_focus |= self.keeps_focus;
         inner.hollow |= self.hollow;
+        inner.secondary_passes |= self.secondary_passes;
         if self.read_only.is_some() {
             inner.read_only = self.read_only;
         }
@@ -924,6 +927,16 @@ impl View {
     /// mounted but hidden, would otherwise take every press meant for it.
     pub fn hollow(mut self) -> Self {
         self.rare_mut().hollow = true;
+        self
+    }
+    /// A secondary press (a control-click on macOS) passes through the view
+    /// to what is under it, which a primary press doesn't: a scrim that
+    /// closes an open menu, where a right-click on a row should open that
+    /// row's menu instead.
+    pub fn secondary_passes(mut self, passes: bool) -> Self {
+        if passes {
+            self.rare_mut().secondary_passes = true;
+        }
         self
     }
     /// HTML's `inert`: the view and everything in it, listeners included,
@@ -3355,6 +3368,7 @@ struct Opened {
     inert: Option<Box<dyn FnMut() -> bool>>,
     keeps_focus: bool,
     hollow: bool,
+    secondary_passes: bool,
     accessible_label: Option<String>,
     accessibility: Option<Box<Accessibility>>,
     mounted: Vec<Box<dyn FnOnce(NodeHandle)>>,
@@ -4449,6 +4463,7 @@ fn open_element(
         inert: rare.as_deref_mut().and_then(|r| r.inert.take()),
         keeps_focus: rare.as_deref().is_some_and(|r| r.keeps_focus),
         hollow: rare.as_deref().is_some_and(|r| r.hollow),
+        secondary_passes: rare.as_deref().is_some_and(|r| r.secondary_passes),
         accessible_label: rare.as_deref_mut().and_then(|r| r.accessible_label.take()),
         accessibility: rare.and_then(|r| r.accessibility.take()),
         mounted: view.mounted,
@@ -4479,6 +4494,7 @@ fn close_element(ui: &mut Ui, opened: Opened) -> NodeId {
         inert,
         keeps_focus,
         hollow,
+        secondary_passes,
         accessible_label,
         accessibility,
         mounted,
@@ -4537,7 +4553,8 @@ fn close_element(ui: &mut Ui, opened: Opened) -> NodeId {
     options.focusable = focusable;
     options.keeps_focus |= keeps_focus;
     options.hollow |= hollow;
-    if focusable_set || keeps_focus || hollow || ui.input.options(root).is_some() {
+    options.secondary_passes |= secondary_passes;
+    if focusable_set || keeps_focus || hollow || secondary_passes || ui.input.options(root).is_some() {
         ui.input.set_options(root, options);
     }
     if let Some(mut inert) = inert {

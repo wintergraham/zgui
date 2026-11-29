@@ -1434,6 +1434,10 @@ export type NodeProps = {
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
 	keep_focus: boolean?,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: boolean?,
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
