@@ -22,3 +22,17 @@ fn finite_extreme_raster_dimensions_return_errors_without_overflow_or_allocation
         assert_eq!(cache.rasterizations(), 0);
     }
 }
+
+/// A window wider than the device's largest texture (one spanning several
+/// high-density displays) gets a target the device can make, not one that
+/// fails every frame; a minimized window's zero size gets a pixel.
+#[test]
+fn a_target_is_kept_within_the_device_s_texture_limit() {
+    let Ok(mut gpu) = zgx_gpu::GpuRenderer::new(64, 64) else {
+        eprintln!("no GPU here");
+        return;
+    };
+    let max = gpu.context().max_texture_dimension();
+    assert!(gpu.resize(max + 4096, 0));
+    assert_eq!(gpu.readback().unwrap().len(), max as usize * 4);
+}
