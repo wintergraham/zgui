@@ -2483,6 +2483,11 @@ impl GpuContext {
         let mut lost = self.inner.lost.lock().unwrap_or_else(|p| p.into_inner());
         lost.get_or_insert_with(|| "destroyed for a test".into());
     }
+    /// The largest texture side its device makes, in pixels: renderer
+    /// targets and layers are kept within it.
+    pub fn max_texture_dimension(&self) -> u32 {
+        self.inner.device.limits().max_texture_dimension_2d
+    }
     /// Whether `other` is this context (a clone of it), on the same device.
     pub fn shares_device(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.inner, &other.inner)
@@ -2497,6 +2502,14 @@ impl GpuContext {
     }
 }
 const TEXTURE_BUDGET: &str = "texture budget: ";
+/// A target `width` by `height` the device can make: at least a pixel (a
+/// minimized window reports none), at most its largest texture (a window
+/// spanning several high-density displays can pass it). Past it the window
+/// shows its frame stretched, where a target too large fails every frame.
+fn target_size(device: &wgpu::Device, width: u32, height: u32) -> (u32, u32) {
+    let max = device.limits().max_texture_dimension_2d.max(1);
+    (width.clamp(1, max), height.clamp(1, max))
+}
 impl GpuError {
     /// The device was lost (`GpuContext::lost`): `reason` says why.
     pub fn device_lost(reason: &str) -> Self {
@@ -2942,8 +2955,7 @@ impl GpuRenderer {
                 "surface is incompatible with the shared GPU adapter".into(),
             ));
         }
-        let width = width.max(1);
-        let height = height.max(1);
+        let (width, height) = target_size(&device, width, height);
         // Windows: a swap chain of the renderer's own, whose buffers are the
         // retained frame (dxgi_present.rs); wgpu's surface then stays
         // unconfigured. Without one, wgpu's.
@@ -3378,7 +3390,7 @@ impl GpuRenderer {
     }
     /// Whether the size changed.
     pub fn resize(&mut self, width: u32, height: u32) -> bool {
-        let (width, height) = (width.max(1), height.max(1));
+        let (width, height) = target_size(&self.device, width, height);
         if (width, height) == (self.width, self.height) {
             return false;
         }
