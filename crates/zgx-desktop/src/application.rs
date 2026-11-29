@@ -6160,14 +6160,15 @@ impl WindowManager {
     /// banner, and the app keeps running; zgx's state stays consistent
     /// across an unwind (its borrows, subscriptions and focus recover).
     /// Panics that keep coming (20 within a second) end the app instead.
+    /// On macOS, so does an Objective-C exception AppKit raises under it
+    /// (`catch_turn`).
     fn contain(
         &mut self,
         event_loop: &ActiveEventLoop,
         token: Option<u64>,
         turn: impl FnOnce(&mut Self),
     ) {
-        let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| turn(self)))
-        else {
+        let Err(payload) = catch_turn(|| turn(self)) else {
             return;
         };
         let message = payload
@@ -6204,6 +6205,20 @@ impl WindowManager {
             }
         }
     }
+}
+/// Run `turn`, catching its panic. On macOS an Objective-C exception raised
+/// under it (AppKit's, for one) is caught too, as AppKit's own event loop
+/// catches one, and raised again as a panic, which the panic hook reports:
+/// Rust can't catch a foreign unwind, and `catch_unwind` meeting one aborts
+/// the process (`__rust_foreign_exception`), every window with it.
+fn catch_turn<R>(turn: impl FnOnce() -> R) -> std::thread::Result<R> {
+    #[cfg(target_os = "macos")]
+    let turn = || match objc2::exception::catch(std::panic::AssertUnwindSafe(turn)) {
+        Ok(value) => value,
+        Err(Some(exception)) => panic!("an Objective-C {exception:?}"),
+        Err(None) => panic!("an Objective-C exception (nil)"),
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(turn))
 }
 /// The layout inspector's toggle, with I: Ctrl+Option+Cmd on macOS (no
 /// system or AppKit shortcut uses it), Ctrl+Alt+Shift elsewhere (where the
@@ -6714,6 +6729,28 @@ fn spring_delay() -> Option<std::time::Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A turn's panic is caught, its message kept for the banner.
+    #[test]
+    fn a_turns_panic_is_caught() {
+        assert_eq!(catch_turn(|| 7).unwrap(), 7);
+        let payload = catch_turn(|| panic!("{}", zgx::scene::STALE_NODE)).unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<String>().map(String::as_str),
+            Some(zgx::scene::STALE_NODE)
+        );
+    }
+    /// An Objective-C exception raised under a turn is caught as a panic,
+    /// not the abort `catch_unwind` alone makes of it (Sentry ASK-Z).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_objective_c_exception_under_a_turn_is_caught_as_a_panic() {
+        use objc2::{exception::Exception, rc::Retained, runtime::NSObject};
+        let object = NSObject::new();
+        let exception: Retained<Exception> = unsafe { Retained::cast_unchecked(object) };
+        let payload = catch_turn(|| objc2::exception::throw(exception)).unwrap_err();
+        let message = payload.downcast_ref::<String>().expect("a message");
+        assert!(message.starts_with("an Objective-C exception"), "{message}");
+    }
 
     #[test]
     fn presses_scrolls_and_gestures_act_and_a_passing_pointer_does_not() {
