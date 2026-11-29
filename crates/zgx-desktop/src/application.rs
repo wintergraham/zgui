@@ -6206,12 +6206,33 @@ impl WindowManager {
         }
     }
 }
+thread_local! {
+    /// Turns running on this thread (`catch_turn`): a panic now is contained.
+    static CONTAINED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// Whether a panic on this thread now would be contained: the event loop's
+/// turn would drop it and the app keep running (`Application::run` contains
+/// each turn's panic until they come 20 in a second). For an app's panic
+/// hook, which still runs first: a panic it sees with this true is worth
+/// reporting, but did not end the app, so it is not why the app last closed.
+pub fn panic_is_contained() -> bool {
+    CONTAINED.get() > 0
+}
 /// Run `turn`, catching its panic. On macOS an Objective-C exception raised
 /// under it (AppKit's, for one) is caught too, as AppKit's own event loop
 /// catches one, and raised again as a panic, which the panic hook reports:
 /// Rust can't catch a foreign unwind, and `catch_unwind` meeting one aborts
 /// the process (`__rust_foreign_exception`), every window with it.
 fn catch_turn<R>(turn: impl FnOnce() -> R) -> std::thread::Result<R> {
+    /// Its turn ended, unwound or not.
+    struct Contained;
+    impl Drop for Contained {
+        fn drop(&mut self) {
+            CONTAINED.set(CONTAINED.get() - 1);
+        }
+    }
+    CONTAINED.set(CONTAINED.get() + 1);
+    let _contained = Contained;
     #[cfg(target_os = "macos")]
     let turn = || match objc2::exception::catch(std::panic::AssertUnwindSafe(turn)) {
         Ok(value) => value,
@@ -6729,15 +6750,20 @@ fn spring_delay() -> Option<std::time::Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// A turn's panic is caught, its message kept for the banner.
+    /// A turn's panic is caught, its message kept for the banner, and
+    /// said to be contained while it runs.
     #[test]
     fn a_turns_panic_is_caught() {
+        assert!(!panic_is_contained());
         assert_eq!(catch_turn(|| 7).unwrap(), 7);
+        assert!(catch_turn(panic_is_contained).unwrap());
+        assert!(!panic_is_contained());
         let payload = catch_turn(|| panic!("{}", zgx::scene::STALE_NODE)).unwrap_err();
         assert_eq!(
             payload.downcast_ref::<String>().map(String::as_str),
             Some(zgx::scene::STALE_NODE)
         );
+        assert!(!panic_is_contained(), "and not after it unwound");
     }
     /// An Objective-C exception raised under a turn is caught as a panic,
     /// not the abort `catch_unwind` alone makes of it (Sentry ASK-Z).
