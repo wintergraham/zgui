@@ -142,9 +142,9 @@ mod presentation_retry;
 #[doc = include_str!("../../../docs/window-controls.md")]
 mod window_control_examples {}
 
-pub use zgx_gpu::text::FontData;
 /// The GPU's adapter, presentation and faults this run, for an app's reports.
 pub use zgx_gpu::diagnostics as gpu_diagnostics;
+pub use zgx_gpu::text::FontData;
 
 mod file_drop;
 mod gpu_stats;
