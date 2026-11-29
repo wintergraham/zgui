@@ -4397,7 +4397,9 @@ impl Scene {
         let line = lines
             .iter()
             .find(|line| line.range.start <= at && at <= line.range.end)?;
-        let index = text[line.range.start..at.min(line.range.end)]
+        // (None for an offset inside a character.)
+        let index = text
+            .get(line.range.start..at.min(line.range.end))?
             .graphemes(true)
             .count();
         let x = *line.carets.get(index)?;

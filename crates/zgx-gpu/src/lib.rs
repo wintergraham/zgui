@@ -2552,6 +2552,8 @@ pub struct GpuRenderer {
     node_ramps: FxHashMap<NodeId, RampKey>,
     /// SVG sources that failed to draw, reported once each.
     failed_svgs: rustc_hash::FxHashSet<u64>,
+    /// A canvas or decoration that won't raster was said to (once).
+    failed_canvas_logged: bool,
     /// The viewport of the target currently being rendered.
     viewport_bind: Option<wgpu::BindGroup>,
     /// Reused upload memory for per-frame vertices; `write_buffer` would
@@ -3133,6 +3135,7 @@ impl GpuRenderer {
             ramps: FxHashMap::default(),
             node_ramps: FxHashMap::default(),
             failed_svgs: Default::default(),
+            failed_canvas_logged: false,
             viewport_bind: None,
             belt: RefCell::new(wgpu::util::StagingBelt::new(device.clone(), 256 * 1024)),
             mapped: context
@@ -3539,6 +3542,11 @@ impl GpuRenderer {
                         && self.atlas_size < MAX_ATLAS =>
                 {
                     self.reset_atlas((self.atlas_size * 2).min(MAX_ATLAS))
+                }
+                // Glyphs that don't fit the largest atlas fail this frame
+                // alone, as any over its budget does, not the app.
+                Err(error) if error.0 == "glyph atlas capacity exceeded in one frame" => {
+                    return Err(GpuError::over_texture_budget(&error.0));
                 }
                 result => return result,
             }
@@ -5482,28 +5490,35 @@ impl GpuRenderer {
                     } else {
                         let before = self.canvases.rasterizations();
                         let (width, height, scale) = (bounds.width, bounds.height, self.scale);
-                        let id = self.canvas_texture(item.id, &mut stats, |cache| {
+                        let raster = self.canvas_texture(item.id, &mut stats, |cache| {
                             cache.get_viewed(item.id, canvas, view, width, height, scale)
                         })?;
                         stats.canvas_rasterizations +=
                             (self.canvases.rasterizations() - before) as usize;
-                        canvas_image = Some(id);
-                        quads.push(Quad {
-                            rect: fade,
-                            uv: [0., 0., 1., 1.],
-                            color: [1., 1., 1., item.effects.opacity],
-                            fade,
-                            options: [item.effects.edge_fade, 2., 0., 0.],
-                            shape: [0.; 4],
-                            border: [0.; 4],
-                            mask: NO_MASK,
-                        });
+                        if let Some(id) = raster {
+                            canvas_image = Some(id);
+                            quads.push(Quad {
+                                rect: fade,
+                                uv: [0., 0., 1., 1.],
+                                color: [1., 1., 1., item.effects.opacity],
+                                fade,
+                                options: [item.effects.edge_fade, 2., 0., 0.],
+                                shape: [0.; 4],
+                                border: [0.; 4],
+                                mask: NO_MASK,
+                            });
+                        }
                     }
                 }
                 NodeKind::Rect(color) => quads.push(rect_quad(*color, fade, item.effects)),
                 NodeKind::Quad(style) | NodeKind::Panel { quad: style, .. } => {
+                    // More shadows than a panel draws: the content's fault,
+                    // not the frame's, so it alone shows nothing.
                     if style.shadows().len() > 32 {
-                        return Err(GpuError("panel exceeds 32 shadows".into()));
+                        if !std::mem::replace(&mut self.failed_canvas_logged, true) {
+                            eprintln!("zgx: a panel doesn't draw: it has over 32 shadows");
+                        }
+                        continue;
                     }
                     // A solid border (any widths per side, any radii) is a
                     // ring the quad shader draws; dashed ones rasterize with
@@ -5731,22 +5746,24 @@ impl GpuRenderer {
                             };
                             let before = self.canvases.rasterizations();
                             let (width, height, scale) = (bounds.width, bounds.height, self.scale);
-                            let id = self.canvas_texture(item.id, &mut stats, |cache| {
+                            let raster = self.canvas_texture(item.id, &mut stats, |cache| {
                                 cache.get_decoration(item.id, &drawn, width, height, scale)
                             })?;
                             stats.canvas_rasterizations +=
                                 (self.canvases.rasterizations() - before) as usize;
-                            canvas_image = Some(id);
-                            quads.push(Quad {
-                                rect: fade,
-                                uv: [0., 0., 1., 1.],
-                                color: [1., 1., 1., opacity],
-                                fade,
-                                options: [edge_fade, 2., 0., 0.],
-                                shape: [0.; 4],
-                                border: [0.; 4],
-                                mask: NO_MASK,
-                            });
+                            if let Some(id) = raster {
+                                canvas_image = Some(id);
+                                quads.push(Quad {
+                                    rect: fade,
+                                    uv: [0., 0., 1., 1.],
+                                    color: [1., 1., 1., opacity],
+                                    fade,
+                                    options: [edge_fade, 2., 0., 0.],
+                                    shape: [0.; 4],
+                                    border: [0.; 4],
+                                    mask: NO_MASK,
+                                });
+                            }
                         } else {
                             push_panel(
                                 &mut quads,
@@ -6537,7 +6554,9 @@ impl GpuRenderer {
         });
         let needed = quads.len() * std::mem::size_of::<Quad>();
         if needed > VERTEX_BUDGET {
-            return Err(GpuError("frame geometry exceeds 32 MiB budget".into()));
+            return Err(GpuError::over_texture_budget(
+                "frame geometry exceeds 32 MiB budget",
+            ));
         }
         // A clean filter elsewhere in the retained target needs no replay and
         // must not force every unrelated quad into its own render pass.
@@ -8269,25 +8288,46 @@ impl GpuRenderer {
     }
     /// The texture of `node`'s canvas raster, uploaded if it is new; the
     /// cache then keeps no pixels. A lost texture rasterizes again.
+    /// `node`'s raster's image, uploaded if new. None for one that won't
+    /// raster (an invalid gradient, a raster over its budget): the
+    /// content's fault, not the frame's, so it alone shows nothing. Only
+    /// the upload fails the frame (over the image budget).
     fn canvas_texture(
         &mut self,
         node: NodeId,
         stats: &mut GpuStats,
         mut raster: impl FnMut(&mut canvas::CanvasCache) -> Result<canvas::Raster, GpuError>,
-    ) -> Result<u64, GpuError> {
-        let mut found = raster(&mut self.canvases)?;
+    ) -> Result<Option<u64>, GpuError> {
+        let mut rasterize = |this: &mut Self| match raster(&mut this.canvases) {
+            Ok(found) => Some(found),
+            Err(error) => {
+                if !std::mem::replace(&mut this.failed_canvas_logged, true) {
+                    eprintln!("zgx: a canvas or decoration doesn't draw: {}", error.0);
+                }
+                None
+            }
+        };
+        let Some(mut found) = rasterize(self) else {
+            return Ok(None);
+        };
         self.retire_node_image(node, found.id);
         if !self.images.contains_key(&found.id) {
             if found.pixels.is_none() {
                 self.canvases.forget(node);
-                found = raster(&mut self.canvases)?;
+                let Some(fresh) = rasterize(self) else {
+                    return Ok(None);
+                };
+                found = fresh;
             }
-            let pixels = found.pixels.expect("fresh raster");
+            let Some(pixels) = found.pixels else {
+                debug_assert!(false, "a fresh raster without pixels");
+                return Ok(None);
+            };
             self.upload_image(&pixels)?;
             stats.image_uploads += 1;
         }
         self.canvases.uploaded(node);
-        Ok(found.id)
+        Ok(Some(found.id))
     }
     fn upload_image(&mut self, image: &zgx::image::ImageData) -> Result<(), GpuError> {
         let bytes = image.pixels().len();
