@@ -705,13 +705,16 @@ fn copy_blocker(
     }
     None
 }
-/// What a copy of `scroll`'s pixels gets wrong where a rounded clip around
-/// the whole view (a card's corners) cuts it: those corners hold still as the
-/// content moves, so the copy carries them off with it (a border's arc
-/// stamped along the edge) and covers them with content. Each cut corner's
-/// square, where it is and where the copy puts it, to repaint; `None` for a
-/// feathered clip, whose fade runs along every edge.
-fn still_corners(scene: &Scene, scroll: &zgx::scene::ScrollMove) -> Option<Vec<Rect>> {
+/// What a copy of `scroll`'s pixels gets wrong where a rounded clip that
+/// holds still as the content moves cuts it: the view's own, or an
+/// ancestor's (a card's corners). The copy carries what shows outside that
+/// clip off with the content (a border's arc stamped along the edge) and
+/// covers it with content. Each cut corner's square, and where the view
+/// reaches past the clip's box (content laid out wider than the card's
+/// border leaves it: that edge's border, stamped as a line), the strip
+/// beyond it; each where it is and where the copy puts it, to repaint.
+/// `None` for a feathered clip, whose fade runs along every edge.
+fn still_corners(scene: &Scene, scroll: &zgx::scene::ScrollMove, scale: f32) -> Option<Vec<Rect>> {
     let clip = scroll.clip;
     let holds = |outer: Rect| {
         const E: f32 = 1e-3;
@@ -720,7 +723,24 @@ fn still_corners(scene: &Scene, scroll: &zgx::scene::ScrollMove) -> Option<Vec<R
             && outer.x + outer.width >= clip.x + clip.width - E
             && outer.y + outer.height >= clip.y + clip.height - E
     };
-    let mut corners: Vec<Rect> = Vec::new();
+    let mut cuts: Vec<Rect> = Vec::new();
+    let mut push = |rect: Rect| {
+        let moved = Rect::new(
+            rect.x + scroll.dx,
+            rect.y + scroll.dy,
+            rect.width,
+            rect.height,
+        );
+        for rect in [rect, moved]
+            .into_iter()
+            .filter_map(|r| r.intersection(clip))
+        {
+            if rect.width > 0. && rect.height > 0. && !cuts.contains(&rect) {
+                cuts.push(rect);
+            }
+        }
+    };
+    let mut seen: Vec<zgx::scene::RoundRect> = Vec::new();
     let mut looked: Option<*const zgx::scene::PaintExtras> = None;
     for item in scene.layer_items_within(None, Some(&[clip])) {
         let Some(extras) = &item.extras else {
@@ -733,9 +753,21 @@ fn still_corners(scene: &Scene, scroll: &zgx::scene::ScrollMove) -> Option<Vec<R
             continue;
         }
         looked = Some(&**extras);
-        // A rounded clip smaller than the view is the content's own (a
-        // row's corners) and moves with it.
-        for round in extras.rounded.iter().flatten().filter(|r| holds(r.rect)) {
+        // What clips the view and its children is the view's and its
+        // ancestors', which hold still; deeper, a rounded clip around the
+        // whole view is too. One smaller than the view is the content's own
+        // (a row's corners) and moves with it.
+        let child = item.id == scroll.node || scene.parent(item.id) == Some(scroll.node);
+        for round in extras
+            .rounded
+            .iter()
+            .flatten()
+            .filter(|r| child || holds(r.rect))
+        {
+            if seen.contains(round) {
+                continue;
+            }
+            seen.push(*round);
             if round.feather.points() > 0. {
                 return None;
             }
@@ -747,23 +779,29 @@ fn still_corners(scene: &Scene, scroll: &zgx::scene::ScrollMove) -> Option<Vec<R
                 (r.x + r.width - br, r.y + r.height - br, br),
                 (r.x, r.y + r.height - bl, bl),
             ] {
-                if radius <= 0. {
-                    continue;
+                if radius > 0. {
+                    push(Rect::new(x, y, radius, radius));
                 }
-                let square = Rect::new(x, y, radius, radius);
-                let moved = Rect::new(x + scroll.dx, y + scroll.dy, radius, radius);
-                for rect in [square, moved]
-                    .into_iter()
-                    .filter_map(|s| s.intersection(clip))
-                {
-                    if !corners.contains(&rect) {
-                        corners.push(rect);
-                    }
+            }
+            // The clip past the box's edges, to whole pixels: a pixel the
+            // edge crosses is the content's only in part.
+            let (left, top) = ((r.x * scale).ceil() / scale, (r.y * scale).ceil() / scale);
+            let right = ((r.x + r.width) * scale).floor() / scale;
+            let bottom = ((r.y + r.height) * scale).floor() / scale;
+            let (cr, cb) = (clip.x + clip.width, clip.y + clip.height);
+            for strip in [
+                Rect::new(clip.x, clip.y, clip.width, top - clip.y),
+                Rect::new(clip.x, bottom, clip.width, cb - bottom),
+                Rect::new(clip.x, clip.y, left - clip.x, clip.height),
+                Rect::new(right, clip.y, cr - right, clip.height),
+            ] {
+                if strip.width > 0. && strip.height > 0. {
+                    push(strip);
                 }
             }
         }
     }
-    Some(corners)
+    Some(cuts)
 }
 /// Whether rectangles spanning `clip` side to side (or top to bottom) cover
 /// it, meeting on whole device pixels: no seam lets anything beneath show.
@@ -7472,7 +7510,7 @@ impl GpuRenderer {
             };
             match refused {
                 Ok(copy) => match copy_blocker(scene, scroll, damage, self.scale) {
-                    None => match still_corners(scene, scroll) {
+                    None => match still_corners(scene, scroll, self.scale) {
                         Some(corners) => {
                             zgx::profile::note(|| {
                                 format!("scroll @{} copied its pixels", scroll.node.number())
@@ -12239,7 +12277,7 @@ mod copy_blocker_tests {
             let scene = ui.scene.borrow();
             let scroll = scene.scroll_moves().last().expect("it moved").clone();
             assert_eq!(copy_blocker(&scene, &scroll, &damage, 1.), None);
-            let corners = still_corners(&scene, &scroll).expect("not feathered");
+            let corners = still_corners(&scene, &scroll, 1.).expect("not feathered");
             if radius == 0. {
                 assert!(corners.is_empty(), "{corners:?}");
                 continue;
@@ -12253,6 +12291,93 @@ mod copy_blocker_tests {
                         && c.y + c.height >= y + 12.),
                     "({x}, {y}) in {corners:?}"
                 );
+            }
+        }
+    }
+
+    /// A list in a bordered, rounded card that lays it out past the box its
+    /// border leaves (wider, or up over the top edge), as a page pinned to
+    /// the card's outer width is: the copy, with what the planner repaints
+    /// drawn fresh over it, matches a fresh render. Before, the card's clip
+    /// didn't hold the whole view, so nothing repainted and its corners and
+    /// edge were stamped down the page.
+    #[test]
+    fn a_scroll_view_past_its_cards_rounded_clip_repaints_what_the_clip_cuts() {
+        let (w, h) = (300_usize, 200_usize);
+        for (width, top) in [(282., 0.), (300., 0.), (282., -1.)] {
+            let mut ui = Ui::new(w as f32, h as f32);
+            ui.scene.borrow_mut().set_pixel_scale(1.);
+            let offset = ui.signal(40_f32);
+            let list = scroll(offset.clone())
+                .absolute()
+                .left(0.)
+                .top(top)
+                .w(width)
+                .h(182.)
+                .bg(rgb(0x1c1c1c))
+                .child(div().w(200.).h(1000.).bg(rgb(0x262626)));
+            let card = div()
+                .w(284.)
+                .h(184.)
+                .bg(rgb(0x303030))
+                .rounded(10.)
+                .border(1.)
+                .border_color(rgb(0x888888))
+                .overflow_hidden()
+                .child(list);
+            ui.mount(
+                overlay()
+                    .w(w as f32)
+                    .h(h as f32)
+                    .bg(rgb(0))
+                    .p(8.)
+                    .child(card),
+            );
+            ui.prepare_frame();
+            ui.scene.borrow_mut().flush();
+            let fresh = |ui: &Ui| {
+                let mut gpu = GpuRenderer::new(w as u32, h as u32).unwrap();
+                gpu.render(&ui.scene.borrow(), &[Rect::new(0., 0., w as f32, h as f32)])
+                    .unwrap();
+                gpu.readback().unwrap()
+            };
+            let mut before = fresh(&ui);
+            for to in [30_f32, 50., 20.] {
+                offset.set(to);
+                ui.prepare_frame();
+                let damage = ui.scene.borrow_mut().flush().damage;
+                let scene = ui.scene.borrow();
+                let scroll = scene.scroll_moves().last().expect("it moved").clone();
+                assert_eq!(copy_blocker(&scene, &scroll, &damage, 1.), None);
+                let cuts = still_corners(&scene, &scroll, 1.).expect("not feathered");
+                drop(scene);
+                let after = fresh(&ui);
+                // The previous frame moved, then repainted where the flush
+                // and the planner say, as a copying renderer draws it.
+                let mut copied = before.clone();
+                let (c, dy) = (scroll.clip, scroll.dy as i32);
+                let (y, bottom) = (c.y as i32, (c.y + c.height) as i32);
+                for row in y.max(y + dy)..bottom.min(bottom + dy) {
+                    let at = |row: i32| (row as usize * w + c.x as usize) * 4;
+                    let span = c.width as usize * 4;
+                    copied[at(row)..at(row) + span]
+                        .copy_from_slice(&before[at(row - dy)..at(row - dy) + span]);
+                }
+                for region in damage.iter().chain(&cuts) {
+                    let Some((x, y, rw, rh)) = scissor(*region, 1., w as u32, h as u32) else {
+                        continue;
+                    };
+                    for row in y..y + rh {
+                        let at = (row as usize * w + x as usize) * 4;
+                        let span = rw as usize * 4;
+                        copied[at..at + span].copy_from_slice(&after[at..at + span]);
+                    }
+                }
+                let wrong = (0..w * h)
+                    .filter(|i| copied[i * 4..i * 4 + 4] != after[i * 4..i * 4 + 4])
+                    .count();
+                assert_eq!(wrong, 0, "width {width}, top {top}, scroll to {to}");
+                before = after;
             }
         }
     }
