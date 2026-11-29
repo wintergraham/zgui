@@ -3778,17 +3778,14 @@ impl GpuRenderer {
         }
     }
     fn render_once(&mut self, scene: &Scene, damage: &[Rect]) -> Result<GpuStats, GpuError> {
-        // Effect jobs a failed frame planned but never drew (a layer over the
-        // texture budget returned early) name layers this frame may evict:
-        // drawn later, they'd look up a layer that's gone.
-        if !self.effect_jobs.is_empty() {
-            let stale = std::mem::take(&mut self.effect_jobs);
-            self.forget_effects(&stale);
-        }
         self.layer_budget = layer_budget(self.width, self.height);
         // A frame deferred but never presented draws into the retained target
         // before this one prunes images or layers it may reference.
         self.flush_pending();
+        // Effect jobs a failed frame planned and never drew name layers
+        // this frame may have dropped: their slots draw again when wanted.
+        let stale = std::mem::take(&mut self.effect_jobs);
+        self.forget_effects(&stale);
         if self.scene_identity != Some(scene.identity()) {
             self.scene_identity = Some(scene.identity());
             self.layers.clear();
@@ -4140,7 +4137,6 @@ impl GpuRenderer {
                 self.prepare_layer(scene, item.id, magnification, stats)?;
             }
         }
-        self.prepare_effects(scene, &items)?;
         let bytes = width as usize * height as usize * 4;
         let budget = self.layer_budget;
         let mut existing = self.layers.get(&id).map_or(0, |l| l.bytes);
@@ -4176,6 +4172,9 @@ impl GpuRenderer {
                 "isolated layer exceeds GPU texture dimensions",
             ));
         }
+        // Its effect layers' jobs, for the `render_flat` just below: planned
+        // once nothing can fail before it takes them (`render_once`).
+        self.prepare_effects(scene, &items)?;
         // Animated layers change size every frame: round allocations up and
         // reuse any texture that fits without wasting more than half of it.
         let (alloc_w, alloc_h) = (
@@ -5526,6 +5525,17 @@ impl GpuRenderer {
             let Some(clip) = node_clip.intersection(viewport) else {
                 continue;
             };
+            // An isolated item's layer, as `prepare_layer` left it.
+            let layer_bounds = match item.isolated {
+                true => match self.layers.get(&item.id) {
+                    Some(layer) => Some(layer.bounds),
+                    None => {
+                        debug_assert!(false, "an isolated item without its layer");
+                        continue;
+                    }
+                },
+                false => None,
+            };
 
             // A transformed layer's matrix, from this target's origin.
             let matrix = item.projective().map(|matrix| {
@@ -5555,8 +5565,7 @@ impl GpuRenderer {
             .flatten();
             if !damage.iter().any(|d| {
                 d.intersects(clip)
-                    && d.intersects(if item.isolated {
-                        let b = self.layers[&item.id].bounds;
+                    && d.intersects(if let Some(b) = layer_bounds {
                         let b = Rect::new(
                             b.x - self.layer_origin.0,
                             b.y - self.layer_origin.1,
@@ -5582,8 +5591,9 @@ impl GpuRenderer {
             let start = quads.len() as u32;
             // A shader fill's draw uses its pipeline.
             let mut fill_shading = None;
-            if item.isolated {
-                let layer = self.layers.get(&item.id).expect("prepared layer");
+            if item.isolated
+                && let Some(layer) = self.layers.get(&item.id)
+            {
                 let bounds = Rect::new(
                     layer.bounds.x - self.layer_origin.0,
                     layer.bounds.y - self.layer_origin.1,

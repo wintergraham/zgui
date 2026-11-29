@@ -655,7 +655,7 @@ impl GpuRenderer {
                 let source = if down && job.across.is_some() {
                     &atlas.scratch_bind
                 } else {
-                    layer
+                    &layer.bind
                 };
                 let mask = match (down, job.mask) {
                     (true, Some(image)) => atlas.masks.get(&image).unwrap_or(&atlas.blank_bind),
@@ -699,7 +699,11 @@ impl GpuRenderer {
                     false => &layer.texture,
                 };
                 let mask = match (down, job.mask) {
-                    (true, Some(id)) => self.images[&id].2.as_ref().map(raw),
+                    (true, Some(id)) => self
+                        .images
+                        .get(&id)
+                        .and_then(|image| image.2.as_ref())
+                        .map(raw),
                     _ => None,
                 };
                 draws.push(crate::metal_frame::EffectDraw {

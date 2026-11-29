@@ -792,6 +792,36 @@ fn a_frame_failed_on_the_layer_budget_leaves_no_effect_jobs_behind() {
     assert!(gpu.readback().unwrap().iter().all(|p| *p == 0));
 }
 
+/// A frame failed over the layer budget after planning a blurred layer's
+/// effect leaves no job behind: the next frame, that layer removed, draws
+/// (it panicked "no entry found for key" from `render_flat`, Sentry ASK-11).
+#[test]
+fn a_failed_frames_effect_jobs_do_not_outlive_it() {
+    let _gpu_fixture = gpu_fixture();
+    for direct in [false, true] {
+        let mut gpu = GpuRenderer::new(8, 8).unwrap();
+        gpu.set_direct_metal(direct);
+        let mut scene = Scene::new(8., 8.);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+        let huge = || Style {
+            flex_shrink: 0.,
+            ..fixed(3000., 3000.)
+        };
+        let first = scene.append(scene.root(), NodeKind::Container(Layout::Overlay), huge());
+        let second = scene.append(scene.root(), NodeKind::Container(Layout::Overlay), huge());
+        let blurred = scene.append(second, NodeKind::Rect(Color(255, 0, 0, 255)), fixed(4., 4.));
+        scene.set_filter_blur(blurred, 2.);
+        scene.set_isolated(first, true);
+        scene.set_isolated(second, true);
+        let d = scene.flush().damage;
+        assert!(gpu.render(&scene, &d).unwrap_err().is_over_texture_budget());
+        scene.remove(blurred);
+        scene.remove(first);
+        scene.flush();
+        gpu.render(&scene, &[scene.bounds(scene.root())]).unwrap();
+    }
+}
+
 #[test]
 fn layer_longer_than_a_texture_renders_coarser() {
     let _gpu_fixture = gpu_fixture();
