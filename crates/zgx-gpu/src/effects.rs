@@ -645,11 +645,17 @@ impl GpuRenderer {
                 if !down && job.across.is_none() {
                     continue;
                 }
-                let layer = &self.layers[&job.node].bind;
+                // (Planned this frame from its layer: `render_once` drops
+                // jobs a failed frame left.)
+                let Some(layer) = self.layers.get(&job.node) else {
+                    debug_assert!(false, "an effect job without its layer");
+                    instance += 1;
+                    continue;
+                };
                 let source = if down && job.across.is_some() {
                     &atlas.scratch_bind
                 } else {
-                    layer
+                    &layer.bind
                 };
                 let mask = match (down, job.mask) {
                     (true, Some(image)) => atlas.masks.get(&image).unwrap_or(&atlas.blank_bind),
@@ -686,10 +692,21 @@ impl GpuRenderer {
             for job in jobs.iter().filter(|job| down || job.across.is_some()) {
                 let source = match down && job.across.is_some() {
                     true => &atlas.scratch,
-                    false => &self.layers[&job.node].texture,
+                    false => match self.layers.get(&job.node) {
+                        Some(layer) => &layer.texture,
+                        None => {
+                            debug_assert!(false, "an effect job without its layer");
+                            instance += 1;
+                            continue;
+                        }
+                    },
                 };
                 let mask = match (down, job.mask) {
-                    (true, Some(id)) => self.images[&id].2.as_ref().map(raw),
+                    (true, Some(id)) => self
+                        .images
+                        .get(&id)
+                        .and_then(|image| image.2.as_ref())
+                        .map(raw),
                     _ => None,
                 };
                 draws.push(crate::metal_frame::EffectDraw {
