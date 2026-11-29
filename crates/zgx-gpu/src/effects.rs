@@ -648,7 +648,7 @@ impl GpuRenderer {
                 // A job whose layer is gone (planned by a frame that failed
                 // before drawing it) draws nothing rather than panicking
                 // mid-pass.
-                let Some(layer) = self.layers.get(&job.node).map(|l| &l.bind) else {
+                let Some(layer) = self.layers.get(&job.node) else {
                     instance += 1;
                     continue;
                 };
