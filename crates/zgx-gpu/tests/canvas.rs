@@ -468,3 +468,39 @@ fn a_canvas_view_places_its_drawing_without_drawing_it_again() {
     // Under the drawing: the rectangle covers the dot at (25, 25).
     assert_eq!(rgb(&bytes, 200, 25, 25), [255, 0, 0]);
 }
+/// A canvas that won't raster (here, over its 32 MiB) shows nothing, and the
+/// rest of the frame draws: the content's fault, not the frame's (it failed
+/// the frame, which the desktop host took for a fatal error).
+#[test]
+fn a_canvas_that_wont_raster_draws_nothing_and_the_rest_draws() {
+    let mut scene = Scene::new(140., 100.);
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+    scene.append(
+        scene.root(),
+        NodeKind::Canvas(Arc::new(drawing(3000., false))),
+        Style {
+            width: Some(3000.),
+            height: Some(3000.),
+            flex_shrink: 0.,
+            ..Default::default()
+        },
+    );
+    scene.append(
+        scene.root(),
+        NodeKind::Rect(Color(255, 0, 0, 255)),
+        Style {
+            width: Some(20.),
+            height: Some(20.),
+            ..Default::default()
+        },
+    );
+    let mut gpu = GpuRenderer::new(140, 100).unwrap();
+    let report = scene.flush();
+    let stats = gpu.render(&scene, &report.damage).unwrap();
+    assert_eq!(stats.image_uploads, 0);
+    let bytes = gpu.readback().unwrap();
+    assert_eq!(
+        bytes[4 * (5 * 140 + 5)..4 * (5 * 140 + 5) + 4],
+        [255, 0, 0, 255]
+    );
+}
