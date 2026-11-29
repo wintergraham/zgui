@@ -35,7 +35,14 @@ pub(crate) trait SurfaceSource {
 
 pub(crate) fn acquire<S: SurfaceSource>(source: &mut S) -> Result<Acquired<S::Frame>, GpuError> {
     for attempt in 0..2 {
-        match source.acquire()? {
+        let acquired = source.acquire()?;
+        match acquired {
+            Acquisition::Timeout => crate::diagnostics::acquire_timeout(),
+            Acquisition::Lost => crate::diagnostics::surface_lost(),
+            Acquisition::Outdated => crate::diagnostics::surface_outdated(),
+            Acquisition::Frame(_) | Acquisition::Occluded => {}
+        }
+        match acquired {
             Acquisition::Frame(frame) => return Ok(Acquired::Frame(frame)),
             Acquisition::Timeout => return Ok(Acquired::Skipped(PresentationStatus::Timeout)),
             Acquisition::Occluded => return Ok(Acquired::Skipped(PresentationStatus::Occluded)),
@@ -94,12 +101,15 @@ mod tests {
     }
     #[test]
     fn lost_recreates_before_configuring_and_acquires_replacement() {
+        let before = crate::diagnostics::counts().surfaces_lost;
         let mut source = Fake::new([Acquisition::Lost, Acquisition::Frame(17)]);
         assert!(matches!(acquire(&mut source).unwrap(), Acquired::Frame(17)));
         assert_eq!(
             source.calls,
             ["acquire", "recreate", "configure", "acquire"]
         );
+        // Counted for reports (other tests may count too).
+        assert!(crate::diagnostics::counts().surfaces_lost > before);
     }
     #[test]
     fn outdated_preserves_surface_and_reconfigures() {

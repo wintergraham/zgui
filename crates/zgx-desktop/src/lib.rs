@@ -146,6 +146,8 @@ mod presentation_retry;
 mod window_control_examples {}
 
 pub use zgx_gpu::text::FontData;
+/// The GPU's adapter, presentation and faults this run, for an app's reports.
+pub use zgx_gpu::diagnostics as gpu_diagnostics;
 
 mod file_drop;
 mod gpu_stats;

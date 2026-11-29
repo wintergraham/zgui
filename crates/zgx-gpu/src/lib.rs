@@ -9,6 +9,7 @@ use zgx::scene::{Color, NodeId, NodeKind, Rect, Scene};
 
 #[cfg(all(windows, feature = "composition"))]
 mod composition;
+pub mod diagnostics;
 #[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]
@@ -2511,6 +2512,7 @@ impl GpuContext {
         }
         let (instance, adapter) = found?;
         let info = adapter.get_info();
+        diagnostics::opened(&info);
         // CPU-written vertex buffers avoid a GPU copy per frame; only worth it
         // where CPU and GPU share memory.
         let mappable = adapter
@@ -2583,6 +2585,7 @@ impl GpuContext {
             device.set_device_lost_callback(move |reason, message| {
                 let mut slot = lost.lock().unwrap_or_else(|p| p.into_inner());
                 if slot.is_none() {
+                    diagnostics::device_lost();
                     if message.is_empty() {
                         eprintln!("zgx: the GPU device was lost ({reason:?})");
                     } else {
@@ -2719,6 +2722,18 @@ const TEXTURE_BUDGET: &str = "texture budget: ";
 fn target_size(device: &wgpu::Device, width: u32, height: u32) -> (u32, u32) {
     let max = device.limits().max_texture_dimension_2d.max(1);
     (width.clamp(1, max), height.clamp(1, max))
+}
+/// How a window renderer presents, for `diagnostics`.
+fn presentation(own_surfaces: bool, config: &wgpu::SurfaceConfiguration) -> String {
+    let through = if own_surfaces {
+        "a swap chain of zgx's own"
+    } else {
+        "wgpu's surface"
+    };
+    format!(
+        "{through}, {:?}, {:?} alpha, {:?}",
+        config.format, config.alpha_mode, config.present_mode
+    )
 }
 impl GpuError {
     /// The device was lost (`GpuContext::lost`): `reason` says why.
@@ -3268,6 +3283,9 @@ impl GpuRenderer {
         });
         #[cfg(not(windows))]
         let _ = translucent_alpha;
+        if let Some(c) = &config {
+            diagnostics::presenting(presentation(own_surfaces, c));
+        }
         let copy_present = !own_surfaces
             && config
                 .as_ref()
@@ -3543,6 +3561,7 @@ impl GpuRenderer {
         }
         if let Some(config) = &mut self.config {
             config.alpha_mode = self.translucent_alpha;
+            diagnostics::presenting(presentation(self.layer_present.is_some(), config));
         }
         // Its own swap chain is made again with alpha, before a buffer of it
         // becomes the target (`begin_layer_frame`).
@@ -3601,6 +3620,9 @@ impl GpuRenderer {
         } else {
             1.
         };
+        if self.presents() {
+            diagnostics::scaled(scale);
+        }
         if self.scale != scale {
             self.flush_pending();
             self.recycle_atlas();
