@@ -1161,6 +1161,14 @@ fn raster_step(magnification: f32, current: Option<i32>) -> i32 {
     };
     step.clamp(*RASTER_STEPS.start(), *RASTER_STEPS.end())
 }
+/// The least isolated layers' textures may hold in all.
+const MIN_LAYER_BUDGET: usize = 64 << 20;
+/// What isolated layers' textures may hold in all for a window of `width` ×
+/// `height` device pixels: room for about four window-sized layers (a big
+/// window at 2x is ~34 MB each), never under `MIN_LAYER_BUDGET`.
+fn layer_budget(width: u32, height: u32) -> usize {
+    MIN_LAYER_BUDGET.max(4 * width as usize * height as usize * 4)
+}
 fn step_scale(step: i32) -> f32 {
     std::f32::consts::SQRT_2.powi(step)
 }
@@ -2960,6 +2968,9 @@ pub struct GpuRenderer {
     effect_pipelines: Option<effects::EffectPipelines>,
     /// Slots the next `render_flat` draws before compositing them.
     effect_jobs: Vec<effects::Job>,
+    /// What isolated layers' textures may hold in all (`layer_budget`), set
+    /// from the window's size each frame.
+    layer_budget: usize,
     /// Shader fills' pipelines by shader id (`None`: it failed to compile),
     /// and the shaders, for frames drawn with Metal directly.
     fill_pipelines: FxHashMap<u64, Option<wgpu::RenderPipeline>>,
@@ -3448,6 +3459,7 @@ impl GpuRenderer {
             effects: None,
             effect_pipelines: None,
             effect_jobs: Vec::new(),
+            layer_budget: MIN_LAYER_BUDGET,
             fill_pipelines: FxHashMap::default(),
             filter_pipelines: FxHashMap::default(),
             blend_pipelines: FxHashMap::default(),
@@ -3773,6 +3785,7 @@ impl GpuRenderer {
             let stale = std::mem::take(&mut self.effect_jobs);
             self.forget_effects(&stale);
         }
+        self.layer_budget = layer_budget(self.width, self.height);
         // A frame deferred but never presented draws into the retained target
         // before this one prunes images or layers it may reference.
         self.flush_pending();
@@ -4041,10 +4054,10 @@ impl GpuRenderer {
         let magnification = magnification * local.magnification();
         let current = self.layers.get(&id).map(|cache| cache.step);
         let mut step = raster_step(magnification, current);
-        // A large layer that wouldn't fit beside the others in the 64 MiB
-        // budget rasterizes coarser rather than failing the frame: a frame
+        // A large layer that wouldn't fit beside the others in the budget
+        // (`layer_budget`) rasterizes coarser rather than failing the frame: a frame
         // skipped every frame draws nothing new (menus and popups never
-        // show). Window-sized layers on a 2x display are ~30 MiB each.
+        // show).
         let extent = scene.layer_bounds(id);
         let need = |step: i32| {
             let scale = self.scale * step_scale(step);
@@ -4057,7 +4070,7 @@ impl GpuRenderer {
                 .filter(|(other, _)| **other != id && scene.is_layer(**other))
                 .map(|(_, layer)| layer.bytes)
                 .sum();
-            let room = (64usize << 20).saturating_sub(others) as f32;
+            let room = self.layer_budget.saturating_sub(others) as f32;
             while step > -4 && need(step) > room {
                 step -= 1;
             }
@@ -4129,10 +4142,11 @@ impl GpuRenderer {
         }
         self.prepare_effects(scene, &items)?;
         let bytes = width as usize * height as usize * 4;
+        let budget = self.layer_budget;
         let mut existing = self.layers.get(&id).map_or(0, |l| l.bytes);
         let mut used: usize = self.layers.values().map(|l| l.bytes).sum();
         let over = |count: usize, used: usize, existing: usize, known: bool| {
-            (!known && count >= 1024) || used - existing + bytes > 64 * 1024 * 1024
+            (!known && count >= 1024) || used - existing + bytes > budget
         };
         if over(
             self.layers.len(),
@@ -4151,10 +4165,11 @@ impl GpuRenderer {
                 "isolated layers exceed 1024 texture limit",
             ));
         }
-        if bytes > 64 * 1024 * 1024 || used - existing + bytes > 64 * 1024 * 1024 {
-            return Err(GpuError::over_texture_budget(
-                "isolated layers exceed 64 MiB budget",
-            ));
+        if bytes > budget || used - existing + bytes > budget {
+            return Err(GpuError::over_texture_budget(&format!(
+                "isolated layers exceed {} MiB budget",
+                budget >> 20
+            )));
         }
         if width > limit || height > limit {
             return Err(GpuError::over_texture_budget(
