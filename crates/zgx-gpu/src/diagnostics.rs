@@ -2,6 +2,8 @@
 //! drawn with, how windows present, and counts of what went wrong (lost
 //! devices, swap chains lost or out of date, acquisitions timed out). A fault
 //! that shows on one machine alone is read from these, not reproduced.
+//! Nothing here writes to stderr: an app's output stays its own (probes
+//! read it), and `summary` is there for whoever wants it in a log.
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -84,14 +86,12 @@ pub(crate) fn opened(info: &wgpu::AdapterInfo) {
         info.vendor,
         info.device,
     );
-    eprintln!("zgx: GPU {line}");
     *ADAPTER.lock().unwrap_or_else(|p| p.into_inner()) = Some(line);
 }
 
 pub(crate) fn presenting(how: String) {
     let mut slot = PRESENTATION.lock().unwrap_or_else(|p| p.into_inner());
     if slot.as_deref() != Some(how.as_str()) {
-        eprintln!("zgx: presenting through {how}");
         *slot = Some(how);
     }
 }
