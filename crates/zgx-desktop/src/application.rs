@@ -1993,10 +1993,16 @@ impl Host {
             self.recover_renderer();
         }
         match self.draw_frame() {
+            // Whatever failed while the device is lost (a swap chain call
+            // that reported the loss its own way) is the loss too.
             Err(error)
                 if error
                     .downcast_ref::<zgx_gpu::GpuError>()
-                    .is_some_and(zgx_gpu::GpuError::is_device_lost) =>
+                    .is_some_and(zgx_gpu::GpuError::is_device_lost)
+                    || self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|renderer| renderer.context().lost().is_some()) =>
             {
                 eprintln!("zgx: {error}; making a new renderer");
                 self.recover_renderer();

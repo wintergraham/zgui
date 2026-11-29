@@ -35,10 +35,11 @@ use windows::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
                 },
-                CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_DEVICE_REMOVED,
-                DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
-                DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_DEVICE_HUNG,
+                DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+                DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS,
+                DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 DXGI_USAGE_SHADER_INPUT, IDXGIFactory2, IDXGISwapChain2, IDXGISwapChain3,
             },
@@ -59,6 +60,31 @@ const LATENCY: u32 = 2;
 /// makes every present do so (`scripts/windows_present_probe.py`).
 static WHOLE: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_DXGI_PRESENT_WHOLE").is_some());
+
+/// Whether a DXGI call failed because the device is gone: removed, reset,
+/// hung or failed in its driver (a GPU timeout, TDR, or a driver update).
+pub(crate) fn device_removal(code: windows::core::HRESULT) -> bool {
+    [
+        DXGI_ERROR_DEVICE_REMOVED,
+        DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DEVICE_HUNG,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    ]
+    .contains(&code)
+}
+
+/// The error of a DXGI call on `raw`'s swap chain: the device lost when the
+/// call says so, or when the device says it was removed whatever the call
+/// returned, so the host makes a new renderer instead of closing the app.
+fn failed(raw: &ID3D12Device, what: &str, error: windows::core::Error) -> GpuError {
+    // SAFETY: Reads the device's state.
+    let removed = unsafe { raw.GetDeviceRemovedReason() }.err();
+    match removed {
+        _ if device_removal(error.code()) => GpuError::device_lost(&format!("{what}: {error}")),
+        Some(reason) => GpuError::device_lost(&format!("{what}: {error} (removed: {reason})")),
+        None => GpuError(format!("{what}: {error}")),
+    }
+}
 
 /// A buffer of the swap chain, as wgpu draws into and reads it.
 pub(crate) struct Buffer {
@@ -100,7 +126,6 @@ impl Chain {
         height: u32,
         transparent: bool,
     ) -> Result<Self, GpuError> {
-        let fail = |what: &str, error: windows::core::Error| GpuError(format!("{what}: {error}"));
         // SAFETY: Reads the raw queue and device only; the guard is dropped before wgpu is
         // called again.
         let (queue, raw) = {
@@ -108,6 +133,7 @@ impl Chain {
                 .ok_or_else(|| GpuError("not a Direct3D 12 device".into()))?;
             (hal.raw_queue().clone(), hal.raw_device().clone())
         };
+        let fail = |what: &str, error: windows::core::Error| failed(&raw, what, error);
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
@@ -189,7 +215,7 @@ impl Chain {
             // SAFETY: A buffer of the swap chain, which outlives the wrapper:
             // its owner releases the wrappers before `resize` and the chain.
             let resource: ID3D12Resource = unsafe { self.swap_chain.GetBuffer(index) }
-                .map_err(|e| GpuError(format!("swap chain buffer {index}: {e}")))?;
+                .map_err(|e| failed(&self.raw, &format!("swap chain buffer {index}"), e))?;
             // SAFETY: The swap chain made this texture in `FORMAT`, this size,
             // one mip level and sample, usable as a render target and read by
             // shaders (`DXGI_USAGE_SHADER_INPUT`) and copies. wgpu takes it as
@@ -262,7 +288,7 @@ impl Chain {
                 DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0),
             )
         }
-        .map_err(|e| GpuError(format!("ResizeBuffers: {e}")))?;
+        .map_err(|e| failed(&self.raw, "ResizeBuffers", e))?;
         self.whole = true;
         Ok(())
     }
@@ -310,13 +336,7 @@ impl Chain {
         // SAFETY: `params` points at `rects`, alive across the call; sync
         // interval 0: a present replaces one the compositor has not taken.
         let result = unsafe { self.swap_chain.Present1(0, DXGI_PRESENT(0), &params) };
-        result.ok().map_err(|e| {
-            if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET {
-                GpuError::device_lost(&format!("Present1: {e}"))
-            } else {
-                GpuError(format!("Present1: {e}"))
-            }
-        })?;
+        result.ok().map_err(|e| failed(&self.raw, "Present1", e))?;
         self.whole = false;
         Ok(result != DXGI_STATUS_OCCLUDED)
     }
@@ -326,8 +346,8 @@ impl Chain {
     pub fn remade(self, transparent: bool) -> Result<Self, GpuError> {
         let (device, hwnd) = (self.device.clone(), self.hwnd);
         // SAFETY: Reads the swap chain's description.
-        let desc = unsafe { self.swap_chain.GetDesc1() }
-            .map_err(|e| GpuError(format!("GetDesc1: {e}")))?;
+        let desc =
+            unsafe { self.swap_chain.GetDesc1() }.map_err(|e| failed(&self.raw, "GetDesc1", e))?;
         drop(self);
         Self::new(&device, hwnd, desc.Width, desc.Height, transparent)
     }
@@ -362,5 +382,22 @@ impl Drop for Chain {
         self.wait_idle();
         // SAFETY: The swap chain's waitable, closed once.
         let _ = unsafe { CloseHandle(self.waitable) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn removal_codes_are_device_loss_and_others_are_not() {
+        for code in [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        ] {
+            assert!(device_removal(code));
+        }
+        assert!(!device_removal(windows::Win32::Foundation::E_INVALIDARG));
     }
 }
