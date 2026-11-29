@@ -645,7 +645,13 @@ impl GpuRenderer {
                 if !down && job.across.is_none() {
                     continue;
                 }
-                let layer = &self.layers[&job.node].bind;
+                // A job whose layer is gone (planned by a frame that failed
+                // before drawing it) draws nothing rather than panicking
+                // mid-pass.
+                let Some(layer) = self.layers.get(&job.node).map(|l| &l.bind) else {
+                    instance += 1;
+                    continue;
+                };
                 let source = if down && job.across.is_some() {
                     &atlas.scratch_bind
                 } else {
@@ -684,9 +690,13 @@ impl GpuRenderer {
         for down in [false, true] {
             let mut draws = Vec::new();
             for job in jobs.iter().filter(|job| down || job.across.is_some()) {
+                let Some(layer) = self.layers.get(&job.node) else {
+                    instance += 1;
+                    continue;
+                };
                 let source = match down && job.across.is_some() {
                     true => &atlas.scratch,
-                    false => &self.layers[&job.node].texture,
+                    false => &layer.texture,
                 };
                 let mask = match (down, job.mask) {
                     (true, Some(id)) => self.images[&id].2.as_ref().map(raw),

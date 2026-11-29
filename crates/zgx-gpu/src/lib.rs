@@ -3766,6 +3766,13 @@ impl GpuRenderer {
         }
     }
     fn render_once(&mut self, scene: &Scene, damage: &[Rect]) -> Result<GpuStats, GpuError> {
+        // Effect jobs a failed frame planned but never drew (a layer over the
+        // texture budget returned early) name layers this frame may evict:
+        // drawn later, they'd look up a layer that's gone.
+        if !self.effect_jobs.is_empty() {
+            let stale = std::mem::take(&mut self.effect_jobs);
+            self.forget_effects(&stale);
+        }
         // A frame deferred but never presented draws into the retained target
         // before this one prunes images or layers it may reference.
         self.flush_pending();
@@ -4034,6 +4041,27 @@ impl GpuRenderer {
         let magnification = magnification * local.magnification();
         let current = self.layers.get(&id).map(|cache| cache.step);
         let mut step = raster_step(magnification, current);
+        // A large layer that wouldn't fit beside the others in the 64 MiB
+        // budget rasterizes coarser rather than failing the frame: a frame
+        // skipped every frame draws nothing new (menus and popups never
+        // show). Window-sized layers on a 2x display are ~30 MiB each.
+        let extent = scene.layer_bounds(id);
+        let need = |step: i32| {
+            let scale = self.scale * step_scale(step);
+            (extent.width * scale + 64.) * (extent.height * scale + 64.) * 4.
+        };
+        if need(step) > (8 << 20) as f32 {
+            let others: usize = self
+                .layers
+                .iter()
+                .filter(|(other, _)| **other != id && scene.is_layer(**other))
+                .map(|(_, layer)| layer.bytes)
+                .sum();
+            let room = (64usize << 20).saturating_sub(others) as f32;
+            while step > -4 && need(step) > room {
+                step -= 1;
+            }
+        }
         let frame = self.layer_frame;
         if let Some(cache) = self.layers.get_mut(&id)
             && cache.revision == revision
