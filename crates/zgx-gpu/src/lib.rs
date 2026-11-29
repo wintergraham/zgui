@@ -1022,6 +1022,10 @@ struct LayerCache {
 /// repainting into a new allocation. The scene keeps counting the node's
 /// layer revision meanwhile, so the pixels are known current.
 const LAYER_PARK_FRAMES: u64 = 60;
+/// What isolated layers' textures may take together, and one alone.
+const LAYER_BUDGET: usize = 64 * 1024 * 1024;
+/// The coarsest a layer renders (`step_scale`: 1/65536 of the device's).
+const MIN_LAYER_STEP: i32 = -32;
 /// Raster scales a layer renders at, in √2 steps from the device's: half
 /// to four times. Beyond, a texture grows faster than detail shows.
 const RASTER_STEPS: std::ops::RangeInclusive<i32> = -2..=4;
@@ -2760,6 +2764,8 @@ pub struct GpuRenderer {
     effect_pipelines: Option<effects::EffectPipelines>,
     /// Slots the next `render_flat` draws before compositing them.
     effect_jobs: Vec<effects::Job>,
+    /// A layer too large to draw at any scale was said to be.
+    unrasterizable_logged: bool,
     /// Shader fills' pipelines by shader id (`None`: it failed to compile),
     /// and the shaders, for frames drawn with Metal directly.
     fill_pipelines: FxHashMap<u64, Option<wgpu::RenderPipeline>>,
@@ -3243,6 +3249,7 @@ impl GpuRenderer {
             effects: None,
             effect_pipelines: None,
             effect_jobs: Vec::new(),
+            unrasterizable_logged: false,
             fill_pipelines: FxHashMap::default(),
             filter_pipelines: FxHashMap::default(),
             blend_pipelines: FxHashMap::default(),
@@ -3827,18 +3834,24 @@ impl GpuRenderer {
         let content = scene.layer_bounds(id);
         let limit = self.device.limits().max_texture_dimension_2d;
         // Magnified past what the texture limits or the budget allow, a
-        // layer renders at the finest scale that fits. One longer than a
-        // texture at the device's scale (a strip of thousands of rows, say)
-        // renders coarser instead of failing every frame.
+        // layer renders at the finest scale that fits. One larger than a
+        // texture or the budget at the device's scale (a strip of thousands
+        // of rows, say) renders coarser instead of failing every frame.
         let pixels = |step: i32| {
             let scale = self.scale * step_scale(step);
             (content.width + 2. / scale) * scale * (content.height + 2. / scale) * scale
         };
-        let too_long = |step: i32| {
-            (content.width.max(content.height) + 2.) * self.scale * step_scale(step) > limit as f32
+        // Its texels at most, as made below: the content's, a texel of
+        // border each side, and one more where its origin goes on the grid.
+        let fits = |step: i32| {
+            let scale = self.scale * step_scale(step);
+            let (width, height) = (content.width * scale + 4., content.height * scale + 4.);
+            width <= limit as f32
+                && height <= limit as f32
+                && width * height * 4. <= LAYER_BUDGET as f32
         };
-        while (step > 0 && (too_long(step) || pixels(step) * 4. > 16. * 1024. * 1024.))
-            || (step > -32 && too_long(step))
+        while (step > 0 && (!fits(step) || pixels(step) * 4. > 16. * 1024. * 1024.))
+            || (step > MIN_LAYER_STEP && !fits(step))
         {
             step -= 1;
         }
@@ -3868,6 +3881,17 @@ impl GpuRenderer {
         let width = (bounds.width * scale).ceil().max(1.) as u32;
         let height = (bounds.height * scale).ceil().max(1.) as u32;
         let bounds = Rect::new(x, y, width as f32 / scale, height as f32 / scale);
+        // Too large for a texture at any scale (or not finite): it draws
+        // nothing, rather than failing every frame (`render_flat` skips an
+        // isolated item with no layer).
+        if !fits(step) || width > limit || height > limit {
+            self.layers.remove(&id);
+            if !std::mem::replace(&mut self.unrasterizable_logged, true) {
+                eprintln!("zgx: a layer of {content:?} is too large to draw at any scale");
+            }
+            return Ok(());
+        }
+        let bytes = width as usize * height as usize * 4;
         let mut items = scene.layer_items(Some(id));
         self.plane_filter(&mut items);
         for item in &items {
@@ -3875,11 +3899,10 @@ impl GpuRenderer {
                 self.prepare_layer(scene, item.id, magnification, stats)?;
             }
         }
-        let bytes = width as usize * height as usize * 4;
         let mut existing = self.layers.get(&id).map_or(0, |l| l.bytes);
         let mut used: usize = self.layers.values().map(|l| l.bytes).sum();
         let over = |count: usize, used: usize, existing: usize, known: bool| {
-            (!known && count >= 1024) || used - existing + bytes > 64 * 1024 * 1024
+            (!known && count >= 1024) || used - existing + bytes > LAYER_BUDGET
         };
         if over(
             self.layers.len(),
@@ -3898,14 +3921,9 @@ impl GpuRenderer {
                 "isolated layers exceed 1024 texture limit",
             ));
         }
-        if bytes > 64 * 1024 * 1024 || used - existing + bytes > 64 * 1024 * 1024 {
+        if used - existing + bytes > LAYER_BUDGET {
             return Err(GpuError::over_texture_budget(
                 "isolated layers exceed 64 MiB budget",
-            ));
-        }
-        if width > limit || height > limit {
-            return Err(GpuError::over_texture_budget(
-                "isolated layer exceeds GPU texture dimensions",
             ));
         }
         // Its effect layers' jobs, for the `render_flat` just below: planned
@@ -5268,14 +5286,12 @@ impl GpuRenderer {
             let Some(clip) = node_clip.intersection(viewport) else {
                 continue;
             };
-            // An isolated item's layer, as `prepare_layer` left it.
+            // An isolated item's layer, as `prepare_layer` left it: none for
+            // one too large to draw at any scale, which draws nothing.
             let layer_bounds = match item.isolated {
                 true => match self.layers.get(&item.id) {
                     Some(layer) => Some(layer.bounds),
-                    None => {
-                        debug_assert!(false, "an isolated item without its layer");
-                        continue;
-                    }
+                    None => continue,
                 },
                 false => None,
             };
