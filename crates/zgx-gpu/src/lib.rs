@@ -32,6 +32,9 @@ mod surface;
 mod upload;
 #[cfg(target_os = "macos")]
 mod warm;
+/// Pauses the shaders compiling ahead while it's held (`warm::Hold`).
+#[cfg(target_os = "macos")]
+pub use warm::{hold as hold_compiles_ahead, Hold as CompilesAheadHeld};
 pub use font_cache::set_desktop_sans_serif;
 pub use surface::PresentationStatus;
 
@@ -2313,18 +2316,29 @@ struct Prepared {
     #[cfg(target_os = "macos")]
     ahead: warm::Owner,
 }
-/// Set by `first_frame_unseen`, taken by the first frame a window presents.
+/// Set by `first_frame_unseen`, cleared by `frames_seen`.
 #[cfg(target_os = "macos")]
-static FIRST_FRAME_UNSEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The first frame a window presents next is out of sight (macOS): the host
-/// keeps that window transparent until a later frame, so the frame is handed
-/// over without waiting for the GPU to finish it. A first frame's wait was
-/// the longest of a launch (130 to 140 ms in a VM, though the GPU had little
-/// to do), all of it on the main thread, before the host could go on.
+static FRAMES_UNSEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The frames a window presents from now are out of sight (macOS) until
+/// `frames_seen`: the host keeps that window transparent meanwhile, so they
+/// are handed over without waiting for the GPU to finish them. The first
+/// frame's wait was the longest of a launch (130 to 140 ms in a VM, though
+/// the GPU had little to do), and the second's then waited behind it, all on
+/// the main thread, before the host could go on. Only a window's first
+/// frames (`UNSEEN_FRAMES`): a host that never says they're seen still gets
+/// its waits after those.
 pub fn first_frame_unseen() {
     #[cfg(target_os = "macos")]
-    FIRST_FRAME_UNSEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    FRAMES_UNSEEN.store(true, std::sync::atomic::Ordering::Relaxed);
 }
+/// The window `first_frame_unseen` was for shows: its frames wait for the
+/// GPU again.
+pub fn frames_seen() {
+    #[cfg(target_os = "macos")]
+    FRAMES_UNSEEN.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+#[cfg(target_os = "macos")]
+const UNSEEN_FRAMES: u64 = 16;
 /// The context `GpuContext::prepare_early` started making, for the first
 /// `prepare_in_background` to take.
 static EARLY: std::sync::Mutex<Option<PendingGpuContext>> = std::sync::Mutex::new(None);
@@ -9386,8 +9400,8 @@ impl GpuRenderer {
         // A window's first frame that no one sees (`first_frame_unseen`) is
         // handed over without waiting for the GPU: the next frame's wait
         // covers it.
-        let unwaited = present.frame == 0
-            && FIRST_FRAME_UNSEEN.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let unwaited = present.frame < UNSEEN_FRAMES
+            && FRAMES_UNSEEN.load(std::sync::atomic::Ordering::Relaxed);
         if !*WAIT_OVERLAPS_PACING && !unwaited {
             self.wait_submission(submission.clone(), present.frame);
         }

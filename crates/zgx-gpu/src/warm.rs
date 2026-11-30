@@ -95,7 +95,9 @@ impl Kept {
                 continue;
             };
             drop(state);
+            gate(|gate| gate.held == 0, |gate| gate.running += 1);
             let made = job();
+            gate(|_| true, |gate| gate.running -= 1);
             state = self.state();
             if let Some(made) = made {
                 state.items.push(made);
@@ -150,4 +152,43 @@ pub(crate) fn start(device: &wgpu::Device, quad_layout: &wgpu::PipelineLayout) -
     let blur = device.clone();
     kept.spawn(Priority::Later, move || Some(crate::BlurPipelines::new(&blur)));
     Owner(kept)
+}
+
+/// Held while the host starts something no other thread may run beside:
+/// jobs already running finish first and new ones wait until it's dropped
+/// (`hold`). Ask holds it while Chromium starts in its process: Chromium
+/// puts its allocator in then, and a worker allocating at that moment
+/// crashed one first launch in a few.
+pub struct Hold(());
+
+#[derive(Default)]
+struct Gate {
+    held: usize,
+    running: usize,
+}
+static GATE: Mutex<Gate> = Mutex::new(Gate { held: 0, running: 0 });
+static GATE_MOVED: Condvar = Condvar::new();
+
+/// Wait until `ready`, then `then`, under the gate's lock.
+fn gate(ready: impl Fn(&Gate) -> bool, then: impl FnOnce(&mut Gate)) {
+    let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    while !ready(&gate) {
+        gate = GATE_MOVED.wait(gate).unwrap_or_else(|e| e.into_inner());
+    }
+    then(&mut gate);
+    drop(gate);
+    GATE_MOVED.notify_all();
+}
+
+/// Pause the compiles ahead: returns once none is running.
+pub fn hold() -> Hold {
+    gate(|_| true, |gate| gate.held += 1);
+    gate(|gate| gate.running == 0, |_| {});
+    Hold(())
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        gate(|_| true, |gate| gate.held -= 1);
+    }
 }

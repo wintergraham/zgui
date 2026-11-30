@@ -167,6 +167,11 @@ pub fn shared_library(
         .or_default()
         .clone();
     let compiled = entry.get_or_init(|| {
+        let shipped = shipped::Key::new(source, options);
+        shipped.record(source);
+        if let Some(library) = shipped.load(device) {
+            return Shared(Ok(library));
+        }
         Shared(
             device
                 .newLibraryWithSource_options_error(&NSString::from_str(source), Some(options))
@@ -174,6 +179,96 @@ pub fn shared_library(
         )
     });
     compiled.0.clone()
+}
+
+/// Libraries compiled when the app was built (zgx): `<key>.metallib` files in
+/// the bundle's `Contents/Resources/shaders` (or `ZGX_SHADER_DIR`), made by
+/// Ask's `scripts/ship-shaders.py` from the sources a launch recorded under
+/// `ZGX_SHADER_RECORD=<dir>`. Loading one skips Metal's source compile (90 to
+/// 200 ms a library on a first launch in a VM); the GPU-specific step, making
+/// the pipeline, is unchanged. The key is a hash of the source and the compile
+/// options, so a source that changed since the build (a Luau shader edited,
+/// another OS's language version) has no file and is compiled as before; so
+/// is one whose file fails to load.
+mod shipped {
+    use alloc::{format, string::String};
+    use objc2::{available, rc::Retained, runtime::ProtocolObject};
+    use objc2_foundation::NSString;
+    use objc2_metal::{MTLCompileOptions, MTLDevice, MTLLibrary};
+    use std::{path::PathBuf, sync::OnceLock};
+
+    pub(super) struct Key {
+        name: String,
+        version: usize,
+        invariance: bool,
+    }
+
+    impl Key {
+        pub(super) fn new(source: &str, options: &MTLCompileOptions) -> Self {
+            let version = options.languageVersion().0;
+            let invariance = available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0)
+                && options.preserveInvariance();
+            // FNV-1a, 64 bits: stable across builds and platforms, unlike std's hasher.
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            let options = [&(version as u64).to_le_bytes()[..], &[u8::from(invariance)]];
+            for byte in options.into_iter().flatten().chain(source.as_bytes()) {
+                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+            Self {
+                name: format!("{hash:016x}-{:x}", source.len()),
+                version,
+                invariance,
+            }
+        }
+
+        pub(super) fn load(
+            &self,
+            device: &ProtocolObject<dyn MTLDevice>,
+        ) -> Option<Retained<ProtocolObject<dyn MTLLibrary>>> {
+            static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+            let dir = DIR.get_or_init(|| {
+                let dir = match std::env::var_os("ZGX_SHADER_DIR") {
+                    Some(dir) => PathBuf::from(dir),
+                    // Contents/MacOS/<exe> -> Contents/Resources/shaders
+                    None => std::env::current_exe().ok()?.parent()?.parent()?.join("Resources/shaders"),
+                };
+                dir.is_dir().then_some(dir)
+            });
+            let path = dir.as_ref()?.join(format!("{}.metallib", self.name));
+            if !path.is_file() {
+                return None;
+            }
+            // By path, not dispatch data: Metal maps the file itself.
+            #[allow(deprecated)]
+            let library = device.newLibraryWithFile_error(&NSString::from_str(path.to_str()?));
+            match library {
+                Ok(library) => Some(library),
+                Err(err) => {
+                    log::warn!("shipped shader {} didn't load: {err}", self.name);
+                    None
+                }
+            }
+        }
+
+        /// Under `ZGX_SHADER_RECORD=<dir>`, the source as `<key>.metal` and
+        /// the `metal` compiler's flags for it as `<key>.args`.
+        pub(super) fn record(&self, source: &str) {
+            let Some(dir) = std::env::var_os("ZGX_SHADER_RECORD") else {
+                return;
+            };
+            let dir = PathBuf::from(dir);
+            let (major, minor) = (self.version >> 16, self.version & 0xffff);
+            let std = if major >= 3 {
+                format!("-std=metal{major}.{minor}")
+            } else {
+                format!("-std=macos-metal{major}.{minor}")
+            };
+            let flags = if self.invariance { format!("{std} -fpreserve-invariance") } else { std };
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join(format!("{}.metal", self.name)), source);
+            let _ = std::fs::write(dir.join(format!("{}.args", self.name)), flags);
+        }
+    }
 }
 
 impl super::Device {
