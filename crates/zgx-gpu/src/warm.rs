@@ -1,0 +1,150 @@
+//! Shaders compiled ahead, on a few threads of their own, while the launch
+//! and the first window hold the main thread (macOS).
+//!
+//! Metal compiles a library from source in a separate service, about 100 ms
+//! each on a first launch (no shader cache yet), and a window's first frame
+//! needed a dozen or so, one after another on the main thread: a second and
+//! more before anything showed. Compiled here first, they are kept, and
+//! Metal finds the same source and pipeline ready when the frame asks for
+//! them again (its compiles are cached in the process by source).
+//!
+//! The service compiles only a few at once: asked for a dozen, every one
+//! took several times as long, the main thread's own too. So the jobs queue
+//! for `THREADS` workers, most needed first (`Priority`).
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex},
+};
+
+/// Workers compiling ahead: about what Metal's compiler service runs at
+/// once without slowing each compile.
+const THREADS: usize = 3;
+
+/// Which jobs go first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Priority {
+    /// What every frame draws with: the quads' and copies' pipelines.
+    Frame = 0,
+    /// Layer shaders the scripts made: the first frame often draws one.
+    Layers = 1,
+    /// Shader fills the scripts made, for wgpu's frames.
+    Fills = 2,
+    /// The same fills, for frames encoded with Metal directly.
+    DirectFills = 3,
+    /// What some frames need later: blurs, effects, polylines, image effects.
+    Later = 4,
+}
+const LEVELS: usize = 5;
+
+type Job = Box<dyn FnOnce() -> Option<Box<dyn std::any::Any + Send>> + Send>;
+
+/// The queue of jobs and what they compiled, kept as long as the context:
+/// dropped, Metal could let go of it before a frame asks for it.
+#[derive(Clone, Default)]
+pub(crate) struct Kept(Arc<Shared>);
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    more: Condvar,
+}
+#[derive(Default)]
+struct State {
+    items: Vec<Box<dyn std::any::Any + Send>>,
+    queued: [VecDeque<Job>; LEVELS],
+    /// Jobs queued or running, per priority.
+    open: [usize; LEVELS],
+    workers: usize,
+    closed: bool,
+}
+impl Kept {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Queue `job` and keep what it makes. The profile marks when the
+    /// `Frame` jobs are done ("frame shaders compiled ahead").
+    pub(crate) fn spawn<T: Send + 'static>(&self, priority: Priority, job: impl FnOnce() -> Option<T> + Send + 'static) {
+        let mut state = self.state();
+        if state.closed {
+            return;
+        }
+        let level = priority as usize;
+        state.queued[level].push_back(Box::new(move || job().map(|made| Box::new(made) as Box<dyn std::any::Any + Send>)));
+        state.open[level] += 1;
+        if state.workers < THREADS {
+            let kept = self.clone();
+            if std::thread::Builder::new()
+                .name("zgx shaders ahead".into())
+                .spawn(move || kept.work())
+                .is_ok()
+            {
+                state.workers += 1;
+            }
+        }
+        drop(state);
+        self.0.more.notify_one();
+    }
+    fn work(self) {
+        let mut state = self.state();
+        loop {
+            if state.closed {
+                break;
+            }
+            let Some((level, job)) = (0..LEVELS).find_map(|level| state.queued[level].pop_front().map(|job| (level, job)))
+            else {
+                state = self.0.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            drop(state);
+            let made = job();
+            state = self.state();
+            if let Some(made) = made {
+                state.items.push(made);
+            }
+            state.open[level] -= 1;
+            if level == Priority::Frame as usize && state.open[level] == 0 {
+                zgx::profile::mark("frame shaders compiled ahead");
+            }
+        }
+        state.workers -= 1;
+    }
+    /// Stop the workers (the context is gone); what they compiled is let go
+    /// with the last `Kept`.
+    fn close(&self) {
+        self.state().closed = true;
+        self.0.more.notify_all();
+    }
+}
+
+/// The context's own `Kept`: closes the queue when the context goes.
+pub(crate) struct Owner(pub(crate) Kept);
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Start compiling the pipelines a window's first frames need: wgpu's quad
+/// and blur pipelines, and the ones frames encoded with Metal directly use
+/// (`metal_frame::warm`).
+pub(crate) fn start(device: &wgpu::Device, quad_layout: &wgpu::PipelineLayout) -> Owner {
+    let kept = Kept::default();
+    crate::metal_frame::warm(device, &kept);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("quads"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("draw.wgsl").into()),
+    });
+    // As `QuadPipelines` makes them: basic and full, blended and not; the
+    // blended ones first (most frames draw only with them).
+    for (blend, basic, priority) in [
+        (true, true, Priority::Frame),
+        (true, false, Priority::Frame),
+        (false, true, Priority::Later),
+        (false, false, Priority::Later),
+    ] {
+        let (device, module, layout) = (device.clone(), module.clone(), quad_layout.clone());
+        kept.spawn(priority, move || Some(crate::quad_pipeline(&device, &module, &layout, blend, None, basic)));
+    }
+    let blur = device.clone();
+    kept.spawn(Priority::Later, move || Some(crate::BlurPipelines::new(&blur)));
+    Owner(kept)
+}

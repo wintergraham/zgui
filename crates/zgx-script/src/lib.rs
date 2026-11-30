@@ -24,6 +24,7 @@
 //!
 //! The `ui` and `anime` libraries are documented in `docs/scripting.md`.
 #![warn(missing_docs)]
+mod ahead;
 mod anim;
 mod anime;
 mod bundle;
@@ -69,6 +70,7 @@ mod value;
 mod variants;
 mod windows;
 
+pub use ahead::precompile;
 pub use bundle::{Bundle, BundleFile, build};
 pub use calls::{Body, Request, Response};
 pub use command::Command;
@@ -906,6 +908,13 @@ fn eval_chunk(
     name: String,
     code: Vec<u8>,
 ) -> mlua::Result<mlua::Value> {
+    // Compiled ahead from this very source (`precompile`).
+    if let Files::Disk = files
+        && let Some(bytecode) = ahead::take(&code)
+        && let Ok(function) = lua.load(bytecode).set_name(name.clone()).into_function()
+    {
+        return function.call(());
+    }
     if let (Files::Disk, Some(dir)) = (files, cache)
         && let Some(function) = bytecode_cached(lua, dir, &name, &code)
     {

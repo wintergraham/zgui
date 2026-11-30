@@ -30,6 +30,8 @@ pub mod present_log;
 pub mod system;
 mod surface;
 mod upload;
+#[cfg(target_os = "macos")]
+mod warm;
 pub use font_cache::set_desktop_sans_serif;
 pub use surface::PresentationStatus;
 
@@ -2306,7 +2308,14 @@ struct Prepared {
     quad_layout: wgpu::PipelineLayout,
     mapped_uploads: bool,
     vertex_ring: bool,
+    fills: Arc<FillCache>,
+    /// The pipelines compiled ahead (warm.rs).
+    #[cfg(target_os = "macos")]
+    ahead: warm::Owner,
 }
+/// The context `GpuContext::prepare_early` started making, for the first
+/// `prepare_in_background` to take.
+static EARLY: std::sync::Mutex<Option<PendingGpuContext>> = std::sync::Mutex::new(None);
 /// A `GpuContext` being made on another thread (`GpuContext::prepare_in_background`).
 pub struct PendingGpuContext(Option<std::thread::JoinHandle<Result<Prepared, GpuError>>>);
 impl PendingGpuContext {
@@ -2355,6 +2364,10 @@ struct GpuContextInner {
     /// Shader fills' pipelines by their source, compiled ahead by
     /// `compile_made_fills` or in the frame that first needs one.
     fills: Arc<FillCache>,
+    /// The pipelines compiled ahead (warm.rs), kept with the context.
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    ahead: warm::Owner,
 }
 /// Shader fill pipelines on one device, by source (`None`: it doesn't
 /// compile). A pipeline is the same for every window and every shader made
@@ -2380,29 +2393,104 @@ fn compile_fill(device: &wgpu::Device, layout: &wgpu::PipelineLayout, user: &str
         fill_pipeline(device, &module, layout, "zgx_fill")
     })
 }
-/// Compile every shader fill the scripts make, as they make them, on a thread
-/// of its own: a fill's first frame then finds its pipeline ready instead of
-/// compiling it (70 to 450 ms on Direct3D 12) while the window waits. Ends
-/// once the context is gone.
-fn compile_made_fills(device: wgpu::Device, layout: wgpu::PipelineLayout, cache: std::sync::Weak<FillCache>) {
-    let _ = std::thread::Builder::new().name("zgx shader fills".into()).spawn(move || {
-        let mut seen = 0;
-        loop {
-            let made = zgx::decoration::made_shaders::after(seen, std::time::Duration::from_secs(5));
-            seen += made.len();
-            for source in made {
-                let Some(cache) = cache.upgrade() else { return };
-                if cache.get(&source).is_none() {
-                    let pipeline = compile_fill(&device, &layout, &source);
-                    cache.insert(source, pipeline);
-                }
+/// Compile every shader fill the scripts make, as they make them, on
+/// threads of their own: a fill's first frame then finds its pipeline ready
+/// instead of compiling it (70 to 450 ms on Direct3D 12, about 120 ms on
+/// Metal with no shader cache) while the window waits. A launch makes a
+/// dozen or more at once, so `FILL_THREADS` compile beside each other. On
+/// macOS they queue with the rest compiled ahead (warm.rs), layer shaders
+/// first (compiled as `prepare_filter` will), then the fills, then the
+/// fills for frames encoded with Metal directly (`metal_frame::warm_fill`).
+/// Ends once the context is gone.
+fn compile_made_fills(
+    device: wgpu::Device,
+    layout: wgpu::PipelineLayout,
+    cache: std::sync::Weak<FillCache>,
+    #[cfg(target_os = "macos")] ahead: warm::Kept,
+) {
+    let alive = cache.clone();
+    #[cfg(target_os = "macos")]
+    let compile = move |source: Arc<str>, layer: bool| {
+        let (device, layout, cache) = (device.clone(), layout.clone(), cache.clone());
+        if layer {
+            ahead.spawn(warm::Priority::Layers, move || {
+                let source = filter_source(&source);
+                fill_validates(&source).then(|| {
+                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("layer shader"),
+                        source: wgpu::ShaderSource::Wgsl(source.into()),
+                    });
+                    fill_pipeline(&device, &module, &layout, "zgx_filter")
+                })
+            });
+            return;
+        }
+        let ahead_too = ahead.clone();
+        ahead.spawn(warm::Priority::Fills, move || {
+            let cache = cache.upgrade()?;
+            if cache.get(&source).is_none() {
+                cache.insert(source.clone(), compile_fill(&device, &layout, &source));
+                metal_frame::warm_fill(&device, source, &ahead_too);
             }
-            if cache.strong_count() == 0 {
-                return;
+            None::<()>
+        });
+    };
+    #[cfg(not(target_os = "macos"))]
+    let compile = {
+        let (send, receive) = std::sync::mpsc::channel::<Arc<str>>();
+        let receive = Arc::new(std::sync::Mutex::new(receive));
+        for _ in 0..FILL_THREADS {
+            let (device, layout, cache, receive) = (
+                device.clone(),
+                layout.clone(),
+                cache.clone(),
+                receive.clone(),
+            );
+            let _ = std::thread::Builder::new()
+                .name("zgx shader fills".into())
+                .spawn(move || {
+                    loop {
+                        let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok(source) = next else { return };
+                        let Some(cache) = cache.upgrade() else { return };
+                        if cache.get(&source).is_none() {
+                            let pipeline = compile_fill(&device, &layout, &source);
+                            cache.insert(source.clone(), pipeline);
+                        }
+                    }
+                });
+        }
+        let cache = cache.clone();
+        move |source: Arc<str>, layer: bool| {
+            if !layer && cache.strong_count() > 0 {
+                let _ = send.send(source);
             }
         }
-    });
+    };
+    let _ = std::thread::Builder::new()
+        .name("zgx shader fills".into())
+        .spawn(move || {
+            let mut seen = 0;
+            let mut sent = std::collections::HashSet::new();
+            loop {
+                let made =
+                    zgx::decoration::made_shaders::after(seen, std::time::Duration::from_secs(5));
+                seen += made.len();
+                for (source, layer) in made {
+                    if sent.insert((source.clone(), layer)) {
+                        compile(source, layer);
+                    }
+                }
+                if alive.strong_count() == 0 {
+                    return;
+                }
+            }
+        });
 }
+/// Threads compiling shader fills ahead (`compile_made_fills`), but on
+/// macOS (warm.rs).
+#[cfg(not(target_os = "macos"))]
+const FILL_THREADS: usize = 4;
 impl GpuContext {
     /// A context on the system's GPU, found without a window.
     pub fn new() -> Result<Self, GpuError> {
@@ -2417,12 +2505,31 @@ impl GpuContext {
     /// window: a host that knows any adapter can draw to its windows (macOS)
     /// starts this while its windows are still being made.
     pub fn prepare_in_background() -> PendingGpuContext {
+        if let Some(early) = EARLY.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return early;
+        }
         PendingGpuContext(
             std::thread::Builder::new()
                 .name("zgx GPU setup".into())
                 .spawn(|| Self::prepare(None))
                 .ok(),
         )
+    }
+    /// Start making the context the first window will take
+    /// (`prepare_in_background` takes it) now, at the very start of a
+    /// launch, rather than once the event loop runs: the device and the
+    /// pipelines compiled ahead (warm.rs) are then ready while the app is
+    /// still starting. Once only; a context nothing takes is never used.
+    pub fn prepare_early() {
+        let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+        if early.is_none() {
+            *early = Some(PendingGpuContext(
+                std::thread::Builder::new()
+                    .name("zgx GPU setup".into())
+                    .spawn(|| Self::prepare(None))
+                    .ok(),
+            ));
+        }
     }
     /// What a context is made of that can be made on any thread.
     fn prepare(window: Option<Arc<winit::window::Window>>) -> Result<Prepared, GpuError> {
@@ -2612,6 +2719,17 @@ impl GpuContext {
             }));
         }
         let (texture_layout, viewport_layout, quad_layout) = create_quad_pipelines(&device);
+        #[cfg(target_os = "macos")]
+        let ahead = warm::start(&device, &quad_layout);
+        // The scripts make their fills meanwhile (the first window's load).
+        let fills = Arc::new(FillCache::default());
+        compile_made_fills(
+            device.clone(),
+            quad_layout.clone(),
+            Arc::downgrade(&fills),
+            #[cfg(target_os = "macos")]
+            ahead.0.clone(),
+        );
         zgx::profile::mark("GPU device and pipelines");
         let fonts = font_cache::system_fonts();
         zgx::profile::mark("system fonts");
@@ -2628,6 +2746,9 @@ impl GpuContext {
             quad_layout,
             mapped_uploads,
             vertex_ring,
+            fills,
+            #[cfg(target_os = "macos")]
+            ahead,
         })
     }
     /// The context of what `prepare` made, on the thread that uses it.
@@ -2645,6 +2766,9 @@ impl GpuContext {
             quad_layout,
             mapped_uploads,
             vertex_ring,
+            fills,
+            #[cfg(target_os = "macos")]
+            ahead,
         } = prepared;
         let quads = QuadPipelines {
             device: device.clone(),
@@ -2658,8 +2782,6 @@ impl GpuContext {
             viewport_layout: viewport_layout.clone(),
             polylines: Default::default(),
         };
-        let fills = Arc::new(FillCache::default());
-        compile_made_fills(device.clone(), quad_layout.clone(), Arc::downgrade(&fills));
         Self {
             inner: Rc::new(GpuContextInner {
                 lost,
@@ -2677,6 +2799,8 @@ impl GpuContext {
                 mapped_uploads,
                 vertex_ring,
                 fills,
+                #[cfg(target_os = "macos")]
+                ahead,
             }),
         }
     }

@@ -114,14 +114,191 @@ pub(crate) struct BlurRecords<'a> {
     pub(crate) slots: &'a [u8],
 }
 
+/// `device`'s Metal device.
+fn raw_device(device: &wgpu::Device) -> Result<Retained<ProtocolObject<dyn MTLDevice>>, GpuError> {
+    // SAFETY: The raw device is retained, never destroyed; the guard is
+    // dropped at once.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }
+        .ok_or_else(|| GpuError("not a Metal device".into()))?;
+    Ok(hal.raw_device().clone())
+}
+
+/// What `warm` compiled, kept only so that Metal keeps it: the same source
+/// compiled again (by a window's `MetalFrame`) is then found, not compiled.
+struct Warmed(#[allow(dead_code)] Box<dyn std::any::Any>);
+// SAFETY: Metal libraries and pipeline states only, which Metal lets any
+// thread use; nothing touches them again.
+unsafe impl Send for Warmed {}
+/// A Metal device to compile on from another thread.
+struct SendDevice(Retained<ProtocolObject<dyn MTLDevice>>);
+// SAFETY: Metal devices are thread-safe (Apple's Metal guide: "Metal
+// objects ... the device ... are thread-safe").
+unsafe impl Send for SendDevice {}
+
+/// Compile what a window's frames encoded here need (the quads' and copies'
+/// pipelines, and the filters', layer effects', polylines' and image
+/// effects', which its first frames often do), each on a thread of its own
+/// (`crate::warm`): a cold launch otherwise compiles them one after another
+/// on the main thread, about 100 ms each with no shader cache yet.
+pub(crate) fn warm(device: &wgpu::Device, kept: &crate::warm::Kept) {
+    let Ok(raw) = raw_device(device) else { return };
+    type Job = fn(&ProtocolObject<dyn MTLDevice>) -> Option<Box<dyn std::any::Any>>;
+    use crate::warm::Priority;
+    let jobs: [(Priority, Job); 6] = [
+        (Priority::Frame, |device| {
+            let draw = Library::translated(device, DRAW_MSL, Kind::Quads).ok()?;
+            let pipeline = |vertex, fragment, blend| {
+                draw.pipeline(device, vertex, fragment, MTLPixelFormat::BGRA8Unorm, blend)
+                    .ok()
+            };
+            Some(Box::new([
+                pipeline("vs", "fs", Blend::Over)?,
+                pipeline("vs", "fs", Blend::Replace)?,
+                pipeline("vs_basic", "fs_basic", Blend::Over)?,
+                pipeline("vs_basic", "fs_basic", Blend::Replace)?,
+            ]))
+        }),
+        (Priority::Frame, |device| {
+            let copy = Library::translated(device, COPY_MSL, Kind::Copies).ok()?;
+            Some(Box::new(
+                copy.pipeline(
+                    device,
+                    "vs",
+                    "fs",
+                    MTLPixelFormat::BGRA8Unorm,
+                    Blend::Replace,
+                )
+                .ok()?,
+            ))
+        }),
+        (Priority::Later, |device| {
+            Some(Box::new(compile_blur(device)?))
+        }),
+        (Priority::Later, |device| {
+            Some(Box::new(compile_effects(device)?))
+        }),
+        (Priority::Later, |device| {
+            Some(Box::new(compile_polylines(device)?))
+        }),
+        (Priority::Later, |device| {
+            Some(Box::new(compile_image_effects(device)?))
+        }),
+    ];
+    for (priority, job) in jobs {
+        let device = SendDevice(raw.clone());
+        kept.spawn(priority, move || {
+            let device = device;
+            job(&device.0).map(Warmed)
+        });
+    }
+}
+
+/// Compile shader fill `source` as a window's frames encoded here will
+/// (`MetalFrame::fills`), queued in `kept` after the fills wgpu draws.
+pub(crate) fn warm_fill(
+    device: &wgpu::Device,
+    source: std::sync::Arc<str>,
+    kept: &crate::warm::Kept,
+) {
+    let Ok(raw) = raw_device(device) else { return };
+    let device = SendDevice(raw);
+    kept.spawn(crate::warm::Priority::DirectFills, move || {
+        let device = device;
+        compile_fill(&device.0, &source).map(|pipeline| Warmed(Box::new(pipeline)))
+    });
+}
+
+/// The blur's pipelines (blur.wgsl).
+fn compile_blur(device: &ProtocolObject<dyn MTLDevice>) -> Option<Blur> {
+    let source = format!(
+        "enable dual_source_blending;\n{}\n{}",
+        include_str!("blur.wgsl"),
+        crate::BLUR_MIX
+    );
+    let library = Library::new(device, &source, Kind::Blur).ok()?;
+    let pipeline = |fragment: &str, format, blend| {
+        library.pipeline(device, "vs", fragment, format, blend).ok()
+    };
+    let half = MTLPixelFormat::RGBA16Float;
+    Some(Blur {
+        reduce: pipeline("fs_reduce", half, Blend::Replace)?,
+        across: pipeline("fs_across", half, Blend::Replace)?,
+        down: pipeline("fs_down", half, Blend::Replace)?,
+        mix: pipeline("fs_mix", MTLPixelFormat::BGRA8Unorm, Blend::Mix)?,
+    })
+}
+
+/// Layer effects' pipelines (effects.wgsl).
+fn compile_effects(device: &ProtocolObject<dyn MTLDevice>) -> Option<Effects> {
+    let library = Library::new(device, include_str!("effects.wgsl"), Kind::Effects).ok()?;
+    let pipeline = |fragment: &str| {
+        library
+            .pipeline(
+                device,
+                "vs",
+                fragment,
+                MTLPixelFormat::BGRA8Unorm,
+                Blend::Replace,
+            )
+            .ok()
+    };
+    Some(Effects {
+        across: pipeline("fs_across")?,
+        down: pipeline("fs_down")?,
+    })
+}
+
+/// Polyline strokes' pipeline (`crate::polyline_source`).
+fn compile_polylines(device: &ProtocolObject<dyn MTLDevice>) -> Option<Polylines> {
+    let library = Library::new(device, &crate::polyline_source(), Kind::Quads).ok()?;
+    let plain = library
+        .pipeline(
+            device,
+            "vs",
+            "fs_polyline",
+            MTLPixelFormat::BGRA8Unorm,
+            Blend::Over,
+        )
+        .ok()?;
+    Some(Polylines { plain })
+}
+
+/// The image effects' pipeline (`crate::image_effect_source`).
+fn compile_image_effects(device: &ProtocolObject<dyn MTLDevice>) -> Option<Pipeline> {
+    Library::new(device, &crate::image_effect_source(), Kind::Quads)
+        .ok()?
+        .pipeline(
+            device,
+            "vs",
+            "zgx_image_effect",
+            MTLPixelFormat::BGRA8Unorm,
+            Blend::Over,
+        )
+        .ok()
+}
+
+/// Shader fill `user`'s pipeline (`crate::fill_source`), if it compiles.
+fn compile_fill(device: &ProtocolObject<dyn MTLDevice>, user: &str) -> Option<Pipeline> {
+    let source = crate::fill_source(user);
+    crate::fill_validates(&source)
+        .then(|| Library::new(device, &source, Kind::Quads).ok())
+        .flatten()
+        .and_then(|library| {
+            library
+                .pipeline(
+                    device,
+                    "vs",
+                    "zgx_fill",
+                    MTLPixelFormat::BGRA8Unorm,
+                    Blend::Over,
+                )
+                .ok()
+        })
+}
+
 impl MetalFrame {
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, GpuError> {
-        // SAFETY: The raw device is retained, never destroyed; the guard is
-        // dropped at once.
-        let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }
-            .ok_or_else(|| GpuError("not a Metal device".into()))?;
-        let raw = hal.raw_device().clone();
-        drop(hal);
+        let raw = raw_device(device)?;
         // SAFETY: The raw queue is retained, never destroyed. Command buffers
         // committed to it (`Frame::commit`) retain what they reference
         // (`commandBuffer`, not the unretained kind), so a wgpu resource
@@ -198,15 +375,7 @@ impl MetalFrame {
 
     fn polyline_pipelines(&self) -> Option<&Polylines> {
         self.polyline
-            .get_or_init(|| {
-                let library =
-                    Library::new(&self.device, &crate::polyline_source(), Kind::Quads).ok()?;
-                let format = MTLPixelFormat::BGRA8Unorm;
-                let plain = library
-                    .pipeline(&self.device, "vs", "fs_polyline", format, Blend::Over)
-                    .ok()?;
-                Some(Polylines { plain })
-            })
+            .get_or_init(|| compile_polylines(&self.device))
             .as_ref()
     }
 
@@ -216,21 +385,7 @@ impl MetalFrame {
         if let Some(compiled) = self.fills.borrow().get(&shader.id()) {
             return compiled.is_some();
         }
-        let source = crate::fill_source(shader.source());
-        let pipeline = crate::fill_validates(&source)
-            .then(|| Library::new(&self.device, &source, Kind::Quads).ok())
-            .flatten()
-            .and_then(|library| {
-                library
-                    .pipeline(
-                        &self.device,
-                        "vs",
-                        "zgx_fill",
-                        MTLPixelFormat::BGRA8Unorm,
-                        Blend::Over,
-                    )
-                    .ok()
-            });
+        let pipeline = compile_fill(&self.device, shader.source());
         let ready = pipeline.is_some();
         self.fills.borrow_mut().insert(shader.id(), pipeline);
         ready
@@ -241,18 +396,7 @@ impl MetalFrame {
     /// (`crate::image_effect_source`) if new.
     pub(crate) fn image_effects(&self) -> bool {
         self.image_effects
-            .get_or_init(|| {
-                Library::new(&self.device, &crate::image_effect_source(), Kind::Quads)
-                    .ok()?
-                    .pipeline(
-                        &self.device,
-                        "vs",
-                        "zgx_image_effect",
-                        MTLPixelFormat::BGRA8Unorm,
-                        Blend::Over,
-                    )
-                    .ok()
-            })
+            .get_or_init(|| compile_image_effects(&self.device))
             .is_some()
     }
 
@@ -264,25 +408,7 @@ impl MetalFrame {
 
     fn effect_pipelines(&self) -> Option<&Effects> {
         self.effects
-            .get_or_init(|| {
-                let library =
-                    Library::new(&self.device, include_str!("effects.wgsl"), Kind::Effects).ok()?;
-                let pipeline = |fragment: &str| {
-                    library
-                        .pipeline(
-                            &self.device,
-                            "vs",
-                            fragment,
-                            MTLPixelFormat::BGRA8Unorm,
-                            Blend::Replace,
-                        )
-                        .ok()
-                };
-                Some(Effects {
-                    across: pipeline("fs_across")?,
-                    down: pipeline("fs_down")?,
-                })
-            })
+            .get_or_init(|| compile_effects(&self.device))
             .as_ref()
     }
 
@@ -294,26 +420,7 @@ impl MetalFrame {
 
     fn blur(&self) -> Option<&Blur> {
         self.blur
-            .get_or_init(|| {
-                let source = format!(
-                    "enable dual_source_blending;\n{}\n{}",
-                    include_str!("blur.wgsl"),
-                    crate::BLUR_MIX
-                );
-                let library = Library::new(&self.device, &source, Kind::Blur).ok()?;
-                let pipeline = |fragment: &str, format, blend| {
-                    library
-                        .pipeline(&self.device, "vs", fragment, format, blend)
-                        .ok()
-                };
-                let half = MTLPixelFormat::RGBA16Float;
-                Some(Blur {
-                    reduce: pipeline("fs_reduce", half, Blend::Replace)?,
-                    across: pipeline("fs_across", half, Blend::Replace)?,
-                    down: pipeline("fs_down", half, Blend::Replace)?,
-                    mix: pipeline("fs_mix", MTLPixelFormat::BGRA8Unorm, Blend::Mix)?,
-                })
-            })
+            .get_or_init(|| compile_blur(&self.device))
             .as_ref()
     }
 
@@ -737,7 +844,7 @@ impl Frame {
 }
 
 /// What a library's shaders draw, which fixes their slots.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     /// Quads: eight attributes, the viewport uniform in buffer 0, the
     /// sampled texture in texture 0, its sampler inline.
@@ -810,9 +917,19 @@ impl Library {
         if objc2::available!(macos = 11.0) {
             compile.setPreserveInvariance(true);
         }
+        let fl_t = std::time::Instant::now();
         let library = device
             .newLibraryWithSource_options_error(&NSString::from_str(msl), Some(&compile))
             .map_err(|e| GpuError(format!("direct Metal shaders: {e}")))?;
+        if std::env::var_os("ZGX_SHADER_TIMES").is_some() {
+            eprintln!(
+                "shader-time direct-lib {:?} {:.1} ms len {} thread {:?}",
+                kind,
+                fl_t.elapsed().as_secs_f64() * 1e3,
+                msl.len(),
+                std::thread::current().name()
+            );
+        }
         Ok(Self {
             library,
             names,

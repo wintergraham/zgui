@@ -232,7 +232,8 @@ impl super::Device {
                     options.setPreserveInvariance(true);
                 }
 
-                let library = self
+                let fl_t = std::time::Instant::now();
+                let fl_lib = self
                     .shared
                     .device
                     .newLibraryWithSource_options_error(
@@ -243,6 +244,10 @@ impl super::Device {
                         log::debug!("Naga generated shader:\n{source}");
                         crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
                     })?;
+                if std::env::var_os("ZGX_SHADER_TIMES").is_some() {
+                    eprintln!("shader-time lib {} {:?} {:.1} ms len {} thread {:?}", stage.entry_point, naga_stage, fl_t.elapsed().as_secs_f64()*1e3, source.len(), std::thread::current().name());
+                }
+                let library = fl_lib;
 
                 let ep_index = module
                     .entry_points
@@ -1621,6 +1626,7 @@ impl crate::Device for super::Device {
             }
 
             // Create the pipeline from descriptor
+            let fl_t = std::time::Instant::now();
             let raw = match descriptor {
                 MetalGenericRenderPipelineDescriptor::Standard(d) => self
                     .shared
@@ -1641,6 +1647,9 @@ impl crate::Device for super::Device {
                     format!("new_render_pipeline_state: {e:?}"),
                 )
             })?;
+            if std::env::var_os("ZGX_SHADER_TIMES").is_some() {
+                eprintln!("shader-time state {:?} {:.1} ms thread {:?}", desc.label, fl_t.elapsed().as_secs_f64()*1e3, std::thread::current().name());
+            }
 
             self.counters.render_pipelines.add(1);
 
