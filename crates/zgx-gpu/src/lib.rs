@@ -2313,6 +2313,18 @@ struct Prepared {
     #[cfg(target_os = "macos")]
     ahead: warm::Owner,
 }
+/// Set by `first_frame_unseen`, taken by the first frame a window presents.
+#[cfg(target_os = "macos")]
+static FIRST_FRAME_UNSEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The first frame a window presents next is out of sight (macOS): the host
+/// keeps that window transparent until a later frame, so the frame is handed
+/// over without waiting for the GPU to finish it. A first frame's wait was
+/// the longest of a launch (130 to 140 ms in a VM, though the GPU had little
+/// to do), all of it on the main thread, before the host could go on.
+pub fn first_frame_unseen() {
+    #[cfg(target_os = "macos")]
+    FIRST_FRAME_UNSEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 /// The context `GpuContext::prepare_early` started making, for the first
 /// `prepare_in_background` to take.
 static EARLY: std::sync::Mutex<Option<PendingGpuContext>> = std::sync::Mutex::new(None);
@@ -2679,8 +2691,10 @@ impl GpuContext {
         // that command buffer until the first submission. Finish it now, so
         // it is never alive beside a frame's: Metal keeps memory for as many
         // command buffers as were ever alive at once, for good.
+        zgx::profile::mark("GPU device");
         queue.submit([]);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        zgx::profile::mark("GPU device idle");
         // A lost device (a driver reset, a GPU removed) fails what follows
         // instead of panicking, as wgpu's default handler does: renders
         // then return `GpuError::is_device_lost`, and the host makes a new
@@ -2719,8 +2733,10 @@ impl GpuContext {
             }));
         }
         let (texture_layout, viewport_layout, quad_layout) = create_quad_pipelines(&device);
+        zgx::profile::mark("GPU layouts");
         #[cfg(target_os = "macos")]
         let ahead = warm::start(&device, &quad_layout);
+        zgx::profile::mark("GPU warm started");
         // The scripts make their fills meanwhile (the first window's load).
         let fills = Arc::new(FillCache::default());
         compile_made_fills(
@@ -7628,8 +7644,12 @@ impl GpuRenderer {
         let Some(buffer) = self.metal_inflight.borrow_mut().take() else {
             return false;
         };
+        let fl_t = std::time::Instant::now();
         buffer.waitUntilCompleted();
         let ran = buffer.GPUEndTime() - buffer.GPUStartTime();
+        if std::env::var_os("ZGX_SHADER_TIMES").is_some() {
+            eprintln!("shader-time finish wait {:.1} ms gpu {:.1} ms kernel {:.1} ms", fl_t.elapsed().as_secs_f64() * 1e3, ran * 1e3, (buffer.kernelEndTime() - buffer.kernelStartTime()) * 1e3);
+        }
         self.gpu_time
             .set((ran > 0.).then(|| std::time::Duration::from_secs_f64(ran)));
         if let Some(mapped) = &self.mapped {
@@ -9401,13 +9421,18 @@ impl GpuRenderer {
             }
             Some(submission)
         };
-        if !*WAIT_OVERLAPS_PACING {
+        // A window's first frame that no one sees (`first_frame_unseen`) is
+        // handed over without waiting for the GPU: the next frame's wait
+        // covers it.
+        let unwaited = present.frame == 0
+            && FIRST_FRAME_UNSEEN.swap(false, std::sync::atomic::Ordering::Relaxed);
+        if !*WAIT_OVERLAPS_PACING && !unwaited {
             self.wait_submission(submission.clone(), present.frame);
         }
         let paced_at = std::time::Instant::now();
         before_present();
         let gpu_waited_at = std::time::Instant::now();
-        if *WAIT_OVERLAPS_PACING {
+        if *WAIT_OVERLAPS_PACING && !unwaited {
             self.wait_submission(submission, present.frame);
         }
         present_log::log(|| {

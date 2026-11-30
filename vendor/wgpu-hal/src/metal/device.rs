@@ -134,6 +134,48 @@ const fn convert_vertex_format_to_naga(format: wgt::VertexFormat) -> naga::back:
     }
 }
 
+/// A library compiled from MSL `source`, shared by every pipeline made from
+/// the same source in this process (zgx): a source another thread is
+/// compiling at the same moment is waited for, not compiled again beside it.
+/// Metal's compiler service runs only a few compiles at once, so a duplicate
+/// costs as much as a new one; and a source compiled before is found here
+/// without asking Metal at all. The libraries stay for the process (one per
+/// shader source an app makes: a few dozen).
+pub fn shared_library(
+    device: &ProtocolObject<dyn MTLDevice>,
+    source: &str,
+    options: &MTLCompileOptions,
+) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, alloc::string::String> {
+    use alloc::string::{String, ToString as _};
+    use std::sync::{Mutex, OnceLock};
+    struct Shared(Result<Retained<ProtocolObject<dyn MTLLibrary>>, String>);
+    // SAFETY: Metal libraries are thread-safe; this one is only read.
+    unsafe impl Send for Shared {}
+    unsafe impl Sync for Shared {}
+    type Entry = Arc<OnceLock<Shared>>;
+    static LIBRARIES: Mutex<Option<std::collections::HashMap<(usize, String), Entry>>> = Mutex::new(None);
+    // A library belongs to its device; the language version decides it too.
+    let key = (
+        device as *const ProtocolObject<dyn MTLDevice> as *const () as usize ^ options.languageVersion().0 as usize,
+        source.to_string(),
+    );
+    let entry = LIBRARIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .entry(key)
+        .or_default()
+        .clone();
+    let compiled = entry.get_or_init(|| {
+        Shared(
+            device
+                .newLibraryWithSource_options_error(&NSString::from_str(source), Some(options))
+                .map_err(|err| err.to_string()),
+        )
+    });
+    compiled.0.clone()
+}
+
 impl super::Device {
     fn load_shader(
         &self,
@@ -233,21 +275,13 @@ impl super::Device {
                 }
 
                 let fl_t = std::time::Instant::now();
-                let fl_lib = self
-                    .shared
-                    .device
-                    .newLibraryWithSource_options_error(
-                        &NSString::from_str(&source),
-                        Some(&options),
-                    )
-                    .map_err(|err| {
-                        log::debug!("Naga generated shader:\n{source}");
-                        crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
-                    })?;
+                let library = shared_library(&self.shared.device, &source, &options).map_err(|err| {
+                    log::debug!("Naga generated shader:\n{source}");
+                    crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
+                })?;
                 if std::env::var_os("ZGX_SHADER_TIMES").is_some() {
                     eprintln!("shader-time lib {} {:?} {:.1} ms len {} thread {:?}", stage.entry_point, naga_stage, fl_t.elapsed().as_secs_f64()*1e3, source.len(), std::thread::current().name());
                 }
-                let library = fl_lib;
 
                 let ep_index = module
                     .entry_points

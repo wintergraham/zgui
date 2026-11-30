@@ -918,8 +918,9 @@ impl Library {
             compile.setPreserveInvariance(true);
         }
         let fl_t = std::time::Instant::now();
-        let library = device
-            .newLibraryWithSource_options_error(&NSString::from_str(msl), Some(&compile))
+        // Shared with wgpu's (one compile of a source, whichever thread
+        // asks first).
+        let library = wgpu::hal::metal::shared_library(device, msl, &compile)
             .map_err(|e| GpuError(format!("direct Metal shaders: {e}")))?;
         if std::env::var_os("ZGX_SHADER_TIMES").is_some() {
             eprintln!(
