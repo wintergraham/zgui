@@ -144,6 +144,9 @@ pub(crate) fn start(device: &wgpu::Device, quad_layout: &wgpu::PipelineLayout) -
         let (device, module, layout) = (device.clone(), module.clone(), quad_layout.clone());
         kept.spawn(priority, move || Some(crate::quad_pipeline(&device, &module, &layout, blend, None, basic)));
     }
+    // A window's second frame copies from its first.
+    let copies = device.clone();
+    kept.spawn(Priority::Frame, move || Some(crate::copy_offset_pipeline(&copies)));
     let blur = device.clone();
     kept.spawn(Priority::Later, move || Some(crate::BlurPipelines::new(&blur)));
     Owner(kept)

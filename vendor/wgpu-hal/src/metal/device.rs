@@ -156,7 +156,7 @@ pub fn shared_library(
     static LIBRARIES: Mutex<Option<std::collections::HashMap<(usize, String), Entry>>> = Mutex::new(None);
     // A library belongs to its device; the language version decides it too.
     let key = (
-        device as *const ProtocolObject<dyn MTLDevice> as *const () as usize ^ options.languageVersion().0 as usize,
+        core::ptr::from_ref(device).cast::<()>() as usize ^ options.languageVersion().0,
         source.to_string(),
     );
     let entry = LIBRARIES
@@ -274,14 +274,10 @@ impl super::Device {
                     options.setPreserveInvariance(true);
                 }
 
-                let fl_t = std::time::Instant::now();
                 let library = shared_library(&self.shared.device, &source, &options).map_err(|err| {
                     log::debug!("Naga generated shader:\n{source}");
                     crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
                 })?;
-                if std::env::var_os("ZGX_SHADER_TIMES").is_some() {
-                    eprintln!("shader-time lib {} {:?} {:.1} ms len {} thread {:?}", stage.entry_point, naga_stage, fl_t.elapsed().as_secs_f64()*1e3, source.len(), std::thread::current().name());
-                }
 
                 let ep_index = module
                     .entry_points
@@ -1660,7 +1656,6 @@ impl crate::Device for super::Device {
             }
 
             // Create the pipeline from descriptor
-            let fl_t = std::time::Instant::now();
             let raw = match descriptor {
                 MetalGenericRenderPipelineDescriptor::Standard(d) => self
                     .shared
@@ -1681,9 +1676,6 @@ impl crate::Device for super::Device {
                     format!("new_render_pipeline_state: {e:?}"),
                 )
             })?;
-            if std::env::var_os("ZGX_SHADER_TIMES").is_some() {
-                eprintln!("shader-time state {:?} {:.1} ms thread {:?}", desc.label, fl_t.elapsed().as_secs_f64()*1e3, std::thread::current().name());
-            }
 
             self.counters.render_pipelines.add(1);
 

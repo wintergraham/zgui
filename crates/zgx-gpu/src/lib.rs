@@ -2688,13 +2688,11 @@ impl GpuContext {
         }))
         .map_err(|e| GpuError(e.to_string()))?;
         // wgpu clears a buffer of its own while creating the device and holds
-        // that command buffer until the first submission. Finish it now, so
-        // it is never alive beside a frame's: Metal keeps memory for as many
-        // command buffers as were ever alive at once, for good.
-        zgx::profile::mark("GPU device");
+        // that command buffer until the first submission. Finish it before
+        // the context is used (below), so it is never alive beside a frame's:
+        // Metal keeps memory for as many command buffers as were ever alive
+        // at once, for good.
         queue.submit([]);
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        zgx::profile::mark("GPU device idle");
         // A lost device (a driver reset, a GPU removed) fails what follows
         // instead of panicking, as wgpu's default handler does: renders
         // then return `GpuError::is_device_lost`, and the host makes a new
@@ -2733,10 +2731,8 @@ impl GpuContext {
             }));
         }
         let (texture_layout, viewport_layout, quad_layout) = create_quad_pipelines(&device);
-        zgx::profile::mark("GPU layouts");
         #[cfg(target_os = "macos")]
         let ahead = warm::start(&device, &quad_layout);
-        zgx::profile::mark("GPU warm started");
         // The scripts make their fills meanwhile (the first window's load).
         let fills = Arc::new(FillCache::default());
         compile_made_fills(
@@ -2749,6 +2745,10 @@ impl GpuContext {
         zgx::profile::mark("GPU device and pipelines");
         let fonts = font_cache::system_fonts();
         zgx::profile::mark("system fonts");
+        // Waited for last: a first submission took 100 to 400 ms to complete
+        // in a VM, the shaders compiling ahead meanwhile (`warm::start`).
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        zgx::profile::mark("GPU device idle");
         Ok(Prepared {
             lost,
             instance,
@@ -7644,12 +7644,8 @@ impl GpuRenderer {
         let Some(buffer) = self.metal_inflight.borrow_mut().take() else {
             return false;
         };
-        let fl_t = std::time::Instant::now();
         buffer.waitUntilCompleted();
         let ran = buffer.GPUEndTime() - buffer.GPUStartTime();
-        if std::env::var_os("ZGX_SHADER_TIMES").is_some() {
-            eprintln!("shader-time finish wait {:.1} ms gpu {:.1} ms kernel {:.1} ms", fl_t.elapsed().as_secs_f64() * 1e3, ran * 1e3, (buffer.kernelEndTime() - buffer.kernelStartTime()) * 1e3);
-        }
         self.gpu_time
             .set((ran > 0.).then(|| std::time::Duration::from_secs_f64(ran)));
         if let Some(mapped) = &self.mapped {
@@ -9201,41 +9197,7 @@ impl GpuRenderer {
         if kept.is_empty() && copies.is_empty() {
             return None;
         }
-        let pipeline = self.copy_offset.get_or_insert_with(|| {
-            let shader = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("shifted copy"),
-                    source: wgpu::ShaderSource::Wgsl(include_str!("copy_offset.wgsl").into()),
-                });
-            self.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("shifted copy"),
-                    layout: None,
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs"),
-                        compilation_options: Default::default(),
-                        // A quad's rect (device pixels) and uv (the shift).
-                        buffers: &[wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<Quad>() as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-                        }],
-                    },
-                    primitive: QUAD_STRIP,
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(FORMAT.into())],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-        });
+        let pipeline = self.copy_offset.get_or_insert_with(|| copy_offset_pipeline(&self.device));
         // Made once per surface: it is the source every other frame.
         let source = &self.layer_present.as_ref()?.buffers[shown].0;
         let bind = source
@@ -11298,6 +11260,41 @@ fn quad_pipeline(
             } else {
                 &targets[..1]
             },
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+/// The pipeline copying a frame's missing regions from the one shown
+/// before (`catch_up_draws`): a window's second frame is the first to need
+/// it, so it is compiled ahead too (warm.rs).
+pub(crate) fn copy_offset_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("shifted copy"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("copy_offset.wgsl").into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("shifted copy"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            // A quad's rect (device pixels) and uv (the shift).
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Quad>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+            }],
+        },
+        primitive: QUAD_STRIP,
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(FORMAT.into())],
         }),
         multiview_mask: None,
         cache: None,

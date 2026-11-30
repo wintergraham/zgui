@@ -844,7 +844,7 @@ impl Frame {
 }
 
 /// What a library's shaders draw, which fixes their slots.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq)]
 enum Kind {
     /// Quads: eight attributes, the viewport uniform in buffer 0, the
     /// sampled texture in texture 0, its sampler inline.
@@ -917,20 +917,10 @@ impl Library {
         if objc2::available!(macos = 11.0) {
             compile.setPreserveInvariance(true);
         }
-        let fl_t = std::time::Instant::now();
         // Shared with wgpu's (one compile of a source, whichever thread
         // asks first).
         let library = wgpu::hal::metal::shared_library(device, msl, &compile)
             .map_err(|e| GpuError(format!("direct Metal shaders: {e}")))?;
-        if std::env::var_os("ZGX_SHADER_TIMES").is_some() {
-            eprintln!(
-                "shader-time direct-lib {:?} {:.1} ms len {} thread {:?}",
-                kind,
-                fl_t.elapsed().as_secs_f64() * 1e3,
-                msl.len(),
-                std::thread::current().name()
-            );
-        }
         Ok(Self {
             library,
             names,
