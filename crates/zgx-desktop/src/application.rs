@@ -4634,13 +4634,32 @@ impl Host {
             if input_ready {
                 self.input_arrived = false;
             }
-            !input_ready
+            let paced = !input_ready
                 && (self.vsync_paced
                     || self
                         .display_link
                         .as_ref()
-                        .is_some_and(|link| link.running()))
+                        .is_some_and(|link| link.running()));
+            // Frames nothing paces (no link or timer running: a change from
+            // the app, a window-server notification, input arriving while
+            // the link is off) draw at once, but at most once a refresh:
+            // drawn per turn, a window behind others measured over 1000
+            // presents/s while apps switched, each one a full compose for
+            // the window server. Damage waits in the scene for the refresh
+            // to pass (`input_draw_at` wakes the loop then).
+            let held = if paced || self.frame_arrived {
+                None
+            } else {
+                input_draw_hold(self.presented_at, self.frame_interval, std::time::Instant::now())
+            };
+            if held.is_some() {
+                self.input_draw_at = held;
+            }
+            paced || held.is_some()
         };
+        // A timed interaction (a caret's blink) waits out the refresh too.
+        #[cfg(target_os = "macos")]
+        let due = due && self.input_draw_at.is_none_or(|at| at <= std::time::Instant::now());
         // Input draws at once: presents replace one another until the
         // compositor takes the newest (`present_mode`), so a key typed
         // mid-refresh shows on the next, as it does at rest.
