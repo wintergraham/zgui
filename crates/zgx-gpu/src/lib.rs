@@ -92,6 +92,20 @@ fn mip_chain(width: u32, height: u32, pixels: &[u8]) -> Vec<(u32, u32, Vec<u8>)>
     levels.remove(0);
     levels
 }
+/// Where a `width` by `height` texel raster of a box goes at `scale` so each
+/// texel covers one device pixel: centred on the box, its corner on a whole
+/// device pixel. In logical units, as quads are.
+fn snapped_raster(bounds: Rect, width: u32, height: u32, scale: f32) -> [f32; 4] {
+    let corner = |start: f32, extent: f32, texels: u32| {
+        ((start + extent * 0.5) * scale - texels as f32 * 0.5).round() / scale
+    };
+    [
+        corner(bounds.x, bounds.width, width),
+        corner(bounds.y, bounds.height, height),
+        width as f32 / scale,
+        height as f32 / scale,
+    ]
+}
 /// Write straight-alpha `pixels` premultiplied (as `upload_image` does) into
 /// the interior of a bordered atlas cell `width` + 2 texels wide.
 fn premultiply_into_cell(cell: &mut [u8], pixels: &[u8], width: u32) {
@@ -6254,8 +6268,20 @@ impl GpuRenderer {
                             canvas_image = Some(image.id());
                             [0., 0., 1., 1.]
                         };
+                    // Its raster texel for device pixel, as a glyph's: the
+                    // raster is its box rounded up to whole device pixels,
+                    // and drawn over the box itself it was stretched a
+                    // fraction and, at a fractional scale (125%, 150%) or on
+                    // a box off the device pixel grid, sampled between its
+                    // texels: every stroke a soft two-pixel smear (ASK-2).
+                    // Centred on its box, on whole device pixels instead.
+                    let rect = if transformed {
+                        fade
+                    } else {
+                        snapped_raster(bounds, image.width(), image.height(), self.scale)
+                    };
                     quads.push(Quad {
-                        rect: fade,
+                        rect,
                         uv,
                         color: [1., 1., 1., item.effects.opacity],
                         fade,

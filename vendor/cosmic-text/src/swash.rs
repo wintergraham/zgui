@@ -15,11 +15,182 @@ use crate::{CacheKey, CacheKeyFlags, Color, FontSystem, HashMap};
 pub use swash::scale::image::{Content as SwashContent, Image as SwashImage};
 pub use swash::zeno::{Angle, Command, Placement, Transform};
 
+/// zgx: light automatic hinting for outline fonts that carry none of their
+/// own, off Apple platforms.
+///
+/// swash hints through skrifa, which runs a font's TrueType instructions
+/// whenever it has a `prep` or `fpgm` table, and its automatic hinter only
+/// when it has neither. A font with no glyph instructions but a few bytes of
+/// `prep` (Geist sets its dropout control there and nothing else) is then
+/// left unhinted: its baseline-to-x-height and cap height land on fractions
+/// of a pixel, so every horizontal stroke at its top and bottom is a
+/// two-row gray smear at 100% to 150% (ASK-2). Such a font is hinted here by
+/// skrifa's automatic hinter in its light mode (FreeType's `slight`):
+/// vertical only, so the glyphs keep their shapes, advances and subpixel
+/// positions, but their horizontal edges meet whole pixels.
+///
+/// macOS draws its own text unhinted and its displays are 2x, so there
+/// glyphs are drawn as they were.
+#[derive(Default)]
+pub(crate) struct LightHinter {
+    /// Each font's glyph styles, when it is one to hint (`needs_hinting`).
+    fonts: HashMap<fontdb::ID, Option<skrifa::outline::GlyphStyles>>,
+    /// Hinting at a size, weight and optical size of a font.
+    instances: HashMap<(fontdb::ID, u16, u16, u32), Option<skrifa::outline::HintingInstance>>,
+}
+
+impl fmt::Debug for LightHinter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad("LightHinter { .. }")
+    }
+}
+
+const LIGHT_HINTING: bool = cfg!(not(target_vendor = "apple"));
+
+/// Whether a font is TrueType outlines with no hinting of its own (no glyph
+/// instructions, no font program, no control values) and no colour glyphs.
+fn needs_hinting(font: &skrifa::FontRef<'_>) -> bool {
+    use skrifa::raw::TableProvider as _;
+    let has = |tag: &[u8; 4]| {
+        font.table_data(skrifa::Tag::new(tag))
+            .is_some_and(|data| !data.as_bytes().is_empty())
+    };
+    has(b"glyf")
+        && !has(b"fpgm")
+        && !has(b"cvt ")
+        && font
+            .maxp()
+            .ok()
+            .and_then(|maxp| maxp.max_size_of_instructions())
+            .unwrap_or(0)
+            == 0
+        && ![b"COLR", b"CBDT", b"sbix", b"SVG "].into_iter().any(has)
+}
+
+/// A zeno path from skrifa's outline.
+#[derive(Default)]
+struct Pen(Vec<Command>);
+
+impl skrifa::outline::OutlinePen for Pen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.push(Command::MoveTo(Vector::new(x, y)));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.push(Command::LineTo(Vector::new(x, y)));
+    }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.0
+            .push(Command::QuadTo(Vector::new(cx0, cy0), Vector::new(x, y)));
+    }
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.0.push(Command::CurveTo(
+            Vector::new(cx0, cy0),
+            Vector::new(cx1, cy1),
+            Vector::new(x, y),
+        ));
+    }
+    fn close(&mut self) {
+        self.0.push(Command::Close);
+    }
+}
+
+/// The glyph's mask, light-hinted (`LightHinter`), or `None` to draw it as
+/// swash does.
+fn light_hinted_image(
+    font_system: &mut FontSystem,
+    hinter: &mut LightHinter,
+    cache_key: CacheKey,
+) -> Option<SwashImage> {
+    use skrifa::outline::{
+        DrawSettings, Engine, GlyphStyles, HintingInstance, HintingOptions, SmoothMode, Target,
+    };
+    use skrifa::MetadataProvider as _;
+    use swash::zeno::{Mask, Origin};
+    if !LIGHT_HINTING
+        || cache_key.flags.intersects(
+            CacheKeyFlags::DISABLE_HINTING | CacheKeyFlags::FAKE_ITALIC | CacheKeyFlags::PIXEL_FONT,
+        )
+    {
+        return None;
+    }
+    if matches!(hinter.fonts.get(&cache_key.font_id), Some(None)) {
+        return None;
+    }
+    let index = font_system.db().face(cache_key.font_id)?.index;
+    let font = font_system.get_font(cache_key.font_id, cache_key.font_weight)?;
+    let face = skrifa::FontRef::from_index(font.data(), index).ok()?;
+    let outlines = face.outline_glyphs();
+    let styles = hinter
+        .fonts
+        .entry(cache_key.font_id)
+        .or_insert_with(|| needs_hinting(&face).then(|| GlyphStyles::new(&outlines)))
+        .clone()?;
+    let size = f32::from_bits(cache_key.font_size_bits);
+    let key = (
+        cache_key.font_id,
+        cache_key.font_weight.0,
+        cache_key.font_optical,
+        cache_key.font_size_bits,
+    );
+    if !hinter.instances.contains_key(&key) && hinter.instances.len() >= 64 {
+        hinter.instances.clear();
+    }
+    let instance = hinter
+        .instances
+        .entry(key)
+        .or_insert_with(|| {
+            let wght = (skrifa::Tag::new(b"wght"), f32::from(cache_key.font_weight.0));
+            let opsz = (cache_key.font_optical > 0)
+                .then(|| (skrifa::Tag::new(b"opsz"), f32::from(cache_key.font_optical)));
+            let location = face.axes().location(core::iter::once(wght).chain(opsz));
+            HintingInstance::new(
+                &outlines,
+                skrifa::instance::Size::new(size),
+                &location,
+                HintingOptions {
+                    engine: Engine::Auto(Some(styles)),
+                    target: Target::Smooth {
+                        mode: SmoothMode::Light,
+                        symmetric_rendering: true,
+                        preserve_linear_metrics: true,
+                    },
+                },
+            )
+            .ok()
+        })
+        .as_ref()?;
+    let glyph = outlines.get(skrifa::GlyphId::new(u32::from(cache_key.glyph_id)))?;
+    let mut pen = Pen::default();
+    glyph
+        .draw(DrawSettings::hinted(instance, false), &mut pen)
+        .ok()?;
+    let offset = Vector::new(cache_key.x_bin.as_float(), cache_key.y_bin.as_float());
+    let (data, placement) = Mask::new(&pen.0[..])
+        .format(Format::Alpha)
+        .origin(Origin::BottomLeft)
+        .offset(offset)
+        .render_offset(offset)
+        // (Sized first, as swash does: unsized, a bottom-left origin's top
+        // is placed as if the mask had no height.)
+        .inspect(|_, _, _| {})
+        .render();
+    Some(SwashImage {
+        source: Source::Outline,
+        content: Content::Mask,
+        placement,
+        data,
+    })
+}
+
 fn swash_image(
     font_system: &mut FontSystem,
     context: &mut ScaleContext,
+    hinter: &mut LightHinter,
     cache_key: CacheKey,
 ) -> Option<SwashImage> {
+    if let Some(image) = light_hinted_image(font_system, hinter, cache_key) {
+        return Some(image);
+    }
     let Some(font) = font_system.get_font(cache_key.font_id, cache_key.font_weight) else {
         log::warn!("did not find font {:?}", cache_key.font_id);
         return None;
@@ -171,6 +342,7 @@ fn swash_outline_commands(
 /// Cache for rasterizing with the swash scaler
 pub struct SwashCache {
     context: ScaleContext,
+    hinter: LightHinter,
     pub image_cache: HashMap<CacheKey, Option<SwashImage>>,
     pub outline_command_cache: HashMap<CacheKey, Option<Box<[swash::zeno::Command]>>>,
 }
@@ -186,6 +358,7 @@ impl SwashCache {
     pub fn new() -> Self {
         Self {
             context: ScaleContext::new(),
+            hinter: LightHinter::default(),
             image_cache: HashMap::default(),
             outline_command_cache: HashMap::default(),
         }
@@ -197,7 +370,7 @@ impl SwashCache {
         font_system: &mut FontSystem,
         cache_key: CacheKey,
     ) -> Option<SwashImage> {
-        swash_image(font_system, &mut self.context, cache_key)
+        swash_image(font_system, &mut self.context, &mut self.hinter, cache_key)
     }
 
     /// Create a swash Image from a cache key, caching results
@@ -208,7 +381,9 @@ impl SwashCache {
     ) -> &Option<SwashImage> {
         self.image_cache
             .entry(cache_key)
-            .or_insert_with(|| swash_image(font_system, &mut self.context, cache_key))
+            .or_insert_with(|| {
+                swash_image(font_system, &mut self.context, &mut self.hinter, cache_key)
+            })
     }
 
     /// Creates outline commands

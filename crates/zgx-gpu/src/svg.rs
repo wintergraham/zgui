@@ -177,12 +177,16 @@ impl SvgCache {
         let Some(color) = source.tint() else {
             return Ok(image);
         };
+        // A tinted SVG is a mask (an icon's strokes): its coverage takes the
+        // curve glyphs' does, so a stroke a pixel and a half wide is as dark
+        // as a text stem beside it (on Windows; elsewhere the curve is flat).
+        let curve = crate::mask_curve();
         let mut pixels = image.pixels().to_vec();
         for p in pixels.as_chunks_mut::<4>().0 {
             p[0] = color.0;
             p[1] = color.1;
             p[2] = color.2;
-            p[3] = ((u16::from(p[3]) * u16::from(color.3) + 127) / 255) as u8;
+            p[3] = ((u16::from(curve[p[3] as usize]) * u16::from(color.3) + 127) / 255) as u8;
         }
         Ok(Arc::new(
             ImageData::new(width, height, pixels).map_err(|e| GpuError(e.into()))?,
