@@ -851,11 +851,14 @@ fn layer_too_large_at_any_scale_draws_nothing_and_the_rest_draws() {
     assert_eq!(gpu.readback().unwrap()[..4], [0, 0, 255, 255]);
 }
 
-/// A frame failed over the layer budget after planning a blurred layer's
-/// effect leaves no job behind: the next frame, that layer removed, draws
-/// (it panicked "no entry found for key" from `render_flat`, Sentry ASK-11).
+/// Isolated layers over the budget together still draw, the later one
+/// coarser, where the frame used to fail every time while they stayed (the
+/// window stopped repainting on a 5K display, ASK-400). A blurred layer's
+/// effect inside plans and draws with it, and leaves no job behind: the next
+/// frame, that layer removed, draws (it panicked "no entry found for key"
+/// from `render_flat`, Sentry ASK-11).
 #[test]
-fn a_failed_frames_effect_jobs_do_not_outlive_it() {
+fn layers_over_the_budget_together_render_coarser() {
     let _gpu_fixture = gpu_fixture();
     for direct in [false, true] {
         let mut gpu = GpuRenderer::new(8, 8).unwrap();
@@ -873,7 +876,7 @@ fn a_failed_frames_effect_jobs_do_not_outlive_it() {
         scene.set_isolated(first, true);
         scene.set_isolated(second, true);
         let d = scene.flush().damage;
-        assert!(gpu.render(&scene, &d).unwrap_err().is_over_texture_budget());
+        gpu.render(&scene, &d).unwrap();
         scene.remove(blurred);
         scene.remove(first);
         scene.flush();

@@ -4306,11 +4306,6 @@ impl GpuRenderer {
             step -= 1;
         }
         let device_scale = self.scale;
-        let scale = device_scale * step_scale(step);
-        // A transparent texel border lets linear sampling preserve fractional
-        // translation coverage (and smooth a rotated layer's edges) instead
-        // of clamping opaque edge pixels.
-        let bounds = content.expand(1. / scale);
         // Placed by layout alone (no translation on it or above it, no
         // transform), its texels go on the raster grid: text inside snaps to
         // the texture's pixels, so an origin between device pixels would draw
@@ -4320,17 +4315,25 @@ impl GpuRenderer {
             let t = scene.transform(node);
             t.x != 0. || t.y != 0.
         });
-        let bounds = if transformed || translated {
-            bounds
-        } else {
-            let (x, y) = ((bounds.x * scale).floor() / scale, (bounds.y * scale).floor() / scale);
-            Rect::new(x, y, bounds.x + bounds.width - x, bounds.y + bounds.height - y)
+        // Its scale, bounds and texels at `step`.
+        let place = |step: i32| {
+            let scale = device_scale * step_scale(step);
+            // A transparent texel border lets linear sampling preserve fractional
+            // translation coverage (and smooth a rotated layer's edges) instead
+            // of clamping opaque edge pixels.
+            let bounds = content.expand(1. / scale);
+            let bounds = if transformed || translated {
+                bounds
+            } else {
+                let (x, y) = ((bounds.x * scale).floor() / scale, (bounds.y * scale).floor() / scale);
+                Rect::new(x, y, bounds.x + bounds.width - x, bounds.y + bounds.height - y)
+            };
+            let width = (bounds.width * scale).ceil().max(1.) as u32;
+            let height = (bounds.height * scale).ceil().max(1.) as u32;
+            let bounds = Rect::new(bounds.x, bounds.y, width as f32 / scale, height as f32 / scale);
+            (scale, bounds, width, height)
         };
-        let x = bounds.x;
-        let y = bounds.y;
-        let width = (bounds.width * scale).ceil().max(1.) as u32;
-        let height = (bounds.height * scale).ceil().max(1.) as u32;
-        let bounds = Rect::new(x, y, width as f32 / scale, height as f32 / scale);
+        let (mut scale, mut bounds, mut width, mut height) = place(step);
         // Too large for a texture at any scale (or not finite): it draws
         // nothing, rather than failing every frame (`render_flat` skips an
         // isolated item with no layer).
@@ -4341,7 +4344,7 @@ impl GpuRenderer {
             }
             return Ok(());
         }
-        let bytes = width as usize * height as usize * 4;
+        let mut bytes = width as usize * height as usize * 4;
         let mut items = scene.layer_items(Some(id));
         self.plane_filter(&mut items);
         for item in &items {
@@ -4367,16 +4370,40 @@ impl GpuRenderer {
             existing = self.layers.get(&id).map_or(0, |l| l.bytes);
             used = self.layers.values().map(|l| l.bytes).sum();
         }
+        if used - existing + bytes > budget {
+            // Then any this frame hasn't drawn (yet): one drawn later in it
+            // renders again.
+            self.layers
+                .retain(|other, cache| *other == id || cache.used == frame);
+            existing = self.layers.get(&id).map_or(0, |l| l.bytes);
+            used = self.layers.values().map(|l| l.bytes).sum();
+        }
         if !self.layers.contains_key(&id) && self.layers.len() >= 1024 {
             return Err(GpuError::over_texture_budget(
                 "isolated layers exceed 1024 texture limit",
             ));
         }
-        if used - existing + bytes > budget {
-            return Err(GpuError::over_texture_budget(&format!(
-                "isolated layers exceed {} MiB budget",
-                budget >> 20
-            )));
+        // Still over with what this frame draws (several window-sized layers
+        // on a 5K display): this one renders coarser, into the room left,
+        // rather than the frame failing, and every frame after it while the
+        // layers stay (ASK-400: the window stopped repainting).
+        let room = budget.saturating_sub(used - existing);
+        if bytes > room {
+            while step > MIN_LAYER_STEP && bytes > room {
+                step -= 1;
+                (scale, bounds, width, height) = place(step);
+                bytes = width as usize * height as usize * 4;
+            }
+            if bytes > room {
+                self.layers.remove(&id);
+                if !std::mem::replace(&mut self.unrasterizable_logged, true) {
+                    eprintln!(
+                        "zgx: isolated layers exceed the {} MiB budget at any scale",
+                        budget >> 20
+                    );
+                }
+                return Ok(());
+            }
         }
         // Its effect layers' jobs, for the `render_flat` just below: planned
         // once nothing can fail before it takes them (`render_once`).
