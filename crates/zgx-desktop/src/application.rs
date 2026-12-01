@@ -180,6 +180,7 @@ enum WindowCommand {
     Level(crate::WindowLevel),
     Shadow(bool),
     BackgroundBlur(u32),
+    Opaque(bool),
     Fullscreen(bool),
     Decorations(bool),
     MinSize(Option<(f64, f64)>),
@@ -231,6 +232,7 @@ impl WindowState {
             WindowCommand::Level(level) => options.level = *level,
             WindowCommand::Shadow(value) => options.shadow = *value,
             WindowCommand::BackgroundBlur(radius) => options.background_blur = *radius,
+            WindowCommand::Opaque(value) => options.transparent = !*value,
             WindowCommand::MinSize(value) => options.min_size = *value,
             WindowCommand::Drag
             | WindowCommand::RefreshInfo
@@ -249,6 +251,11 @@ impl WindowState {
             WindowCommand::MaxFrameRate(hz) => options.max_frame_rate = *hz,
         }
     }
+}
+/// An opaque window's clear colour: the theme's background at full alpha
+/// (a translucent one would leave its presented layers non-opaque).
+fn opaque_background(color: zgx::scene::Color) -> zgx::scene::Color {
+    zgx::scene::Color(color.0, color.1, color.2, 255)
 }
 fn valid_window_size(width: f64, height: f64) -> bool {
     [width, height]
@@ -339,6 +346,16 @@ impl WindowHandle {
     /// stop with 0 (see `WindowOptions::background_blur`).
     pub fn set_background_blur(&self, radius: u32) {
         self.command(WindowCommand::BackgroundBlur(radius));
+    }
+    /// Make the window opaque, or transparent where zgx paints nothing (see
+    /// `WindowOptions::transparent`), in place. Opaque, it is cleared to the
+    /// theme's background (at full alpha) and on macOS the window server
+    /// composites it as an opaque window, which costs it far less per frame
+    /// than a see-through one; AppKit's background colour follows the theme
+    /// too, so a resize shows it rather than a flash. A window with `glass`
+    /// stays transparent.
+    pub fn set_opaque(&self, opaque: bool) {
+        self.command(WindowCommand::Opaque(opaque));
     }
     /// The smallest logical client size the person can resize to; `None`
     /// removes the limit. A size that isn't finite and positive is ignored.
@@ -2094,12 +2111,16 @@ impl Host {
             self.context.inspector.update(&self.context.ui, pointer);
         }
         self.sync_ime_cancellation();
-        if let Some(color) = self.theme_background.take()
+        if let Some(color) = self.theme_background.take().map(opaque_background)
+            && !self.options.is_transparent()
             && self.applied_background != Some(color)
             && let Some(renderer) = &mut self.renderer
         {
             self.applied_background = Some(color);
             renderer.set_background(color);
+            if let Some(window) = &self.window {
+                crate::window_chrome::set_opaque(window, Some(color));
+            }
             self.force = true;
         }
         let scene = self.context.ui.scene.clone();
@@ -2930,24 +2951,9 @@ impl Host {
         if self.options.is_transparent() {
             renderer.set_background(zgx::scene::Color(0, 0, 0, 0));
         } else {
-            let background = themes.root().color_untracked(zgx::theme::tok::BACKGROUND);
+            let background = self.follow_theme_background(&window);
             renderer.set_background(background);
-            self.applied_background = Some(background);
-            if self._background_effect.is_none() {
-                // The clear colour follows the theme: the effect hands a new
-                // background to the next frame and asks for that frame.
-                let theme = themes.root().clone();
-                let pending = self.theme_background.clone();
-                let redraw = window.clone();
-                let mut first = true;
-                self._background_effect = Some(self.context.ui.runtime.effect(move || {
-                    let color = theme.color(zgx::theme::tok::BACKGROUND);
-                    if !std::mem::take(&mut first) {
-                        pending.set(Some(color));
-                        redraw.request_redraw();
-                    }
-                }));
-            }
+            crate::window_chrome::set_opaque(&window, Some(background));
         }
         if let Some(appearance) = window.theme() {
             themes.set_system_appearance(appearance_of(appearance));
@@ -3074,6 +3080,43 @@ impl Host {
         self.last_accessibility = None;
         Ok(())
     }
+    /// The theme's background, as an opaque window is cleared to (and its
+    /// `applied_background`), followed from now on: the effect hands a new
+    /// background to the next frame and asks for that frame.
+    fn follow_theme_background(&mut self, window: &Arc<Window>) -> zgx::scene::Color {
+        let themes = self.context.ui.theme().clone();
+        let background =
+            opaque_background(themes.root().color_untracked(zgx::theme::tok::BACKGROUND));
+        self.applied_background = Some(background);
+        if self._background_effect.is_none() {
+            let theme = themes.root().clone();
+            let pending = self.theme_background.clone();
+            let redraw = window.clone();
+            let mut first = true;
+            self._background_effect = Some(self.context.ui.runtime.effect(move || {
+                let color = theme.color(zgx::theme::tok::BACKGROUND);
+                if !std::mem::take(&mut first) {
+                    pending.set(Some(color));
+                    redraw.request_redraw();
+                }
+            }));
+        }
+        background
+    }
+    /// Puts `WindowOptions::is_transparent` on the window as it is: its
+    /// renderer's clear colour (whose alpha makes the presented layers
+    /// opaque or not) and the platform window's own opacity.
+    fn apply_opacity(&mut self) {
+        let Some(window) = self.window.clone() else { return };
+        let background = (!self.options.is_transparent())
+            .then(|| self.follow_theme_background(&window));
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_background(background.unwrap_or(zgx::scene::Color(0, 0, 0, 0)));
+        }
+        crate::window_chrome::set_opaque(&window, background);
+        self.force = true;
+        window.request_redraw();
+    }
     fn command(&mut self, command: WindowCommand) {
         self.state.apply(&mut self.options, &command);
         if matches!(command, WindowCommand::Title(_)) {
@@ -3081,6 +3124,10 @@ impl Host {
         }
         if let WindowCommand::MaxFrameRate(hz) = command {
             self.frames.set_max_rate(hz);
+        }
+        if let WindowCommand::Opaque(_) = command {
+            self.apply_opacity();
+            return;
         }
         let Some(window) = &self.window else { return };
         match command {
@@ -3134,6 +3181,7 @@ impl Host {
             WindowCommand::BackgroundBlur(radius) => {
                 crate::window_chrome::set_background_blur(window, radius)
             }
+            WindowCommand::Opaque(_) => {}
             WindowCommand::WindowButtons { visible, dx, dy } => {
                 crate::window_chrome::set_window_buttons(window, visible, dx, dy)
             }
@@ -7238,6 +7286,7 @@ mod tests {
             WindowCommand::Level(crate::WindowLevel::AlwaysOnTop),
             WindowCommand::Shadow(false),
             WindowCommand::BackgroundBlur(24),
+            WindowCommand::Opaque(true),
         ] {
             state.apply(&mut options, &command);
         }
@@ -7246,6 +7295,7 @@ mod tests {
         assert_eq!(options.level, crate::WindowLevel::AlwaysOnTop);
         assert!(!options.shadow);
         assert_eq!(options.background_blur, 24);
+        assert!(!options.transparent);
         assert_eq!((options.width, options.height), (640., 480.));
         assert!(!state.visible);
         assert!(state.minimized && state.maximized && state.focus_requested);

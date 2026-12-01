@@ -151,6 +151,20 @@ pub(crate) fn set_background_blur(window: &winit::window::Window, radius: u32) {
     let _ = (window, radius);
 }
 
+/// Makes `window` opaque with `background` behind its content, or
+/// transparent with `None` (`WindowHandle::set_opaque`). macOS: the window
+/// server composites an opaque window far more cheaply than a see-through
+/// one, and AppKit shows `background` wherever the content hasn't drawn yet
+/// (a resize). Elsewhere the renderer's clear colour is all there is.
+pub(crate) fn set_opaque(window: &winit::window::Window, background: Option<zgx::scene::Color>) {
+    #[cfg(target_os = "macos")]
+    if let Some(window) = mac::ns_window(window) {
+        mac::set_opaque(&window, background);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, background);
+}
+
 /// Shows or hides the window's own buttons, moved `dx`, `dy` points (right,
 /// down) from where the title bar laid them out (`WindowHandle::set_window_buttons`).
 pub(crate) fn set_window_buttons(window: &winit::window::Window, visible: bool, dx: f64, dy: f64) {
@@ -2031,6 +2045,24 @@ mod mac {
             // the window when the blur started.
             let radius: f64 = msg_send![window, _cornerRadius];
             let _: () = msg_send![window, _setCornerRadius: radius];
+        }
+    }
+
+    pub(super) fn set_opaque(window: &NSWindow, background: Option<zgx::scene::Color>) {
+        use objc2_app_kit::NSColor;
+        let color = match background {
+            Some(zgx::scene::Color(r, g, b, _)) => NSColor::colorWithSRGBRed_green_blue_alpha(
+                f64::from(r) / 255.,
+                f64::from(g) / 255.,
+                f64::from(b) / 255.,
+                1.,
+            ),
+            None => NSColor::clearColor(),
+        };
+        window.setBackgroundColor(Some(&color));
+        if window.isOpaque() != background.is_some() {
+            window.setOpaque(background.is_some());
+            window.invalidateShadow();
         }
     }
 
