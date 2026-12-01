@@ -3107,9 +3107,11 @@ impl Host {
     /// renderer's clear colour (whose alpha makes the presented layers
     /// opaque or not) and the platform window's own opacity.
     fn apply_opacity(&mut self) {
-        let Some(window) = self.window.clone() else { return };
-        let background = (!self.options.is_transparent())
-            .then(|| self.follow_theme_background(&window));
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let background =
+            (!self.options.is_transparent()).then(|| self.follow_theme_background(&window));
         if let Some(renderer) = &mut self.renderer {
             renderer.set_background(background.unwrap_or(zgx::scene::Color(0, 0, 0, 0)));
         }
