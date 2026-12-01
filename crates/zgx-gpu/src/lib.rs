@@ -2274,9 +2274,32 @@ pub fn measure_text(
     text::ShapedText::new(fonts, text, size, width).size()
 }
 /// The GPU an interface draws on: the integrated one of a machine with two,
-/// which keeps a laptop's discrete GPU asleep.
-const POWER: wgpu::PowerPreference = wgpu::PowerPreference::LowPower;
-/// The adapter DXGI ranks first for `POWER`, a GPU before software, with a
+/// which keeps a laptop's discrete GPU asleep. Windows: unless no display
+/// hangs off that one and one does off the high-performance GPU, as on a
+/// desktop whose processor's graphics are on beside the card its monitors
+/// are plugged into (`system::low_power_gpu_drives_no_display`): the
+/// interface then drew on a GPU of two compute units, every frame copied
+/// across to the card showing it (most likely what a Ryzen 7900X beside an
+/// RX 9070 XT did, with wrong and mirrored glyphs and stray blocks while
+/// typing, and a driver timeout). `ZGX_GPU_POWER=low` or `high` decides
+/// instead.
+fn power_preference() -> wgpu::PowerPreference {
+    match zgx::env::var("ZGX_GPU_POWER").as_deref() {
+        Ok("low") => return wgpu::PowerPreference::LowPower,
+        Ok("high") => return wgpu::PowerPreference::HighPerformance,
+        _ => {}
+    }
+    #[cfg(windows)]
+    if system::low_power_gpu_drives_no_display() {
+        return wgpu::PowerPreference::HighPerformance;
+    }
+    wgpu::PowerPreference::LowPower
+}
+/// `ZGX_<name>=0` or `1` (any other value: on), if set.
+fn switch(name: &str) -> Option<bool> {
+    zgx::env::var_os(name).map(|value| value != "0")
+}
+/// The adapter DXGI ranks first for `power`, a GPU before software, with a
 /// device opened on it alone (none when Direct3D 12 isn't the instance's
 /// backend). wgpu's
 /// `request_adapter` opens a Direct3D 12 device on every adapter to rank them,
@@ -2285,15 +2308,18 @@ const POWER: wgpu::PowerPreference = wgpu::PowerPreference::LowPower;
 /// With crates.io's wgpu-hal, which lacks it (`zgx_wgpu_hal_patched`, see
 /// build.rs), none: `request_adapter` ranks the adapters.
 #[cfg(all(windows, not(zgx_wgpu_hal_patched)))]
-fn preferred_dx12_adapter(_: &wgpu::Instance) -> Option<wgpu::Adapter> {
+fn preferred_dx12_adapter(_: &wgpu::Instance, _: wgpu::PowerPreference) -> Option<wgpu::Adapter> {
     None
 }
 #[cfg(all(windows, zgx_wgpu_hal_patched))]
-fn preferred_dx12_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+fn preferred_dx12_adapter(
+    instance: &wgpu::Instance,
+    power: wgpu::PowerPreference,
+) -> Option<wgpu::Adapter> {
     // SAFETY: the hal instance is only read (DXGI's adapters listed, one
     // exposed), never destroyed or changed.
     let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }?;
-    let exposed = hal.expose_preferred_adapter(POWER)?;
+    let exposed = hal.expose_preferred_adapter(power)?;
     // SAFETY: the adapter was exposed from this instance's own hal instance.
     Some(unsafe { instance.create_adapter_from_hal(exposed) })
 }
@@ -2593,6 +2619,7 @@ impl GpuContext {
             &[wgpu::Backends::PRIMARY]
         };
         keep_compiled_shaders();
+        let power = power_preference();
         let mut found = Err(GpuError("no graphics backend".into()));
         for &backends in attempts {
             let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -2623,7 +2650,7 @@ impl GpuContext {
                 }
             };
             #[cfg(windows)]
-            let preferred = preferred_dx12_adapter(&instance).filter(|adapter| {
+            let preferred = preferred_dx12_adapter(&instance, power).filter(|adapter| {
                 surface
                     .as_ref()
                     .is_none_or(|surface| adapter.is_surface_supported(surface))
@@ -2634,7 +2661,7 @@ impl GpuContext {
                 Some(adapter) => Ok(adapter),
                 None => {
                     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: POWER,
+                        power_preference: power,
                         compatible_surface: surface.as_ref(),
                         force_fallback_adapter: false,
                     }))
@@ -2665,7 +2692,17 @@ impl GpuContext {
         let mappable = adapter
             .features()
             .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
-        let mapped_uploads = info.device_type == wgpu::DeviceType::IntegratedGpu && mappable;
+        // Not on Direct3D 12 (an integrated GPU's glyph and image writes
+        // drawn from upload-heap buffers, and vertices in a ring mapped
+        // behind wgpu's tracking): never measured worth it there, and the one
+        // path an AMD desktop drawing on its processor's graphics took that
+        // other Windows machines don't (wrong glyphs, a driver timeout).
+        // `ZGX_MAPPED_UPLOADS=1` or `0` decides instead.
+        let mapped_uploads = mappable
+            && switch("ZGX_MAPPED_UPLOADS").unwrap_or(
+                info.device_type == wgpu::DeviceType::IntegratedGpu
+                    && info.backend != wgpu::Backend::Dx12,
+            );
         // Direct3D 12 also takes vertices written in place, in upload-heap
         // buffers the GPU reads directly (as Direct3D 11's dynamic buffers
         // are): a frame then needs no staging copy, and no command list for
@@ -2673,21 +2710,43 @@ impl GpuContext {
         // on an RTX 4090: 0.7 to 3.3% fewer cycles a frame, the GPU's time
         // the same. Textures and uniforms keep their copies. Only on NVIDIA,
         // where it was measured and is known good: the CPU writes memory the
-        // GPU reads behind wgpu's tracking. Other drivers (an AMD RX 9070 XT
-        // showed stray quads, wrong glyphs and a driver timeout with it on,
-        // cause unconfirmed) take wgpu's staging copy, as every other
-        // discrete GPU does. `ZGX_DX12_VERTEX_RING=1` or `0` decides instead.
-        let dx12_ring = match zgx::env::var_os("ZGX_DX12_VERTEX_RING") {
-            Some(value) => value != "0",
-            None => info.vendor == 0x10DE,
-        };
-        let vertex_ring =
-            mappable && (mapped_uploads || (info.backend == wgpu::Backend::Dx12 && dx12_ring));
-        system::chose(&info, mapped_uploads, vertex_ring);
+        // GPU reads behind wgpu's tracking. Other drivers, integrated ones
+        // too, take wgpu's staging copy. (An RX 9070 XT machine's wrong
+        // glyphs, once blamed on this, stayed with the ring off there: that
+        // machine most likely drew on its processor's graphics,
+        // `power_preference`.)
+        // `ZGX_VERTEX_RING=1` or `0` decides instead
+        // (`ZGX_DX12_VERTEX_RING`, its older name, too). macOS writes images
+        // and glyphs in place exactly where its vertices are (`write_texels`,
+        // `shared_texture`): there the ring follows mapped uploads.
+        let ring_switch = switch("ZGX_VERTEX_RING").or_else(|| switch("ZGX_DX12_VERTEX_RING"));
+        let vertex_ring = mappable
+            && if cfg!(target_os = "macos") {
+                mapped_uploads && ring_switch != Some(false)
+            } else if info.backend == wgpu::Backend::Dx12 {
+                ring_switch.unwrap_or(info.vendor == 0x10DE)
+            } else {
+                ring_switch.unwrap_or(mapped_uploads)
+            };
+        let mapped_uploads = mapped_uploads && (vertex_ring || !cfg!(target_os = "macos"));
+        let switches: Vec<String> = [
+            "ZGX_GPU_POWER",
+            "ZGX_MAPPED_UPLOADS",
+            "ZGX_VERTEX_RING",
+            "ZGX_DX12_VERTEX_RING",
+        ]
+        .into_iter()
+        .filter_map(|name| {
+            let value = zgx::env::var_os(name)?;
+            Some(format!("{name}={}", value.to_string_lossy()))
+        })
+        .collect();
+        system::chose(&info, mapped_uploads, vertex_ring, power, switches);
         zgx::profile::mark("GPU adapter");
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("zgx shared device"),
-            required_features: if vertex_ring {
+            // Mapped uploads draw from mapped storage buffers too (`init_buffer`).
+            required_features: if vertex_ring || mapped_uploads {
                 wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
             } else {
                 wgpu::Features::empty()
