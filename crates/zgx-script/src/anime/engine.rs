@@ -932,9 +932,6 @@ const LAG_MS: f64 = 50.;
 /// What a stalled frame advances animations by: one 60 Hz frame.
 const LAG_STEP_MS: f64 = 1000. / 60.;
 
-/// How often an engine whose loops all sit unseen looks again (Hz).
-const UNSEEN_RATE: f64 = 4.;
-
 pub(crate) struct Engine {
     pub runtime: Runtime,
     pub elements: Rc<crate::element::Elements>,
@@ -943,7 +940,7 @@ pub(crate) struct Engine {
     scratch: RefCell<Vec<Rc<Clip>>>,
     /// Every playing clip last frame was an endless loop no one could see
     /// (in a closed dialog, a faded-out or clipped-away subtree): the engine
-    /// then only looks again a few times a second (`UNSEEN_RATE`).
+    /// then waits for a scene to change what it shows (`wait_unseen`).
     unseen: Cell<bool>,
     wake: Notify,
     dirty: RefCell<Vec<Rc<Element>>>,
@@ -1038,9 +1035,6 @@ impl Engine {
     fn needed_rate(&self) -> Option<f64> {
         if !self.tickers.borrow().is_empty() {
             return None;
-        }
-        if self.unseen.get() {
-            return Some(UNSEEN_RATE);
         }
         let mut rate: Option<f64> = None;
         for clip in self.clips.borrow().iter().filter(|c| c.is_playing()) {
@@ -1144,6 +1138,21 @@ impl Engine {
             .borrow_mut()
             .retain(|c| c.owner.strong_count() > 0);
     }
+    /// Until a scene on this thread changes what it shows, or the engine is
+    /// woken (a clip starting).
+    async fn wait_unseen(&self) {
+        let since = zgx::scene::changes();
+        let mut changed = std::pin::pin!(zgx::scene::changed_since(since));
+        let mut woken = std::pin::pin!(self.wake.wait());
+        poll_fn(|cx| {
+            if changed.as_mut().poll(cx).is_ready() || woken.as_mut().poll(cx).is_ready() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
     /// Ticks once per display frame while anything plays.
     pub async fn run(self: Rc<Self>, frames: FrameClock) {
         loop {
@@ -1156,6 +1165,14 @@ impl Engine {
             let mut last: Option<Instant> = None;
             let mut stalled = false;
             while self.is_active() {
+                // Every loop playing sits out of sight: nothing to draw until
+                // the scene changes (one could show again) or a clip starts.
+                if self.unseen.get() && self.tickers.borrow().is_empty() {
+                    self.wait_unseen().await;
+                    self.unseen.set(false);
+                    last = None;
+                    continue;
+                }
                 let rate = match (self.fps.get(), self.needed_rate()) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),

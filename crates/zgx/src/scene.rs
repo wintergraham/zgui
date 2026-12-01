@@ -5,6 +5,42 @@ use std::sync::{
 };
 static NEXT_SCENE_ID: AtomicU64 = AtomicU64::new(1);
 
+thread_local! {
+    /// Flushes on this thread that changed what a scene shows (`changes`).
+    static CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CHANGE_WAKERS: std::cell::RefCell<Vec<std::task::Waker>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+/// How many flushes on this thread have changed what any scene shows
+/// (damage or a scroll move): work drawing nothing visible (a loop whose
+/// element sits out of sight) can wait for this to move instead of polling.
+pub fn changes() -> u64 {
+    CHANGES.with(|c| c.get())
+}
+/// Resolves once a flush after `since` (a `changes` count) changed what a
+/// scene on this thread shows.
+pub fn changed_since(since: u64) -> impl std::future::Future<Output = ()> {
+    std::future::poll_fn(move |cx| {
+        if changes() != since {
+            return std::task::Poll::Ready(());
+        }
+        CHANGE_WAKERS.with(|w| {
+            let mut w = w.borrow_mut();
+            if !w.iter().any(|waker| waker.will_wake(cx.waker())) {
+                w.push(cx.waker().clone());
+            }
+        });
+        std::task::Poll::Pending
+    })
+}
+fn changed() {
+    CHANGES.with(|c| c.set(c.get() + 1));
+    let wakers = CHANGE_WAKERS.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    for waker in wakers {
+        waker.wake();
+    }
+}
+
 /// A node in a [`Scene`]. Generational: once its node is removed, an ID
 /// never names the node that reuses its slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -7745,6 +7781,7 @@ impl Scene {
         self.recent_damage = Default::default();
         if !report.damage.is_empty() || !self.moves.is_empty() {
             self.flush_serial += 1;
+            changed();
             for scroll in &mut self.moves {
                 scroll.serial = self.flush_serial;
             }

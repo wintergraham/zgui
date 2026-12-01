@@ -5837,7 +5837,7 @@ impl NodeHandle {
     /// at most (a text shimmer's bright band). The scene moves the mask
     /// itself on the window's frame clock: no style pass, layout or script
     /// runs, and only the masked node composites again. While none of the
-    /// node shows it steps 4 times a second; it ends when the node goes.
+    /// node shows it waits for the scene to change; it ends when the node goes.
     /// Spawn it from the component's tasks.
     pub fn sweep_mask(
         &self,
@@ -5851,19 +5851,21 @@ impl NodeHandle {
             let period = period.as_secs_f64().max(1e-3);
             let start = frames.next().max_rate(max_rate).await.time;
             let mut from = None;
-            let mut shown = true;
             loop {
-                let frame = frames
-                    .next()
-                    // Unseen, it only looks for showing again.
-                    .max_rate(if shown { max_rate } else { 4. })
-                    .await;
+                let frame = frames.next().max_rate(max_rate).await;
                 let Some(ui) = ui.upgrade() else { return };
                 let mut scene = ui.scene.borrow_mut();
                 if !scene.contains(node) {
                     return;
                 }
-                shown = scene.visible_bounds(node).is_some();
+                // Unseen, it waits for a scene to change what it shows (it
+                // could show again, or go) instead of stepping.
+                if scene.visible_bounds(node).is_none() {
+                    drop(scene);
+                    drop(ui);
+                    crate::scene::changed_since(crate::scene::changes()).await;
+                    continue;
+                }
                 let Some(mut mask) = scene.mask(node).cloned() else {
                     continue;
                 };

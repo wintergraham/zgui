@@ -67,7 +67,7 @@ fn a_sweeping_mask_costs_one_node_composite_per_step() {
         converted,
         "no script data moved"
     );
-    // Scrolled out of view, it steps 4 times a second at most.
+    // Scrolled out of view, it stops stepping.
     h.click("away");
     h.frames(4);
     let mut unseen = 0;
@@ -80,5 +80,5 @@ fn a_sweeping_mask_costs_one_node_composite_per_step() {
         }
         last = now;
     }
-    assert!(unseen <= 5, "{unseen} steps in a second unseen");
+    assert_eq!(unseen, 0, "{unseen} steps in a second unseen");
 }

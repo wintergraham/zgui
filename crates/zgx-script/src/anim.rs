@@ -62,7 +62,19 @@ pub(crate) fn drive(cx: &mut Context, anim: &Anim) -> Signal<f32> {
         };
         cx.tasks().spawn(async move {
             let start = frames.next().await.time;
+            // The scene's change count just before the last write that
+            // changed the value (`zgx::scene::changes`).
+            let mut wrote: Option<u64> = None;
             loop {
+                // That write drew nothing, and nothing else changed on screen
+                // since: whatever reads the value is out of sight (or the
+                // window is). It waits for a scene to change instead of
+                // stepping, then picks up where the time is.
+                if let Some(before) = wrote.take()
+                    && zgx::scene::changes() == before
+                {
+                    zgx::scene::changed_since(before).await;
+                }
                 let frame = match fps {
                     Some(hz) => frames.next().max_rate(hz).await,
                     None => frames.next().await,
@@ -74,7 +86,11 @@ pub(crate) fn drive(cx: &mut Context, anim: &Anim) -> Signal<f32> {
                 } else {
                     cycles.fract()
                 };
-                value.set(ease.at(phase as f64, None) as f32);
+                let next = ease.at(phase as f64, None) as f32;
+                if value.with_untracked(|v| *v) != next {
+                    wrote = Some(zgx::scene::changes());
+                    value.set(next);
+                }
             }
         });
         return out;
