@@ -1014,12 +1014,18 @@ export type Handler = () -> ...unknown
 -- `clicks` (on_press): the press's count, 2 for a double click's second.
 -- `shift`, `ctrl`, `alt`, `meta`: the keys held; `cmd`: the platform's
 -- command key (Command on macOS, Ctrl elsewhere), as `cmd` in keys.
+-- `cancelled` (on_release): the platform took the press away (its release
+-- went to another window); it ends all the same, at the pointer's last place.
+-- `pressed` (on_pointer_move): a press the node heard still holds; without
+-- one the move only hovers.
 export type PointerEvent = {
 	x: number,
 	y: number,
 	local_x: number,
 	local_y: number,
 	clicks: number?,
+	cancelled: boolean?,
+	pressed: boolean?,
 	shift: boolean,
 	ctrl: boolean,
 	alt: boolean,

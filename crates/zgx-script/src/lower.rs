@@ -3153,6 +3153,11 @@ fn with_events(
     let captures = press.is_some() && (moved.is_some() || release.is_some());
     let composing = events.composing.clone();
     let was_composing = Rc::new(std::cell::Cell::new(false));
+    // A primary press this node heard, until its release or cancel, and the
+    // pointer's last place it saw: a press the platform takes away still
+    // ends here (`PointerCancel` below).
+    let pressed = Rc::new(std::cell::Cell::new(false));
+    let last = Rc::new(std::cell::Cell::new((0f32, 0f32)));
     let (vm, actions) = (vm.clone(), low.actions.clone());
     view.on_event(move |event| {
         let lua = &vm.lua;
@@ -3223,6 +3228,8 @@ fn with_events(
                 y,
                 button: PointerButton::Primary,
             } => {
+                pressed.set(true);
+                last.set((*x, *y));
                 if let (Some(h), Ok(p)) = (&press, point(*x, *y)) {
                     // The press's count: 2 for a double click's second.
                     let _ = p.set("clicks", event.click_count());
@@ -3234,12 +3241,33 @@ fn with_events(
                 y,
                 button: PointerButton::Primary,
             } => {
+                pressed.set(false);
                 if let (Some(h), Ok(p)) = (&release, point(*x, *y)) {
                     run(h, &vm, &actions, p);
                 }
             }
+            // The platform took the press away: its release went to another
+            // window (a web page's child window on Windows, found with no
+            // button down any more), a menu's tracking or a window drag took
+            // it. The press is over all the same: a script following it (a tab
+            // sliding along a strip) hears it end, `cancelled`, where the
+            // pointer was last, or it would follow the pointer with no button
+            // held.
+            InputEvent::PointerCancel => {
+                if pressed.replace(false) {
+                    let (x, y) = last.get();
+                    if let (Some(h), Ok(p)) = (&release, point(x, y)) {
+                        let _ = p.set("cancelled", true);
+                        run(h, &vm, &actions, p);
+                    }
+                }
+            }
             InputEvent::PointerMove { x, y } => {
+                last.set((*x, *y));
                 if let (Some(h), Ok(p)) = (&moved, point(*x, *y)) {
+                    // Whether a press this node heard still holds: a move
+                    // without one only hovers.
+                    let _ = p.set("pressed", pressed.get());
                     run(h, &vm, &actions, p);
                 }
             }
