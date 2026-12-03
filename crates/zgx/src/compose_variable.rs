@@ -424,11 +424,22 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static>(
             // only shows; once settled, the clamp is where it is.
             let clamp_settled = Rc::new(Cell::new(false));
             let clamp_waiting = Rc::new(Cell::new(false));
+            // How many rows there were when it last placed them.
+            let mut placed_count = 0_usize;
             ui.bind(root, move || {
                 heights.revision.get();
                 mounted_revision.get();
                 let (width, height) = size.get();
                 let requested = offset.get();
+                // Out of layout (hidden, or a box with no room yet): the rows it has stay as they are, so a list
+                // kept built while hidden shows again at once instead of building them all again.
+                // (Rows added or removed meanwhile are placed as usual: the ones it has may no longer exist.)
+                if (width <= 0. || height <= 0.)
+                    && !entries.is_empty()
+                    && heights.index.borrow().count() == placed_count
+                {
+                    return;
+                }
                 let mut pending_measurement = false;
                 let mut measurement_changed = false;
                 if measured {
@@ -617,6 +628,7 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static>(
                         range.start = low.max(range.start.saturating_sub(KEPT_PAST_RANGE)).min(range.start);
                         range.end = high.min(range.end.saturating_add(KEPT_PAST_RANGE)).min(length).max(range.end);
                     }
+                    placed_count = length;
                     let geometry: Vec<_> = model.rows(range).collect();
                     let next_anchor = first.map(|index| Anchor {
                         revision,

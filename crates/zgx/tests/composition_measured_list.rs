@@ -1010,3 +1010,49 @@ fn end_over_rows_measured_far_smaller_than_estimated_settles() {
     let above = row(&ui, view.find("row-4500").unwrap());
     assert_eq!(ui.scene.borrow().bounds(above).y, 0.);
 }
+
+#[test]
+fn a_hidden_measured_list_keeps_its_rows_for_when_it_shows_again() {
+    let mut ui = Ui::new(240., 340.);
+    let heights = VariableHeights::new(&ui.runtime, 50, 30.);
+    let builds = Rc::new(Cell::new(0));
+    let counted = builds.clone();
+    let hidden = ui.runtime.signal(false);
+    let hide = hidden.clone();
+    ui.mount(
+        div()
+            .size(240., 300.)
+            .reactive_style(move || {
+                if hide.get() {
+                    Styles::new().hidden()
+                } else {
+                    Styles::new().layout_options(zgx::layout::LayoutOptions {
+                        display: Some(zgx::layout::Display::Flex),
+                        ..Default::default()
+                    })
+                }
+            })
+            .child(
+                measured_virtual_list(ui.signal(0.), heights.clone(), 1, |i| i, move |_, _, _| {
+                    counted.set(counted.get() + 1);
+                    div().h(30.)
+                })
+                .size(240., 300.),
+            ),
+    );
+    for _ in 0..3 {
+        ui.prepare_frame();
+    }
+    let built = builds.get();
+    assert!(built > 0);
+    // Hidden and shown again: the rows it had are the rows it shows, none built again.
+    hidden.set(true);
+    for _ in 0..3 {
+        ui.prepare_frame();
+    }
+    hidden.set(false);
+    for _ in 0..3 {
+        ui.prepare_frame();
+    }
+    assert_eq!(builds.get(), built);
+}
