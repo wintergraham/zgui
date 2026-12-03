@@ -2206,6 +2206,7 @@ impl SelectionEvent {
                 button: PointerButton::Primary,
                 ..
             }
+            | InputEvent::PointerCancel
             | InputEvent::Blur => Self::Release,
             InputEvent::KeyDown { key, modifiers, .. } if modifiers.shift => {
                 let mac = cfg!(target_os = "macos");

@@ -1484,3 +1484,27 @@ fn a_press_on_a_control_ends_with_its_release_wherever_the_control_went() {
         );
     }
 }
+
+#[test]
+fn a_cancelled_press_on_a_control_in_text_leaves_nothing_to_select_with() {
+    // The host cancels a press whose release it never heard (it went to a
+    // web page's child view): the moves after it, with no button down,
+    // don't select from where the press was.
+    let mut ui = Ui::new(400., 300.);
+    document(
+        &mut ui,
+        vec![
+            text("First line"),
+            button().child(text("Expand")).into(),
+            text("Last line"),
+        ],
+    );
+    let label = ui.scene.borrow().bounds(texts(&ui)[1]);
+    let (x, y) = (label.x + 1., label.y + label.height / 2.);
+    press(&mut ui, x, y, false);
+    ui.dispatch_with_modifiers(InputEvent::PointerCancel, Modifiers::default());
+    move_to(&mut ui, 250., 5.);
+    move_to(&mut ui, 250., 60.);
+    ui.prepare_frame();
+    assert!(!ui.has_text_selection(), "{:?}", ui.selected_text());
+}
