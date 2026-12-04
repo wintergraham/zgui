@@ -151,6 +151,10 @@ pub use zgx_gpu::diagnostics as gpu_diagnostics;
 pub use zgx_gpu::text::FontData;
 /// The interface language that picks fallback faces for text (`zgx_gpu::set_text_locale`).
 pub use zgx_gpu::set_text_locale;
+/// A family's own fallback faces, tried first for what it lacks (`zgx_gpu::set_family_fallbacks`).
+pub use zgx_gpu::set_family_fallbacks;
+/// Windows laid out the way the app's interface language runs, over the system's.
+pub use system_colors::set_layout_direction;
 
 mod file_drop;
 mod gpu_stats;

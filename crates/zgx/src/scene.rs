@@ -1924,10 +1924,24 @@ struct Way {
     own: bool,
     parent: bool,
 }
+static MIRROR_PHYSICAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether right to left mirrors a node's physical edges too (`pl`, `pr`,
+/// `left`, `right`, margins), as a mirrored window does (Windows'
+/// `WS_EX_LAYOUTRTL`, an app laid out for left to right shown in Arabic or
+/// Hebrew), rather than keeping them where they were given as CSS does.
+/// An app sets it before it builds its views: views built since follow it.
+pub fn set_mirror_physical(mirror: bool) {
+    MIRROR_PHYSICAL.store(mirror, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn mirror_physical() -> bool {
+    MIRROR_PHYSICAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether `style` lays out as given, or by `laid_out_style`.
 fn laid_out_as_given(style: &Style, way: Way) -> bool {
-    !way.own
-        && !way.parent
+    (mirror_physical() || (!way.own && !way.parent))
         && !style
             .layout_options
             .as_deref()
@@ -1948,7 +1962,9 @@ fn laid_out_style(mut style: Style, way: Way) -> Style {
     let flip_lengths =
         |e: &mut crate::layout::EdgeLengths| std::mem::swap(&mut e.left, &mut e.right);
     // Its margins and insets are its parent's to mirror; its padding, its
-    // own box's.
+    // own box's. A mirrored window (`set_mirror_physical`) mirrors them with
+    // the rest.
+    let way = if mirror_physical() { Way { own: false, parent: false } } else { way };
     if way.parent {
         flip(&mut style.margin);
         if let Some(options) = &mut style.layout_options {

@@ -64,6 +64,12 @@ fn script_fallback(script: Script, locale: &str) -> &'static [&'static str] {
     //TODO: better match https://github.com/chromium/chromium/blob/master/third_party/blink/renderer/platform/fonts/win/font_fallback_win.cc#L99
     match script {
         Script::Adlam => &["Ebrima"],
+        // zgx patch: Arabic and Hebrew come from Segoe UI as the system's UI does; Urdu where the interface is Urdu
+        // in its Nastaliq when installed (Windows' optional Urdu Typesetting), Segoe UI's Naskh otherwise.
+        Script::Arabic if locale.starts_with("ur") => &["Urdu Typesetting", "Segoe UI"],
+        Script::Arabic => &["Segoe UI"],
+        Script::Hebrew => &["Segoe UI"],
+        Script::Greek | Script::Cyrillic => &["Segoe UI"],
         Script::Bengali => &["Nirmala UI"],
         Script::Canadian_Aboriginal => &["Gadugi"],
         Script::Chakma => &["Nirmala UI"],
