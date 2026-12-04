@@ -214,6 +214,10 @@ pub struct FontFallbackIter<'a> {
     script_i: (usize, usize),
     common_i: usize,
     other_i: usize,
+    /// zgx: the default family's own fallbacks (`set_family_fallbacks`) and
+    /// how many were tried.
+    family_fallbacks: Vec<&'static str>,
+    family_i: usize,
     end: bool,
     ideal_weight: fontdb::Weight,
     /// zgx: the optical size fonts are instanced at (0: their default).
@@ -237,6 +241,10 @@ impl<'a> FontFallbackIter<'a> {
         // zgx patch: the family index every `face_contains_family` reads.
         font_system.ensure_family_index();
         font_system.monospace_fallbacks_buffer.clear();
+        let family_fallbacks = default_families
+            .first()
+            .map(|family| crate::font::family_fallbacks(font_system.db().family_name(*family)))
+            .unwrap_or_default();
         Self {
             font_system,
             font_match_keys,
@@ -247,6 +255,8 @@ impl<'a> FontFallbackIter<'a> {
             script_i: (0, 0),
             common_i: 0,
             other_i: 0,
+            family_fallbacks,
+            family_i: 0,
             end: false,
             ideal_weight,
             optical,
@@ -260,6 +270,7 @@ impl<'a> FontFallbackIter<'a> {
             && self.script_i == (0, 0)
             && self.common_i == 0
             && self.other_i == 0
+            && self.family_i == 0
             && !self.end
     }
 
@@ -476,6 +487,24 @@ impl<'a> FontFallbackIter<'a> {
                     .font_system
                     .get_font_at(fallback_info.id, self.ideal_weight, self.optical)
                 {
+                    return Some(font);
+                }
+            }
+        }
+
+        // zgx patch: the default family's own fallbacks, at the nearest
+        // weight they have, before the script's and the system's faces.
+        while self.family_i < self.family_fallbacks.len() {
+            let family = self.family_fallbacks[self.family_i];
+            self.family_i += 1;
+            let faces = self.family_faces(family);
+            let nearest = self
+                .font_match_keys
+                .iter()
+                .find(|m_key| faces.contains(&m_key.id))
+                .map(|m_key| m_key.id);
+            if let Some(id) = nearest {
+                if let Some(font) = self.font_system.get_font_at(id, self.ideal_weight, self.optical) {
                     return Some(font);
                 }
             }

@@ -162,6 +162,32 @@ pub fn set_locale_override(locale: Option<String>) {
     }
 }
 
+/// zgx patch: faces a family's text falls back to before the script's and
+/// the system's, as a CSS font-family list names them: a face drawing the
+/// characters the family lacks in its own style (`set_family_fallbacks`).
+static FAMILY_FALLBACKS: std::sync::RwLock<Vec<(String, Vec<&'static str>)>> = std::sync::RwLock::new(Vec::new());
+
+/// zgx patch: text in `family` falls back to `fallbacks`, in order, before
+/// the script's and the system's fallback faces. Set it before text is
+/// shaped: shaped words are cached.
+pub fn set_family_fallbacks(family: &str, fallbacks: &[&str]) {
+    let leaked: Vec<&'static str> = fallbacks.iter().map(|name| &*Box::leak(name.to_string().into_boxed_str())).collect();
+    let mut slot = FAMILY_FALLBACKS.write().unwrap_or_else(|e| e.into_inner());
+    slot.retain(|(name, _)| name != family);
+    if !leaked.is_empty() {
+        slot.push((family.to_string(), leaked));
+    }
+}
+
+/// zgx patch: `family`'s own fallbacks (`set_family_fallbacks`).
+pub(crate) fn family_fallbacks(family: &str) -> Vec<&'static str> {
+    FAMILY_FALLBACKS
+        .read()
+        .ok()
+        .and_then(|slot| slot.iter().find(|(name, _)| name == family).map(|(_, list)| list.clone()))
+        .unwrap_or_default()
+}
+
 fn locale_override() -> Option<String> {
     LOCALE_OVERRIDE.read().ok().and_then(|slot| slot.clone())
 }

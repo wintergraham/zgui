@@ -97,6 +97,14 @@ pub fn set_text_locale(locale: Option<String>) {
     cosmic_text::set_locale_override(locale);
 }
 
+/// Text in `family` falls back to `fallbacks` first, for the characters
+/// `family` lacks, before the script's and the system's faces: an app's
+/// face can bring a companion face in its own style for scripts it lacks.
+/// Set before the first text is shaped.
+pub fn set_family_fallbacks(family: &str, fallbacks: &[&str]) {
+    cosmic_text::set_family_fallbacks(family, fallbacks);
+}
+
 fn cached_system_fonts() -> FontSystem {
     let Some(cache) = cache_file() else {
         return FontSystem::new();

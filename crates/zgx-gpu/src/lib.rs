@@ -35,7 +35,7 @@ mod warm;
 /// Pauses the shaders compiling ahead while it's held (`warm::Hold`).
 #[cfg(target_os = "macos")]
 pub use warm::{hold as hold_compiles_ahead, Hold as CompilesAheadHeld};
-pub use font_cache::{set_desktop_sans_serif, set_text_locale};
+pub use font_cache::{set_desktop_sans_serif, set_family_fallbacks, set_text_locale};
 pub use surface::PresentationStatus;
 
 /// The corner radius of find's marks behind text.

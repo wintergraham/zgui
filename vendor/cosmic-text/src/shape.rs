@@ -221,6 +221,13 @@ fn shape_fallback(
     let glyph_positions = glyph_buffer.glyph_positions();
 
     let mut missing = Vec::new();
+    // zgx patch: a letter the face lacks that the shaper drew from its parts
+    // (HarfBuzz decomposes "ế" to "ê" and a combining acute it finds in the
+    // face) is missing too, so a face that has the letter draws it. A face's
+    // own marks are placed for one accent: Geist, which has no Vietnamese,
+    // drew the acute of "ế" and the tilde of "ỗ" over the circumflex.
+    #[cfg(feature = "swash")]
+    let decomposed = decomposed_clusters(font, run, glyph_infos);
     glyphs.reserve(glyph_infos.len());
     let glyph_start = glyphs.len();
     // zgx patch: without spans every glyph has the run's attributes, looked
@@ -231,6 +238,10 @@ fn shape_fallback(
         let start_glyph = start_run + info.cluster as usize;
 
         if info.glyph_id == 0 {
+            missing.push(start_glyph);
+        }
+        #[cfg(feature = "swash")]
+        if info.glyph_id != 0 && decomposed.contains(&info.cluster) && missing.last() != Some(&start_glyph) {
             missing.push(start_glyph);
         }
 
@@ -297,6 +308,32 @@ fn shape_fallback(
     scratch.harfrust_buffer = Some(glyph_buffer.clear());
 
     missing
+}
+
+/// zgx patch: the clusters (byte offsets in `run`) holding a letter `font`'s
+/// character map lacks although the shaper gave the cluster glyphs: ones it
+/// composed from the letter's canonical parts. Letters only: spaces, joiners,
+/// variation selectors and the like are drawn without a glyph of their own.
+#[cfg(feature = "swash")]
+fn decomposed_clusters(font: &Font, run: &str, infos: &[harfrust::GlyphInfo]) -> Vec<u32> {
+    if run.is_ascii() {
+        return Vec::new();
+    }
+    let charmap = font.as_swash().charmap();
+    let mut out = Vec::new();
+    for info in infos {
+        if info.glyph_id == 0 || out.last() == Some(&info.cluster) {
+            continue;
+        }
+        let start = info.cluster as usize;
+        let Some(c) = run.get(start..).and_then(|rest| rest.chars().next()) else {
+            continue;
+        };
+        if !c.is_ascii() && c.is_alphabetic() && charmap.map(c) == 0 {
+            out.push(info.cluster);
+        }
+    }
+    out
 }
 
 /// zgx patch: out of line, so the word cache's path through `Shaping::run`
