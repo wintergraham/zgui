@@ -104,7 +104,11 @@ thread_local! {
 /// keep the English. Set it before the menu bar is built; a later menu bar
 /// uses the new one.
 pub fn set_menu_localizer(localize: impl Fn(&str) -> Option<String> + 'static) {
-    LOCALIZER.with_borrow_mut(|l| *l = Some(std::rc::Rc::new(localize)));
+    let localize = std::rc::Rc::new(localize);
+    // zgx's own controls (an editor's context menu) take the same words.
+    let words = localize.clone();
+    zgx::i18n::set_localizer(move |english| words(english));
+    LOCALIZER.with_borrow_mut(|l| *l = Some(localize));
     LOCALIZER_GENERATION.set(LOCALIZER_GENERATION.get() + 1);
 }
 /// `english` as the app's localizer has it (or as it is).
