@@ -39,7 +39,25 @@ impl Shot {
                 .install(&mut gpu.text_system().borrow_mut());
         }
         let script = script.to_path_buf();
-        let h = Harness::new(|runtime| ScriptHost::new(runtime, script));
+        // `ASK_UI_L10N`: a JSON file of what the app publishes as `ask.l10n` ({ locale, rtl, strings }), so the
+        // gallery draws in that language; `rtl` mirrors the window as the app does (`set_mirror_physical`).
+        let l10n = std::env::var_os("ASK_UI_L10N")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|json| zgx_script::Value::from_json(&json));
+        let rtl = matches!(&l10n, Some(zgx_script::Value::Map(m)) if m.iter().any(|(k, v)| &**k == "rtl" && matches!(v, zgx_script::Value::Bool(true))));
+        zgx::scene::set_mirror_physical(rtl);
+        let h = Harness::new(|runtime| {
+            let host = ScriptHost::new(runtime, script);
+            if let Some(value) = l10n {
+                host.shared("ask.l10n", zgx_script::Value::Nil).set(value);
+            }
+            host
+        });
+        if rtl {
+            let mut scene = h.ui.scene.borrow_mut();
+            let root = scene.root();
+            scene.set_direction(root, Some(zgx::scene::Direction::Rtl));
+        }
         gpu.install_text(&mut h.ui.scene.borrow_mut());
         h.ui.refresh_text_geometry();
         h.ui.scene.borrow_mut().resize(w, hgt);
@@ -74,7 +92,10 @@ impl Shot {
                 self.frames(1);
             }
             "click" => {
-                let (x, y) = self.center(arg);
+                let (x, y) = match arg.strip_prefix('@').and_then(|p| p.split_once(':')) {
+                    Some((x, y)) => (x.parse().unwrap(), y.parse().unwrap()),
+                    None => self.center(arg),
+                };
                 self.h.ui.dispatch(InputEvent::PointerMove { x, y });
                 self.h.settle();
                 self.frames(1);
@@ -88,6 +109,28 @@ impl Shot {
                     y,
                     button: PointerButton::Primary,
                 });
+                self.h.settle();
+                self.frames(1);
+            }
+            // A right click at the node's centre (a context menu), or at a point: `rclick:<node id>` / `rclick:@x:y`.
+            "rclick" => {
+                let (x, y) = match arg.strip_prefix('@').and_then(|p| p.split_once(':')) {
+                    Some((x, y)) => (x.parse().unwrap(), y.parse().unwrap()),
+                    None => self.center(arg),
+                };
+                self.h.ui.dispatch(InputEvent::PointerMove { x, y });
+                self.h.settle();
+                self.frames(1);
+                self.h.ui.dispatch(InputEvent::PointerDown { x, y, button: PointerButton::Secondary });
+                self.h.ui.dispatch(InputEvent::PointerUp { x, y, button: PointerButton::Secondary });
+                self.h.settle();
+                self.frames(1);
+            }
+            // The pointer at a point: `at:x:y`.
+            "at" => {
+                let (x, y) = arg.split_once(':').unwrap();
+                let (x, y): (f32, f32) = (x.parse().unwrap(), y.parse().unwrap());
+                self.h.ui.dispatch(InputEvent::PointerMove { x, y });
                 self.h.settle();
                 self.frames(1);
             }
