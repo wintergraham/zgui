@@ -3718,16 +3718,15 @@ impl Host {
                 // window, a lost capture) would keep its view holding the
                 // pointer: every move after it, anywhere, would pull that
                 // view (a tab) into a drag. With no button down any more,
-                // the press is over. On macOS too: selectable text kept
-                // selecting as the pointer moved on after a lost release.
-                #[cfg(any(windows, target_os = "macos"))]
-                if held && !crate::native_drag::handed_off() && {
-                    #[cfg(windows)]
-                    let up = !self.touch_last && !crate::window_chrome::any_button_down();
-                    #[cfg(target_os = "macos")]
-                    let up = !mouse_down::any_button_down();
-                    up
-                } {
+                // the press is over. Not on macOS: NSEvent's pressed buttons
+                // read the mouse now, ahead of the release still queued, so a
+                // move just before it cancelled every click (0.1.6).
+                #[cfg(windows)]
+                if held
+                    && !self.touch_last
+                    && !crate::native_drag::handed_off()
+                    && !crate::window_chrome::any_button_down()
+                {
                     self.dispatch(InputEvent::PointerCancel)?;
                     let input = &self.context.ui.input;
                     held = input.captured().is_some() || input.is_dragging();
@@ -6854,11 +6853,6 @@ mod mouse_down {
             )
         };
         std::mem::forget(monitor);
-    }
-    /// Whether a mouse button is held now, wherever its events went (a
-    /// web page's child view, another window).
-    pub fn any_button_down() -> bool {
-        NSEvent::pressedMouseButtons() != 0
     }
     /// The last mouse-down's click count (2: a double click's second).
     pub fn click_count() -> isize {

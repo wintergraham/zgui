@@ -4392,7 +4392,7 @@ impl GpuRenderer {
             let bounds = Rect::new(bounds.x, bounds.y, width as f32 / scale, height as f32 / scale);
             (scale, bounds, width, height)
         };
-        let (mut scale, mut bounds, mut width, mut height) = place(step);
+        let (scale, bounds, width, height) = place(step);
         // Too large for a texture at any scale (or not finite): it draws
         // nothing, rather than failing every frame (`render_flat` skips an
         // isolated item with no layer).
@@ -4403,7 +4403,7 @@ impl GpuRenderer {
             }
             return Ok(());
         }
-        let mut bytes = width as usize * height as usize * 4;
+        let bytes = width as usize * height as usize * 4;
         let mut items = scene.layer_items(Some(id));
         self.plane_filter(&mut items);
         for item in &items {
@@ -4443,26 +4443,17 @@ impl GpuRenderer {
             ));
         }
         // Still over with what this frame draws (several window-sized layers
-        // on a 5K display): this one renders coarser, into the room left,
-        // rather than the frame failing, and every frame after it while the
-        // layers stay (ASK-400: the window stopped repainting).
+        // on a 5K display): this one still renders at its own scale, over the
+        // budget, rather than the frame failing, and every frame after it
+        // while the layers stay (ASK-400: the window stopped repainting).
+        // Rendering it coarser into the room left made the window a smear
+        // that stayed blurred (0.1.6).
         let room = budget.saturating_sub(used - existing);
-        if bytes > room {
-            while step > MIN_LAYER_STEP && bytes > room {
-                step -= 1;
-                (scale, bounds, width, height) = place(step);
-                bytes = width as usize * height as usize * 4;
-            }
-            if bytes > room {
-                self.layers.remove(&id);
-                if !std::mem::replace(&mut self.unrasterizable_logged, true) {
-                    eprintln!(
-                        "zgx: isolated layers exceed the {} MiB budget at any scale",
-                        budget >> 20
-                    );
-                }
-                return Ok(());
-            }
+        if bytes > room && !std::mem::replace(&mut self.unrasterizable_logged, true) {
+            eprintln!(
+                "zgx: isolated layers exceed the {} MiB budget; drawing over it",
+                budget >> 20
+            );
         }
         // Its effect layers' jobs, for the `render_flat` just below: planned
         // once nothing can fail before it takes them (`render_once`).
