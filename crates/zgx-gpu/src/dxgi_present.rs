@@ -72,6 +72,29 @@ static WHOLE: std::sync::LazyLock<bool> =
 /// returns, so the host makes a new renderer rather than closing the app.
 /// The swap chain sees a removal first: wgpu's own device-lost callback
 /// fires only at its next fence check.
+/// `ZGX_DXGI_NEVER_SHOWN=1`: take every present as never shown by the
+/// compositor, to try the fall back to wgpu's swap chain (`never_shown`).
+static NEVER_SHOWN: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_DXGI_NEVER_SHOWN").is_some());
+
+/// Whether DWM keeps `hwnd` out of sight (cloaked: on another virtual
+/// desktop, or by its app), so that its presents aren't composed.
+fn cloaked(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let mut cloaked = 0u32;
+    // SAFETY: Writes a u32 into a local of that size.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
+}
+
 fn failure(raw: &ID3D12Device, what: &str, error: windows::core::Error) -> GpuError {
     // SAFETY: Reads the device's removal state.
     let removed = unsafe { raw.GetDeviceRemovedReason() }.is_err();
@@ -131,6 +154,9 @@ pub(crate) struct Chain {
     wrapped: bool,
     /// Made with alpha (`new`'s `transparent`), to be made again alike.
     transparent: bool,
+    /// Until the compositor reports a present of it shown (`never_shown`):
+    /// presents made while the window could be seen, and when the first was.
+    unshown: Option<(u32, Option<std::time::Instant>)>,
     // Kept alive while the swap chain is shown.
     _visual: IDCompositionVisual,
     _target: IDCompositionTarget,
@@ -213,6 +239,7 @@ impl Chain {
                 unseen: Default::default(),
                 wrapped: false,
                 transparent,
+                unshown: Some((0, None)),
                 _visual: visual,
                 _target: target,
                 _dcomp: dcomp,
@@ -387,7 +414,54 @@ impl Chain {
             }
             _ => self.unseen.clear(),
         }
+        if !occluded {
+            self.note_shown();
+        }
         Ok(!occluded)
+    }
+    /// After a present the window could be seen for: whether the compositor
+    /// has shown any of this swap chain's presents yet.
+    fn note_shown(&mut self) {
+        let Some((count, first)) = &mut self.unshown else {
+            return;
+        };
+        let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+        // SAFETY: Reads the swap chain's statistics into a local; they fail
+        // until a present has shown.
+        let shown = !*NEVER_SHOWN
+            && unsafe { self.swap_chain.GetFrameStatistics(&mut stats) }.is_ok()
+            && stats.PresentCount > 0;
+        if shown {
+            self.unshown = None;
+        } else if !cloaked(self.hwnd) {
+            *count += 1;
+            first.get_or_insert_with(std::time::Instant::now);
+        }
+    }
+    /// Presents the window could be seen for, and how long since the first,
+    /// while the compositor has shown none of them: its visual isn't reaching
+    /// the screen (the window keeps its background colour, whatever is
+    /// presented or however it is resized). None once one has shown; no time
+    /// while the window is cloaked or nothing was presented yet.
+    pub fn never_shown(&mut self) -> Option<(u32, std::time::Duration)> {
+        self.unshown?;
+        // Shown since the last present (an idle window presents no more)?
+        let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+        // SAFETY: As in `note_shown`.
+        if !*NEVER_SHOWN
+            && unsafe { self.swap_chain.GetFrameStatistics(&mut stats) }.is_ok()
+            && stats.PresentCount > 0
+        {
+            self.unshown = None;
+            return None;
+        }
+        let (count, first) = self.unshown?;
+        // Cloaked, or nothing presented yet: no time counts.
+        let since = match first {
+            Some(first) if !cloaked(self.hwnd) => first.elapsed(),
+            _ => std::time::Duration::ZERO,
+        };
+        Some((count, since))
     }
     /// Whether the window still can't be seen, asked without presenting
     /// (`DXGI_PRESENT_TEST`, what DXGI gives a window that stopped drawing on

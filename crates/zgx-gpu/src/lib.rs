@@ -2151,6 +2151,19 @@ static WARM_AFTER_IDLE: std::sync::LazyLock<bool> =
 #[cfg(windows)]
 static DXGI_PRESENT: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_DXGI_PRESENT").is_none_or(|v| v != "0"));
+/// Cleared by `stop_own_swap_chains`: windows made from then on present
+/// through wgpu's swap chain.
+#[cfg(windows)]
+static OWN_CHAINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Windows: present windows made from now on through wgpu's swap chain, not
+/// one of the renderer's own shown through DirectComposition, for the rest of
+/// the run (as `ZGX_DXGI_PRESENT=0`). For a machine whose compositor never
+/// showed the own one's presents (`GpuRenderer::presents_never_shown`).
+pub fn stop_own_swap_chains() {
+    #[cfg(windows)]
+    OWN_CHAINS.store(false, std::sync::atomic::Ordering::Relaxed);
+}
 /// How long the video layer outlasts full-rate frames (`LayerPresent::video_until`).
 #[cfg(target_os = "macos")]
 const VIDEO_LINGER: std::time::Duration = std::time::Duration::from_secs(1);
@@ -3421,7 +3434,11 @@ impl GpuRenderer {
         #[cfg(windows)]
         let own_chain = window
             .as_ref()
-            .filter(|_| own && *DXGI_PRESENT && info.backend == wgpu::Backend::Dx12)
+            .filter(|_| {
+                own && *DXGI_PRESENT
+                    && OWN_CHAINS.load(std::sync::atomic::Ordering::Relaxed)
+                    && info.backend == wgpu::Backend::Dx12
+            })
             .and_then(|window| {
                 use wgpu::rwh::HasWindowHandle;
                 let wgpu::rwh::RawWindowHandle::Win32(handle) =
@@ -9683,6 +9700,15 @@ impl GpuRenderer {
     /// Whether the window still can't be seen. None: draw a frame to find out.
     #[cfg(not(windows))]
     pub fn presentation_occluded(&self) -> Option<bool> {
+        None
+    }
+    /// Windows, a swap chain of its own: presents made while the window
+    /// could be seen and how long since the first, while the compositor has
+    /// shown none of them. None once one has shown, or elsewhere.
+    pub fn presents_never_shown(&mut self) -> Option<(u32, std::time::Duration)> {
+        #[cfg(windows)]
+        return self.layer_present.as_mut()?.chain.as_mut()?.never_shown();
+        #[cfg(not(windows))]
         None
     }
     /// Show the retained frame (the swap chain's current buffer), the

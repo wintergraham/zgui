@@ -1322,6 +1322,12 @@ impl Latch {
 }
 /// After the first presented frame, when to release startup's freed heap.
 const STARTUP_TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often a window asks whether the compositor has shown its presents
+/// yet (`Host::check_shown`), and how long it waits for one to show.
+#[cfg(windows)]
+const SHOWN_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(windows)]
+const SHOWN_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StartupTrim {
     Pending,
@@ -1348,6 +1354,10 @@ struct Host {
     /// When to try making a renderer again after the GPU device was lost
     /// (`recover_renderer`), while none could be made.
     renderer_retry: Option<std::time::Instant>,
+    /// Windows: when next to ask whether the compositor has shown any of the
+    /// window's presents (`GpuRenderer::presents_never_shown`); None once it has.
+    #[cfg(windows)]
+    shown_check: Option<std::time::Instant>,
     /// When a frame over the texture budget was last reported.
     over_budget_logged: Option<std::time::Instant>,
     /// The banner saying something failed (`show_error`), once one has.
@@ -1707,6 +1717,8 @@ impl Host {
             window: None,
             renderer: None,
             renderer_retry: None,
+            #[cfg(windows)]
+            shown_check: Some(std::time::Instant::now() + SHOWN_CHECK_EVERY),
             over_budget_logged: None,
             error_banner: None,
             adapter: None,
@@ -4744,7 +4756,10 @@ impl Host {
                 .renderer
                 .as_ref()
                 .and_then(|renderer| renderer.presentation_occluded());
-            if occluded == Some(true) {
+            // A window with the keyboard focus said to be occluded may not
+            // be (a cloak DXGI took for one): a frame finds out, as rarely.
+            let focused = self.window.as_ref().is_some_and(|window| window.has_focus());
+            if occluded == Some(true) && !focused {
                 self.presentation.probe_again(now);
             } else {
                 if occluded == Some(false) {
@@ -4758,6 +4773,8 @@ impl Host {
                 self.force = true;
             }
         }
+        #[cfg(windows)]
+        self.check_shown(now);
         // Scene damage accumulates until the refresh paints it in one frame.
         if !paced || due || self.frame_arrived || self.force {
             #[cfg(target_os = "macos")]
@@ -4777,6 +4794,41 @@ impl Host {
         }
         self.sync_frames();
         Ok(self.tasks.has_ready() || !self.pending.borrow().is_empty())
+    }
+    /// Windows: a window presenting through a swap chain of its own whose
+    /// presents the compositor never showed (its DirectComposition visual not
+    /// reaching the screen: a tester's window stayed its background colour,
+    /// a resize included) presents through wgpu's swap chain instead, as do
+    /// windows made after it.
+    #[cfg(windows)]
+    fn check_shown(&mut self, now: std::time::Instant) {
+        if self.shown_check.is_none_or(|at| now < at) {
+            return;
+        }
+        self.shown_check = Some(now + SHOWN_CHECK_EVERY);
+        if self.native_occluded || !self.state.visible || self.state.minimized {
+            return;
+        }
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        match renderer.presents_never_shown() {
+            None => self.shown_check = None,
+            Some((presents, since)) if presents >= 2 && since >= SHOWN_WITHIN => {
+                self.shown_check = None;
+                let what = format!(
+                    "the compositor showed none of {presents} presents over {:.1} s through the window's own swap chain",
+                    since.as_secs_f32()
+                );
+                eprintln!("zgx: {what}; presenting through wgpu's swap chain instead");
+                zgx_gpu::diagnostics::failed(&what);
+                zgx_gpu::stop_own_swap_chains();
+                // Made again on the same device, as after a lost one.
+                self.renderer_retry = Some(now);
+                self.force = true;
+            }
+            Some(_) => {}
+        }
     }
     fn frames_presented(&self) -> bool {
         self.window.is_some()
@@ -6326,6 +6378,8 @@ impl WindowManager {
                     #[cfg(target_os = "macos")]
                     host.input_draw_at,
                     host.renderer_retry,
+                    #[cfg(windows)]
+                    host.shown_check,
                     host.touch.hold_deadline(),
                     host.trim_at,
                     host.frame_save_at,
