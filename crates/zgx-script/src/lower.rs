@@ -4015,10 +4015,11 @@ fn resolve(source: &Owned, ty: Ty, scalar: Option<&Signal<f32>>, vm: &Vm) -> Opt
             }
         }
         Owned::Computed(f) => vm
-            .call::<Value>(f, ())
+            .call::<mlua::Value>(f, ())
+            .and_then(|v| vm.derived(f, v, None))
             .map_err(|e| vm.report(e))
             .ok()
-            .and_then(|v| lit(&v, ty)),
+            .and_then(|(v, _)| lit(&v, ty)),
         Owned::Anim(from, to) => {
             let t = scalar?.get();
             match (from, to) {
@@ -4040,10 +4041,16 @@ fn resolve_value(source: &Owned, vm: &Vm) -> Value {
         Owned::Lit(Lit::Num(n)) => Value::Num(*n as f64),
         Owned::Lit(Lit::Bool(b)) => Value::Bool(*b),
         Owned::State(s) => s.get(),
-        Owned::Computed(f) => vm.call::<Value>(f, ()).unwrap_or_else(|e| {
-            vm.report(e);
-            Value::Nil
-        }),
+        Owned::Computed(f) => match vm
+            .call::<mlua::Value>(f, ())
+            .and_then(|v| vm.derived(f, v, None))
+        {
+            Ok((value, _)) => value,
+            Err(e) => {
+                vm.report(e);
+                Value::Nil
+            }
+        },
         _ => Value::Nil,
     }
 }

@@ -132,6 +132,35 @@ fn rows_written_in_a_batch_change_in_place_and_earlier_reads_keep_theirs() {
 }
 
 #[test]
+fn a_computed_returning_functions_keeps_the_rest_and_names_itself() {
+    let mut h = Harness::inline(
+        r#"local n = ui.state("n", 1)
+        ui.command { id = "bump", run = function() n:set(2) end }
+        local menu = ui.computed(function()
+            return { label = "item " .. n:get(), run = function() end, rows = { { id = 1, act = function() end } } }
+        end)
+        return ui.column {
+            ui.text { id = "label", function() return menu:get().label end },
+            ui.text { id = "run", function() return tostring(menu:get().run) end },
+            ui.text { id = "row", function() return tostring(menu:get().rows[1].id) end },
+        }"#,
+    );
+    assert_eq!(h.error(), None);
+    assert_eq!(h.text("label"), "item 1");
+    assert_eq!(h.text("run"), "nil", "the function is left out");
+    assert_eq!(h.text("row"), "1", "nested tables keep their plain parts");
+    run(&mut h, "bump");
+    assert_eq!(h.error(), None);
+    assert_eq!(h.text("label"), "item 2", "the computed still follows its state");
+    let warnings = h.host.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains(":3: the function defined here returned functions"),
+        "{warnings:?}"
+    );
+}
+
+#[test]
 fn state_conversion_keeps_its_rules_for_every_shape() {
     let mut h = Harness::inline(
         r#"local inner = ui.state("inner", 5)

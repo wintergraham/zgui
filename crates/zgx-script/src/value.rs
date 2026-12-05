@@ -662,6 +662,54 @@ fn convert_in(value: mlua::Value, old: Option<&Value>, depth: u32) -> mlua::Resu
         }
     })
 }
+/// `value` without the functions in it (a key holding one or keyed by one),
+/// or None when it has none: a table holding none is itself, one that does
+/// is copied without them, its metatable kept. For a derived value
+/// (`Vm::derived`), which a state holds once its functions are gone.
+pub(crate) fn without_functions(
+    lua: &Lua,
+    value: &mlua::Value,
+) -> mlua::Result<Option<mlua::Value>> {
+    fn table(lua: &Lua, t: &Table, depth: u32) -> mlua::Result<Option<Table>> {
+        if depth > DEPTH {
+            return Ok(None);
+        }
+        let mut kept = Vec::new();
+        let mut changed = false;
+        t.for_each(|k: mlua::Value, v: mlua::Value| {
+            if matches!(k, mlua::Value::Function(_)) || matches!(v, mlua::Value::Function(_)) {
+                changed = true;
+                return Ok(());
+            }
+            let v = match &v {
+                mlua::Value::Table(inner) => match table(lua, inner, depth + 1)? {
+                    Some(copy) => {
+                        changed = true;
+                        mlua::Value::Table(copy)
+                    }
+                    None => v,
+                },
+                _ => v,
+            };
+            kept.push((k, v));
+            Ok(())
+        })?;
+        if !changed {
+            return Ok(None);
+        }
+        let copy = lua.create_table_with_capacity(0, kept.len())?;
+        for (k, v) in kept {
+            copy.raw_set(k, v)?;
+        }
+        copy.set_metatable(t.metatable())?;
+        Ok(Some(copy))
+    }
+    Ok(match value {
+        mlua::Value::Function(_) => Some(mlua::Value::Nil),
+        mlua::Value::Table(t) => table(lua, t, 0)?.map(mlua::Value::Table),
+        _ => None,
+    })
+}
 /// What `raw_table` leaves to the general walk, or the error it found.
 enum Unread {
     /// A state handle, an element, `ui.raw`, a metatable, an odd key or

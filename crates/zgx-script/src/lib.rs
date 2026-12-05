@@ -465,6 +465,39 @@ impl Vm {
     ) -> mlua::Result<R> {
         self.guard(self.budget, || f.call(args))
     }
+    /// What `f` (a computed, a function a prop follows) returned, as a
+    /// state value against `old`, with the script value it was made from. A
+    /// function in it, which a state can't hold, is left out with a warning
+    /// (once) naming where `f` is defined, rather than failing the value:
+    /// the conversion runs after `f` has returned, so its error had no
+    /// script line to find it by, and the value stayed stale.
+    pub(crate) fn derived(
+        &self,
+        f: &mlua::Function,
+        returned: mlua::Value,
+        old: Option<&value::Value>,
+    ) -> mlua::Result<(value::Value, mlua::Value)> {
+        let error = match value::convert(returned.clone(), old) {
+            Ok(value) => return Ok((value, returned)),
+            Err(error) => error,
+        };
+        let Some(kept) = value::without_functions(&self.lua, &returned)? else {
+            return Err(error);
+        };
+        let info = f.info();
+        let site = match (info.short_src, info.line_defined) {
+            (Some(src), Some(line)) => format!("{src}:{line}: "),
+            _ => String::new(),
+        };
+        warning(
+            Some(&self.warnings),
+            format!(
+                "{site}the function defined here returned functions in its value; a state holds \
+                 none, so they are left out (keep them beside the value, keyed by its id)"
+            ),
+        );
+        Ok((value::convert(kept.clone(), old)?, kept))
+    }
     pub(crate) fn report(&self, error: mlua::Error) {
         let message = describe(&self.name, &error);
         eprintln!("{message}");
