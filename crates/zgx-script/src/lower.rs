@@ -2519,6 +2519,12 @@ fn styled(
         if a11y.hidden {
             view = view.accessible_hidden();
         }
+        if let Some(hidden) = &a11y.hidden_when {
+            let (hidden, vm) = (resolve_owned(hidden), vm.clone());
+            view = view.accessible_hidden_when(move || {
+                resolve(&hidden, Ty::Bool, None, &vm) == Some(Lit::Bool(true))
+            });
+        }
         if let Some(axis) = a11y.focus_group {
             view = view.focus_group(axis);
         }

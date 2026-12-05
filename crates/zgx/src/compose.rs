@@ -1116,6 +1116,14 @@ impl View {
         self.accessibility_mut().hidden = true;
         self
     }
+    /// `accessible_hidden` while `hidden` says so, followed: what may only
+    /// be read at some times (a locked window's content under its cover).
+    /// Followed whether or not assistive technology listens, so a client
+    /// that starts asking never finds it shown.
+    pub fn accessible_hidden_when(mut self, hidden: impl FnMut() -> bool + 'static) -> Self {
+        self.accessibility_mut().hidden_when = Some(Box::new(hidden));
+        self
+    }
     /// One Tab stop for the focusable views inside, the arrows along
     /// `axis` (and Home, End) moving among them, as ARIA's composite
     /// widgets behave: Tab lands on the one last focused, or the selected
@@ -5527,6 +5535,7 @@ pub(crate) struct Accessibility {
     description: Option<String>,
     error: Option<Box<dyn FnMut() -> Option<String>>>,
     hidden: bool,
+    hidden_when: Option<Box<dyn FnMut() -> bool>>,
     focus_group: Option<crate::input::FocusGroup>,
     label: Option<Box<dyn FnMut() -> String>>,
 }
@@ -5545,6 +5554,7 @@ fn apply_accessibility(ui: &mut Ui, root: NodeId, accessibility: Accessibility, 
         description,
         error,
         hidden,
+        hidden_when,
         focus_group,
         label,
     } = accessibility;
@@ -5604,6 +5614,13 @@ fn apply_accessibility(ui: &mut Ui, root: NodeId, accessibility: Accessibility, 
     // A name or value worked out from state is read by assistive technology
     // alone: worked out while one listens, its effect following nothing but
     // that while none does (`Ui::set_assistive_technology`).
+    if let Some(mut hidden_when) = hidden_when {
+        let tree = ui.semantics.clone();
+        ui.bind(root, move || {
+            let now = hidden || hidden_when();
+            tree.borrow_mut().update(root, |node| node.hidden = now);
+        });
+    }
     let assistive = ui.assistive();
     if let Some(mut label) = label {
         let tree = ui.semantics.clone();

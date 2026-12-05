@@ -2002,6 +2002,8 @@ pub(crate) struct A11y {
     pub live: Option<zgx::semantics::Live>,
     pub description: Option<Rc<str>>,
     pub hidden: bool,
+    /// `aria_hidden` given as a state or function.
+    pub hidden_when: Option<Source>,
     pub focus_group: Option<zgx::input::FocusGroup>,
     /// A `label` given as a state or function.
     pub label: Option<Source>,
@@ -2901,9 +2903,15 @@ fn fill_from(
                 node.a11y.get_or_insert_default().description =
                     Some(lua.unpack::<String>(value)?.into());
             }
-            "aria_hidden" => {
-                node.a11y.get_or_insert_default().hidden = lua.unpack(value)?;
-            }
+            "aria_hidden" => match source(lua, Ty::Bool, "aria_hidden", value)? {
+                Source::Lit(Lit::Bool(hidden)) => node.a11y.get_or_insert_default().hidden = hidden,
+                Source::Lit(_) => {
+                    return Err(mlua::Error::runtime(
+                        "`aria_hidden` is a boolean, or a state or function giving one",
+                    ));
+                }
+                followed => node.a11y.get_or_insert_default().hidden_when = Some(followed),
+            },
             "focus_group" => {
                 let axis: String = lua.unpack(value)?;
                 node.a11y.get_or_insert_default().focus_group = Some(focus_group(&axis)?);
