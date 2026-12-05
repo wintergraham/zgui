@@ -1045,7 +1045,7 @@ struct Inner {
     /// Where scripts read from the disk keep their compiled bytecode
     /// ([`ScriptHost::bytecode_cache`]).
     bytecode_cache: Option<PathBuf>,
-    limits: Limits,
+    limits: Cell<Limits>,
     stores: RefCell<HashMap<String, Rc<Store>>>,
     shared: Rc<Store>,
     /// Keeps `ui.window.titlebar_area` and `controls` as the window's
@@ -1201,7 +1201,7 @@ impl ScriptHost {
             plugin_dir: None,
             plugins: Vec::new(),
             bytecode_cache: None,
-            limits: Limits::default(),
+            limits: Cell::new(Limits::default()),
             stores: RefCell::default(),
             elements: elements.clone(),
             engine: {
@@ -1333,7 +1333,16 @@ impl ScriptHost {
     }
     /// Run scripts within `limits`: heap, and time to load and per call.
     pub fn limits(self, limits: Limits) -> Self {
-        self.configure(|inner| inner.limits = limits)
+        self.configure(|inner| inner.limits.set(limits))
+    }
+    /// The limits scripts run within.
+    pub fn current_limits(&self) -> Limits {
+        self.0.limits.get()
+    }
+    /// Change the limits for scripts loaded from now on (the next `reload`'s):
+    /// an app whose load ran out of time on a slow machine gives a retry more.
+    pub fn set_limits(&self, limits: Limits) {
+        self.0.limits.set(limits);
     }
     /// Cache in `dir` the bytecode each script read from the disk compiles
     /// to, so the next load calls it instead of compiling again. `dir` must
@@ -2487,7 +2496,7 @@ impl ScriptHost {
         // a full pass over everything the script just built; a clone does
         // not, and the VM frees all it holds when the last one goes.
         let lua = Lua::new().clone();
-        let limits = self.0.limits;
+        let limits = self.0.limits.get();
         let memory = if plugin {
             limits.plugin_memory
         } else {

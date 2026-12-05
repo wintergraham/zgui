@@ -2092,9 +2092,20 @@ impl Host {
             minimized,
             self.native_occluded,
         ) {
+            // Why nothing is drawn, for a report of a window left blank.
+            zgx_gpu::diagnostics::set_held(Some(if size.width == 0 || size.height == 0 {
+                "zero size"
+            } else if visible == Some(false) {
+                "hidden"
+            } else if minimized == Some(true) || self.native_occluded {
+                "minimized or covered (system)"
+            } else {
+                "occluded (present)"
+            }));
             self.context.ui.cancel_interactions();
             return Ok(());
         }
+        zgx_gpu::diagnostics::set_held(None);
         self.context
             .ui
             .advance_interactions(std::time::Instant::now())?;
@@ -4723,6 +4734,30 @@ impl Host {
                 .is_some_and(|link| link.running());
         #[cfg(not(any(target_os = "macos", windows)))]
         let paced = false;
+        // A present found the window occluded and nothing from the platform
+        // may say when it can be seen again (a display waking, a session
+        // unlocking, a window uncloaked): ask its swap chain, and draw once it
+        // can. Asked of nothing (a surface that can't be), a frame finds out.
+        let now = std::time::Instant::now();
+        if self.presentation.probe_due(now) && !self.native_occluded {
+            let occluded = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.presentation_occluded());
+            if occluded == Some(true) {
+                self.presentation.probe_again(now);
+            } else {
+                if occluded == Some(false) {
+                    zgx_gpu::diagnostics::unoccluded();
+                    zgx_gpu::present_log::log(|| "occluded window found visible: drawing".into());
+                } else {
+                    // Should the frame find it occluded still, the next ask waits longer.
+                    self.presentation.probe_again(now);
+                }
+                self.presentation.expose();
+                self.force = true;
+            }
+        }
         // Scene damage accumulates until the refresh paints it in one frame.
         if !paced || due || self.frame_arrived || self.force {
             #[cfg(target_os = "macos")]

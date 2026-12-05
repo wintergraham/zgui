@@ -9673,6 +9673,18 @@ impl GpuRenderer {
         present.current = Some(index);
         Ok(())
     }
+    /// Whether the window still can't be seen, asked of its swap chain
+    /// without presenting. None when it can't be asked (no swap chain of its
+    /// own, or the test failed): draw a frame to find out.
+    #[cfg(windows)]
+    pub fn presentation_occluded(&self) -> Option<bool> {
+        self.layer_present.as_ref()?.chain.as_ref()?.occluded()
+    }
+    /// Whether the window still can't be seen. None: draw a frame to find out.
+    #[cfg(not(windows))]
+    pub fn presentation_occluded(&self) -> Option<bool> {
+        None
+    }
     /// Show the retained frame (the swap chain's current buffer), the
     /// regions it changed as the present's dirty rectangles.
     #[cfg(windows)]
@@ -9818,6 +9830,12 @@ impl GpuRenderer {
         // The frame is done once shown (see `render`).
         if self.presents() {
             zgx::profile::frame();
+        }
+        match &status {
+            Ok(PresentationStatus::Presented) => diagnostics::presented(true),
+            Ok(PresentationStatus::Occluded) => diagnostics::presented(false),
+            Ok(_) => {}
+            Err(error) => diagnostics::failed(&error.0),
         }
         status.map_err(|error| {
             // A surface of its own whose present failed holds a frame no
