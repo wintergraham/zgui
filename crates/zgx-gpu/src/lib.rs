@@ -2472,6 +2472,30 @@ fn compile_fill(device: &wgpu::Device, layout: &wgpu::PipelineLayout, user: &str
         fill_pipeline(device, &module, layout, "zgx_fill")
     })
 }
+/// A layer shader's pipeline from its source, if it compiles.
+fn compile_filter(device: &wgpu::Device, layout: &wgpu::PipelineLayout, user: &str) -> Option<wgpu::RenderPipeline> {
+    let source = filter_source(user);
+    fill_validates(&source).then(|| {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("layer shader"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        fill_pipeline(device, &module, layout, "zgx_filter")
+    })
+}
+/// A layer shader's key in the fill cache: its source after a NUL, which no
+/// fill's source starts with.
+fn filter_key(user: &str) -> Arc<str> {
+    format!("\0{user}").into()
+}
+/// Layer shaders compiled ahead go into the context's cache that renderers
+/// take them from (`prepare_filter`). `ZGX_SHARED_FILTERS=0`: as before,
+/// kept apart only to warm Metal's own cache, and every renderer's first
+/// draw of one compiling it again, with a second copy of its naga IR.
+fn shared_filters() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| zgx::env::var_os("ZGX_SHARED_FILTERS").is_none_or(|v| v != "0"))
+}
 /// Compile every shader fill the scripts make, as they make them, on
 /// threads of their own: a fill's first frame then finds its pipeline ready
 /// instead of compiling it (70 to 450 ms on Direct3D 12, about 120 ms on
@@ -2492,16 +2516,20 @@ fn compile_made_fills(
     let compile = move |source: Arc<str>, layer: bool| {
         let (device, layout, cache) = (device.clone(), layout.clone(), cache.clone());
         if layer {
-            ahead.spawn(warm::Priority::Layers, move || {
-                let source = filter_source(&source);
-                fill_validates(&source).then(|| {
-                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("layer shader"),
-                        source: wgpu::ShaderSource::Wgsl(source.into()),
-                    });
-                    fill_pipeline(&device, &module, &layout, "zgx_filter")
-                })
-            });
+            if shared_filters() {
+                // Into the cache `prepare_filter` takes from: one pipeline
+                // (and one copy of its module's naga IR) per layer shader.
+                ahead.spawn(warm::Priority::Layers, move || {
+                    let cache = cache.upgrade()?;
+                    let key = filter_key(&source);
+                    if cache.get(&key).is_none() {
+                        cache.insert(key, compile_filter(&device, &layout, &source));
+                    }
+                    None::<()>
+                });
+                return;
+            }
+            ahead.spawn(warm::Priority::Layers, move || compile_filter(&device, &layout, &source));
             return;
         }
         let ahead_too = ahead.clone();
@@ -4650,21 +4678,20 @@ impl GpuRenderer {
         if let Some(compiled) = self.filter_pipelines.get(&shader.id()) {
             return compiled.is_some();
         }
-        let source = filter_source(shader.source());
-        let pipeline = fill_validates(&source).then(|| {
-            let module = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("layer shader"),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                });
-            fill_pipeline(
-                &self.device,
-                &module,
-                &self.context.inner.quad_layout,
-                "zgx_filter",
-            )
-        });
+        // Compiled ahead (`compile_made_fills`), or by another window or an
+        // earlier shader with the same source; else now.
+        let layout = &self.context.inner.quad_layout;
+        let pipeline = if shared_filters() {
+            let fills = &self.context.inner.fills;
+            let key = filter_key(shader.source());
+            fills.get(&key).unwrap_or_else(|| {
+                let pipeline = compile_filter(&self.device, layout, shader.source());
+                fills.insert(key, pipeline.clone());
+                pipeline
+            })
+        } else {
+            compile_filter(&self.device, layout, shader.source())
+        };
         self.filter_pipelines.insert(shader.id(), pipeline);
         self.filter_pipelines[&shader.id()].is_some()
     }
