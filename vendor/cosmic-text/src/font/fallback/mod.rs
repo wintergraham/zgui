@@ -98,6 +98,131 @@ pub(crate) fn han_region(locale: &str) -> &'static str {
     }
 }
 
+/// zgx patch: a CJK letter: Han, kana, Hangul or Bopomofo.
+fn is_cjk_letter(c: char) -> bool {
+    use unicode_script::UnicodeScript;
+    matches!(
+        c.script(),
+        Script::Han | Script::Hiragana | Script::Katakana | Script::Hangul | Script::Bopomofo
+    )
+}
+
+/// zgx patch: a character a CJK face draws in its own style: a CJK letter,
+/// or CJK punctuation, sound marks, enclosed and fullwidth forms (Common in
+/// Unicode's scripts, so no script's fallback took them: the kaomoji's ゜ came
+/// from Arial Unicode beside kana from Hiragino Sans).
+pub(crate) fn is_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2E80}'..='\u{2FDF}'
+            | '\u{3000}'..='\u{33FF}'
+            | '\u{FE30}'..='\u{FE4F}'
+            | '\u{FF00}'..='\u{FFEF}'
+    ) || (!c.is_ascii() && is_cjk_letter(c))
+}
+
+/// zgx patch: the region ("zh-CN", "zh-TW", "zh-HK", "ja", "ko") whose CJK
+/// face draws a line's CJK text, as one face: each script fell back to its own
+/// family, so a Chinese title with a kaomoji took its Han from Hiragino Sans GB,
+/// its kana from Hiragino Sans and its ゜ from Arial Unicode, at different
+/// weights. The first of these whose face has every CJK letter of the line:
+/// Hangul's (Korean), the interface language's, kana's (Japanese), then
+/// Chinese. A Japanese face lacks simplified forms (哔), which then came from
+/// another face within the word.
+pub(crate) fn cjk_region(font_system: &mut FontSystem, line: &str) -> &'static str {
+    font_system.sync_locale();
+    font_system.ensure_family_index();
+    // Enough of a long line to judge it by; the faces' coverage is checked
+    // against these.
+    let mut letters = String::new();
+    let (mut kana, mut hangul) = (false, false);
+    for c in line.chars().filter(|c| !c.is_ascii() && is_cjk_letter(*c)).take(256) {
+        use unicode_script::UnicodeScript;
+        match c.script() {
+            Script::Hiragana | Script::Katakana => kana = true,
+            Script::Hangul => hangul = true,
+            _ => (),
+        }
+        letters.push(c);
+    }
+    let locale = font_system.locale().to_ascii_lowercase();
+    let cjk_locale = ["ja", "ko", "zh"]
+        .iter()
+        .any(|lang| locale.split(['-', '_']).next() == Some(*lang));
+    let mut candidates: Vec<&'static str> = Vec::with_capacity(8);
+    if hangul {
+        candidates.push("ko");
+    }
+    if cjk_locale {
+        candidates.push(han_region(&locale));
+    }
+    if kana {
+        candidates.push("ja");
+    }
+    candidates.extend([han_region(&locale), "zh-CN", "zh-TW", "zh-HK", "ja", "ko"]);
+    let mut first = None;
+    let mut tried: Vec<&'static str> = Vec::with_capacity(8);
+    for region in candidates {
+        if tried.contains(&region) {
+            continue;
+        }
+        tried.push(region);
+        let Some(id) = font_system
+            .dyn_fallback
+            .script_fallback(Script::Han, region)
+            .iter()
+            .find_map(|family| font_system.faces_in_family(family).first().copied())
+        else {
+            continue;
+        };
+        first.get_or_insert(region);
+        if covers(font_system, id, &letters) {
+            return region;
+        }
+    }
+    first.unwrap_or_else(|| han_region(&locale))
+}
+
+#[cfg(feature = "swash")]
+fn covers(font_system: &mut FontSystem, id: fontdb::ID, letters: &str) -> bool {
+    font_system.get_font(id, fontdb::Weight::NORMAL).is_some_and(|font| {
+        let charmap = font.as_swash().charmap();
+        letters.chars().all(|c| charmap.map(c) != 0)
+    })
+}
+
+#[cfg(not(feature = "swash"))]
+fn covers(_: &mut FontSystem, _: fontdb::ID, _: &str) -> bool {
+    true
+}
+
+/// zgx patch: how near a face's weight is to the one wanted, as CSS matches
+/// weights (lower is nearer): from 400 to 500 the heavier faces up to 500,
+/// then the lighter, then the heavier; below 400 lighter first; above 500
+/// heavier first. A CJK family has few weights (Hiragino Sans GB 300 and 600,
+/// Heiti SC 300 and 400): 500 text took its Han at 600, bolder than the text.
+fn weight_rank(face: u16, ideal: u16) -> (u8, u16) {
+    let lighter = (2, ideal.saturating_sub(face));
+    let heavier = (3, face.saturating_sub(ideal));
+    if face == ideal {
+        (0, 0)
+    } else if (400..=500).contains(&ideal) {
+        if face > ideal && face <= 500 {
+            (1, face - ideal)
+        } else if face < ideal {
+            lighter
+        } else {
+            heavier
+        }
+    } else if ideal < 400 {
+        if face < ideal { (1, ideal - face) } else { heavier }
+    } else if face > ideal {
+        (1, face - ideal)
+    } else {
+        lighter
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Fallbacks {
     lists: Vec<&'static str>,
@@ -218,6 +343,10 @@ pub struct FontFallbackIter<'a> {
     /// how many were tried.
     family_fallbacks: Vec<&'static str>,
     family_i: usize,
+    /// zgx: the line's CJK faces (`set_cjk`), nearest the weight first, and
+    /// how many were tried.
+    cjk_faces: Vec<fontdb::ID>,
+    cjk_i: usize,
     end: bool,
     ideal_weight: fontdb::Weight,
     /// zgx: the optical size fonts are instanced at (0: their default).
@@ -257,6 +386,8 @@ impl<'a> FontFallbackIter<'a> {
             other_i: 0,
             family_fallbacks,
             family_i: 0,
+            cjk_faces: Vec::new(),
+            cjk_i: 0,
             end: false,
             ideal_weight,
             optical,
@@ -271,7 +402,38 @@ impl<'a> FontFallbackIter<'a> {
             && self.common_i == 0
             && self.other_i == 0
             && self.family_i == 0
+            && self.cjk_i == 0
             && !self.end
+    }
+
+    /// zgx patch: CJK text falls back to `region`'s faces (`cjk_region`),
+    /// before any script's: one family for all of a run's Han, kana,
+    /// Hangul and CJK symbols, in the face of each family nearest the
+    /// text's weight, the family nearest it first.
+    pub(crate) fn set_cjk(&mut self, region: &'static str) {
+        let ideal = self.ideal_weight.0;
+        let db = self.font_system.db();
+        let mut faces: Vec<((u8, (u8, u16)), fontdb::ID)> = self
+            .font_system
+            .dyn_fallback
+            .script_fallback(Script::Han, region)
+            .iter()
+            .filter_map(|family| {
+                self.font_system
+                    .faces_in_family(family)
+                    .iter()
+                    .filter_map(|id| {
+                        let face = db.face(*id)?;
+                        let upright = face.style == fontdb::Style::Normal;
+                        Some(((u8::from(!upright), weight_rank(face.weight.0, ideal)), *id))
+                    })
+                    .min_by_key(|(rank, _)| *rank)
+            })
+            .collect();
+        // Stable: of families as near, the list's order.
+        faces.sort_by_key(|(rank, _)| *rank);
+        self.cjk_faces = faces.into_iter().map(|(_, id)| id).collect();
+        self.cjk_i = 0;
     }
 
     /// zgx patch: as `next` leaves it after giving its default family's
@@ -507,6 +669,14 @@ impl<'a> FontFallbackIter<'a> {
                 if let Some(font) = self.font_system.get_font_at(id, self.ideal_weight, self.optical) {
                     return Some(font);
                 }
+            }
+        }
+
+        while self.cjk_i < self.cjk_faces.len() {
+            let id = self.cjk_faces[self.cjk_i];
+            self.cjk_i += 1;
+            if let Some(font) = self.font_system.get_font_at(id, self.ideal_weight, self.optical) {
+                return Some(font);
             }
         }
 

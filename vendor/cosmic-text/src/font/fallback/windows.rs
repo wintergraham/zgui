@@ -50,12 +50,15 @@ fn han_unification(locale: &str) -> &'static [&'static str] {
         "ja" => &["Yu Gothic UI", "Yu Gothic", "Meiryo UI", "Meiryo"],
         // Korea
         "ko" => &["Malgun Gothic"],
-        // Hong Kong"
-        "zh-HK" => &["MingLiU_HKSCS"],
+        // Hong Kong
+        // zgx patch: the system's Traditional Chinese UI face, as Taiwan's;
+        // MingLiU_HKSCS (a Ming face, as serif to it as Songti) only for the
+        // HKSCS characters it lacks.
+        "zh-HK" => &["Microsoft JhengHei UI", "Microsoft JhengHei", "MingLiU_HKSCS"],
         // Taiwan
-        "zh-TW" => &["Microsoft JhengHei UI"],
+        "zh-TW" => &["Microsoft JhengHei UI", "Microsoft JhengHei"],
         // Simplified Chinese is the default (also catches "zh-CN" for China)
-        _ => &["Microsoft YaHei UI"],
+        _ => &["Microsoft YaHei UI", "Microsoft YaHei"],
     }
 }
 

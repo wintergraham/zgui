@@ -203,3 +203,20 @@ fake italic are cleared: a bitmap has one image, so one atlas cell. Plain Latin
 words never reach this (they take the ASCII path through `ShapeWord::build`);
 other text reads one character's range per grapheme. `check/` compares with
 upstream, so it leaves emoji out of its texts.
+
+## CJK text takes one face per line
+
+Each script fell back to its own family, and CJK punctuation, sound marks and
+fullwidth forms (Common in Unicode's scripts) to none: a Chinese title with a
+kaomoji ("哔哩哔哩 ( ゜- ゜)つロ 干杯") drew its Han from Hiragino Sans GB, its kana
+from Hiragino Sans and its ゜ from Arial Unicode, at three weights, and a
+Japanese face chosen for a line lacked simplified forms (哔), which came from
+another face within the word. A run with CJK text (`fallback::is_cjk`) now
+falls back to one region's faces before any script's: `cjk_region` picks, once
+per line while `ShapeLine::build` shapes it, the first region whose face has
+every CJK letter of the line (Hangul's, the locale's, kana's, then Chinese).
+`FontFallbackIter::set_cjk` orders that region's families by the face nearest
+the text's weight as CSS matches weights (Hiragino Sans GB has 300 and 600:
+500 text took its Han at 600). The region is in the shape run cache's key, as
+the same word takes another face in a line of another language. zgx-gpu's
+`cjk_fallback` test checks a Chinese and a Japanese line each take one face.
