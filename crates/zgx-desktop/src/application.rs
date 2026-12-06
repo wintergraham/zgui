@@ -7116,10 +7116,7 @@ fn first_mark(once: &std::sync::Once, what: &str) {
 /// Whether this flush changed only the own paint of nodes on the overlay
 /// plane (`split`): nothing laid out, moved, composited, added or removed,
 /// and all its damage inside the overlay's box. The base plane then shows
-/// what it did. Off unless `ZGX_OVERLAY_ONLY=1`, until measured where it
-/// would pay: no CPU saved on an M1 (the base plane's draw is a small part
-/// of such a frame); what's left to see is the window server's compositing
-/// of the base plane's swapped surface.
+/// what it did. `ZGX_OVERLAY_ONLY=0` draws both planes every frame, as before.
 fn overlay_only(
     scene: &zgx::scene::Scene,
     report: &zgx::scene::FrameReport,
@@ -7127,12 +7124,18 @@ fn overlay_only(
 ) -> bool {
     use zgx::scene::repaint;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| zgx::env::var_os("ZGX_OVERLAY_ONLY").is_some_and(|v| v == "1")) {
+    if !*ON.get_or_init(|| zgx::env::var_os("ZGX_OVERLAY_ONLY").is_none_or(|v| v != "0")) {
         return false;
     }
     let Some(bounds) = split.overlay_bounds() else {
         return false;
     };
+    // Read every frame that has an overlay, so the next flush keeps its own
+    // (a scene stops keeping them a few flushes unread): kept since the last
+    // look, this flush's among them (an empty range when this flush recorded
+    // none); an earlier flush's change of the base plane makes this answer
+    // no, which is only slower.
+    let (covered, repaints) = scene.repaints();
     if report.damage.is_empty()
         || report.layout_nodes != 0
         || report.composite_nodes != 0
@@ -7146,10 +7149,6 @@ fn overlay_only(
     {
         return false;
     }
-    // Kept since the last look, this flush's among them (an empty range when
-    // this flush recorded none, `Scene::repaints`); an earlier flush's
-    // change of the base plane makes this answer no, which is only slower.
-    let (covered, repaints) = scene.repaints();
     !covered.is_empty()
         && !repaints.is_empty()
         && repaints.iter().all(|&(id, flags)| {
@@ -7272,6 +7271,76 @@ fn spring_delay() -> Option<std::time::Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A frame whose only change is the own paint of a node above a native
+    /// view leaves the base plane alone; anything else draws both.
+    #[test]
+    fn only_overlay_paint_leaves_the_base_plane() {
+        use zgx::{native_view::PlaneSplit, scene::*};
+        let fixed = |w: f32, h: f32| Style {
+            width: Some(w),
+            height: Some(h),
+            ..Default::default()
+        };
+        let mut scene = Scene::new(200., 200.);
+        let root = scene.root();
+        scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+        scene.append(
+            root,
+            NodeKind::Rect(Color(10, 20, 30, 255)),
+            fixed(200., 200.),
+        );
+        let native = scene.append(
+            root,
+            NodeKind::Container(Layout::Overlay),
+            fixed(100., 100.),
+        );
+        scene.set_transform(native, Transform { x: 20., y: 20. });
+        scene.set_platform_painted(native, true);
+        let over = scene.append(root, NodeKind::Rect(Color(255, 0, 0, 255)), fixed(40., 40.));
+        scene.set_transform(over, Transform { x: 40., y: 40. });
+        let beside = scene.append(root, NodeKind::Rect(Color(0, 0, 255, 255)), fixed(30., 30.));
+        scene.set_transform(beside, Transform { x: 160., y: 160. });
+        scene.flush();
+        let (split, _) = PlaneSplit::compute(&scene, &[native], &PlaneSplit::default());
+        assert!(split.in_overlay(over) && !split.in_overlay(beside));
+        // Each case from the split as it stands, as a frame computes it.
+        let check = |scene: &mut Scene, change: &dyn Fn(&mut Scene)| {
+            change(scene);
+            let report = scene.flush();
+            overlay_only(scene, &report, &split)
+        };
+        let red =
+            |scene: &mut Scene, n: u8| scene.set_kind(over, NodeKind::Rect(Color(255, n, 0, 255)));
+        // A frame with nothing changed: no, and it starts reading the repaints.
+        assert!(!check(&mut scene, &|_| {}));
+        // Only the overlay node's colour: the base plane stays.
+        assert!(check(&mut scene, &|s| red(s, 1)));
+        assert!(check(&mut scene, &|s| red(s, 2)));
+        // A base-plane node repainted too.
+        assert!(!check(&mut scene, &|s| {
+            red(s, 3);
+            s.set_kind(beside, NodeKind::Rect(Color(0, 0, 254, 255)));
+        }));
+        // Moved (composited), laid out again.
+        assert!(!check(&mut scene, &|s| s
+            .set_transform(over, Transform { x: 41., y: 40. })));
+        assert!(!check(&mut scene, &|s| s.set_style(over, fixed(42., 40.))));
+        // Damage outside the overlay's box: a base node alone.
+        assert!(!check(&mut scene, &|s| s
+            .set_kind(beside, NodeKind::Rect(Color(0, 0, 253, 255)))));
+        // A scroll's copy.
+        scene.set_scroll_copy(over, true);
+        assert!(!check(&mut scene, &|s| s
+            .set_transform(over, Transform { x: 41., y: 50. })));
+        // Split again where it now is (as each frame's plan does): only
+        // paint holds once more.
+        let (split, _) = PlaneSplit::compute(&scene, &[native], &split);
+        let report = scene.flush();
+        assert!(!overlay_only(&scene, &report, &split));
+        red(&mut scene, 4);
+        let report = scene.flush();
+        assert!(overlay_only(&scene, &report, &split));
+    }
     /// A turn's panic is caught, its message kept for the banner, and
     /// said to be contained while it runs.
     #[test]
