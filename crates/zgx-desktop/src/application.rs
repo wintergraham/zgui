@@ -2178,6 +2178,14 @@ impl Host {
             extended = [damage, &planned[..]].concat();
             &extended[..]
         };
+        // Only paint above the native views changed (a shader's clock over a
+        // page, a spinner in the new tab): the base plane, under the views,
+        // shows what it did, so it draws and presents nothing.
+        let overlay_only = !self.force
+            && !whole
+            && planned.is_empty()
+            && self.native.active()
+            && overlay_only(&scene, &report, self.native.split());
         if !damage.is_empty() {
             if self.frame_paced && !self.present_ready {
                 // Layout/model work proceeds, but defer GPU work until a frame
@@ -2213,7 +2221,7 @@ impl Host {
                     zgx_gpu::present_log::log(|| {
                         format!("render forced={forced} rects={}", damage.len())
                     });
-                    let stats = renderer.render(&scene, damage)?;
+                    let stats = renderer.render(&scene, if overlay_only { &[] } else { damage })?;
                     first_mark(&FIRST_RENDER, "first frame rendered");
                     self.native.render(&scene, damage)?;
                     if let Some(frame) = &mut self.damage_check {
@@ -2272,7 +2280,11 @@ impl Host {
                 // Checked above; `self` is borrowed in between, so no `if let`.
                 #[allow(clippy::unnecessary_unwrap)]
                 let renderer = self.renderer.as_mut().expect("checked above");
-                let status = renderer.present_with_notify(|| {
+                // A frame the base plane drew nothing of hands over nothing
+                // of its own (`overlay_only`), but the overlay's still waits
+                // for its point in a refresh, as every frame does: the wait
+                // runs here when the present had no frame to run it for.
+                let mut pace = Some(|| {
                     window.pre_present_notify();
                     #[cfg(target_os = "macos")]
                     if let Some((origin, period)) = grid {
@@ -2305,7 +2317,15 @@ impl Host {
                         // only moves it nearer the point, still before it.
                         std::thread::sleep(wait);
                     }
+                });
+                let status = renderer.present_with_notify(|| {
+                    if let Some(mut pace) = pace.take() {
+                        pace();
+                    }
                 })?;
+                if overlay_only && let Some(mut pace) = pace.take() {
+                    pace();
+                }
                 self.native.apply();
                 first_mark(&FIRST_PRESENT, "first frame presented");
                 // Commits the transaction (macOS; elsewhere there is none).
@@ -7001,6 +7021,50 @@ const MENU_BAR_LATEST: std::time::Duration = std::time::Duration::from_secs(1);
 /// A `zgx::profile::mark` the first time only (the process's first frame).
 fn first_mark(once: &std::sync::Once, what: &str) {
     once.call_once(|| zgx::profile::mark(what));
+}
+/// Whether this flush changed only the own paint of nodes on the overlay
+/// plane (`split`): nothing laid out, moved, composited, added or removed,
+/// and all its damage inside the overlay's box. The base plane then shows
+/// what it did. Off unless `ZGX_OVERLAY_ONLY=1`, until measured where it
+/// would pay: no CPU saved on an M1 (the base plane's draw is a small part
+/// of such a frame); what's left to see is the window server's compositing
+/// of the base plane's swapped surface.
+fn overlay_only(
+    scene: &zgx::scene::Scene,
+    report: &zgx::scene::FrameReport,
+    split: &zgx::native_view::PlaneSplit,
+) -> bool {
+    use zgx::scene::repaint;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| zgx::env::var_os("ZGX_OVERLAY_ONLY").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let Some(bounds) = split.overlay_bounds() else {
+        return false;
+    };
+    if report.damage.is_empty()
+        || report.layout_nodes != 0
+        || report.composite_nodes != 0
+        || !scene.scroll_moves().is_empty()
+        || !report.damage.iter().all(|rect| {
+            rect.x >= bounds.x
+                && rect.y >= bounds.y
+                && rect.x + rect.width <= bounds.x + bounds.width
+                && rect.y + rect.height <= bounds.y + bounds.height
+        })
+    {
+        return false;
+    }
+    // Kept since the last look, this flush's among them (an empty range when
+    // this flush recorded none, `Scene::repaints`); an earlier flush's
+    // change of the base plane makes this answer no, which is only slower.
+    let (covered, repaints) = scene.repaints();
+    !covered.is_empty()
+        && !repaints.is_empty()
+        && repaints.iter().all(|&(id, flags)| {
+            flags & (repaint::MOVED | repaint::COMPOSITE | repaint::CHILDREN) == 0
+                && split.in_overlay(id)
+        })
 }
 /// The pixels of a window's frame at `scale` that `rect` (in points) covers:
 /// `(x, y, width, height)`, less any part off its left or top edge (the

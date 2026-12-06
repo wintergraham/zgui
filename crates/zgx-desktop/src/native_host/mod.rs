@@ -193,6 +193,10 @@ impl NativeHost {
     pub fn active(&self) -> bool {
         !self.natives.is_empty() || !self.split.is_empty()
     }
+    /// This frame's split of the paint around native views (`plan`).
+    pub fn split(&self) -> &zgx::native_view::PlaneSplit {
+        &self.split
+    }
     /// Whether `node` is a native view's node (pointer over the page: the
     /// platform view owns the cursor).
     pub fn is_native(&self, node: zgx::scene::NodeId) -> bool {
