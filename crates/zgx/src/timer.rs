@@ -15,8 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 type Wake = Arc<dyn Fn() + Send + Sync>;
+/// Where a sleep was made, for `wake_stats`.
+type Caller = &'static std::panic::Location<'static>;
 struct Driver {
-    waiters: Mutex<BTreeMap<(Instant, u64), Waker>>,
+    waiters: Mutex<BTreeMap<(Instant, u64), (Waker, Caller)>>,
     changed: Condvar,
     next: AtomicU64,
     host: Mutex<Host>,
@@ -106,13 +108,13 @@ impl Driver {
         }
     }
 }
-fn due(waiters: &mut BTreeMap<(Instant, u64), Waker>, now: Instant) -> Vec<Waker> {
+fn due(waiters: &mut BTreeMap<(Instant, u64), (Waker, Caller)>, now: Instant) -> Vec<Waker> {
     let mut ready = Vec::new();
     while waiters
         .first_key_value()
         .is_some_and(|((deadline, _), _)| *deadline <= now)
     {
-        ready.push(waiters.pop_first().unwrap().1);
+        ready.push(waiters.pop_first().unwrap().1.0);
     }
     ready
 }
@@ -145,6 +147,13 @@ impl Hosted {
             .first_key_value()
             .map(|(&(deadline, _), _)| deadline)
     }
+    /// The earliest pending deadline, and where its sleep was made.
+    pub fn deadline_caller(&self) -> Option<(Instant, Caller)> {
+        let waiters = self.driver.waiters.lock().unwrap();
+        waiters
+            .first_key_value()
+            .map(|(&(deadline, _), &(_, caller))| (deadline, caller))
+    }
 }
 impl Drop for Hosted {
     fn drop(&mut self) {
@@ -167,16 +176,20 @@ impl Drop for Hosted {
 pub struct Sleep {
     deadline: Instant,
     registration: Option<(Arc<Driver>, u64)>,
+    caller: Caller,
 }
 /// A future that resolves `duration` from now.
+#[track_caller]
 pub fn sleep(duration: Duration) -> Sleep {
     sleep_until(Instant::now() + duration)
 }
 /// A future that resolves at `deadline` (at once if it has passed).
+#[track_caller]
 pub fn sleep_until(deadline: Instant) -> Sleep {
     Sleep {
         deadline,
         registration: None,
+        caller: std::panic::Location::caller(),
     }
 }
 impl Future for Sleep {
@@ -199,13 +212,14 @@ impl Future for Sleep {
         // scheduler lock, including replacing a task's previous waker.
         let next = cx.waker().clone();
         let key = (self.deadline, *id);
+        let caller = self.caller;
         let (removed, earliest) = {
             let mut waiters = d.waiters.lock().unwrap();
             match waiters.get(&key) {
-                Some(w) if w.will_wake(&next) => (Some(next), false),
-                Some(_) => (waiters.insert(key, next), false),
+                Some((w, _)) if w.will_wake(&next) => (Some(next), false),
+                Some(_) => (waiters.insert(key, (next, caller)).map(|(w, _)| w), false),
                 None => {
-                    waiters.insert(key, next);
+                    waiters.insert(key, (next, caller));
                     (
                         None,
                         waiters.first_key_value().is_some_and(|(k, _)| *k == key),
@@ -296,6 +310,7 @@ mod hosted_tests {
         let mut first = Sleep {
             deadline,
             registration: Some((driver.clone(), 1)),
+            caller: std::panic::Location::caller(),
         };
         assert!(Pin::new(&mut first).poll(&mut cx).is_pending());
         // The earliest deadline wakes the hosting loop; no thread starts.
@@ -307,6 +322,7 @@ mod hosted_tests {
         let mut later = Sleep {
             deadline: deadline + Duration::from_millis(400),
             registration: Some((driver.clone(), 2)),
+            caller: std::panic::Location::caller(),
         };
         assert!(Pin::new(&mut later).poll(&mut cx).is_pending());
         assert_eq!(woken.load(Ordering::SeqCst), 1);
@@ -376,15 +392,19 @@ mod waker_cleanup_tests {
             };
             driver.waiters.lock().unwrap().insert(
                 (deadline, 1),
-                Waker::from(Arc::new(CheckDrop {
-                    driver: Arc::downgrade(&driver),
-                    locked: locked.clone(),
-                    dropped: dropped.clone(),
-                })),
+                (
+                    Waker::from(Arc::new(CheckDrop {
+                        driver: Arc::downgrade(&driver),
+                        locked: locked.clone(),
+                        dropped: dropped.clone(),
+                    })),
+                    std::panic::Location::caller(),
+                ),
             );
             let mut future = Sleep {
                 deadline,
                 registration: Some((driver.clone(), 1)),
+                caller: std::panic::Location::caller(),
             };
             if mode == "ready" {
                 assert!(

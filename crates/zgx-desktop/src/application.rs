@@ -6305,6 +6305,7 @@ impl WindowManager {
         // What Wayland popups heard (winit read the socket for them).
         #[cfg(target_os = "linux")]
         crate::popup_window::dispatch_wayland();
+        wake_classify();
         // Wake tasks whose sleeps are due before the hosts poll them.
         self.timers.fire();
         if !self.active {
@@ -6387,40 +6388,56 @@ impl WindowManager {
             }
         }
         ready |= !self.factory.pending.borrow().is_empty();
+        // Each deadline with what it is, for `zgx::wake_stats`.
         let deadline = self
             .hosts
             .values()
             .flat_map(|host| {
                 [
-                    host.presentation.deadline(),
-                    host.context.ui.next_interaction_deadline(),
-                    host.frame_deadline,
+                    (WakeFor::Presentation, host.presentation.deadline()),
+                    (
+                        WakeFor::Interaction,
+                        host.context.ui.next_interaction_deadline(),
+                    ),
+                    (WakeFor::Frame, host.frame_deadline),
                     #[cfg(target_os = "macos")]
-                    host.input_draw_at,
-                    host.renderer_retry,
+                    (WakeFor::InputDraw, host.input_draw_at),
+                    (WakeFor::RendererRetry, host.renderer_retry),
                     #[cfg(windows)]
-                    host.shown_check,
-                    host.touch.hold_deadline(),
-                    host.trim_at,
-                    host.frame_save_at,
-                    host.accessibility_pacer.deadline(),
-                    host.wheel_tape.borrow().deadline(),
-                    match host.startup_trim {
-                        StartupTrim::At(at) => Some(at),
-                        _ => None,
-                    },
+                    (WakeFor::ShownCheck, host.shown_check),
+                    (WakeFor::TouchHold, host.touch.hold_deadline()),
+                    (WakeFor::Trim, host.trim_at),
+                    (WakeFor::FrameSave, host.frame_save_at),
+                    (WakeFor::Accessibility, host.accessibility_pacer.deadline()),
+                    (WakeFor::WheelTape, host.wheel_tape.borrow().deadline()),
+                    (
+                        WakeFor::StartupTrim,
+                        match host.startup_trim {
+                            StartupTrim::At(at) => Some(at),
+                            _ => None,
+                        },
+                    ),
                 ]
             })
-            .flatten()
-            .chain(self.timers.deadline())
+            .filter_map(|(what, at)| Some((at?, what)))
+            .chain(
+                self.timers
+                    .deadline_caller()
+                    .map(|(at, caller)| (at, WakeFor::Timer(caller))),
+            )
             .chain({
                 #[cfg(target_os = "macos")]
                 let menu_bar = self.menu_bar_due;
                 #[cfg(not(target_os = "macos"))]
                 let menu_bar = None;
-                menu_bar
+                menu_bar.map(|at| (at, WakeFor::MenuBar))
             })
-            .min();
+            .min_by_key(|(at, _)| *at);
+        if zgx::wake_stats::enabled() {
+            WAKE_EXPECT.set(deadline.filter(|_| !ready));
+            zgx::wake_stats::report();
+        }
+        let deadline = deadline.map(|(at, _)| at);
         event_loop.set_control_flow(if ready {
             ControlFlow::Poll
         } else if let Some(deadline) = deadline {
@@ -6428,6 +6445,66 @@ impl WindowManager {
         } else {
             ControlFlow::Wait
         });
+    }
+}
+
+/// What the event loop waits for, for `zgx::wake_stats`.
+#[derive(Clone, Copy)]
+enum WakeFor {
+    Presentation,
+    Interaction,
+    Frame,
+    #[cfg(target_os = "macos")]
+    InputDraw,
+    RendererRetry,
+    #[cfg(windows)]
+    ShownCheck,
+    TouchHold,
+    Trim,
+    FrameSave,
+    Accessibility,
+    WheelTape,
+    StartupTrim,
+    Timer(&'static std::panic::Location<'static>),
+    MenuBar,
+}
+thread_local! {
+    /// The deadline the loop last waited for (`ZGX_WAKE_STATS`).
+    static WAKE_EXPECT: std::cell::Cell<Option<(std::time::Instant, WakeFor)>> =
+        const { std::cell::Cell::new(None) };
+}
+/// Count the turn starting now (`ZGX_WAKE_STATS`): by the deadline the loop
+/// waited for when that has passed, otherwise as woken early (by the events
+/// counted beside it, or a run loop source zgx doesn't see).
+fn wake_classify() {
+    if !zgx::wake_stats::enabled() {
+        return;
+    }
+    zgx::wake_stats::count(|| "turn".into());
+    match WAKE_EXPECT.take() {
+        Some((at, what)) if std::time::Instant::now() >= at => {
+            zgx::wake_stats::count(|| match what {
+                WakeFor::Timer(caller) => {
+                    format!("deadline:timer@{}:{}", caller.file(), caller.line())
+                }
+                WakeFor::Presentation => "deadline:presentation".into(),
+                WakeFor::Interaction => "deadline:interaction".into(),
+                WakeFor::Frame => "deadline:frame".into(),
+                #[cfg(target_os = "macos")]
+                WakeFor::InputDraw => "deadline:input_draw".into(),
+                WakeFor::RendererRetry => "deadline:renderer_retry".into(),
+                #[cfg(windows)]
+                WakeFor::ShownCheck => "deadline:shown_check".into(),
+                WakeFor::TouchHold => "deadline:touch_hold".into(),
+                WakeFor::Trim => "deadline:trim".into(),
+                WakeFor::FrameSave => "deadline:frame_save".into(),
+                WakeFor::Accessibility => "deadline:accessibility".into(),
+                WakeFor::WheelTape => "deadline:wheel_tape".into(),
+                WakeFor::StartupTrim => "deadline:startup_trim".into(),
+                WakeFor::MenuBar => "deadline:menu_bar".into(),
+            });
+        }
+        _ => zgx::wake_stats::count(|| "early".into()),
     }
 }
 
@@ -6440,6 +6517,11 @@ impl ApplicationHandler<Event> for WindowManager {
         self.contain(event_loop, None, |this| this.suspended_turn());
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+        zgx::wake_stats::count(|| {
+            let name = format!("{event:?}");
+            let name = name.split(['(', ' ', '{']).next().unwrap_or_default();
+            format!("event:{name}")
+        });
         self.contain(event_loop, None, |this| {
             this.user_event_turn(event_loop, event)
         });
@@ -6454,6 +6536,11 @@ impl ApplicationHandler<Event> for WindowManager {
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        zgx::wake_stats::count(|| {
+            let name = format!("{event:?}");
+            let name = name.split(['(', ' ', '{']).next().unwrap_or_default();
+            format!("window:{name}")
+        });
         let token = self.native.get(&id).copied();
         self.contain(event_loop, token, |this| {
             this.window_event_turn(event_loop, id, event)

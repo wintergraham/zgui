@@ -25,6 +25,7 @@ pub mod components;
 
 pub mod local_time;
 pub mod timer;
+pub mod wake_stats;
 
 pub mod env;
 pub mod frame;

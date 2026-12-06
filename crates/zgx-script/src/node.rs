@@ -4168,7 +4168,16 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                 }
                 let vm = env.vm.clone();
                 let period = std::time::Duration::from_secs_f64((ms / 1000.).max(0.001));
+                // Counted by where the script made it (`ZGX_WAKE_STATS`).
+                let made = if zgx::wake_stats::enabled() {
+                    location(lua)
+                } else {
+                    None
+                };
                 let stop = env.timers.start(period, repeat, move || {
+                    if let Some(made) = &made {
+                        zgx::wake_stats::count(|| format!("ui.{name}@{made}"));
+                    }
                     let Some(vm) = vm.upgrade() else { return false };
                     match vm.call::<Option<bool>>(&f, ()) {
                         Ok(keep) => keep != Some(false),
