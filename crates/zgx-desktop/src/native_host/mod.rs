@@ -560,9 +560,15 @@ impl NativeHost {
             surfaces.sync_focus(ui, &self.natives);
         }
     }
-    /// Release what an idle window does not need.
+    /// Release what an idle window does not need: the overlay renderer's
+    /// too while it shows, as the base plane's (its shown surface stays; the
+    /// next frame makes another). `ZGX_OVERLAY_TRIM=0`: only once hidden.
     pub fn trim(&mut self) {
-        if !self.split.has_overlay()
+        static LIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let live = *LIVE.get_or_init(|| {
+            zgx::env::var_os("ZGX_OVERLAY_TRIM").is_none_or(|v| v != "0")
+        });
+        if (live || !self.split.has_overlay())
             && let Some(overlay) = &mut self.overlay
         {
             overlay.trim();

@@ -9413,6 +9413,7 @@ impl GpuRenderer {
         };
         let mut index = free.first().copied().or_else(|| pick(present));
         if index.is_none() && present.buffers.len() < budget {
+            let made = std::time::Instant::now();
             present.buffers.push((
                 layer_present::Buffer::new(&self.device, width, height)?,
                 None,
@@ -9420,8 +9421,9 @@ impl GpuRenderer {
             index = Some(present.buffers.len() - 1);
             present_log::log(|| {
                 format!(
-                    "new-surface count={} budget={budget}",
-                    present.buffers.len()
+                    "new-surface count={} budget={budget} made in {:.2} ms",
+                    present.buffers.len(),
+                    made.elapsed().as_secs_f64() * 1e3
                 )
             });
         }
