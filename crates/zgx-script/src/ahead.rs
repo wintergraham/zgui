@@ -4,22 +4,47 @@
 //! load (200 to 300 ms) compiling them, one after another.
 //!
 //! Safe as compiling at load is: an entry is the bytecode this process
-//! compiled from a file's source, used only for that same source, byte for
-//! byte. Nothing compiled is read from the disk.
+//! compiled from a file's source, used only for that same source. Entries
+//! are keyed by the source's length and two SipHash digests under keys this
+//! process drew at random (128 bits nobody outside can aim a collision at),
+//! not by the source itself: the sources of scripts never loaded (settings,
+//! pages) were kept twice over for nothing. Nothing compiled is read from
+//! the disk.
 use std::{
     collections::HashMap,
-    hash::{Hash, Hasher},
+    hash::Hasher,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
-/// Compiled scripts by their source's hash: the source and its bytecode.
-static COMPILED: Mutex<Option<HashMap<u64, (Vec<u8>, Vec<u8>)>>> = Mutex::new(None);
+/// Compiled scripts by their source's key (`Key::of`), with the source too
+/// under `ZGX_AHEAD_SOURCES=1` (kept and compared byte for byte, as before).
+static COMPILED: Mutex<Option<HashMap<Key, (Option<Vec<u8>>, Vec<u8>)>>> = Mutex::new(None);
 
-fn hash(source: &[u8]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    source.hash(&mut hasher);
-    hasher.finish()
+/// A source's length and two keyed digests of it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key(usize, u64, u64);
+impl Key {
+    fn of(source: &[u8]) -> Self {
+        use std::hash::BuildHasher;
+        // Random keys, drawn once: the same source always maps to the same
+        // key within the process, and to nothing guessable outside it.
+        static STATES: std::sync::OnceLock<(std::hash::RandomState, std::hash::RandomState)> =
+            std::sync::OnceLock::new();
+        let (a, b) = STATES.get_or_init(|| (Default::default(), Default::default()));
+        let digest = |state: &std::hash::RandomState| {
+            let mut hasher = state.build_hasher();
+            hasher.write(source);
+            hasher.finish()
+        };
+        Key(source.len(), digest(a), digest(b))
+    }
+}
+
+/// Whether entries keep their source to compare (`ZGX_AHEAD_SOURCES=1`).
+fn keeps_sources() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| zgx::env::var_os("ZGX_AHEAD_SOURCES").is_some_and(|v| v == "1"))
 }
 
 /// Start compiling every `.luau` file under `dir` (its subdirectories too),
@@ -48,15 +73,19 @@ pub fn precompile(dir: impl Into<PathBuf>) {
                             loop {
                                 let next = files.lock().unwrap_or_else(|e| e.into_inner()).next();
                                 let Some(path) = next else { return };
-                                let Ok(source) = std::fs::read(&path) else { continue };
+                                let Ok(source) = std::fs::read(&path) else {
+                                    continue;
+                                };
                                 let Ok(bytecode) = crate::build::compile(&source) else {
                                     continue;
                                 };
+                                let key = Key::of(&source);
+                                let kept = keeps_sources().then_some(source);
                                 COMPILED
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .get_or_insert_with(HashMap::new)
-                                    .insert(hash(&source), (source, bytecode));
+                                    .insert(key, (kept, bytecode));
                             }
                         })
                         .ok()
@@ -74,8 +103,11 @@ pub fn precompile(dir: impl Into<PathBuf>) {
 pub(crate) fn take(source: &[u8]) -> Option<Vec<u8>> {
     let mut compiled = COMPILED.lock().unwrap_or_else(|e| e.into_inner());
     let map = compiled.as_mut()?;
-    let key = hash(source);
-    if map.get(&key).is_some_and(|(stored, _)| stored == source) {
+    let key = Key::of(source);
+    if map
+        .get(&key)
+        .is_some_and(|(stored, _)| stored.as_deref().is_none_or(|stored| stored == source))
+    {
         return map.remove(&key).map(|(_, bytecode)| bytecode);
     }
     None
@@ -83,16 +115,49 @@ pub(crate) fn take(source: &[u8]) -> Option<Vec<u8>> {
 
 /// The `.luau` files under `dir`, with their sizes.
 fn collect(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_dir() {
-            if !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')) {
+            if !path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+            {
                 collect(&path, out);
             }
         } else if path.extension().is_some_and(|ext| ext == "luau") {
             out.push((path, meta.len()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bytecode_is_given_for_its_own_source_only() {
+        let dir = std::env::temp_dir().join(format!("zgx-ahead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = b"return 1 + 2".to_vec();
+        std::fs::write(dir.join("a.luau"), &source).unwrap();
+        super::precompile(&dir);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while super::COMPILED
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|m| m.is_empty())
+        {
+            assert!(std::time::Instant::now() < deadline, "nothing compiled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // An edit of the same length is not the source compiled.
+        assert!(super::take(b"return 1 + 3").is_none());
+        assert!(super::take(&source).is_some_and(|bytecode| !bytecode.is_empty()));
+        // Taken: a reload compiles as usual.
+        assert!(super::take(&source).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
