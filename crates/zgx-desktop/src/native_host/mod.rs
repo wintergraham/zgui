@@ -45,6 +45,54 @@ use dcomp as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
+/// What a plan of the planes (`NativeHost::plan`) is made from: while it is
+/// the same, so is the plan, and a turn with nothing to draw skips it (the
+/// split walks every paint item of the scene). The scene's flushes that
+/// damaged or scrolled, its geometry (layout and transforms, which move a
+/// native view without painting) and its nodes, the native views mounted,
+/// and the zoom, scale and viewport.
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[cfg_attr(
+    not(any(target_os = "macos", all(windows, feature = "webview2"), test)),
+    allow(dead_code)
+)]
+struct PlanKey {
+    flushes: u64,
+    geometry: u64,
+    content: u64,
+    natives: u64,
+    zoom: u32,
+    scale: u32,
+    viewport: [u32; 4],
+}
+#[cfg_attr(
+    not(any(target_os = "macos", all(windows, feature = "webview2"), test)),
+    allow(dead_code)
+)]
+impl PlanKey {
+    fn of(scene: &Scene, natives: &NativeViews, scale: f32, zoom: f32) -> Self {
+        let viewport = scene.bounds(scene.root());
+        Self {
+            flushes: scene.flush_serial(),
+            geometry: scene.geometry_revision(),
+            content: scene.content_revision(),
+            natives: natives.revision(),
+            zoom: zoom.to_bits(),
+            scale: scale.to_bits(),
+            viewport: [viewport.x, viewport.y, viewport.width, viewport.height].map(f32::to_bits),
+        }
+    }
+}
+/// `ZGX_PLAN_SKIP=0`: plan the planes every turn, as before.
+#[cfg_attr(
+    not(any(target_os = "macos", all(windows, feature = "webview2"))),
+    allow(dead_code)
+)]
+fn plan_skips() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| zgx::env::var_os("ZGX_PLAN_SKIP").is_none_or(|v| v != "0"))
+}
+
 /// How long frames keep to the plain layer after native views move (see
 /// `GpuRenderer::present_plain_for`): long enough to cover a scroll's
 /// momentum or an animation's frames in between.
@@ -63,6 +111,9 @@ pub(crate) struct NativeHost {
     /// The window's zoom (`Ui::zoom`) at the last plan.
     #[cfg(any(target_os = "macos", windows))]
     zoom: f32,
+    /// What the last plan was made from (`PlanKey`); `None` plans again.
+    #[cfg(any(target_os = "macos", all(windows, feature = "webview2")))]
+    planned: Option<PlanKey>,
     /// The window's DirectComposition tree, made with its renderer.
     #[cfg(all(windows, feature = "webview2"))]
     composition: Option<Rc<dcomp::Composition>>,
@@ -126,6 +177,8 @@ impl NativeHost {
             placed: Rc::new(PlaneSplit::default()),
             #[cfg(any(target_os = "macos", windows))]
             zoom: 1.,
+            #[cfg(any(target_os = "macos", all(windows, feature = "webview2")))]
+            planned: None,
             #[cfg(all(windows, feature = "webview2"))]
             composition: None,
             #[cfg(any(target_os = "macos", windows))]
@@ -192,6 +245,14 @@ impl NativeHost {
     /// Whether this window has native views to keep up (now or last frame).
     pub fn active(&self) -> bool {
         !self.natives.is_empty() || !self.split.is_empty()
+    }
+    /// The next `plan` is made whatever changed (a forced frame, a renderer
+    /// made again).
+    pub fn replan(&mut self) {
+        #[cfg(any(target_os = "macos", all(windows, feature = "webview2")))]
+        {
+            self.planned = None;
+        }
     }
     /// This frame's split of the paint around native views (`plan`).
     pub fn split(&self) -> &zgx::native_view::PlaneSplit {
@@ -290,8 +351,17 @@ impl NativeHost {
         renderer.present_with_native_views(self.active());
         // Unsupported (no runtime, no surfaces): native nodes paint placeholders.
         if !self.active() || !self.natives.supported() {
+            self.planned = None;
             return Ok(Vec::new());
         }
+        // Nothing it is made from changed since the last plan (a turn with
+        // nothing to draw): the split, the views' places and both planes'
+        // renderers stand as they are.
+        let key = PlanKey::of(scene, &self.natives, scale, zoom);
+        if self.surfaces.is_some() && self.planned == Some(key) && plan_skips() {
+            return Ok(Vec::new());
+        }
+        self.planned = Some(key);
         if self.surfaces.is_none() {
             let router = platform::Router {
                 scene: self.scene.clone(),
@@ -751,4 +821,61 @@ fn shapes(clip: Rect, rounded: &[zgx::scene::RoundRect], levels: usize) -> Vec<O
     shapes.truncate(levels);
     shapes.resize(levels, None);
     shapes
+}
+
+#[cfg(test)]
+mod plan_key_tests {
+    use super::PlanKey;
+    use zgx::{
+        native_view::{NativeContent, NativeViews},
+        scene::{Color, NodeKind, Scene, Style, Transform},
+    };
+
+    fn scene() -> (Scene, zgx::scene::NodeId) {
+        let mut scene = Scene::new(800., 600.);
+        let page = scene.append(
+            scene.root(),
+            NodeKind::Rect(Color(0, 0, 0, 0)),
+            Style {
+                width: Some(400.),
+                height: Some(300.),
+                ..Style::default()
+            },
+        );
+        scene.flush();
+        (scene, page)
+    }
+
+    #[test]
+    fn a_turn_with_nothing_new_keeps_the_plan() {
+        let (mut scene, _) = scene();
+        let natives = NativeViews::new();
+        let planned = PlanKey::of(&scene, &natives, 2., 1.);
+        let report = scene.flush();
+        assert!(report.is_idle());
+        assert_eq!(PlanKey::of(&scene, &natives, 2., 1.), planned);
+    }
+
+    #[test]
+    fn what_moves_or_mounts_a_native_view_plans_again() {
+        let (mut scene, page) = scene();
+        let natives = NativeViews::new();
+        let planned = PlanKey::of(&scene, &natives, 2., 1.);
+        // Moved by a transform, painting nothing of its own.
+        scene.set_transform(page, Transform { x: 10., y: 0. });
+        scene.flush();
+        let moved = PlanKey::of(&scene, &natives, 2., 1.);
+        assert_ne!(moved, planned);
+        // A view mounted on a node.
+        let _view = natives.register(page, NativeContent::Platform(std::rc::Rc::new(())));
+        let mounted = PlanKey::of(&scene, &natives, 2., 1.);
+        assert_ne!(mounted, moved);
+        // Resized, zoomed or on another display's scale.
+        scene.resize(900., 600.);
+        scene.flush();
+        let resized = PlanKey::of(&scene, &natives, 2., 1.);
+        assert_ne!(resized, mounted);
+        assert_ne!(PlanKey::of(&scene, &natives, 2., 1.25), resized);
+        assert_ne!(PlanKey::of(&scene, &natives, 1., 1.), resized);
+    }
 }

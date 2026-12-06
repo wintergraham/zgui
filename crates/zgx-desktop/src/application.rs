@@ -2162,7 +2162,11 @@ impl Host {
             &report.damage
         };
         // Native views: split this frame's paint into the planes under and
-        // over them; paint moving between planes repaints on both.
+        // over them; paint moving between planes repaints on both. A turn
+        // with nothing new skips it (`PlanKey`); a forced frame never does.
+        if self.force {
+            self.native.replan();
+        }
         let planned = match &mut self.renderer {
             Some(renderer) if self.native.active() => {
                 let zoom = self.context.ui.zoom() as f32;

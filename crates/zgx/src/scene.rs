@@ -7626,7 +7626,9 @@ impl Scene {
             false => self.arrange::<false>(id, x, y, report, false, 0, &mut None),
         }
     }
-    pub(crate) fn geometry_revision(&self) -> u64 {
+    /// Changes whenever layout runs or a transform changes: anything that
+    /// can move a node, painted or not (a native view's placeholder).
+    pub fn geometry_revision(&self) -> u64 {
         self.geometry_revision
     }
     pub(crate) fn layout_revision(&self) -> u64 {
