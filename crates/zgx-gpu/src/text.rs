@@ -1448,8 +1448,12 @@ pub(crate) fn truncated(
     use zgx::text_layout::TextOverflow;
     let options = rich.options();
     let (starts, kept, rows) = (&rows.starts, &rows.kept, &rows.rows);
-    let overflow =
-        rows.len() > limit || width.is_some_and(|w| rows.iter().take(limit).any(|r| r.3 > w));
+    // A row fits where it was broken (`wrap_width`): a box sized to its text
+    // by summing padding and siblings can come out a float step narrower than
+    // the line ("Gmail", 32.6375 wide, in a box of 32.637497), which must not
+    // cut it.
+    let overflow = rows.len() > limit
+        || wrap_width(width).is_some_and(|w| rows.iter().take(limit).any(|r| r.3 > w));
     if !overflow {
         return None;
     }
@@ -1908,6 +1912,38 @@ mod rich_tests {
                 }
                 layout.selection(0..text.len());
             }
+        }
+    }
+    /// A label in a box a float step narrower than its line (the box its
+    /// parent's width less padding and siblings left it) shows whole.
+    #[test]
+    fn ellipsis_leaves_a_line_a_float_step_wider_than_its_box() {
+        use zgx::text_layout::{TextOptions, TextOverflow};
+        let mut fonts = FontSystem::new();
+        for text in ["Gmail", "ChatGPT", "Google Translate"] {
+            let rich = RichText::new(
+                text,
+                vec![TextRun {
+                    range: 0..text.len(),
+                    font_size: 12.5,
+                    ..Default::default()
+                }],
+            )
+            .unwrap()
+            .with_options(TextOptions {
+                overflow: TextOverflow::Ellipsis,
+                line_clamp: std::num::NonZeroU32::new(1),
+            });
+            let width = rich_buffer(&mut fonts, &rich, None, None)
+                .layout_runs()
+                .map(|row| row.line_w)
+                .fold(0., f32::max);
+            let narrower = f32::from_bits(width.to_bits() - 1);
+            let buffer = rich_buffer(&mut fonts, &rich, Some(narrower), None);
+            assert!(
+                !buffer.lines.iter().any(|line| line.text().contains('…')),
+                "{text:?} ({width}) cut in {narrower}"
+            );
         }
     }
     #[test]
