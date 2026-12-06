@@ -19,7 +19,7 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{NSView, NSWindow};
-use objc2_foundation::{NSArray, NSObject, NSPoint};
+use objc2_foundation::{MainThreadMarker, NSArray, NSObject, NSPoint};
 use std::{cell::RefCell, ffi::c_void, sync::Mutex};
 
 use crate::{Adapter, event::QueuedEvents};
@@ -91,10 +91,26 @@ unsafe extern "C" fn superclass(this: &NSView, _cmd: Sel) -> Option<&AnyClass> {
     associated.ivars().prev_class.superclass()
 }
 
+/// Runs `f` on the adapter's state when this call may use it: on the main thread, with the state free. An
+/// Accessibility query can arrive on another thread (one this process sends itself, such as an app's own agent asking
+/// for the focused element while it is in front) or while the main thread already holds the state; the RefCell would
+/// panic there, and a panic can't unwind out of these `extern "C"` overrides, so it aborted the process. Such a call
+/// falls back to the superclass instead.
+fn with_state<R>(
+    associated: &AssociatedObject,
+    f: impl FnOnce(&mut AssociatedObjectState) -> R,
+) -> Option<R> {
+    MainThreadMarker::new()?;
+    let mut state = associated.ivars().state.try_borrow_mut().ok()?;
+    state.as_mut().map(f)
+}
+
 unsafe extern "C" fn children(this: &NSView, _cmd: Sel) -> *mut NSArray<NSObject> {
     let associated = associated_object(this);
-    if let Some(state) = associated.ivars().state.borrow_mut().as_mut() {
-        return state.adapter.view_children(&mut *state.activation_handler);
+    if let Some(children) = with_state(associated, |state| {
+        state.adapter.view_children(&mut *state.activation_handler)
+    }) {
+        return children;
     }
     unsafe {
         msg_send![
@@ -106,8 +122,10 @@ unsafe extern "C" fn children(this: &NSView, _cmd: Sel) -> *mut NSArray<NSObject
 
 unsafe extern "C" fn focus(this: &NSView, _cmd: Sel) -> *mut NSObject {
     let associated = associated_object(this);
-    if let Some(state) = associated.ivars().state.borrow_mut().as_mut() {
-        return state.adapter.focus(&mut *state.activation_handler);
+    if let Some(focus) = with_state(associated, |state| {
+        state.adapter.focus(&mut *state.activation_handler)
+    }) {
+        return focus;
     }
     unsafe {
         msg_send![
@@ -119,10 +137,10 @@ unsafe extern "C" fn focus(this: &NSView, _cmd: Sel) -> *mut NSObject {
 
 unsafe extern "C" fn hit_test(this: &NSView, _cmd: Sel, point: NSPoint) -> *mut NSObject {
     let associated = associated_object(this);
-    if let Some(state) = associated.ivars().state.borrow_mut().as_mut() {
-        return state
-            .adapter
-            .hit_test(point, &mut *state.activation_handler);
+    if let Some(hit) = with_state(associated, |state| {
+        state.adapter.hit_test(point, &mut *state.activation_handler)
+    }) {
+        return hit;
     }
     unsafe {
         msg_send![
