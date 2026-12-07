@@ -2295,6 +2295,37 @@ impl InputDispatcher {
     pub fn dispatch(&self, scene: &Rc<RefCell<Scene>>, event: InputEvent) -> DispatchResult {
         self.dispatch_impl(scene, event, None, true)
     }
+    /// `dispatch(Blur)` for a window that only lost the keyboard to one of
+    /// its own native views (a web page focused as its tab is pressed) and
+    /// is still in front: what is focused hears the blur, and a press held
+    /// goes on, its capture with it. A plain `Blur` ends the capture without
+    /// a word to the node that had it, so the rest of the press went to
+    /// whatever lay under the pointer: a tab slid along its strip stopped
+    /// under the next tab, and never heard its release.
+    pub fn blur_keeping_pointer(&self, scene: &Rc<RefCell<Scene>>) -> DispatchResult {
+        let held = {
+            let s = self.state.borrow();
+            (s.captured, s.capture_button, s.pressed, s.capture_on_move)
+        };
+        let result = self.dispatch(scene, InputEvent::Blur);
+        let (captured, button, pressed, on_move) = held;
+        let live = |id: &NodeId| self.enabled(&scene.borrow(), *id);
+        let captured = captured.filter(live);
+        let pressed = pressed.filter(live);
+        let on_move = on_move.filter(live);
+        let mut s = self.state.borrow_mut();
+        if s.captured.is_none() && captured.is_some() {
+            s.captured = captured;
+            s.capture_button = button;
+        }
+        if s.pressed.is_none() {
+            s.pressed = pressed;
+        }
+        if s.capture_on_move.is_none() {
+            s.capture_on_move = on_move;
+        }
+        result
+    }
     /// Dispatch native-style pointer modifiers and multi-click recognition.
     /// Clicks cycle 1, 2, 3 within 500 ms and four logical pixels on one target/button.
     pub fn dispatch_with_modifiers(

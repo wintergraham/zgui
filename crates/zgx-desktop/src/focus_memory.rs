@@ -25,8 +25,10 @@ impl FocusMemory {
         ui.scene.borrow_mut().prepare_layout();
         if cancel_pointer {
             ui.input.dispatch(&ui.scene, InputEvent::PointerCancel);
+            ui.input.dispatch(&ui.scene, InputEvent::Blur);
+        } else {
+            ui.input.blur_keeping_pointer(&ui.scene);
         }
-        ui.input.dispatch(&ui.scene, InputEvent::Blur);
     }
     pub(crate) fn activate(&mut self, ui: &Ui) {
         if !self.inactive {
@@ -101,6 +103,31 @@ mod tests {
             button: PointerButton::Primary,
         });
         assert_eq!(clicks.get(), 0);
+    }
+    #[test]
+    fn a_press_goes_on_when_only_the_keyboard_leaves() {
+        use zgx::input::PointerButton;
+        let mut ui = Ui::new(320., 200.);
+        let clicks = Rc::new(Cell::new(0));
+        let count = clicks.clone();
+        let node = ui.button(ui.root(), "Click", 120., move || count.set(count.get() + 1));
+        ui.dispatch(InputEvent::PointerDown {
+            x: 5.,
+            y: 5.,
+            button: PointerButton::Primary,
+        });
+        assert_eq!(ui.input.captured(), Some(node));
+        let mut memory = FocusMemory::default();
+        memory.deactivate_keeping_pointer(&ui);
+        // The press still has the pointer, wherever it goes.
+        assert_eq!(ui.input.captured(), Some(node));
+        ui.dispatch(InputEvent::PointerUp {
+            x: 5.,
+            y: 5.,
+            button: PointerButton::Primary,
+        });
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(ui.input.captured(), None);
     }
     #[test]
     fn removed_or_disabled_targets_are_not_restored() {
