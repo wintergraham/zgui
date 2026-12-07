@@ -5697,6 +5697,13 @@ impl GpuRenderer {
             self.height as f32 / self.scale,
         );
         if MODE != PATCH {
+            // A device lost since the frame began fails the frame here, as
+            // `render_inner` does before it: a viewport buffer made on it is
+            // invalid, and filling it panicked in wgpu (`get_mapped_range`,
+            // after a driver reset as a window resized: Ask's ASK-550).
+            if let Some(reason) = self.context.lost() {
+                return Err(GpuError::device_lost(&reason));
+            }
             self.select_viewport(viewport.width, viewport.height);
         }
         // Whether the scene's own damage covers the window (not a repaint
