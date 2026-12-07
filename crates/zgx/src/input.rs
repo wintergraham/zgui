@@ -1364,7 +1364,7 @@ impl InputDispatcher {
         match frozen {
             Some(true) => return,
             Some(false) => {
-                let hit = self.hit_target(&scene.borrow(), x, y);
+                let hit = self.hover_target(&scene.borrow(), x, y);
                 if self.state.borrow().hover.first().copied() != hit {
                     self.state.borrow_mut().hover_frozen = Some(true);
                     self.set_hover(scene, None);
@@ -1373,7 +1373,7 @@ impl InputDispatcher {
             }
             None => {}
         }
-        let hit = self.hit_target(&scene.borrow(), x, y);
+        let hit = self.hover_target(&scene.borrow(), x, y);
         self.set_hover(scene, hit);
     }
     /// A trackpad gesture began scrolling (its fingers, or its momentum):
@@ -2259,9 +2259,29 @@ impl InputDispatcher {
     fn hit_target(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
         self.hit_target_for(scene, x, y, false)
     }
+    /// What the pointer at `x`, `y` hovers: what a press reaches, or the
+    /// parent of a disabled node under it. A disabled node takes no input,
+    /// hover included, but the pointer is still inside its ancestors, as
+    /// over a disabled button in the DOM: they stay hovered. A
+    /// card that hid when the pointer left it went as the pointer crossed a
+    /// disabled button on it, and came back once the button slid away.
+    fn hover_target(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
+        self.pointer_targets(scene, x, y, false).1
+    }
     /// What a press at `x`, `y` reaches; `secondary` for a secondary press,
     /// which passes through `secondary_passes` nodes.
     fn hit_target_for(&self, scene: &Scene, x: f32, y: f32, secondary: bool) -> Option<NodeId> {
+        self.pointer_targets(scene, x, y, secondary).0
+    }
+    /// What a press at `x`, `y` reaches, and what the pointer there hovers
+    /// (`hover_target`): the same, but over a disabled node.
+    fn pointer_targets(
+        &self,
+        scene: &Scene,
+        x: f32,
+        y: f32,
+        secondary: bool,
+    ) -> (Option<NodeId>, Option<NodeId>) {
         let mut fallback = None;
         'hits: for hit in scene.hit_test_all(x, y) {
             if !self.receives_pointer(scene, hit) {
@@ -2274,7 +2294,7 @@ impl InputDispatcher {
                     continue 'hits;
                 }
                 if options.is_some_and(|options| options.disabled) {
-                    return None;
+                    return (None, scene.parent(id));
                 }
                 if self.has_listeners(id) {
                     // A document-level capture listener must not make an empty overlay
@@ -2283,12 +2303,14 @@ impl InputDispatcher {
                         fallback = Some(id);
                         break;
                     }
-                    return self.enabled(scene, id).then_some(id);
+                    let target = self.enabled(scene, id).then_some(id);
+                    return (target, target);
                 }
                 node = scene.parent(id);
             }
         }
-        fallback.filter(|id| self.enabled(scene, *id))
+        let target = fallback.filter(|id| self.enabled(scene, *id));
+        (target, target)
     }
     /// Route `event` as the platform delivers it: pointer events to what is
     /// under the pointer or captures it, keys to the focused node.
@@ -2542,10 +2564,11 @@ impl InputDispatcher {
             | InputEvent::FileDrop { x, y, .. }
             | InputEvent::FilesDrop { x, y, .. }
             | InputEvent::FilesDropRejected { x, y, .. } => {
-                self.hit_target_for(&scene.borrow(), *x, *y, secondary)
+                self.pointer_targets(&scene.borrow(), *x, *y, secondary)
             }
-            _ => None,
+            _ => (None, None),
         };
+        let (hit, hovered) = hit;
         if matches!(event, InputEvent::PointerMove { .. }) {
             let mut state = self.state.borrow_mut();
             if state
@@ -2560,7 +2583,7 @@ impl InputDispatcher {
             event,
             InputEvent::PointerMove { .. } | InputEvent::PointerLeave
         ) {
-            self.set_hover(scene, hit);
+            self.set_hover(scene, hovered);
         }
         let target = match &event {
             InputEvent::PointerDown { .. }
