@@ -108,9 +108,14 @@ mod tests {
     fn a_press_goes_on_when_only_the_keyboard_leaves() {
         use zgx::input::PointerButton;
         let mut ui = Ui::new(320., 200.);
-        let clicks = Rc::new(Cell::new(0));
-        let count = clicks.clone();
-        let node = ui.button(ui.root(), "Click", 120., move || count.set(count.get() + 1));
+        let node = ui.button(ui.root(), "Slide", 120., || {});
+        let releases = Rc::new(Cell::new(0));
+        let count = releases.clone();
+        ui.on_event(node, true, move |event| match event.event {
+            InputEvent::PointerDown { .. } => event.capture_pointer(),
+            InputEvent::PointerUp { .. } => count.set(count.get() + 1),
+            _ => {}
+        });
         ui.dispatch(InputEvent::PointerDown {
             x: 5.,
             y: 5.,
@@ -119,14 +124,15 @@ mod tests {
         assert_eq!(ui.input.captured(), Some(node));
         let mut memory = FocusMemory::default();
         memory.deactivate_keeping_pointer(&ui);
-        // The press still has the pointer, wherever it goes.
+        // The press still has the pointer, wherever it goes: let go away
+        // from the node, the node hears it.
         assert_eq!(ui.input.captured(), Some(node));
         ui.dispatch(InputEvent::PointerUp {
-            x: 5.,
-            y: 5.,
+            x: 300.,
+            y: 190.,
             button: PointerButton::Primary,
         });
-        assert_eq!(clicks.get(), 1);
+        assert_eq!(releases.get(), 1);
         assert_eq!(ui.input.captured(), None);
     }
     #[test]
