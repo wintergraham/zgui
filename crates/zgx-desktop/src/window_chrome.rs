@@ -208,7 +208,9 @@ pub(crate) fn titlebar_area(
 }
 
 #[cfg(windows)]
-pub(crate) use win::{CaptionHost, any_button_down, fit_work_area, in_front, in_size_move, menu_theme};
+pub(crate) use win::{
+    CaptionHost, any_button_down, fit_work_area, in_front, in_size_move, input_waiting, menu_theme,
+};
 
 #[cfg(windows)]
 mod win {
@@ -769,6 +771,19 @@ mod win {
     /// timer wakes it every frame (`subclass`).
     pub(crate) fn in_size_move() -> bool {
         SIZE_MOVE.with(|count| count.get() > 0)
+    }
+
+    /// Whether the thread's queue holds pointer or keyboard input now (the
+    /// system's move loop reads it after every posted message, `in_size_move`).
+    pub(crate) fn input_waiting() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetQueueStatus, QS_KEY, QS_MOUSEBUTTON, QS_MOUSEMOVE,
+        };
+        // SAFETY: reads this thread's queue; the high word is what is in it
+        // now (the low word, what came since the last ask, isn't used: winit
+        // waits with `MWMO_INPUTAVAILABLE`).
+        let status = unsafe { GetQueueStatus(QS_KEY | QS_MOUSEMOVE | QS_MOUSEBUTTON) };
+        status >> 16 != 0
     }
 
     /// Whether `window` is the foreground window: as it "loses focus",

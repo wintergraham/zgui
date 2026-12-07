@@ -6427,9 +6427,12 @@ impl ApplicationHandler<Event> for WindowManager {
         // winit's for `about_to_wait`, so the turn runs here, on the wakes
         // its timer sends (window_chrome `in_size_move`). Without it, tasks
         // (an app's own loop among them), timers and frames stopped for the
-        // whole drag.
+        // whole drag. Not while the pointer or keyboard has a message
+        // waiting: posted events come ahead of input, and with a turn longer
+        // than a refresh the next frame's was always there first, so the
+        // loop never had the pointer again and the window froze under it.
         #[cfg(windows)]
-        if crate::window_chrome::in_size_move() {
+        if crate::window_chrome::in_size_move() && !crate::window_chrome::input_waiting() {
             self.contain(event_loop, None, |this| this.about_to_wait_turn(event_loop));
         }
     }
