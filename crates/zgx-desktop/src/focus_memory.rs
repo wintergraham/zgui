@@ -25,8 +25,10 @@ impl FocusMemory {
         ui.scene.borrow_mut().prepare_layout();
         if cancel_pointer {
             ui.input.dispatch(&ui.scene, InputEvent::PointerCancel);
+            ui.input.dispatch(&ui.scene, InputEvent::Blur);
+        } else {
+            ui.input.blur_keeping_pointer(&ui.scene);
         }
-        ui.input.dispatch(&ui.scene, InputEvent::Blur);
     }
     pub(crate) fn activate(&mut self, ui: &Ui) {
         if !self.inactive {
@@ -101,6 +103,37 @@ mod tests {
             button: PointerButton::Primary,
         });
         assert_eq!(clicks.get(), 0);
+    }
+    #[test]
+    fn a_press_goes_on_when_only_the_keyboard_leaves() {
+        use zgx::input::PointerButton;
+        let mut ui = Ui::new(320., 200.);
+        let node = ui.button(ui.root(), "Slide", 120., || {});
+        let releases = Rc::new(Cell::new(0));
+        let count = releases.clone();
+        ui.on_event(node, true, move |event| match event.event {
+            InputEvent::PointerDown { .. } => event.capture_pointer(),
+            InputEvent::PointerUp { .. } => count.set(count.get() + 1),
+            _ => {}
+        });
+        ui.dispatch(InputEvent::PointerDown {
+            x: 5.,
+            y: 5.,
+            button: PointerButton::Primary,
+        });
+        assert_eq!(ui.input.captured(), Some(node));
+        let mut memory = FocusMemory::default();
+        memory.deactivate_keeping_pointer(&ui);
+        // The press still has the pointer, wherever it goes: let go away
+        // from the node, the node hears it.
+        assert_eq!(ui.input.captured(), Some(node));
+        ui.dispatch(InputEvent::PointerUp {
+            x: 300.,
+            y: 190.,
+            button: PointerButton::Primary,
+        });
+        assert_eq!(releases.get(), 1);
+        assert_eq!(ui.input.captured(), None);
     }
     #[test]
     fn removed_or_disabled_targets_are_not_restored() {
