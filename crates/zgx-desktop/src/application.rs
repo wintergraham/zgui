@@ -199,6 +199,7 @@ enum WindowCommand {
         dy: f64,
     },
     LoseGpu,
+    WarmGpu,
     ContextMenu {
         entries: Vec<crate::AppMenuEntry>,
         x: f64,
@@ -237,6 +238,7 @@ impl WindowState {
             WindowCommand::Drag
             | WindowCommand::RefreshInfo
             | WindowCommand::LoseGpu
+            | WindowCommand::WarmGpu
             | WindowCommand::WindowButtons { .. }
             | WindowCommand::ContextMenu { .. } => {}
             WindowCommand::Title(title) => options.title.clone_from(title),
@@ -386,6 +388,13 @@ impl WindowHandle {
     /// draws on. Other windows on the same device recover alike.
     pub fn debug_lose_gpu(&self) {
         self.command(WindowCommand::LoseGpu);
+    }
+    /// Input the window never saw is about to change it (a shortcut a
+    /// native view or the menu bar took): wake the GPU now if the window
+    /// idled, as its own input would, so the frame that follows need not
+    /// wait for it to wake. Nothing on other platforms.
+    pub fn warm_gpu(&self) {
+        self.command(WindowCommand::WarmGpu);
     }
     /// Queue a validated application menu action for this window's focused UI.
     pub fn dispatch_menu_action(&self, action: impl Into<crate::MenuAction>) {
@@ -3238,6 +3247,11 @@ impl Host {
                     renderer.context().debug_lose_device();
                 }
                 window.request_redraw();
+            }
+            WindowCommand::WarmGpu => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.warm_up();
+                }
             }
             WindowCommand::Title(title) => window.set_title(&title),
             WindowCommand::Size(width, height) => {
