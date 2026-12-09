@@ -8173,6 +8173,45 @@ impl Scene {
     pub fn has_backdrop_blur(&self) -> bool {
         !self.blur_nodes.is_empty()
     }
+    /// Visible backdrop-blur regions (world bounds + blur radius) for damage
+    /// expansion and culling; ignores hidden/zero-opacity/empty blur nodes.
+    pub fn visible_blur_bounds(&self) -> Vec<(Rect, f32)> {
+        if self.blur_nodes.is_empty() {
+            return Vec::new();
+        }
+        self.blur_nodes
+            .iter()
+            .filter_map(|id| {
+                let (bounds, effects, _) = self.world(*id);
+                if effects.opacity <= 0.0 {
+                    return None;
+                }
+                let radius = effects.blur_radius;
+                if radius <= 0.0 {
+                    return None;
+                }
+                let bounds = match self.transformed {
+                    0 => bounds,
+                    _ => self.transformed_bounds(*id),
+                };
+                (bounds.width > 0.0 && bounds.height > 0.0).then_some((bounds, radius))
+            })
+            .collect()
+    }
+    /// True when at least one visible node currently applies a backdrop blur.
+    pub fn has_visible_backdrop_blur(&self) -> bool {
+        self.blur_nodes.iter().any(|id| {
+            let (bounds, effects, _) = self.world(*id);
+            if effects.opacity <= 0.0 || effects.blur_radius <= 0.0 {
+                return false;
+            }
+            let bounds = match self.transformed {
+                0 => bounds,
+                _ => self.transformed_bounds(*id),
+            };
+            bounds.width > 0.0 && bounds.height > 0.0
+        })
+    }
     /// The paint items in paint order: the window's with `None` (popups left
     /// out), or popup `root`'s alone.
     pub fn layer_items(&self, root: Option<NodeId>) -> Vec<PaintItem<'_>> {

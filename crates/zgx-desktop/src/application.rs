@@ -4735,15 +4735,40 @@ impl Host {
         // A timed interaction (a caret's blink) waits out the refresh too.
         #[cfg(target_os = "macos")]
         let due = due && self.input_draw_at.is_none_or(|at| at <= std::time::Instant::now());
-        // Input draws at once: presents replace one another until the
-        // compositor takes the newest (`present_mode`), so a key typed
-        // mid-refresh shows on the next, as it does at rest.
+        // Cap unpaced and input-triggered redraws on Windows to at most once
+        // per display refresh (matching macOS), preventing high-rate pointer
+        // events or shell wakes from flooding Mailbox/Present1(0) and blowing
+        // past DXGI dirty-rect tracking (`UNSEEN_KEPT`).
         #[cfg(windows)]
-        let paced = !std::mem::take(&mut self.input_arrived)
-            && self
-                .display_link
-                .as_ref()
-                .is_some_and(|link| link.running());
+        let paced = {
+            let now = std::time::Instant::now();
+            let hold = if self.input_arrived {
+                input_draw_hold(self.presented_at, self.frame_interval, now)
+            } else {
+                None
+            };
+            let input_ready = self.input_arrived && hold.is_none();
+            self.input_draw_at = hold;
+            if input_ready {
+                self.input_arrived = false;
+            }
+            let paced = !input_ready
+                && self
+                    .display_link
+                    .as_ref()
+                    .is_some_and(|link| link.running());
+            let held = if paced || self.frame_arrived {
+                None
+            } else {
+                input_draw_hold(self.presented_at, self.frame_interval, now)
+            };
+            if held.is_some() {
+                self.input_draw_at = held;
+            }
+            paced || held.is_some()
+        };
+        #[cfg(windows)]
+        let due = due && self.input_draw_at.is_none_or(|at| at <= std::time::Instant::now());
         #[cfg(not(any(target_os = "macos", windows)))]
         let paced = false;
         // A present found the window occluded and nothing from the platform

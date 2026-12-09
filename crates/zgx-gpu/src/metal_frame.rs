@@ -69,18 +69,26 @@ struct Polylines {
     plain: Pipeline,
 }
 
-/// effects.wgsl's passes: across into the scratch atlas, down into the
-/// effect atlas.
+/// effects.wgsl's passes: optional reduce into the effect atlas, across into
+/// the scratch atlas, down into the effect atlas.
 struct Effects {
+    reduce: Pipeline,
     across: Pipeline,
     down: Pipeline,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EffectStage {
+    Reduce,
+    Across,
+    Down,
+}
+
 /// A pass of layer effects (`effects.rs`) into `target`: the effect atlas
-/// (`down`, its other slots kept) or the scratch atlas.
+/// (`Reduce` / `Down`, its other slots kept) or the scratch atlas (`Across`).
 pub(crate) struct EffectPass {
     pub(crate) target: Texture,
-    pub(crate) down: bool,
+    pub(crate) stage: EffectStage,
     pub(crate) draws: Vec<EffectDraw>,
 }
 
@@ -243,6 +251,7 @@ fn compile_effects(device: &ProtocolObject<dyn MTLDevice>) -> Option<Effects> {
             .ok()
     };
     Some(Effects {
+        reduce: pipeline("fs_reduce")?,
         across: pipeline("fs_across")?,
         down: pipeline("fs_down")?,
     })
@@ -442,15 +451,15 @@ impl MetalFrame {
         let buffer = self.queue.commandBuffer().expect("a command buffer");
         for effect in effects {
             let pipelines = self.effect_pipelines().expect("checked by `effects`");
-            let load = match effect.down {
-                true => MTLLoadAction::Load,
-                false => MTLLoadAction::Clear,
+            let load = match effect.stage {
+                EffectStage::Across => MTLLoadAction::Clear,
+                EffectStage::Reduce | EffectStage::Down => MTLLoadAction::Load,
             };
             let encoder = pass(&buffer, &effect.target, load);
-            encoder.setRenderPipelineState(if effect.down {
-                &pipelines.down
-            } else {
-                &pipelines.across
+            encoder.setRenderPipelineState(match effect.stage {
+                EffectStage::Reduce => &pipelines.reduce,
+                EffectStage::Across => &pipelines.across,
+                EffectStage::Down => &pipelines.down,
             });
             // SAFETY: The frame's live vertex buffer, live textures for both
             // of effects.wgsl's slots, and four-vertex strips of instances

@@ -91,6 +91,30 @@ impl SvgCache {
         height: f32,
         scale: f32,
     ) -> Result<Arc<ImageData>, GpuError> {
+        self.get_inner(node, source, width, height, scale, false)
+    }
+    /// Like [`SvgCache::get`], but caches tinted SVGs as an untinted white
+    /// alpha mask (`[255, 255, 255, curve[a]]`) so the GPU shader applies the
+    /// tint color without CPU re-rasterization or duplicate atlas cells.
+    pub fn get_mask(
+        &mut self,
+        node: NodeId,
+        source: &Arc<SvgData>,
+        width: f32,
+        height: f32,
+        scale: f32,
+    ) -> Result<Arc<ImageData>, GpuError> {
+        self.get_inner(node, source, width, height, scale, true)
+    }
+    fn get_inner(
+        &mut self,
+        node: NodeId,
+        source: &Arc<SvgData>,
+        width: f32,
+        height: f32,
+        scale: f32,
+        gpu_tint: bool,
+    ) -> Result<Arc<ImageData>, GpuError> {
         if ![width, height, scale]
             .iter()
             .all(|v| v.is_finite() && *v > 0.)
@@ -110,7 +134,13 @@ impl SvgCache {
         self.clock = self.clock.wrapping_add(1);
         let key = Key {
             source_id: source.source_id(),
-            tint: source.tint().map(|c| [c.0, c.1, c.2, c.3]),
+            tint: source.tint().map(|c| {
+                if gpu_tint {
+                    [255, 255, 255, 255]
+                } else {
+                    [c.0, c.1, c.2, c.3]
+                }
+            }),
             width,
             height,
         };
@@ -125,7 +155,7 @@ impl SvgCache {
             return Ok(shown.transformed.clone());
         }
         if !self.entries.contains_key(&key) {
-            let image = self.rasterize(source, width, height)?;
+            let image = self.rasterize(source, width, height, key.tint)?;
             let bytes = image.pixels().len();
             while (self.bytes + bytes > 32 * 1024 * 1024 || self.entries.len() >= MAX_ENTRIES)
                 && !self.entries.is_empty()
@@ -171,10 +201,11 @@ impl SvgCache {
         source: &SvgData,
         width: u32,
         height: u32,
+        tint: Option<[u8; 4]>,
     ) -> Result<Arc<ImageData>, GpuError> {
         let image = crate::assets::decode_svg(source.bytes(), width, height)?;
         self.rasterizations += 1;
-        let Some(color) = source.tint() else {
+        let Some(color) = tint else {
             return Ok(image);
         };
         // A tinted SVG is a mask (an icon's strokes): its coverage takes the
@@ -183,10 +214,10 @@ impl SvgCache {
         let curve = crate::mask_curve();
         let mut pixels = image.pixels().to_vec();
         for p in pixels.as_chunks_mut::<4>().0 {
-            p[0] = color.0;
-            p[1] = color.1;
-            p[2] = color.2;
-            p[3] = ((u16::from(curve[p[3] as usize]) * u16::from(color.3) + 127) / 255) as u8;
+            p[0] = color[0];
+            p[1] = color[1];
+            p[2] = color[2];
+            p[3] = ((u16::from(curve[p[3] as usize]) * u16::from(color[3]) + 127) / 255) as u8;
         }
         Ok(Arc::new(
             ImageData::new(width, height, pixels).map_err(|e| GpuError(e.into()))?,

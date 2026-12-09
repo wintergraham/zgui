@@ -3226,6 +3226,8 @@ pub struct GpuRenderer {
     copy_offset: Option<wgpu::RenderPipeline>,
     canvases: canvas::CanvasCache,
     svgs: svg::SvgCache,
+    /// Shared linear+mipmap sampler reused across image and layer bind groups.
+    linear_sampler: wgpu::Sampler,
     /// Small untransformed SVG rasters packed into the glyph atlas by image
     /// id, so icons batch with text instead of binding a texture each.
     image_cells: FxHashMap<u64, (u32, u32)>,
@@ -3605,6 +3607,13 @@ impl GpuRenderer {
                 | wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shared linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
         Ok(Self {
             context: context.clone(),
             #[cfg(windows)]
@@ -3738,6 +3747,7 @@ impl GpuRenderer {
             wide_until: None,
             canvases: Default::default(),
             svgs: Default::default(),
+            linear_sampler,
             blur_pipelines: None,
             image_cells: FxHashMap::default(),
             // As if last recycled long ago: the first fill recycles.
@@ -4136,16 +4146,31 @@ impl GpuRenderer {
             return Ok(GpuStats::default());
         }
         // Visit only subtrees that paint inside the damage the frame will
-        // actually repaint. Backdrop blur samples beyond its own subtree, so
-        // scenes using it keep the full walk.
+        // actually repaint. When visible backdrop blurs exist, expand the
+        // cull regions by any intersecting blur rects (`blur_damage`) so
+        // subtrees behind a touched blur are visited while unrelated regions
+        // stay culled.
         let viewport = Rect::new(
             0.,
             0.,
             self.width as f32 / self.scale,
             self.height as f32 / self.scale,
         );
-        let merged = (!self.fresh && !scene.has_backdrop_blur())
-            .then(|| merge_damage(damage, viewport, self.scale));
+        let mut visible_blurs = scene.visible_blur_bounds();
+        let has_visible_blur = !visible_blurs.is_empty();
+        if let Some((ox, oy)) = self.plane_offset() {
+            for (rect, _) in &mut visible_blurs {
+                rect.x -= ox;
+                rect.y -= oy;
+            }
+        }
+        let merged = (!self.fresh).then(|| {
+            if has_visible_blur {
+                blur_damage(damage, &visible_blurs, viewport, self.scale)
+            } else {
+                merge_damage(damage, viewport, self.scale)
+            }
+        });
         // A popup window's renderer walks its root's subtree alone.
         let start = self.plane_popup();
         if start.is_some_and(|root| !scene.contains(root)) {
@@ -4201,7 +4226,7 @@ impl GpuRenderer {
             && self.plane.is_none()
             && !self.in_layer
             && !self.atlas_filling()
-            && !scene.has_backdrop_blur()
+            && !has_visible_blur
             && !scene.has_overflow_fades()
             && (self.fresh
                 || was_patched
@@ -4776,13 +4801,7 @@ impl GpuRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.device.create_sampler(
-                        &wgpu::SamplerDescriptor {
-                            mag_filter: wgpu::FilterMode::Linear,
-                            min_filter: wgpu::FilterMode::Linear,
-                            ..Default::default()
-                        },
-                    )),
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
                 },
             ],
         })
@@ -4962,7 +4981,7 @@ impl GpuRenderer {
             || self.plane.is_some()
             || self.in_layer
             || !self.effect_jobs.is_empty()
-            || scene.has_backdrop_blur()
+            || scene.has_visible_backdrop_blur()
             || scene.has_overflow_fades()
             || self.atlas_filling()
         {
@@ -6323,7 +6342,7 @@ impl GpuRenderer {
                     let image =
                         match self
                             .svgs
-                            .get(item.id, svg, bounds.width, bounds.height, self.scale)
+                            .get_mask(item.id, svg, bounds.width, bounds.height, self.scale)
                         {
                             Ok(image) => image,
                             Err(error) => {
@@ -6381,10 +6400,19 @@ impl GpuRenderer {
                     } else {
                         snapped_raster(bounds, image.width(), image.height(), self.scale)
                     };
+                    let color = match svg.tint() {
+                        Some(c) => [
+                            c.0 as f32 / 255.,
+                            c.1 as f32 / 255.,
+                            c.2 as f32 / 255.,
+                            (c.3 as f32 / 255.) * item.effects.opacity,
+                        ],
+                        None => [1., 1., 1., item.effects.opacity],
+                    };
                     quads.push(Quad {
                         rect,
                         uv,
-                        color: [1., 1., 1., item.effects.opacity],
+                        color,
                         fade,
                         options: [
                             item.effects.edge_fade,
@@ -8946,14 +8974,7 @@ impl GpuRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.device.create_sampler(
-                        &wgpu::SamplerDescriptor {
-                            mag_filter: wgpu::FilterMode::Linear,
-                            min_filter: wgpu::FilterMode::Linear,
-                            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                            ..Default::default()
-                        },
-                    )),
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
                 },
             ],
         });

@@ -24,6 +24,7 @@ const MAX_SIGMA: f32 = 128.;
 
 /// effects.wgsl's pipelines (see `GpuRenderer::encode_effects`).
 pub(crate) struct EffectPipelines {
+    reduce: wgpu::RenderPipeline,
     across: wgpu::RenderPipeline,
     down: wgpu::RenderPipeline,
     /// Group 1: the mask.
@@ -82,6 +83,7 @@ impl EffectPipelines {
             })
         };
         Self {
+            reduce: pipeline("fs_reduce"),
             across: pipeline("fs_across"),
             down: pipeline("fs_down"),
             mask_layout,
@@ -137,10 +139,11 @@ impl Slot {
     }
 }
 /// A slot to draw this frame: its layer, its mask image, and its passes'
-/// quads (see effects.wgsl): across, where it blurs, then down.
+/// quads (see effects.wgsl): optional reduce (when factor > 1), across, then down.
 pub(crate) struct Job {
     pub(crate) node: NodeId,
     pub(crate) mask: Option<u64>,
+    pub(crate) reduce: Option<Quad>,
     pub(crate) across: Option<Quad>,
     pub(crate) down: Quad,
 }
@@ -148,6 +151,7 @@ pub(crate) struct Job {
 /// shelves until one does not fit, then everything wanted is packed afresh.
 pub(crate) struct EffectAtlas {
     pub(crate) output: wgpu::Texture,
+    output_bind: wgpu::BindGroup,
     pub(crate) scratch: wgpu::Texture,
     scratch_bind: wgpu::BindGroup,
     /// Bound as the mask of jobs without one.
@@ -471,19 +475,25 @@ impl GpuRenderer {
                 mask: crate::NO_MASK,
             };
             let blurred = want.sigma > 0.;
+            let reduced = blurred && want.factor > 1.5;
             let start = -(want.pad as f32) - want.factor;
+            let content_range = [0., 0., want.content.0 as f32, want.content.1 as f32];
             atlas_jobs_push(
                 &mut self.effect_jobs,
                 Job {
                     node: want.node,
                     mask: want.mask.as_ref().map(|(image, _)| image.id()),
-                    across: blurred.then(|| quad([start, start, want.factor, want.sigma], [0.; 4])),
+                    reduce: reduced.then(|| quad([start, start, want.factor, 0.], content_range)),
+                    across: blurred.then(|| {
+                        if reduced {
+                            quad([x, y, 1., want.sigma], inside)
+                        } else {
+                            quad([start, start, 1., want.sigma], content_range)
+                        }
+                    }),
                     down: match blurred {
                         true => quad([x, y, 0., want.sigma], inside),
-                        false => quad(
-                            [-1., -1., 0., 0.],
-                            [0., 0., want.content.0 as f32, want.content.1 as f32],
-                        ),
+                        false => quad([-1., -1., 0., 0.], content_range),
                     },
                 },
             );
@@ -501,13 +511,16 @@ impl GpuRenderer {
         for texture in [&output, &scratch, &blank] {
             crate::written(&self.device, &self.queue, &view(texture));
         }
-        let bind = self.texture_bind(&view(&output), "effect atlas");
+        let output_view = view(&output);
+        let bind = self.texture_bind(&output_view, "effect atlas");
+        let output_bind = self.texture_bind(&output_view, "effect atlas read");
         self.images
             .insert(EFFECT_ATLAS, (bind, 0, Some(output.clone())));
         let pipelines = self.effect_pipelines();
         let mask_layout = pipelines.mask_layout.clone();
         let blank_bind = self.mask_bind(&mask_layout, &view(&blank));
         EffectAtlas {
+            output_bind,
             scratch_bind: self.texture_bind(&view(&scratch), "effect scratch"),
             output,
             scratch,
@@ -558,15 +571,16 @@ impl GpuRenderer {
             .filter(|slot| slot.key.is_some())
     }
     /// The quads of `jobs`' passes, as `encode_effects` and the direct Metal
-    /// frame draw them: every across quad, then every down quad.
+    /// frame draw them: every reduce quad, then every across quad, then every down quad.
     pub(crate) fn effect_quads(jobs: &[Job]) -> impl Iterator<Item = Quad> + '_ {
         jobs.iter()
-            .filter_map(|job| job.across)
+            .filter_map(|job| job.reduce)
+            .chain(jobs.iter().filter_map(|job| job.across))
             .chain(jobs.iter().map(|job| job.down))
     }
     /// Draw `jobs` (their quads at instance `first` of `vertices` on, as
-    /// `effect_quads` lays them out): across into the scratch atlas, then
-    /// down into the effect atlas.
+    /// `effect_quads` lays them out): reduce into the effect atlas (when
+    /// factor > 1), across into the scratch atlas, then down into the effect atlas.
     pub(crate) fn encode_effects(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -604,45 +618,59 @@ impl GpuRenderer {
         }
         let pipelines = self.effect_pipelines.as_ref().expect("made above");
         let atlas = self.effects.as_ref().expect("planned");
+        let reduced = jobs.iter().filter(|job| job.reduce.is_some()).count() as u32;
         let across = jobs.iter().filter(|job| job.across.is_some()).count() as u32;
-        let views = [&atlas.scratch, &atlas.output].map(|t| t.create_view(&Default::default()));
-        for (pass, view) in views.iter().enumerate() {
-            let down = pass == 1;
-            if !down && across == 0 {
+        let output_view = atlas.output.create_view(&Default::default());
+        let scratch_view = atlas.scratch.create_view(&Default::default());
+        for pass in 0..3 {
+            if (pass == 0 && reduced == 0) || (pass == 1 && across == 0) {
                 continue;
             }
+            let (label, view, load, pipeline) = match pass {
+                0 => (
+                    "effects reduce",
+                    &output_view,
+                    wgpu::LoadOp::Load,
+                    &pipelines.reduce,
+                ),
+                1 => (
+                    "effects across",
+                    &scratch_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    &pipelines.across,
+                ),
+                _ => (
+                    "effects down",
+                    &output_view,
+                    wgpu::LoadOp::Load,
+                    &pipelines.down,
+                ),
+            };
             let mut encoded = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(if down {
-                    "effects down"
-                } else {
-                    "effects across"
-                }),
+                label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: if down {
-                            wgpu::LoadOp::Load
-                        } else {
-                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                        },
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
                 ..Default::default()
             });
-            encoded.set_pipeline(if down {
-                &pipelines.down
-            } else {
-                &pipelines.across
-            });
+            encoded.set_pipeline(pipeline);
             encoded.set_vertex_buffer(0, vertices.slice(..));
             stats.render_passes += 1;
             stats.effect_passes += 1;
-            let mut instance = first + if down { across } else { 0 };
+            let mut instance = first
+                + match pass {
+                    0 => 0,
+                    1 => reduced,
+                    _ => reduced + across,
+                };
             for job in jobs {
-                if !down && job.across.is_none() {
+                if (pass == 0 && job.reduce.is_none()) || (pass == 1 && job.across.is_none()) {
                     continue;
                 }
                 // A job whose layer is gone (planned by a frame that failed
@@ -652,12 +680,24 @@ impl GpuRenderer {
                     instance += 1;
                     continue;
                 };
-                let source = if down && job.across.is_some() {
-                    &atlas.scratch_bind
-                } else {
-                    &layer.bind
+                let source = match pass {
+                    0 => &layer.bind,
+                    1 => {
+                        if job.reduce.is_some() {
+                            &atlas.output_bind
+                        } else {
+                            &layer.bind
+                        }
+                    }
+                    _ => {
+                        if job.across.is_some() {
+                            &atlas.scratch_bind
+                        } else {
+                            &layer.bind
+                        }
+                    }
                 };
-                let mask = match (down, job.mask) {
+                let mask = match (pass == 2, job.mask) {
                     (true, Some(image)) => atlas.masks.get(&image).unwrap_or(&atlas.blank_bind),
                     _ => &atlas.blank_bind,
                 };
@@ -687,19 +727,40 @@ impl GpuRenderer {
         let blank = raw(&atlas.blank);
         let mut instance = first;
         let mut passes = Vec::new();
-        for down in [false, true] {
+        for stage in [
+            crate::metal_frame::EffectStage::Reduce,
+            crate::metal_frame::EffectStage::Across,
+            crate::metal_frame::EffectStage::Down,
+        ] {
             let mut draws = Vec::new();
-            for job in jobs.iter().filter(|job| down || job.across.is_some()) {
+            for job in jobs.iter().filter(|job| match stage {
+                crate::metal_frame::EffectStage::Reduce => job.reduce.is_some(),
+                crate::metal_frame::EffectStage::Across => job.across.is_some(),
+                crate::metal_frame::EffectStage::Down => true,
+            }) {
                 let Some(layer) = self.layers.get(&job.node) else {
                     instance += 1;
                     continue;
                 };
-                let source = match down && job.across.is_some() {
-                    true => &atlas.scratch,
-                    false => &layer.texture,
+                let source = match stage {
+                    crate::metal_frame::EffectStage::Reduce => &layer.texture,
+                    crate::metal_frame::EffectStage::Across => {
+                        if job.reduce.is_some() {
+                            &atlas.output
+                        } else {
+                            &layer.texture
+                        }
+                    }
+                    crate::metal_frame::EffectStage::Down => {
+                        if job.across.is_some() {
+                            &atlas.scratch
+                        } else {
+                            &layer.texture
+                        }
+                    }
                 };
-                let mask = match (down, job.mask) {
-                    (true, Some(id)) => self
+                let mask = match (stage, job.mask) {
+                    (crate::metal_frame::EffectStage::Down, Some(id)) => self
                         .images
                         .get(&id)
                         .and_then(|image| image.2.as_ref())
@@ -714,10 +775,14 @@ impl GpuRenderer {
                 instance += 1;
             }
             if !draws.is_empty() {
-                let target = if down { &atlas.output } else { &atlas.scratch };
+                let target = match stage {
+                    crate::metal_frame::EffectStage::Across => &atlas.scratch,
+                    crate::metal_frame::EffectStage::Reduce
+                    | crate::metal_frame::EffectStage::Down => &atlas.output,
+                };
                 passes.push(crate::metal_frame::EffectPass {
                     target: raw(target),
-                    down,
+                    stage,
                     draws,
                 });
             }
