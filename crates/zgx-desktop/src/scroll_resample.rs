@@ -28,6 +28,44 @@ pub(crate) fn enabled() -> bool {
     *ENABLED.get_or_init(|| zgx::env::var_os("ZGX_SCROLL_RESAMPLE").is_none_or(|v| v != "0"))
 }
 
+/// Dates continuous events by when the system sent them, not when a busy main
+/// thread got to them: after a hold-up several arrive in one burst, and dated
+/// by arrival they would span no time at all, so a scroll stood still for a
+/// refresh and then jumped. Events sent and heard as promptly as usual keep
+/// their arrival time, so an idle thread scrolls exactly as it did.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct SentTimes {
+    /// How long events take to arrive when nothing holds them up, seconds.
+    usual: Option<f64>,
+    /// The last event's own time.
+    last: f64,
+}
+/// An event said to be older than this was not just delivered.
+#[cfg(any(target_os = "macos", test))]
+const STALE: f64 = 0.5;
+#[cfg(any(target_os = "macos", test))]
+impl SentTimes {
+    /// When an event heard at `now` (`clock`, in the seconds `sent` is in)
+    /// should count as having arrived.
+    pub fn arrival(&mut self, now: Instant, clock: f64, sent: f64) -> Instant {
+        let lag = clock - sent;
+        // Not a new event of the system's (a tape playing back finds the last
+        // real one).
+        if !(0. ..STALE).contains(&lag) || sent <= self.last {
+            return now;
+        }
+        self.last = sent;
+        let usual = match self.usual {
+            Some(usual) if lag > usual => usual + (lag - usual) * 0.02,
+            _ => lag,
+        };
+        self.usual = Some(usual);
+        now.checked_sub(Duration::from_secs_f64(lag - usual))
+            .unwrap_or(now)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ScrollResampler {
     /// Arrival time and cumulative position of each buffered event.
@@ -59,6 +97,8 @@ impl ScrollResampler {
     }
     /// Buffer pixel-precise motion that arrived at `now`.
     pub fn push_precise(&mut self, now: Instant, delta: (f32, f32)) {
+        // Never before the event ahead of it (`SentTimes` dates events back).
+        let now = self.last_input.map_or(now, |last| now.max(last));
         let last = self.last_input.replace(now);
         match last {
             Some(last) if now.duration_since(last) < STALL => {
@@ -216,6 +256,32 @@ mod tests {
         for dy in steady {
             assert!((dy - 10.).abs() < 4.5, "{deltas:?}");
         }
+    }
+
+    /// Events a held-up main thread hears all at once, after 20 ms, still
+    /// spread over the time they were sent in: no refresh stands still and
+    /// none takes the whole burst.
+    #[test]
+    fn a_burst_after_a_hold_up_keeps_its_own_times() {
+        let start = Instant::now();
+        let mut resampler = ScrollResampler::default();
+        let mut sent = SentTimes::default();
+        let mut push = |resampler: &mut ScrollResampler, event: u32, heard: u32| {
+            let now = start + heard * MS;
+            let at = sent.arrival(now, heard as f64 / 1e3 + 100., event as f64 / 1e3 + 100.);
+            resampler.push_precise(at, (0., 10.));
+        };
+        for i in 0..10 {
+            push(&mut resampler, i * 8, i * 8 + 1);
+            resampler.sample(start + (i * 8 + 4) * MS);
+        }
+        for i in 10..13 {
+            push(&mut resampler, i * 8, 98);
+        }
+        let caught_up = resampler.sample(start + 98 * MS).unwrap_or_default().1;
+        let next = resampler.sample(start + 106 * MS).unwrap_or_default().1;
+        assert!((15. ..35.).contains(&caught_up), "{caught_up}");
+        assert!((4. ..15.).contains(&next), "{next}");
     }
 
     #[test]
