@@ -1421,7 +1421,10 @@ fn shared_part(value: &Value, lua: &Lua) -> mlua::Result<mlua::Value> {
             return Ok(mlua::Value::Table(t));
         }
     }
-    if !has_element(value) {
+    let plain = lua
+        .app_data_ref::<Converted>()
+        .is_some_and(|cache| !has_element(value, &cache.held.borrow()));
+    if plain {
         return raw_shared(lua, value).map(mlua::Value::Table);
     }
     CONVERTED.set(CONVERTED.get() + 1);
@@ -1452,13 +1455,20 @@ fn shared_part(value: &Value, lua: &Lua) -> mlua::Result<mlua::Value> {
     file(lua, value, &table)?;
     Ok(mlua::Value::Table(table))
 }
-/// Whether `value` holds an element or an image: userdata, which only
-/// mlua makes (`raw_shared` pushes neither).
-fn has_element(value: &Value) -> bool {
+/// Whether `value` holds an element or an image that has no table yet:
+/// userdata, which only mlua makes (`raw_shared` pushes neither). A part
+/// in the cache (`held`) is its table, whatever it holds, so it is not
+/// walked: a long list published whole with one row changed looks inside
+/// that row alone.
+fn has_element(value: &Value, held: &WordMap<usize, (Value, usize)>) -> bool {
     match value {
         Value::Element(_) | Value::Image(_) => true,
-        Value::List(items) => items.iter().any(has_element),
-        Value::Map(fields) => fields.iter().any(|(_, v)| has_element(v)),
+        Value::List(items) => {
+            !held.contains_key(&identity(value)) && items.iter().any(|v| has_element(v, held))
+        }
+        Value::Map(fields) => {
+            !held.contains_key(&identity(value)) && fields.iter().any(|(_, v)| has_element(v, held))
+        }
         _ => false,
     }
 }
