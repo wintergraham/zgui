@@ -1000,21 +1000,6 @@ const FRAME_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(5
 /// Frames presented this close together are a steady run.
 #[cfg(target_os = "macos")]
 const STEADY_GAP: std::time::Duration = std::time::Duration::from_millis(50);
-/// Sleep until `at`: a long sleep ends up to a millisecond or two late (the
-/// kernel coalesces timers in proportion to their length), so the last
-/// stretch is a short one of its own.
-#[cfg(target_os = "macos")]
-fn sleep_until(at: std::time::Instant) {
-    const SHORT: std::time::Duration = std::time::Duration::from_micros(1500);
-    let now = std::time::Instant::now();
-    if at > now + SHORT {
-        std::thread::sleep(at - now - SHORT);
-    }
-    let now = std::time::Instant::now();
-    if at > now {
-        std::thread::sleep(at - now);
-    }
-}
 /// Frames the display link paces at a fast refresh (120 Hz) are ready about
 /// 1.5 ms before a refresh point, the link firing about 2.5 ms before it:
 /// the window server shows them on the refresh after it. A few are ready
@@ -1236,6 +1221,11 @@ impl Latch {
             let over = now.saturating_duration_since(pointed).min(Self::SEND_MAX);
             self.send = (self.send.mul_f64(0.6) + over.mul_f64(0.4)).min(Self::SEND_MAX);
         }
+    }
+    /// The wait `decide` asked for ended early (`main_thread::rest`): the
+    /// handover says nothing of how long one takes (`sent`).
+    fn cut_short(&mut self) {
+        self.pointed = None;
     }
     /// The point a frame ready at `ready` presents at, the count of frames
     /// comfortably early on a later cadence that it leaves, and whether that
@@ -2226,7 +2216,7 @@ impl Host {
                         });
                     }
                     let _wait = zgx::profile::span(zgx::profile::Phase::Wait);
-                    sleep_until(at);
+                    crate::main_thread::rest(at);
                     self.latch.rendering(std::time::Instant::now());
                 }
                 if let Some(renderer) = &mut self.renderer {
@@ -2314,7 +2304,14 @@ impl Host {
                             });
                         }
                         let _wait = zgx::profile::span(zgx::profile::Phase::Wait);
-                        sleep_until(send);
+                        if crate::main_thread::rest(send) {
+                            zgx::profile::note(|| {
+                                "handed over before its refresh point: the app had work for \
+                                 the main thread"
+                                    .into()
+                            });
+                            latch.cut_short();
+                        }
                     }
                     #[cfg(target_os = "macos")]
                     if let Some(link) = link
@@ -2327,7 +2324,7 @@ impl Host {
                              frames, so two don't land on one refresh"
                                 .into()
                         });
-                        // One wakeup, not `sleep_until`'s two: running late
+                        // One wakeup, not `main_thread::rest`'s two: running late
                         // only moves it nearer the point, still before it.
                         std::thread::sleep(wait);
                     }
@@ -5004,6 +5001,33 @@ impl Host {
         };
         Some((now - phase, period))
     }
+    /// When this window's next frame is due, while input has it moving
+    /// (`main_thread::frame_due`): a scroll, a fling, or within
+    /// `INPUT_FULL_RATE` of any other input.
+    #[cfg(target_os = "macos")]
+    fn frame_due(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let moving = self.scroll.active(now)
+            || self.touch.flinging()
+            || self.input_until.is_some_and(|until| now < until);
+        if !moving || !self.frames_presented() {
+            return None;
+        }
+        if self.input_draw_at.is_some() {
+            return self.input_draw_at;
+        }
+        if self.vsync_paced {
+            return self.frame_deadline;
+        }
+        // The link's next refresh, going by its last.
+        let last = self
+            .display_link
+            .as_ref()
+            .filter(|link| link.running())
+            .and(self.vsync_synced)?;
+        let since = now.saturating_duration_since(last).as_secs_f64();
+        let refreshes = (since / self.frame_interval.as_secs_f64()).floor() + 1.;
+        Some(last + self.frame_interval.mul_f64(refreshes))
+    }
     /// Start, stop or schedule this window's frame source to match demand.
     fn sync_frames(&mut self) {
         let now = std::time::Instant::now();
@@ -5030,6 +5054,7 @@ impl Host {
             let proxy = self.proxy.clone();
             let token = self.context.window.token;
             self.display_link = crate::frame_source::DisplayLink::new(window, move |frame| {
+                crate::main_thread::frame_asked();
                 let _ = proxy.send_event(Event::Frame(token, frame));
             });
         }
@@ -6435,6 +6460,12 @@ impl WindowManager {
             }
         }
         ready |= !self.factory.pending.borrow().is_empty();
+        #[cfg(target_os = "macos")]
+        {
+            let now = std::time::Instant::now();
+            let due = self.hosts.values().filter_map(|host| host.frame_due(now));
+            crate::main_thread::set_frame_due(due.min());
+        }
         let deadline = self
             .hosts
             .values()
