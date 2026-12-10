@@ -39,6 +39,8 @@ mod linux_zenity;
 mod local_time;
 #[cfg(target_os = "macos")]
 mod look_up;
+mod main_thread;
+pub use main_thread::{frame_due, work_due};
 mod native_drag;
 mod native_events;
 mod native_prompt;
