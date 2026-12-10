@@ -2232,6 +2232,7 @@ impl Ui {
     /// until a reader asks for its tree, and off again when it leaves.
     pub fn set_assistive_technology(&self, listening: bool) {
         self.storage.assistive.set(listening);
+        crate::compose::name_deferred(self);
     }
     /// Whether assistive technology reads the semantics (see
     /// `set_assistive_technology`).
@@ -2801,6 +2802,7 @@ impl Ui {
         {
             self.input.focus(&self.scene, Some(id));
         }
+        crate::compose::name_deferred(self);
         self.sync_selection();
     }
     /// Recompute editor geometry after changing the font backend or display scale.
