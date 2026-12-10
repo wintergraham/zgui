@@ -2235,9 +2235,9 @@ impl InputDispatcher {
     /// The node hovering at `x`, `y` takes its cursor from: the topmost hit
     /// that dispatch would reach.
     fn hover_hit(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
-        'hits: for hit in scene.hit_test_all(x, y) {
+        scene.hit_test_until(x, y, |hit| {
             if !self.receives_pointer(scene, hit) {
-                continue;
+                return false;
             }
             let mut node = Some(hit);
             while let Some(id) = node {
@@ -2245,16 +2245,15 @@ impl InputDispatcher {
                     .options(id)
                     .is_some_and(|options| options.passes(scene, id))
                 {
-                    continue 'hits;
+                    return false;
                 }
                 if self.has_listeners(id) {
                     break;
                 }
                 node = scene.parent(id);
             }
-            return Some(hit);
-        }
-        None
+            true
+        })
     }
     fn hit_target(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
         self.hit_target_for(scene, x, y, false)
@@ -2283,18 +2282,21 @@ impl InputDispatcher {
         secondary: bool,
     ) -> (Option<NodeId>, Option<NodeId>) {
         let mut fallback = None;
-        'hits: for hit in scene.hit_test_all(x, y) {
+        let mut found = None;
+        // Topmost first, no further than the node that takes it.
+        scene.hit_test_until(x, y, |hit| {
             if !self.receives_pointer(scene, hit) {
-                continue;
+                return false;
             }
             let mut node = Some(hit);
             while let Some(id) = node {
                 let options = self.options(id);
                 if options.is_some_and(|options| options.passes(scene, id) || (secondary && options.secondary_passes)) {
-                    continue 'hits;
+                    return false;
                 }
                 if options.is_some_and(|options| options.disabled) {
-                    return (None, scene.parent(id));
+                    found = Some((None, scene.parent(id)));
+                    return true;
                 }
                 if self.has_listeners(id) {
                     // A document-level capture listener must not make an empty overlay
@@ -2304,10 +2306,15 @@ impl InputDispatcher {
                         break;
                     }
                     let target = self.enabled(scene, id).then_some(id);
-                    return (target, target);
+                    found = Some((target, target));
+                    return true;
                 }
                 node = scene.parent(id);
             }
+            false
+        });
+        if let Some(found) = found {
+            return found;
         }
         let target = fallback.filter(|id| self.enabled(scene, *id));
         (target, target)

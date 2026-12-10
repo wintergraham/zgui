@@ -119,6 +119,7 @@ impl Navigation {
                         return;
                     };
                     let provided = crate::selection::list_row_text(&ui, root);
+                    ui.refresh_names();
                     let semantics = ui.semantics.borrow();
                     let found = typed
                         .borrow_mut()
