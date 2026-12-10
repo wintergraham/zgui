@@ -100,6 +100,12 @@ pub struct WindowOptions {
     /// AppKit's corner radius while it blurs). Kept through fullscreen and
     /// Space changes.
     pub background_blur: u32,
+    /// A floating panel (macOS): it takes the keyboard without making its
+    /// app the active one, so a bar summoned over another app leaves that
+    /// app in front and gives its focus back on hiding. It is never the
+    /// main window, and Command keys go to it rather than the menu bar.
+    /// Elsewhere it does nothing.
+    pub panel: bool,
 }
 impl WindowOptions {
     /// Whether the window is transparent where zgx paints nothing.
@@ -131,6 +137,7 @@ impl Default for WindowOptions {
             shadow: true,
             covers_display: false,
             background_blur: 0,
+            panel: false,
         }
     }
 }

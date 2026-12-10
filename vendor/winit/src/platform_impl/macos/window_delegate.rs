@@ -31,7 +31,7 @@ use super::cursor::cursor_from_icon;
 use super::monitor::{self, flip_window_screen_coordinates, get_display_id};
 use super::observer::RunLoop;
 use super::view::WinitView;
-use super::window::WinitWindow;
+use super::window::{WinitPanel, WinitWindow};
 use super::{ffi, Fullscreen, MonitorHandle, OsError, WindowId};
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
@@ -52,6 +52,8 @@ pub struct PlatformSpecificWindowAttributes {
     pub fullsize_content_view: bool,
     pub disallow_hidpi: bool,
     pub has_shadow: bool,
+    /// zgx patch: an `NSPanel` that takes the keyboard without activating the app.
+    pub panel: bool,
     pub accepts_first_mouse: bool,
     pub tabbing_identifier: Option<String>,
     pub option_as_alt: OptionAsAlt,
@@ -70,6 +72,7 @@ impl Default for PlatformSpecificWindowAttributes {
             fullsize_content_view: false,
             disallow_hidpi: false,
             has_shadow: true,
+            panel: false,
             accepts_first_mouse: true,
             tabbing_identifier: None,
             option_as_alt: Default::default(),
@@ -609,14 +612,35 @@ fn new_window(
             masks |= NSWindowStyleMask::FullSizeContentView;
         }
 
-        let window: Option<Retained<WinitWindow>> = unsafe {
-            msg_send_id![
-                super(mtm.alloc().set_ivars(())),
-                initWithContentRect: frame,
-                styleMask: masks,
-                backing: NSBackingStoreType::NSBackingStoreBuffered,
-                defer: false,
-            ]
+        // zgx patch: the panel's style has to be there as it's made; set later, the window server never hears of it and
+        // a click on the panel activates the app.
+        let window: Option<Retained<WinitWindow>> = if attrs.platform_specific.panel {
+            let panel: Option<Retained<WinitPanel>> = unsafe {
+                msg_send_id![
+                    super(mtm.alloc().set_ivars(())),
+                    initWithContentRect: frame,
+                    styleMask: masks | NSWindowStyleMask::NonactivatingPanel,
+                    backing: NSBackingStoreType::NSBackingStoreBuffered,
+                    defer: false,
+                ]
+            };
+            // SAFETY: neither class has instance variables, and a `WinitWindow` is only ever used as an `NSWindow`
+            // (messages, and its address as the window's id), which a `WinitPanel` is.
+            panel.map(|panel| {
+                panel.setHidesOnDeactivate(false);
+                panel.setBecomesKeyOnlyIfNeeded(false);
+                unsafe { Retained::cast(panel) }
+            })
+        } else {
+            unsafe {
+                msg_send_id![
+                    super(mtm.alloc().set_ivars(())),
+                    initWithContentRect: frame,
+                    styleMask: masks,
+                    backing: NSBackingStoreType::NSBackingStoreBuffered,
+                    defer: false,
+                ]
+            }
         };
         let window = window?;
 
@@ -1656,8 +1680,11 @@ impl WindowDelegate {
         let is_visible = self.window().isVisible();
 
         if !is_minimized && is_visible {
-            #[allow(deprecated)]
-            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+            // zgx patch: a panel takes the keyboard and leaves the app in front where it is.
+            if !self.window().styleMask().contains(NSWindowStyleMask::NonactivatingPanel) {
+                #[allow(deprecated)]
+                NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+            }
             self.window().makeKeyAndOrderFront(None);
         }
     }
