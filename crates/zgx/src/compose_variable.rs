@@ -100,6 +100,12 @@ impl VariableHeights {
 }
 /// How many built rows past its range an end-anchored measured list keeps on either side.
 const KEPT_PAST_RANGE: usize = 6;
+/// How many times in one preparation rows may measure short of filling the
+/// view and have only the rows then missing built, before more are built than
+/// that each time. A scroll takes one or two, so it builds what it shows; a
+/// jump among rows far smaller than their estimates would take hundreds, past
+/// what a preparation allows.
+const SHORT_PASSES: usize = 3;
 
 struct Anchor {
     revision: u64,
@@ -404,6 +410,8 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static>(
             let mut order = Vec::new();
             let mounted_revision = ui.signal(0_u64);
             let mut discovery: Option<(usize, usize, usize)> = None;
+            // How many times this preparation rows have measured short (`SHORT_PASSES`).
+            let short = Rc::new(Cell::new(0_usize));
             let mut handled_request = 0;
             // Scroll-to-row requests (`NodeHandle::scroll_to_row`).
             let rows = heights.clone();
@@ -569,10 +577,25 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static>(
                         model.visible_range_and_row(position, height, overscan);
                     if measured && !range.is_empty() {
                         let first = first.unwrap();
+                        // More rows than it had, with no scroll asking for
+                        // them: those it has measured short of the view.
+                        let more = discovery.is_some_and(|(row, _, end)| {
+                            (row == first && range.end > end)
+                                || (first < row && range.end == end)
+                        });
+                        if more
+                            && !moved
+                            && short.replace(short.get() + 1) == 0
+                            && let Some(ui) = weak.upgrade()
+                        {
+                            let short = short.clone();
+                            ui.after_settled(Box::new(move || short.set(0)));
+                        }
+                        let hurry = more && !moved && short.get() > SHORT_PASSES;
                         if let Some((previous_first, previous_start, previous_end)) = discovery
                             && previous_first == first
                         {
-                            if range.end > previous_end {
+                            if hurry {
                                 // Large overestimates otherwise discover only
                                 // one tiny row per layout feedback pass.
                                 range.end = range
@@ -589,10 +612,10 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static>(
                             if pending_measurement {
                                 range.start = range.start.min(previous_start);
                             }
-                        } else if let Some((previous_first, previous_start, previous_end)) =
+                        } else if let Some((previous_first, previous_start, _)) =
                             discovery
+                            && hurry
                             && first < previous_first
-                            && range.end == previous_end
                         {
                             // Resting at the end (End, a jump): the rows
                             // measured smaller than estimated pull the view
