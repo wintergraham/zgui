@@ -1074,6 +1074,28 @@ const INPUT_FULL_RATE: std::time::Duration = std::time::Duration::from_millis(25
 #[cfg(target_os = "macos")]
 static INPUT_LATCH: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_INPUT_LATCH").is_some_and(|v| v != "0"));
+/// Now and when the scroll event being handled was sent, in seconds on the
+/// system's uptime clock; `None` outside one. `ZGX_SCROLL_SENT=0` turns it
+/// off: scrolls are then dated by arrival.
+#[cfg(target_os = "macos")]
+fn scroll_event_times() -> Option<(f64, f64)> {
+    use objc2_app_kit::{NSApplication, NSEventType};
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_SCROLL_SENT").is_none_or(|v| v != "0"));
+    // SAFETY: QuartzCore's declaration (CABase.h): no arguments, a double.
+    #[link(name = "QuartzCore", kind = "framework")]
+    unsafe extern "C" {
+        fn CACurrentMediaTime() -> f64;
+    }
+    if !*ON {
+        return None;
+    }
+    let app = NSApplication::sharedApplication(objc2::MainThreadMarker::new()?);
+    let event = app.currentEvent()?;
+    // SAFETY: reads the uptime clock, the one event timestamps are in.
+    (event.r#type() == NSEventType::ScrollWheel)
+        .then(|| (unsafe { CACurrentMediaTime() }, event.timestamp()))
+}
 /// The refresh point steady frames present at (see `Host::refresh_grid`),
 /// and when they render before it.
 #[cfg(target_os = "macos")]
@@ -1512,6 +1534,8 @@ struct Host {
     damage_check: Option<u64>,
     /// Wheel and trackpad motion waiting for display refreshes.
     scroll: crate::scroll_resample::ScrollResampler,
+    #[cfg(target_os = "macos")]
+    scroll_sent: crate::scroll_resample::SentTimes,
     /// Fingers and pens on the screen, as the pointer.
     touch: crate::touch::Touches,
     /// What had focus before a finger pressed, for a pan to give it back.
@@ -1743,6 +1767,8 @@ impl Host {
             title_press: None,
             cursor: (0., 0.),
             scroll: Default::default(),
+            #[cfg(target_os = "macos")]
+            scroll_sent: Default::default(),
             touch: Default::default(),
             touch_focus: None,
             #[cfg(windows)]
@@ -3968,6 +3994,11 @@ impl Host {
                 } else if crate::scroll_resample::enabled() {
                     // Applied on display refreshes; see `update`.
                     let now = std::time::Instant::now();
+                    #[cfg(target_os = "macos")]
+                    let now = match scroll_event_times() {
+                        Some((clock, sent)) => self.scroll_sent.arrival(now, clock, sent),
+                        None => now,
+                    };
                     self.scroll.position = self.cursor;
                     match delta {
                         MouseScrollDelta::PixelDelta(_) => self.scroll.push_precise(now, (dx, dy)),
