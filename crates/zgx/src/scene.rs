@@ -2916,7 +2916,7 @@ impl Scene {
     /// The part of `id`'s box that shows: inside its clips and not fully
     /// transparent; `None` when nothing does.
     pub fn visible_bounds(&self, id: NodeId) -> Option<Rect> {
-        let (bounds, effects, clip) = self.world(id);
+        let (bounds, effects) = self.world_box(id);
         if effects.opacity <= 0. {
             return None;
         }
@@ -2931,7 +2931,7 @@ impl Scene {
                 None => Some(visible),
             };
         }
-        bounds.intersection(clip.unwrap_or(self.viewport))
+        bounds.intersection(self.world_clip(id).unwrap_or(self.viewport))
     }
     /// Where `id`'s box shows: the viewport-aligned box around its corners
     /// after its own and its ancestors' local transforms, unclipped. `bounds`
@@ -3719,9 +3719,28 @@ impl Scene {
     /// The point maps through each transformed ancestor's inverse, so nodes
     /// are hit where they are drawn; a singular transform hits nothing.
     pub fn hit_test_all(&self, x: f32, y: f32) -> Vec<NodeId> {
+        let mut hits = Vec::new();
+        self.hit_test_until(x, y, |id| {
+            hits.push(id);
+            false
+        });
+        hits
+    }
+    /// The first of `hit_test_all`'s nodes, topmost first, `take` accepts:
+    /// what lies under it is never looked at.
+    pub(crate) fn hit_test_until(
+        &self,
+        x: f32,
+        y: f32,
+        mut take: impl FnMut(NodeId) -> bool,
+    ) -> Option<NodeId> {
+        // Inert subtrees paint but are not hit; what is under them is.
+        let mut take = |id: NodeId| {
+            !self.inert.iter().any(|inert| self.is_within(id, *inert)) && take(id)
+        };
         match self.popups.is_empty() {
-            true => self.hit_test_walk::<false>(x, y),
-            false => self.hit_test_walk::<true>(x, y),
+            true => self.hit_test_walk::<false>(x, y, &mut take),
+            false => self.hit_test_walk::<true>(x, y, &mut take),
         }
     }
     // One endpoint suffices to reject a point outside a subtree. Cache
@@ -3856,13 +3875,19 @@ impl Scene {
         extent
     }
     /// `POPUPS`: popup roots exist, whose subtrees are hit past the viewport.
-    fn hit_test_walk<const POPUPS: bool>(&self, x: f32, y: f32) -> Vec<NodeId> {
+    /// Topmost first: children last to first, each before its parent.
+    fn hit_test_walk<const POPUPS: bool>(
+        &self,
+        x: f32,
+        y: f32,
+        take: &mut dyn FnMut(NodeId) -> bool,
+    ) -> Option<NodeId> {
         let inside = |r: Rect, (x, y): (f32, f32)| {
             x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height
         };
-        let mut hits = Vec::new();
         // Keep the active siblings and their inherited context in locals.
-        // Only a descent with siblings left to visit needs a stack entry.
+        // Only a descent with siblings left to visit, or from a node itself
+        // hit (given once what it holds is), needs a stack entry.
         let roots = [self.root];
         let mut siblings = roots.iter();
         let mut parent_transform = Transform::default();
@@ -3871,8 +3896,8 @@ impl Scene {
         let mut parent_point = (x, y);
         let mut stack = Vec::new();
         loop {
-            let Some(&id) = siblings.next() else {
-                let Some((rest, transform, opacity, clip, point)) = stack.pop() else {
+            let Some(&id) = siblings.next_back() else {
+                let Some((rest, transform, opacity, clip, point, held)) = stack.pop() else {
                     break;
                 };
                 siblings = rest;
@@ -3880,6 +3905,11 @@ impl Scene {
                 parent_opacity = opacity;
                 parent_clip = clip;
                 parent_point = point;
+                if let Some(id) = held
+                    && take(id)
+                {
+                    return Some(id);
+                }
                 continue;
             };
             let point = parent_point;
@@ -3932,10 +3962,17 @@ impl Scene {
                 NodeKind::Svg(svg) => painted(svg.paint_transform(bounds)),
                 _ => inside(bounds, point),
             };
-            if hit && inside(clip, point) {
-                hits.push(id);
-            }
+            let within = inside(clip, point);
+            let held = (hit && within).then_some(id);
             if node.children.is_empty() {
+                if held.is_some() && take(id) {
+                    return held;
+                }
+                continue;
+            }
+            // Outside the clip its children inherit, nothing in it is hit (a
+            // transformed child tests that clip too).
+            if !POPUPS && !within {
                 continue;
             }
             // `hit_outside` compares `point` against `bounds` in the space
@@ -3947,13 +3984,14 @@ impl Scene {
             if !hit && !POPUPS && !node.transformed() && self.hit_outside(node, bounds, point) {
                 continue;
             }
-            if !siblings.as_slice().is_empty() {
+            if held.is_some() || !siblings.as_slice().is_empty() {
                 stack.push((
                     siblings,
                     parent_transform,
                     parent_opacity,
                     parent_clip,
                     parent_point,
+                    held,
                 ));
             }
             siblings = node.children.iter();
@@ -3962,17 +4000,12 @@ impl Scene {
             parent_clip = clip;
             parent_point = point;
         }
-        // Inert subtrees paint but are not hit; what is under them is.
-        if !self.inert.is_empty() {
-            hits.retain(|hit| !self.inert.iter().any(|inert| self.is_within(*hit, *inert)));
-        }
-        hits.reverse();
-        hits
+        None
     }
     /// The topmost node at `x`, `y`, containers included; call after
     /// flushing layout.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.hit_test_all(x, y).into_iter().next()
+        self.hit_test_until(x, y, |_| true)
     }
     /// Every laid-out node under `from` in paint order, with its translated
     /// box and the clip it paints within, for diagnostics (the layout
@@ -5681,6 +5714,12 @@ impl Scene {
         }
     }
     fn world(&self, id: NodeId) -> (Rect, Effects, Option<Rect>) {
+        let (bounds, effects) = self.world_box(id);
+        (bounds, effects, self.world_clip(id))
+    }
+    /// `world` without the clip, which costs a walk up for each ancestor
+    /// that clips.
+    fn world_box(&self, id: NodeId) -> (Rect, Effects) {
         let node = self.node(id);
         let mut transform = node.transform;
         let mut effects = node.effects;
@@ -5699,8 +5738,7 @@ impl Scene {
             };
             parent = ancestor.parent;
         }
-        let bounds = node.bounds.translated(transform);
-        (bounds, effects, self.world_clip(id))
+        (node.bounds.translated(transform), effects)
     }
     /// `world`'s clip alone (`.2`): what `id` paints within, from its own
     /// and its ancestors' clips, each at its box translated by its own and
@@ -5820,6 +5858,21 @@ impl Scene {
             self.damage_subtree_in::<false>(id, transform, clip, 0);
         }
     }
+    /// Whether what `node`'s subtree paints is known (its ink is cached) to
+    /// miss `clip`, or to be nothing: no damage in it shows, as rendering
+    /// skips it. Only below the node that changed: that one is damaged
+    /// before its own ink is let go, what it holds after.
+    #[inline]
+    fn paints_outside(node: &Node, parent: Transform, clip: Option<Rect>) -> bool {
+        if node.bounds_valid.get() & INK_VALID == 0 {
+            return false;
+        }
+        match (node.ink.get(), clip) {
+            (None, _) => true,
+            (Some(ink), Some(clip)) => !ink.translated(parent).intersects(clip),
+            (Some(_), None) => false,
+        }
+    }
     /// `level`: how deep in the walk (`deep`).
     #[inline(never)]
     fn damage_subtree_in<const CHECK: bool>(
@@ -5836,6 +5889,9 @@ impl Scene {
         if CHECK {
             let unplaced = node.measurement.is_none() && node.bounds == Rect::default();
             if !own_visible(&node.style) || unplaced || self.damage_is_full() {
+                return;
+            }
+            if Self::paints_outside(node, parent, parent_clip) {
                 return;
             }
         }
@@ -5875,6 +5931,9 @@ impl Scene {
         if CHECK {
             let unplaced = node.measurement.is_none() && node.bounds == Rect::default();
             if !own_visible(&node.style) || unplaced || self.damage_is_full() {
+                return;
+            }
+            if Self::paints_outside(node, parent, parent_clip) {
                 return;
             }
         }
@@ -7492,20 +7551,22 @@ impl Scene {
         let mut placed: Vec<NodeId> = Vec::new();
         loop {
             // Placing one lays its subtree out, which can find more.
-            let mut batch = std::mem::take(&mut self.escaped);
-            batch.retain(|id| {
-                self.contains(*id) && !placed.contains(id) && self.containing_block(*id).is_some()
-            });
+            let mut found = std::mem::take(&mut self.escaped);
+            // Each measure of a parent names its children again: told apart
+            // first, then each one's block and depth worked out once.
+            found.sort_unstable_by_key(|id| (id.index, id.generation));
+            found.dedup();
+            let mut batch: Vec<(usize, NodeId, NodeId)> = found
+                .into_iter()
+                .filter(|id| self.contains(*id) && !placed.contains(id))
+                .filter_map(|id| Some((self.depth(id), id, self.containing_block(id)?)))
+                .collect();
             if batch.is_empty() {
                 break;
             }
-            batch.sort_by_key(|id| (self.depth(*id), id.index, id.generation));
-            batch.dedup();
-            for id in batch {
+            batch.sort_by_key(|(depth, ..)| *depth);
+            for (_, id, block) in batch {
                 placed.push(id);
-                let Some(block) = self.containing_block(id) else {
-                    continue;
-                };
                 let parent = self.node(id).parent.expect("absolute nodes have parents");
                 // Under a node laid out hidden, it was placed hidden with it.
                 let mut current = Some(parent);
@@ -7755,7 +7816,7 @@ impl Scene {
                 .blur_nodes
                 .iter()
                 .filter_map(|id| {
-                    let (bounds, effects, _) = self.world(*id);
+                    let (bounds, effects) = self.world_box(*id);
                     // Fully transparent filters cannot change the visible backdrop.
                     // Hide/show still damages both old and new subtree bounds.
                     let bounds = match self.transformed {
@@ -8025,7 +8086,7 @@ impl Scene {
             let isolated = layered;
             let filtered = |scene: &Self, clip: Rect| {
                 scene.blur_nodes.iter().any(|blur| {
-                    let (bounds, effects, _) = scene.world(*blur);
+                    let (bounds, effects) = scene.world_box(*blur);
                     effects.opacity > 0. && bounds.intersects(clip)
                 })
             };
@@ -8182,7 +8243,7 @@ impl Scene {
         self.blur_nodes
             .iter()
             .filter_map(|id| {
-                let (bounds, effects, _) = self.world(*id);
+                let (bounds, effects) = self.world_box(*id);
                 if effects.opacity <= 0.0 {
                     return None;
                 }
@@ -8201,7 +8262,7 @@ impl Scene {
     /// True when at least one visible node currently applies a backdrop blur.
     pub fn has_visible_backdrop_blur(&self) -> bool {
         self.blur_nodes.iter().any(|id| {
-            let (bounds, effects, _) = self.world(*id);
+            let (bounds, effects) = self.world_box(*id);
             if effects.opacity <= 0.0 || effects.blur_radius <= 0.0 {
                 return false;
             }
