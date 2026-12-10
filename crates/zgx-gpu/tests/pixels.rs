@@ -5013,9 +5013,9 @@ fn fade_insets_end_the_bands_inside_the_clip() {
 }
 
 /// Whole-pixel scrolls shift the retained pixels and draw only the exposed
-/// strip; the result matches a fresh renderer exactly. Content that fades at
-/// the edges, a sibling painting over the list, or a fractional shift make a
-/// copy inexact, so those repaint instead.
+/// strip; the result matches a fresh renderer exactly. A list fading at its
+/// edges or under a sibling copies too, repainting what holds still; a
+/// fractional shift repaints instead.
 #[test]
 fn scroll_copies_match_a_fresh_render_and_decline_when_inexact() {
     let _gpu_fixture = gpu_fixture();
@@ -5100,10 +5100,9 @@ fn scroll_copies_match_a_fresh_render_and_decline_when_inexact() {
             // 0→14, 14→28 and 28→100 copy. 100→101.5 and 101.5→150 shift by
             // fractions of a pixel; 150→40 jumps past the viewport.
             Case::Plain => assert_eq!(copies, 3),
-            Case::Faded => assert_eq!(copies, 0),
-            // Only 28→100 copies: its 72 px exposed strip repaints the whole
-            // overlay, which the smaller moves would have shifted.
-            Case::Covered => assert_eq!(copies, 1),
+            // 28→100 exposes all but the fades: repainted.
+            Case::Faded => assert_eq!(copies, 2),
+            Case::Covered => assert!(copies >= 2, "{copies}"),
         }
     }
 }

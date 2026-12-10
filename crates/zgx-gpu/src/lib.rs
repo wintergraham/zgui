@@ -600,18 +600,22 @@ fn texel_at(texture: &wgpu::Texture, x: u32, y: u32) -> wgpu::TexelCopyTextureIn
     }
 }
 /// What keeps a scroll move from being a copy of the pixels drawn
-/// (`copy_blocker`), for devtools' note on the frame (`zgx inspect frames`).
+/// (`plan_copy`), for devtools' note on the frame (`zgx inspect frames`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CopyBlocker {
     /// Nothing of the content paints in the clip.
     NoContent,
-    /// Something not of the content paints between its items.
-    Between(NodeId),
-    /// A content item is masked, isolated (a layer) or blurred.
+    /// A content item's pixels depend on where it is (a backdrop blur, a
+    /// masked, blurred, shaded or blended layer).
     Effect(NodeId),
-    /// A node paints over the content and does not repaint this frame.
+    /// A clip around the view fades along every edge.
+    Feathered,
+    /// Copied, most of the view would repaint anyway: for what this frame
+    /// changed, or the fades at its edges.
+    Changed,
+    /// As `Changed`, mostly for a node that paints over the content.
     Over(NodeId),
-    /// What lies under the content shows through and does not repaint.
+    /// As `Changed`, mostly for one showing from under it.
     Under(NodeId),
 }
 impl CopyBlocker {
@@ -621,193 +625,110 @@ impl CopyBlocker {
             |id: NodeId| format!("@{} ({})", id.number(), zgx::inspect::kind_name(scene, id));
         match self {
             Self::NoContent => "none of its content paints in its view".into(),
-            Self::Between(id) => format!("{} paints between its content's items", node(id)),
-            Self::Effect(id) => format!("{} in it is masked, a layer or blurred", node(id)),
+            Self::Effect(id) => {
+                format!("{} in it is blurred, masked, shaded or blended", node(id))
+            }
+            Self::Feathered => "a feathered clip fades around it".into(),
+            Self::Changed => "most of it changed or fades".into(),
             Self::Over(id) => format!(
-                "{} draws over it, so moving its pixels would move that too (keep what draws \
-                 over a scroll view outside its box)",
+                "{} draws over most of it, so moving its pixels would move that too",
                 node(id)
             ),
             Self::Under(id) => format!(
-                "{} shows under it (give the scroll view an opaque fill of its own)",
+                "{} shows under most of it (give the scroll view an opaque fill of its own)",
                 node(id)
             ),
         }
     }
 }
-/// Whether moving `scroll`'s pixels reproduces the frame (`None`), and what
-/// keeps it from it otherwise: its content is one contiguous run of paint
-/// items free of masks, layers and filters; beneath it the clip shows a
-/// single opaque rectangle (or the window background); above it nothing
-/// paints in the clip outside this frame's damage.
-fn copy_blocker(
-    scene: &Scene,
-    scroll: &zgx::scene::ScrollMove,
-    damage: &[Rect],
-    scale: f32,
-) -> Option<CopyBlocker> {
-    let clip = scroll.clip;
-    let items = scene.layer_items_within(None, Some(&[clip]));
-    let content = |item: &zgx::scene::PaintItem<'_>| scene.is_within(item.id, scroll.node);
-    let Some(first) = items.iter().position(content) else {
-        return Some(CopyBlocker::NoContent);
-    };
-    let last = items.iter().rposition(content).expect("found above");
-    let paints = |item: &zgx::scene::PaintItem<'_>| -> Option<Rect> {
-        let bounds = match item.kind {
-            NodeKind::Container(_) if item.effects.blur_radius <= 0. => return None,
-            NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => quad.paint_bounds(item.bounds),
-            _ => item.bounds,
-        };
-        if item.effects.opacity <= 0. {
-            return None;
-        }
-        bounds.intersection(item.clip?)?.intersection(clip)
-    };
-    let repainted = |rect: Rect| {
-        damage.iter().any(|d| {
-            d.x <= rect.x
-                && d.y <= rect.y
-                && d.x + d.width >= rect.x + rect.width
-                && d.y + d.height >= rect.y + rect.height
-        })
-    };
-    for item in &items[first..=last] {
-        if !content(item) {
-            return Some(CopyBlocker::Between(item.id));
-        }
-        if item.mask().is_some() || item.isolated || item.effects.blur_radius > 0. {
-            return Some(CopyBlocker::Effect(item.id));
-        }
-    }
-    if let Some(over) = items[last + 1..]
-        .iter()
-        .find(|item| paints(item).is_some_and(|rect| !repainted(rect)))
-    {
-        return Some(CopyBlocker::Over(over.id));
-    }
-    // Content opaque across the whole clip (a list's rows) hides whatever
-    // lies under it, before the move and after.
-    let opaque = |item: &&zgx::scene::PaintItem<'_>| {
-        matches!(item.kind, NodeKind::Quad(quad) | NodeKind::Panel { quad, .. }
-            if quad.fill.3 == 255 && quad.radius <= 0. && quad.shadow.is_none() && quad.decoration.is_none())
-            && item.effects.opacity >= 1.
-            && item.effects.edge_fade <= 0.
-    };
-    if spans_cover(
-        clip,
-        items[first..=last].iter().filter(opaque).filter_map(paints),
-        scale,
-    ) {
-        return None;
-    }
-    for item in items[..first].iter().rev() {
-        let Some(rect) = paints(item) else {
-            continue;
-        };
-        if let NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } = item.kind
-            && quad.fill.3 == 255
-            && quad.radius <= 0.
-            && quad.border_width <= 0.
-            && quad.shadow.is_none()
-            && quad.decoration.is_none()
-            && item.effects.opacity >= 1.
-            && item.effects.edge_fade <= 0.
-            && item.mask().is_none()
-            && !item.isolated
-            && rect == clip
-        {
-            return None;
-        }
-        if !repainted(rect) {
-            return Some(CopyBlocker::Under(item.id));
-        }
-    }
-    None
+/// The share of a scroll view past which repainting what a copy gets wrong
+/// saves too little to be worth copying.
+const COPY_SHARE: f32 = 0.75;
+/// What a copy of a scroll view's pixels gets wrong: places in `clip` that
+/// hold still as its content moves by `(dx, dy)`, each where it is and where
+/// the copy puts it.
+struct Still<'a> {
+    clip: Rect,
+    dx: f32,
+    dy: f32,
+    /// A device pixel, in points.
+    pixel: f32,
+    damage: &'a [Rect],
+    rects: Vec<Rect>,
+    /// What added the most, and how much.
+    worst: (f32, CopyBlocker),
 }
-/// What a copy of `scroll`'s pixels gets wrong where a rounded clip that
-/// holds still as the content moves cuts it: the view's own, or an
-/// ancestor's (a card's corners). The copy carries what shows outside that
-/// clip off with the content (a border's arc stamped along the edge) and
-/// covers it with content. Each cut corner's square, and where the view
-/// reaches past the clip's box (content laid out wider than the card's
-/// border leaves it: that edge's border, stamped as a line), the strip
-/// beyond it; each where it is and where the copy puts it, to repaint.
-/// `None` for a feathered clip, whose fade runs along every edge.
-fn still_corners(scene: &Scene, scroll: &zgx::scene::ScrollMove, scale: f32) -> Option<Vec<Rect>> {
-    let clip = scroll.clip;
-    let holds = |outer: Rect| {
-        const E: f32 = 1e-3;
-        outer.x <= clip.x + E
-            && outer.y <= clip.y + E
-            && outer.x + outer.width >= clip.x + clip.width - E
-            && outer.y + outer.height >= clip.y + clip.height - E
-    };
-    let mut cuts: Vec<Rect> = Vec::new();
-    let mut push = |rect: Rect| {
-        let moved = Rect::new(
-            rect.x + scroll.dx,
-            rect.y + scroll.dy,
-            rect.width,
-            rect.height,
-        );
-        for rect in [rect, moved]
-            .into_iter()
-            .filter_map(|r| r.intersection(clip))
-        {
-            if rect.width > 0. && rect.height > 0. && !cuts.contains(&rect) {
-                cuts.push(rect);
-            }
-        }
-    };
-    let mut seen: Vec<zgx::scene::RoundRect> = Vec::new();
-    let mut looked: Option<*const zgx::scene::PaintExtras> = None;
-    for item in scene.layer_items_within(None, Some(&[clip])) {
-        let Some(extras) = &item.extras else {
-            continue;
-        };
-        // (A subtree shares its extras: looked at once.)
-        if looked.is_some_and(|at| std::ptr::eq(at, &**extras))
-            || !scene.is_within(item.id, scroll.node)
-        {
-            continue;
-        }
-        looked = Some(&**extras);
-        // What clips the view and its children is the view's and its
-        // ancestors', which hold still; deeper, a rounded clip around the
-        // whole view is too. One smaller than the view is the content's own
-        // (a row's corners) and moves with it.
-        let child = item.id == scroll.node || scene.parent(item.id) == Some(scroll.node);
-        for round in extras
-            .rounded
-            .iter()
-            .flatten()
-            .filter(|r| child || holds(r.rect))
-        {
-            if seen.contains(round) {
-                continue;
-            }
-            seen.push(*round);
-            if round.feather.points() > 0. {
-                return None;
-            }
-            let r = round.rect;
-            let [tl, tr, br, bl] = round.radii;
-            for (x, y, radius) in [
-                (r.x, r.y, tl),
-                (r.x + r.width - tr, r.y, tr),
-                (r.x + r.width - br, r.y + r.height - br, br),
-                (r.x, r.y + r.height - bl, bl),
-            ] {
-                if radius > 0. {
-                    push(Rect::new(x, y, radius, radius));
+impl Still<'_> {
+    fn add(&mut self, rect: Rect, why: CopyBlocker) {
+        let moved = Rect::new(rect.x + self.dx, rect.y + self.dy, rect.width, rect.height);
+        let mut area = 0.;
+        for rect in [rect, moved] {
+            if let Some(rect) = rect.intersection(self.clip)
+                && rect.width > 0.
+                && rect.height > 0.
+            {
+                area += rect.width * rect.height;
+                if !self.rects.contains(&rect) {
+                    self.rects.push(rect);
                 }
             }
+        }
+        if area > self.worst.0 {
+            self.worst = (area, why);
+        }
+    }
+    /// Whether this frame repaints `rect` anyway (and, by the flush, where
+    /// the copy puts it).
+    fn repainted(&self, rect: Rect) -> bool {
+        self.damage.iter().any(|d| rect_inside(rect, *d))
+    }
+    /// The edges (top, right, bottom, left) across the way it moves: along
+    /// the others, what holds still looks the same wherever it is copied.
+    fn across(&self) -> [bool; 4] {
+        [self.dy != 0., self.dx != 0., self.dy != 0., self.dx != 0.]
+    }
+    /// The bands a fade mask that holds still fades at the edges the content
+    /// moves across.
+    fn bands(&mut self, (rect, bands): zgx::scene::FadeMask, why: CopyBlocker) {
+        let (c, across) = (self.clip, self.across());
+        let (right, bottom) = (c.x + c.width, c.y + c.height);
+        let [top_band, right_band, bottom_band, left_band] = bands;
+        let top = rect.y + top_band - c.y;
+        let left = rect.x + left_band - c.x;
+        let from_right = rect.x + rect.width - right_band;
+        let from_bottom = rect.y + rect.height - bottom_band;
+        let strips = [
+            Rect::new(c.x, c.y, c.width, top),
+            Rect::new(from_right, c.y, right - from_right, c.height),
+            Rect::new(c.x, from_bottom, c.width, bottom - from_bottom),
+            Rect::new(c.x, c.y, left, c.height),
+        ];
+        for i in 0..4 {
+            if bands[i] > 0. && across[i] && strips[i].width > 0. && strips[i].height > 0. {
+                self.add(strips[i], why);
+            }
+        }
+    }
+    /// What rounded clips that hold still cut: the copy carries what shows
+    /// outside them off with the content (a border's arc stamped along the
+    /// edge) and covers it with content. Each cut corner's square, and where
+    /// the view reaches past the clip's box (content laid out wider than the
+    /// card's border leaves it: that edge's border, stamped as a line), the
+    /// strip beyond it. False for a feathered clip, whose fade runs along
+    /// every edge.
+    fn rounds(&mut self, rounded: zgx::scene::RoundedClip, why: CopyBlocker) -> bool {
+        let (clip, pixel) = (self.clip, self.pixel);
+        for round in rounded.iter().flatten() {
+            if round.feather.points() > 0. {
+                return false;
+            }
+            self.corners(round.rect, round.radii, why);
+            let r = round.rect;
             // The clip past the box's edges, to whole pixels: a pixel the
             // edge crosses is the content's only in part.
-            let (left, top) = ((r.x * scale).ceil() / scale, (r.y * scale).ceil() / scale);
-            let right = ((r.x + r.width) * scale).floor() / scale;
-            let bottom = ((r.y + r.height) * scale).floor() / scale;
+            let (left, top) = ((r.x / pixel).ceil() * pixel, (r.y / pixel).ceil() * pixel);
+            let right = ((r.x + r.width) / pixel).floor() * pixel;
+            let bottom = ((r.y + r.height) / pixel).floor() * pixel;
             let (cr, cb) = (clip.x + clip.width, clip.y + clip.height);
             for strip in [
                 Rect::new(clip.x, clip.y, clip.width, top - clip.y),
@@ -816,12 +737,286 @@ fn still_corners(scene: &Scene, scroll: &zgx::scene::ScrollMove, scale: f32) -> 
                 Rect::new(right, clip.y, cr - right, clip.height),
             ] {
                 if strip.width > 0. && strip.height > 0. {
-                    push(strip);
+                    self.add(strip, why);
                 }
             }
         }
+        true
     }
-    Some(cuts)
+    /// The squares `rect`'s rounded corners lie in.
+    fn corners(&mut self, r: Rect, [tl, tr, br, bl]: [f32; 4], why: CopyBlocker) {
+        for (x, y, radius) in [
+            (r.x, r.y, tl),
+            (r.x + r.width - tr, r.y, tr),
+            (r.x + r.width - br, r.y + r.height - br, br),
+            (r.x, r.y + r.height - bl, bl),
+        ] {
+            if radius > 0. {
+                self.add(Rect::new(x, y, radius, radius), why);
+            }
+        }
+    }
+    /// What `item`, which holds still over or under the content, gets wrong;
+    /// and whether it hides whatever lies under it. A flat box spanning the
+    /// view the way the content moves looks the same wherever it is copied,
+    /// whatever its alpha: only its corners, the borders across that way and
+    /// the fades on it repaint. Anything else does whole.
+    fn item(&mut self, scene: &Scene, item: &zgx::scene::PaintItem<'_>, why: CopyBlocker) -> bool {
+        let Some(painted) = painted_in(scene, item, self.clip) else {
+            return false;
+        };
+        if self.repainted(painted) {
+            return false;
+        }
+        match self.flat(item, why) {
+            Some(hides) => hides,
+            None => {
+                self.add(painted, why);
+                false
+            }
+        }
+    }
+    /// `item` for a flat box spanning the view the way it moves; `None` for
+    /// any other.
+    fn flat(&mut self, item: &zgx::scene::PaintItem<'_>, why: CopyBlocker) -> Option<bool> {
+        let clip = self.clip;
+        if item.isolated || item.effects.edge_fade > 0. || item.effects.blur_radius > 0. {
+            return None;
+        }
+        let body = item.bounds.intersection(item.clip?)?.intersection(clip)?;
+        let wide = body.x <= clip.x && body.x + body.width >= clip.x + clip.width;
+        let tall = body.y <= clip.y && body.y + body.height >= clip.y + clip.height;
+        if (self.dx != 0. && !wide) || (self.dy != 0. && !tall) {
+            return None;
+        }
+        if item.rounded().iter().flatten().any(|r| r.feather.points() > 0.) {
+            return None;
+        }
+        let mut opaque = match item.kind {
+            NodeKind::Rect(color) => color.3 == 255,
+            NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => {
+                // (Shadows paint outside the box alone.)
+                if quad.outline.is_some_and(|o| o.visible())
+                    || !quad.shadows().is_empty() && !(wide && tall)
+                {
+                    return None;
+                }
+                let mut opaque = quad.fill.3 == 255;
+                if let Some(detail) = quad.decoration.as_deref() {
+                    if detail.border_style != zgx::decoration::BorderStyle::Solid
+                        || detail.inset_shadows.as_ref().is_some_and(|s| !s.is_empty())
+                    {
+                        return None;
+                    }
+                    if detail.background.is_some() {
+                        let (ramp, _) = axis_gradient(quad, item.bounds)?;
+                        // A gradient across the way it moves, or of one colour.
+                        let along = if ramp.vertical { self.dy } else { self.dx };
+                        if along != 0. && ramp.stops.iter().any(|s| s.1 != ramp.stops[0].1) {
+                            return None;
+                        }
+                        opaque = ramp.stops.iter().all(|s| s.1[3] == 255);
+                    }
+                }
+                // Its border, with its fill or in a pass of its own.
+                let bordered = quad.has_border() && quad.border_over == item.border_pass;
+                let sides = match bordered {
+                    true => quad.border_sides(),
+                    false => Default::default(),
+                };
+                let b = item.bounds;
+                let widest = sides.top.max(sides.right).max(sides.bottom).max(sides.left);
+                // (To the pixel past each, which its edge may cross.)
+                let room = |size: f32| if size > 0. { size + self.pixel } else { 0. };
+                let strips = [
+                    Rect::new(b.x, b.y, b.width, room(sides.top)),
+                    Rect::new(
+                        b.x + b.width - room(sides.right),
+                        b.y,
+                        room(sides.right),
+                        b.height,
+                    ),
+                    Rect::new(
+                        b.x,
+                        b.y + b.height - room(sides.bottom),
+                        b.width,
+                        room(sides.bottom),
+                    ),
+                    Rect::new(b.x, b.y, room(sides.left), b.height),
+                ];
+                let corners = decoration::shadow_corners(quad, b.width, b.height, 0.)
+                    .map(|radius| if radius > 0. { room(radius.max(widest)) } else { 0. });
+                let across = self.across();
+                for i in 0..4 {
+                    if across[i] && strips[i].width > 0. && strips[i].height > 0. {
+                        self.add(strips[i], why);
+                    }
+                }
+                self.corners(b, corners, why);
+                opaque && !item.border_pass
+            }
+            _ => return None,
+        };
+        if let Some(mask) = item.mask() {
+            self.bands(mask, why);
+            opaque = false;
+        }
+        self.rounds(item.rounded(), why);
+        Some(opaque && wide && tall && item.effects.opacity >= 1.)
+    }
+}
+/// Where `item` paints in `clip`, if it does.
+fn painted_in(scene: &Scene, item: &zgx::scene::PaintItem<'_>, clip: Rect) -> Option<Rect> {
+    if item.effects.opacity <= 0. {
+        return None;
+    }
+    let bounds = match item.kind {
+        // A layer: its subtree, where its transform and blur put it.
+        _ if item.isolated => {
+            let ink = scene
+                .layer_bounds(item.id)
+                .expand(zgx::scene::filter_spread(item.effects.filter_blur));
+            item.projective().map_or(ink, |matrix| matrix.bounds(ink))
+        }
+        NodeKind::Container(_) if item.effects.blur_radius <= 0. => return None,
+        NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => quad.paint_bounds(item.bounds),
+        NodeKind::Svg(svg) => svg.paint_bounds(item.bounds),
+        NodeKind::Image(image) => image.paint_bounds(item.bounds),
+        _ => item.bounds,
+    };
+    bounds.intersection(item.clip?)?.intersection(clip)
+}
+/// How to draw `scroll` by moving the pixels drawn: what to repaint besides
+/// this frame's damage for the result to be the frame's, or what keeps a
+/// copy from being worth it. The content moves rigidly over whatever looks
+/// the same along the way it moves (the window's background, flat boxes
+/// spanning the view, see-through ones too); the rest (fades at the view's
+/// edges, rounded corners cutting it, nodes over or under it) holds still,
+/// and repaints where it is and where the copy puts it.
+fn plan_copy(
+    scene: &Scene,
+    scroll: &zgx::scene::ScrollMove,
+    damage: &[Rect],
+    viewport: Rect,
+    scale: f32,
+) -> Result<Vec<Rect>, CopyBlocker> {
+    let clip = scroll.clip;
+    let items = scene.layer_items_within(None, Some(&[clip]));
+    let content = |item: &zgx::scene::PaintItem<'_>| scene.is_within(item.id, scroll.node);
+    // Paint order is the tree's: the content is one run of items, from its
+    // root's, which carries only what holds still around it.
+    let first = items
+        .iter()
+        .position(content)
+        .ok_or(CopyBlocker::NoContent)?;
+    let last = items.iter().rposition(content).expect("found above");
+    let mut still = Still {
+        clip,
+        dx: scroll.dx,
+        dy: scroll.dy,
+        pixel: 1. / scale,
+        damage,
+        rects: Vec::new(),
+        worst: (0., CopyBlocker::Changed),
+    };
+    let (mask, rounded) = (items[first].mask(), items[first].rounded());
+    if let Some(mask) = mask {
+        still.bands(mask, CopyBlocker::Changed);
+    }
+    if !still.rounds(rounded, CopyBlocker::Changed) {
+        return Err(CopyBlocker::Feathered);
+    }
+    let across = still.across();
+    // Whether an item's own fade holds still in part: across the way it
+    // moves, its box is cut to the view, and it joins the view's own fade.
+    let fades = |own: Option<zgx::scene::FadeMask>| {
+        own != mask
+            && own.is_some_and(|(_, bands)| {
+                (0..4).any(|i| {
+                    across[i] && bands[i] > 0. && {
+                        let edge = |(r, b): zgx::scene::FadeMask| {
+                            ([r.y, r.x + r.width, r.y + r.height, r.x][i], b[i])
+                        };
+                        mask.map(edge) != own.map(edge)
+                    }
+                })
+            })
+    };
+    let mut looked: Option<(*const zgx::scene::PaintExtras, bool)> = None;
+    for item in &items[first..=last] {
+        if item.effects.blur_radius > 0.
+            || item.isolated
+                && (item.effects.filter_blur > 0.
+                    || scene.mask(item.id).is_some()
+                    || scene.layer_shader(item.id).is_some()
+                    || scene.blend(item.id) != zgx::scene::BlendMode::Normal)
+        {
+            return Err(CopyBlocker::Effect(item.id));
+        }
+        // (A subtree shares its extras: looked at once.)
+        let Some(extras) = item.extras.as_deref() else {
+            continue;
+        };
+        let held = match looked {
+            Some((at, held)) if std::ptr::eq(at, extras) => held,
+            _ => fades(extras.mask),
+        };
+        looked = Some((extras, held));
+        if held && let Some(painted) = painted_in(scene, item, clip) {
+            still.add(painted, CopyBlocker::Changed);
+        }
+    }
+    for item in &items[last + 1..] {
+        still.item(scene, item, CopyBlocker::Over(item.id));
+    }
+    // Under it, until something hides the rest.
+    let over = (still.rects.len(), still.worst);
+    for item in items[..first].iter().rev() {
+        if still.item(scene, item, CopyBlocker::Under(item.id)) {
+            break;
+        }
+    }
+    // Content opaque across the whole clip (a list's rows) hides whatever
+    // lies under it, before the move and after.
+    if still.rects.len() > over.0 {
+        let opaque = |item: &&zgx::scene::PaintItem<'_>| {
+            matches!(item.kind, NodeKind::Quad(quad) | NodeKind::Panel { quad, .. }
+                if quad.fill.3 == 255 && quad.radius <= 0. && quad.shadow.is_none() && quad.decoration.is_none())
+                && !item.isolated
+                && item.effects.opacity >= 1.
+                && item.effects.edge_fade <= 0.
+                && item.mask() == mask
+                && mask.is_none_or(|(_, bands)| (0..4).all(|i| across[i] || bands[i] <= 0.))
+                && item.rounded() == rounded
+        };
+        if spans_cover(
+            clip,
+            items[first..=last]
+                .iter()
+                .filter(opaque)
+                .filter_map(|item| painted_in(scene, item, clip)),
+            scale,
+        ) {
+            still.rects.truncate(over.0);
+            still.worst = over.1;
+        }
+    }
+    let Still { rects, worst, .. } = still;
+    // As the frame merges them: what neighbours join to counts too.
+    let all: Vec<Rect> = damage
+        .iter()
+        .filter_map(|rect| rect.intersection(clip))
+        .chain(rects.iter().copied())
+        .collect();
+    let repainted: f32 = merge_damage(&all, viewport, scale)
+        .iter()
+        .filter_map(|rect| rect.intersection(clip))
+        .map(|rect| rect.width * rect.height)
+        .sum();
+    if repainted > COPY_SHARE * clip.width * clip.height {
+        return Err(worst.1);
+    }
+    Ok(rects)
 }
 /// Whether rectangles spanning `clip` side to side (or top to bottom) cover
 /// it, meeting on whole device pixels: no seam lets anything beneath show.
@@ -5843,6 +6038,8 @@ impl GpuRenderer {
         ranges.clear();
         // The open range's text, if one: its spare room, if it changes.
         let mut text = None;
+        // The last extras looked at, and where their region changes nothing.
+        let mut cleared: Option<(*const zgx::scene::PaintExtras, Option<Rect>)> = None;
         let mut items = items.into_iter();
         let items = LeftItems(&mut items);
         for item in items.0.by_ref() {
@@ -7032,7 +7229,36 @@ impl GpuRenderer {
             };
             // Inside rounded clips or a `fade_edges` container: cut and faded
             // in the shader.
-            let region = region_index(&mut clips, Region::of(&item));
+            // An item wholly where its region changes nothing (a list's rows
+            // away from its faded edges) goes without: the flat shader, and
+            // its quads left as they are.
+            let region = match &item.extras {
+                None => 0.,
+                Some(extras) => {
+                    let clear = match cleared {
+                        Some((at, clear)) if std::ptr::eq(at, &**extras) => clear,
+                        _ => clear_of(&item, self.scale),
+                    };
+                    cleared = Some((&**extras, clear));
+                    let painted = match item.kind {
+                        NodeKind::Quad(style) | NodeKind::Panel { quad: style, .. } => {
+                            style.paint_bounds(bounds)
+                        }
+                        NodeKind::Svg(svg) => svg.paint_bounds(bounds),
+                        NodeKind::Image(image) => image.paint_bounds(bounds),
+                        _ => clip,
+                    };
+                    let uncut = clear.is_some_and(|clear| {
+                        painted
+                            .intersection(clip)
+                            .is_none_or(|painted| rect_inside(snap_out(painted, self.scale), clear))
+                    });
+                    match uncut {
+                        true => 0.,
+                        false => region_index(&mut clips, Region::of(&item)),
+                    }
+                }
+            };
             if region > 0. {
                 // Rounded clips alone leave flat fills uncut away from their
                 // corners: there the full shader (which the mask needs)
@@ -7866,10 +8092,9 @@ impl GpuRenderer {
     }
     /// Split the last flush's scroll moves into pixel copies this frame can
     /// apply and clips it must repaint instead. A copy is exact only when the
-    /// retained target holds the previous flush, both the clip and the shift
-    /// land on whole pixels, and within the clip nothing but the content
-    /// changes position: whatever lies under it is hidden by one opaque
-    /// rectangle, and anything over it is repainted anyway.
+    /// retained target holds the previous flush and both the clip and the shift
+    /// land on whole pixels; what in the clip holds still as the content moves
+    /// repaints with it (`plan_copy`).
     fn scroll_copies(&self, scene: &Scene, damage: &[Rect]) -> (Vec<ScrollCopy>, Vec<Rect>) {
         let serial = scene.flush_serial();
         let mut copies = Vec::new();
@@ -7886,6 +8111,12 @@ impl GpuRenderer {
         };
         #[cfg(not(own_surfaces))]
         let copyable = true;
+        let viewport = Rect::new(
+            0.,
+            0.,
+            self.width as f32 / self.scale,
+            self.height as f32 / self.scale,
+        );
         for scroll in scene.scroll_moves() {
             if scroll.serial != serial {
                 continue;
@@ -7895,12 +8126,7 @@ impl GpuRenderer {
                 ((scaled - scaled.round()).abs() < 1e-3).then_some(scaled.round() as i32)
             };
             let pixels = (|| {
-                let clip = scroll.clip.intersection(Rect::new(
-                    0.,
-                    0.,
-                    self.width as f32 / self.scale,
-                    self.height as f32 / self.scale,
-                ))?;
+                let clip = scroll.clip.intersection(viewport)?;
                 let (x, y) = (whole(clip.x)?, whole(clip.y)?);
                 let (right, bottom) = (whole(clip.x + clip.width)?, whole(clip.y + clip.height)?);
                 let (dx, dy) = (whole(scroll.dx)?, whole(scroll.dy)?);
@@ -7941,27 +8167,15 @@ impl GpuRenderer {
                 Some(copy) => Ok(copy),
             };
             match refused {
-                Ok(copy) => match copy_blocker(scene, scroll, damage, self.scale) {
-                    None => match still_corners(scene, scroll, self.scale) {
-                        Some(corners) => {
-                            zgx::profile::note(|| {
-                                format!("scroll @{} copied its pixels", scroll.node.number())
-                            });
-                            copies.push(copy);
-                            repaint.extend(corners);
-                        }
-                        None => {
-                            zgx::profile::note(|| {
-                                format!(
-                                    "scroll @{} repainted its view: a feathered clip fades \
-                                     around it",
-                                    scroll.node.number()
-                                )
-                            });
-                            repaint.push(scroll.clip);
-                        }
-                    },
-                    Some(blocker) => {
+                Ok(copy) => match plan_copy(scene, scroll, damage, viewport, self.scale) {
+                    Ok(still) => {
+                        zgx::profile::note(|| {
+                            format!("scroll @{} copied its pixels", scroll.node.number())
+                        });
+                        copies.push(copy);
+                        repaint.extend(still);
+                    }
+                    Err(blocker) => {
                         zgx::profile::note(|| {
                             format!(
                                 "scroll @{} repainted its view: {}",
@@ -10231,6 +10445,12 @@ impl GpuRenderer {
         });
         Ok(renderer)
     }
+    /// Test hook: `debug_for_layer` into a layer of its own, shown nowhere.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn debug_presenting(width: u32, height: u32) -> Result<Self, GpuError> {
+        Self::debug_for_layer(objc2_quartz_core::CALayer::new(), width, height)
+    }
     /// Test hook: draw plain quads with the basic shader, or every quad with
     /// the full shader.
     pub fn debug_split_shading(&mut self, split: bool) {
@@ -11993,6 +12213,36 @@ fn unrounded(rounded: &zgx::scene::RoundedClip, scale: f32) -> Option<Rect> {
     );
     (right > left && bottom > top).then(|| Rect::new(left, top, right - left, bottom - top))
 }
+/// Where `item`'s clip region (`Region::of`) leaves every pixel as it is:
+/// between its rounded clips' corners, inside its fade's bands. `None` for
+/// nowhere (a colour filter, a feathered clip).
+fn clear_of(item: &zgx::scene::PaintItem<'_>, scale: f32) -> Option<Rect> {
+    if item.color().is_some() {
+        return None;
+    }
+    let rounded = item.rounded();
+    let within = match rounded.iter().any(Option::is_some) {
+        true => Some(unrounded(&rounded, scale)?),
+        false => None,
+    };
+    let Some((rect, [top, right, bottom, left])) = item.mask() else {
+        return within;
+    };
+    // An edge that doesn't fade doesn't cut either; a pixel of room at one
+    // that does, where rounding could leave a hair of it.
+    let room = |band: f32| if band > 0. { band + 1. / scale } else { f32::NEG_INFINITY };
+    // (Past any window, near enough that sums keep a hundredth of a point.)
+    const FAR: f32 = 1e5;
+    let x = (rect.x + room(left)).max(-FAR);
+    let y = (rect.y + room(top)).max(-FAR);
+    let to_x = (rect.x + rect.width - room(right)).min(FAR);
+    let to_y = (rect.y + rect.height - room(bottom)).min(FAR);
+    let clear = (to_x > x && to_y > y).then(|| Rect::new(x, y, to_x - x, to_y - y))?;
+    match within {
+        Some(within) => within.intersection(clear),
+        None => Some(clear),
+    }
+}
 /// Push a quad inside rounded clip region `region`. A flat fill (a panel's
 /// interior, see `push_panel`) reaching into `unmasked` goes as that part
 /// without the mask, so it draws with the flat shader, and the bands around
@@ -12682,12 +12932,16 @@ mod copy_blocker_tests {
         widgets::Ui,
     };
 
-    /// A node painting over a scroll view keeps its scroll from being a copy
-    /// of the pixels drawn, and devtools' note names it; with nothing over
-    /// it, the same scroll copies.
+    fn plan(scene: &Scene, damage: &[Rect], (w, h): (f32, f32)) -> Result<Vec<Rect>, CopyBlocker> {
+        let scroll = scene.scroll_moves().last().expect("it moved");
+        plan_copy(scene, scroll, damage, Rect::new(0., 0., w, h), 1.)
+    }
+    /// A node painting over part of a scroll view repaints where it is and
+    /// where the copy puts it; over most of it, it keeps the scroll from
+    /// being a copy, and devtools' note names it.
     #[test]
-    fn a_node_over_a_scroll_view_is_named_as_what_keeps_it_from_copying() {
-        for covered in [false, true] {
+    fn a_node_over_a_scroll_view_repaints_or_keeps_it_from_copying() {
+        for covered in [0_f32, 30., 90.] {
             let mut ui = Ui::new(160., 120.);
             let offset = ui.signal(0_f32);
             let rows = virtual_list(
@@ -12709,13 +12963,13 @@ mod copy_blocker_tests {
             .p(8.)
             .bg(rgb(0x101820));
             let mut root = overlay().w(160.).h(120.).bg(rgb(0x000000)).child(rows);
-            if covered {
+            if covered > 0. {
                 root = root.child(
                     div()
                         .absolute()
-                        .left(40.)
-                        .top(40.)
-                        .size(30., 30.)
+                        .left(5.)
+                        .top(5.)
+                        .size(covered * 1.6, covered)
                         .bg(rgba(0xffffff80)),
                 );
             }
@@ -12726,19 +12980,22 @@ mod copy_blocker_tests {
             ui.prepare_frame();
             let damage = ui.scene.borrow_mut().flush().damage;
             let scene = ui.scene.borrow();
-            let scroll = scene.scroll_moves().last().expect("it moved").clone();
-            let blocker = copy_blocker(&scene, &scroll, &damage, 1.);
-            if covered {
-                let Some(blocker @ CopyBlocker::Over(_)) = blocker else {
-                    panic!("the square over the list keeps it from copying: {blocker:?}");
+            let planned = plan(&scene, &damage, (160., 120.));
+            if covered == 0. {
+                assert_eq!(planned, Ok(vec![]));
+            } else if covered == 30. {
+                let at = |y: f32| Rect::new(5., y, 48., 30.);
+                let top = at(-9.).intersection(Rect::new(0., 0., 160., 100.)).unwrap();
+                assert_eq!(planned, Ok(vec![at(5.), top]));
+            } else {
+                let Err(blocker @ CopyBlocker::Over(_)) = planned else {
+                    panic!("the box over the list keeps it from copying: {planned:?}");
                 };
                 let said = blocker.describe(&scene);
                 assert!(
-                    said.contains("draws over it") && said.starts_with('@'),
+                    said.contains("draws over most") && said.starts_with('@'),
                     "{said}"
                 );
-            } else {
-                assert_eq!(blocker, None);
             }
         }
     }
@@ -12775,9 +13032,7 @@ mod copy_blocker_tests {
             ui.prepare_frame();
             let damage = ui.scene.borrow_mut().flush().damage;
             let scene = ui.scene.borrow();
-            let scroll = scene.scroll_moves().last().expect("it moved").clone();
-            assert_eq!(copy_blocker(&scene, &scroll, &damage, 1.), None);
-            let corners = still_corners(&scene, &scroll, 1.).expect("not feathered");
+            let corners = plan(&scene, &damage, (160., 120.)).expect("it copies");
             if radius == 0. {
                 assert!(corners.is_empty(), "{corners:?}");
                 continue;
@@ -12848,8 +13103,7 @@ mod copy_blocker_tests {
                 let damage = ui.scene.borrow_mut().flush().damage;
                 let scene = ui.scene.borrow();
                 let scroll = scene.scroll_moves().last().expect("it moved").clone();
-                assert_eq!(copy_blocker(&scene, &scroll, &damage, 1.), None);
-                let cuts = still_corners(&scene, &scroll, 1.).expect("not feathered");
+                let cuts = plan(&scene, &damage, (w as f32, h as f32)).expect("it copies");
                 drop(scene);
                 let after = fresh(&ui);
                 // The previous frame moved, then repainted where the flush
