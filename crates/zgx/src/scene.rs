@@ -1711,6 +1711,8 @@ struct EscapedAt {
     border: Insets,
     start: Rect,
     content: Insets,
+    /// The box it got: another since, it was collapsed under a hidden node.
+    own: Rect,
 }
 #[derive(Default)]
 struct TextSizeCache(std::cell::Cell<[Option<TextSize>; 3]>);
@@ -7529,7 +7531,9 @@ impl Scene {
                 let covered = covered || (changed && !resized);
                 let (x, y) = (x + rect.x, y + rect.y);
                 match shifted {
-                    true => self.shift::<CELLS>(child, x, y, report, level + 1),
+                    true => {
+                        self.shift::<CELLS>(child, x, y, report, level + 1);
+                    }
                     false => {
                         let context = &mut children;
                         self.arrange::<CELLS>(child, x, y, report, covered, level + 1, context)
@@ -7547,7 +7551,8 @@ impl Scene {
     /// `arrange` for what an ancestor that only moved holds, its damage the
     /// ancestor's: each node's box put where `arrange` puts it, its cached
     /// ink moved along rather than worked out again. What changed besides
-    /// its place is arranged.
+    /// its place is arranged. Whether all it holds moved along: not what a
+    /// farther block places (`place_escaped`), or what was arranged.
     fn shift<const CELLS: bool>(
         &mut self,
         id: NodeId,
@@ -7555,7 +7560,7 @@ impl Scene {
         y: f32,
         report: &mut FrameReport,
         level: u32,
-    ) {
+    ) -> bool {
         let node = self.tree_node(id);
         let size = node.measurement.as_ref().map(|m| m.size);
         if node.style.snap
@@ -7564,10 +7569,10 @@ impl Scene {
             || size != Some((node.bounds.width, node.bounds.height))
         {
             self.arrange::<CELLS>(id, x, y, report, true, level, &mut None);
-            return;
+            return false;
         }
         if (node.bounds.x, node.bounds.y) == (x, y) {
-            return;
+            return false;
         }
         self.visit(id);
         report.layout_nodes += 1;
@@ -7592,6 +7597,7 @@ impl Scene {
         node.dirty |= PAINTED;
         let (rtl, width) = (node.rtl, node.bounds.width);
         let count = node.measurement.as_ref().map_or(0, |m| m.children.len());
+        let mut whole = count == node.children.len();
         if !std::mem::replace(&mut node.queued, true) {
             self.dirty.push(id);
         }
@@ -7609,10 +7615,14 @@ impl Scene {
             if !current {
                 self.measure_full(child, constraints);
             }
-            crate::deep(level + 1, || {
+            whole &= crate::deep(level + 1, || {
                 self.shift::<CELLS>(child, x + rect.x, y + rect.y, report, level + 1)
             });
         }
+        if !whole {
+            self.tree_node(id).bounds_valid.set(0);
+        }
+        whole
     }
     /// A `snap` node placed at `x`, `y`: its edges on whole points, laid
     /// out again at the size between them if that differs.
@@ -7688,7 +7698,6 @@ impl Scene {
                     placed.push((depth, id, None));
                     continue;
                 }
-                placed.push((depth, id, Some(self.escaped_at(parent, block))));
                 let area = self.node(block).bounds;
                 let border = self.layout_border(block);
                 let (origin_x, origin_y) = (area.x + border.left, area.y + border.top);
@@ -7777,18 +7786,20 @@ impl Scene {
                     (None, None) => start.y + content.top + m.top,
                 };
                 self.arrange_from(id, x, y, report);
+                placed.push((depth, id, Some(self.escaped_at(id, parent, block))));
             }
         }
         self.escaped_placed = placed;
     }
-    /// What places an escaped node under `parent`, in `block`.
-    fn escaped_at(&self, parent: NodeId, block: NodeId) -> EscapedAt {
+    /// What placed escaped node `id` under `parent`, in `block`, and where.
+    fn escaped_at(&self, id: NodeId, parent: NodeId, block: NodeId) -> EscapedAt {
         EscapedAt {
             block,
             area: self.node(block).bounds,
             border: self.layout_border(block),
             start: self.node(parent).bounds,
             content: self.content_insets(parent),
+            own: self.node(id).bounds,
         }
     }
     /// Whether escaped node `id`, placed `at`, stays there: nothing in it
@@ -7801,7 +7812,7 @@ impl Scene {
             && !node.arrange_dirty
             && node
                 .parent
-                .is_some_and(|parent| self.escaped_at(parent, at.block) == *at)
+                .is_some_and(|parent| self.escaped_at(id, parent, at.block) == *at)
     }
     /// `arrange` from `id` at `x`, `y`, a layout walk's start: moved leaves'
     /// damage goes to the grid as cells if it takes them now
@@ -10521,6 +10532,14 @@ mod absolute_layout_tests {
                             width: Some(10.),
                             height: Some(6.),
                             absolute: true,
+                            // Held by the list: it stays as rows move.
+                            layout_options: Some(Arc::new(crate::layout::LayoutOptions {
+                                inset: crate::layout::EdgeLengths {
+                                    top: Some(crate::layout::Length::Px(3.)),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            })),
                             ..Style::default()
                         },
                     );
