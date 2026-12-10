@@ -587,6 +587,10 @@ impl Semantics {
     pub(crate) fn name_due(&self, id: NodeId) -> bool {
         !self.names_due.is_empty() && self.nodes.get(&id).is_some_and(|entry| entry.name_due)
     }
+    /// Whether any label waits (`defer_name`).
+    pub(crate) fn names_wait(&self) -> bool {
+        !self.names_due.is_empty()
+    }
     /// The nodes whose labels wait, to name now.
     pub(crate) fn take_names_due(&mut self) -> Vec<NodeId> {
         let due = std::mem::take(&mut self.names_due);

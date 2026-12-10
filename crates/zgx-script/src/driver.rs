@@ -215,6 +215,7 @@ fn under(scene: &Scene, from: NodeId) -> Vec<NodeId> {
 }
 
 fn describe(ui: &Ui, node: NodeId) -> String {
+    ui.refresh_names();
     let scene = ui.scene.borrow();
     let semantics = ui.semantics.borrow();
     let mut out = format!("@{}", number(node));
@@ -236,6 +237,7 @@ fn describe(ui: &Ui, node: NodeId) -> String {
 
 /// The nodes `target` names: all of them (an action wants one).
 pub fn find_all(ui: &Ui, handle: &ViewHandle, target: &Target) -> Result<Vec<NodeId>, String> {
+    ui.refresh_names();
     let scene = ui.scene.borrow();
     let semantics = ui.semantics.borrow();
     let mut scopes = vec![handle.node()];
@@ -529,6 +531,7 @@ pub fn tree(
     from: Option<NodeId>,
     options: &TreeOptions,
 ) -> (Vec<Line>, usize) {
+    ui.refresh_names();
     let scene = ui.scene.borrow();
     let semantics = ui.semantics.borrow();
     let focused = ui.input.focused();
@@ -681,6 +684,7 @@ pub fn node(
     inspector: Option<&zgx::inspect::Inspector>,
     node: NodeId,
 ) -> Vec<(String, String)> {
+    ui.refresh_names();
     let scene = ui.scene.borrow();
     let semantics = ui.semantics.borrow();
     let mut out = vec![

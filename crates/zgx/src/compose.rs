@@ -5756,16 +5756,14 @@ fn holds_more_than(scene: &crate::scene::Scene, id: NodeId, most: usize) -> bool
     }
     false
 }
-/// Name what `update_button_labels` left for later, if assistive technology
-/// (or devtools) reads the names.
+/// Name what `update_button_labels` left for later: each frame while
+/// assistive technology (or devtools) reads the names, otherwise as
+/// something is about to read one (`Ui::refresh_names`).
 pub(crate) fn name_deferred(ui: &Ui) {
-    if !ui.assistive_technology() {
+    if !ui.semantics.borrow().names_wait() {
         return;
     }
     let due = ui.semantics.borrow_mut().take_names_due();
-    if due.is_empty() {
-        return;
-    }
     let scene = ui.scene.borrow();
     for id in due {
         if scene.contains(id) {
@@ -6264,8 +6262,11 @@ mod button_label_tests {
         name.set("third".to_owned());
         ui.prepare_frame();
         assert_eq!(label(&ui), "second");
-        ui.set_assistive_technology(true);
+        ui.refresh_names();
         assert_eq!(label(&ui), "third");
+        name.set("fourth".to_owned());
+        ui.set_assistive_technology(true);
+        assert_eq!(label(&ui), "fourth");
     }
 }
 #[cfg(test)]

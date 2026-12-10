@@ -2232,6 +2232,15 @@ impl Ui {
     /// until a reader asks for its tree, and off again when it leaves.
     pub fn set_assistive_technology(&self, listening: bool) {
         self.storage.assistive.set(listening);
+        if listening {
+            self.refresh_names();
+        }
+    }
+    /// Work out the names that wait for a reader: an element named by its
+    /// content (a button) that holds a lot is named again once a frame, and
+    /// only while assistive technology reads. Call it before reading
+    /// `SemanticNode::label` at any other time.
+    pub fn refresh_names(&self) {
         crate::compose::name_deferred(self);
     }
     /// Whether assistive technology reads the semantics (see
@@ -2802,7 +2811,9 @@ impl Ui {
         {
             self.input.focus(&self.scene, Some(id));
         }
-        crate::compose::name_deferred(self);
+        if self.assistive_technology() {
+            self.refresh_names();
+        }
         self.sync_selection();
     }
     /// Recompute editor geometry after changing the font backend or display scale.
