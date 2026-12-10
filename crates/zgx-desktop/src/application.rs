@@ -1053,7 +1053,7 @@ const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500)
 /// `Some(at)` holds until the last present plus a refresh — so input
 /// faster than the display cannot draw and hand over a frame per event
 /// (`Host::input_draw_at`).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn input_draw_hold(
     presented_at: Option<std::time::Instant>,
     frame_interval: std::time::Duration,
@@ -1419,7 +1419,7 @@ struct Host {
     /// refresh are dropped unseen). Armed input keeps its flag until a
     /// refresh passed (`update`), so the frame goes out on that turn or
     /// the stream's next tick — not one per event.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     input_draw_at: Option<std::time::Instant>,
     present_ready: bool,
     frames: FrameClock,
@@ -1449,8 +1449,8 @@ struct Host {
     #[cfg(target_os = "macos")]
     link_paced: bool,
     /// When a frame was last presented, and the cadence steady frames keep
-    /// (see `Host::refresh_grid`).
-    #[cfg(target_os = "macos")]
+    /// (see `Host::refresh_grid`; Windows: `input_draw_hold` only).
+    #[cfg(any(target_os = "macos", windows))]
     presented_at: Option<std::time::Instant>,
     /// When the window last changed size: live-resize frames are drawn
     /// inside AppKit's resize transaction, which shows them with the new
@@ -1774,7 +1774,7 @@ impl Host {
             input_at: None,
             #[cfg(target_os = "macos")]
             input_seen: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             input_draw_at: None,
             present_ready: false,
             gpu_stats: crate::gpu_stats::GpuStatsLog::from_env(),
@@ -1794,7 +1794,7 @@ impl Host {
             vsync_paced: false,
             #[cfg(target_os = "macos")]
             link_paced: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             presented_at: None,
             #[cfg(target_os = "macos")]
             resized_at: None,
@@ -2311,6 +2311,11 @@ impl Host {
                 // Commits the transaction (macOS; elsewhere there is none).
                 #[allow(dropping_copy_types)]
                 drop(transaction);
+                // What `input_draw_hold` paces input and unpaced frames from.
+                #[cfg(windows)]
+                {
+                    self.presented_at = Some(std::time::Instant::now());
+                }
                 #[cfg(target_os = "macos")]
                 {
                     let now = std::time::Instant::now();
@@ -4816,6 +4821,13 @@ impl Host {
                 self.input_arrived = false;
                 self.input_draw_at = None;
             }
+            // Likewise on Windows: the frame answered the input, and any
+            // hold it waited out is spent.
+            #[cfg(windows)]
+            {
+                self.input_arrived = false;
+                self.input_draw_at = None;
+            }
         }
         self.sync_frames();
         Ok(self.tasks.has_ready() || !self.pending.borrow().is_empty())
@@ -6400,7 +6412,7 @@ impl WindowManager {
                     host.presentation.deadline(),
                     host.context.ui.next_interaction_deadline(),
                     host.frame_deadline,
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     host.input_draw_at,
                     host.renderer_retry,
                     #[cfg(windows)]
