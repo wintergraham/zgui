@@ -627,9 +627,11 @@ fn new_window(
             // SAFETY: neither class has instance variables, and a `WinitWindow` is only ever used as an `NSWindow`
             // (messages, and its address as the window's id), which a `WinitPanel` is.
             panel.map(|panel| {
-                panel.setHidesOnDeactivate(false);
-                panel.setBecomesKeyOnlyIfNeeded(false);
-                unsafe { Retained::cast(panel) }
+                unsafe {
+                    panel.setHidesOnDeactivate(false);
+                    panel.setBecomesKeyOnlyIfNeeded(false);
+                    Retained::cast(panel)
+                }
             })
         } else {
             unsafe {

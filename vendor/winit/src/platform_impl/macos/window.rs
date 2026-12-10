@@ -152,9 +152,11 @@ declare_class!(
         #[method(performKeyEquivalent:)]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             trace_scope!("performKeyEquivalent:");
-            let Some(view) = self.contentView() else { return false };
-            unsafe { view.keyDown(event) };
-            true
+            let view = self.contentView();
+            if let Some(view) = &view {
+                unsafe { view.keyDown(event) };
+            }
+            view.is_some()
         }
     }
 );
