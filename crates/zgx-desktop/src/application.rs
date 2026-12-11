@@ -1496,6 +1496,9 @@ struct Host {
     startup_trim: StartupTrim,
     /// Timer tick (no native source) or watchdog deadline (native source).
     frame_deadline: Option<std::time::Instant>,
+    /// When the refresh the timer's frame being drawn is for fell due: what a
+    /// scroll's motion is sampled at (`scroll_resample::due`).
+    refresh_due: Option<std::time::Instant>,
     /// When frames started being wanted, or the last native tick since.
     frame_heartbeat: Option<std::time::Instant>,
     /// A Wayland redraw is pending on the compositor's frame callback.
@@ -1827,6 +1830,7 @@ impl Host {
             frame_timer: crate::frame_source::FrameTimer::new(std::time::Instant::now()),
             frame_interval: crate::frame_source::DEFAULT_INTERVAL,
             frame_deadline: None,
+            refresh_due: None,
             frame_heartbeat: None,
             frame_redraw_requested: false,
             focus_memory: crate::focus_memory::FocusMemory::default(),
@@ -4632,7 +4636,10 @@ impl Host {
                 });
                 self.scroll.flush()
             } else if self.frame_arrived {
-                self.scroll.sample(std::time::Instant::now())
+                let now = std::time::Instant::now();
+                let due = self.refresh_due.take();
+                let due = due.filter(|_| zgx::switches::SCROLL_DUE.on());
+                self.scroll.sample(due.unwrap_or(now))
             } else {
                 None
             };
@@ -4926,6 +4933,7 @@ impl Host {
             link.consumed();
         }
         self.frame_arrived = true;
+        self.refresh_due = None;
         self.frame_deadline = None;
         self.frame_heartbeat = Some(std::time::Instant::now());
         if self.frames_presented() {
@@ -4940,9 +4948,15 @@ impl Host {
         self.context.frame_mode.get() != FrameMode::OnChange
     }
     fn poll_frame_deadline(&mut self, now: std::time::Instant) {
-        if self.frame_deadline.is_some_and(|deadline| now >= deadline) {
+        if let Some(deadline) = self.frame_deadline.filter(|deadline| now >= *deadline) {
+            #[cfg(target_os = "macos")]
+            let on_grid = self.vsync_paced;
+            #[cfg(not(target_os = "macos"))]
+            let on_grid = false;
             let frame = self.frame_timer.frame(now, self.frame_interval);
             self.deliver_frame(frame);
+            self.refresh_due =
+                on_grid.then(|| crate::scroll_resample::due(deadline, now, self.frame_interval));
         }
     }
     /// The display's refresh grid (a refresh's start, and the period) for
@@ -5079,7 +5093,8 @@ impl Host {
             // reported, and the link (a thread spinning to each refresh) runs
             // again only to resync. A window drawing every refresh
             // (`WindowContext::frame_mode`) keeps the link through scrolls.
-            let animating = wanted && rate.is_none() && (!scrolling || continuous);
+            let animating =
+                wanted && rate.is_none() && (!scrolling || continuous || !zgx::switches::SCROLL_TIMER.on());
             // Unlimited frames replace one another on the plain layer: the
             // video layer would queue them, one a refresh.
             let unlimited = self.context.frame_mode.get() == FrameMode::Unlimited;
@@ -6237,6 +6252,8 @@ impl WindowManager {
                     host.frame_interval = frame.interval;
                     host.context.ui.set_refresh_interval(frame.interval);
                     host.vsync_synced = Some(std::time::Instant::now());
+                    #[cfg(target_os = "macos")]
+                    let due = frame.time.checked_sub(frame.interval);
                     if host.vsync_paced {
                         // The timer paces: the link only reported the grid.
                         host.link_reported();
@@ -6244,6 +6261,10 @@ impl WindowManager {
                         // `about_to_wait` runs next in this same loop pass,
                         // stepping the woken animations and painting once.
                         host.deliver_frame(frame);
+                        #[cfg(target_os = "macos")]
+                        {
+                            host.refresh_due = due;
+                        }
                     }
                 }
             }
@@ -6465,6 +6486,11 @@ impl WindowManager {
             let now = std::time::Instant::now();
             let due = self.hosts.values().filter_map(|host| host.frame_due(now));
             crate::main_thread::set_frame_due(due.min());
+            crate::main_thread::set_scrolling(
+                self.hosts
+                    .values()
+                    .any(|host| host.scroll.active(now) || host.touch.flinging()),
+            );
         }
         let deadline = self
             .hosts

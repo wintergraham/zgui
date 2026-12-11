@@ -55,9 +55,34 @@ pub static PARTIAL_REPAINT: Switch = Switch::new(
     "partial_repaint",
     "frames paint only what changed; off, the whole window every frame",
 );
+/// The timer paces scrolls on the display's refresh grid (macOS); off, the
+/// display link asks for each of their frames.
+pub static SCROLL_TIMER: Switch = Switch::new(
+    "scroll_timer",
+    "a timer paces scrolls on the refresh grid (macOS); off, the display link does",
+);
+/// A scroll's frame shows its motion as of the refresh it is for (macOS); off,
+/// as of when it got to start.
+pub static SCROLL_DUE: Switch = Switch::new(
+    "scroll_due",
+    "scrolls move by refresh, however late a frame starts (macOS); off, by when it starts",
+);
+/// Apps hear of a scroll under way, to hold other work back
+/// (`zgx_desktop::scrolling`); off, they never do.
+pub static SCROLL_FIRST: Switch = Switch::new(
+    "scroll_first",
+    "apps hold their own work back while something scrolls (macOS); off, they are not told",
+);
 
 /// Every switch.
-pub static ALL: [&Switch; 3] = [&SCROLL_COPY, &REFRESH_GRID, &PARTIAL_REPAINT];
+pub static ALL: [&Switch; 6] = [
+    &SCROLL_COPY,
+    &REFRESH_GRID,
+    &PARTIAL_REPAINT,
+    &SCROLL_TIMER,
+    &SCROLL_DUE,
+    &SCROLL_FIRST,
+];
 
 /// The switch named `name`.
 pub fn find(name: &str) -> Option<&'static Switch> {
