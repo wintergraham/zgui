@@ -10554,7 +10554,9 @@ mod absolute_layout_tests {
         scene.layer_items_within(None, Some(&[Rect::new(0., 0., 200., 1000.)]));
         scene.remove(rows[0]);
         let report = scene.flush();
-        assert!(report.layout_nodes >= 11 * 4);
+        // Each row, its cell and its title move; its absolute box, which the
+        // list holds, stays.
+        assert!(report.layout_nodes >= 11 * 3, "{}", report.layout_nodes);
         let (fresh, _) = build(11);
         let (mut moved, mut laid) = (Vec::new(), Vec::new());
         boxes(&scene, scene.root(), &mut moved);

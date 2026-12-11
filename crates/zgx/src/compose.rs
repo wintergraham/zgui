@@ -6254,6 +6254,8 @@ mod button_label_tests {
         let handle = ui.mount(button().id("b").child(list));
         let button = handle.find("b").unwrap();
         let label = |ui: &Ui| ui.semantics.borrow().get(button).unwrap().label.clone();
+        // (The text's signal gives it its text once it has mounted: a change.)
+        ui.prepare_frame();
         assert_eq!(label(&ui), "first");
         name.set("second".to_owned());
         ui.prepare_frame();
