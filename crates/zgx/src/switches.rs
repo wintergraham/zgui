@@ -61,9 +61,22 @@ pub static COMMIT_NOW: Switch = Switch::new(
     "commit_now",
     "a frame reaches the window server as it is handed over (macOS); off, when the main thread next rests",
 );
+/// Paint over a native view too faint to see stays on the base plane, one
+/// surface a frame (`NativePlacement::seen`); off, it goes on the overlay
+/// plane as over any native view, two surfaces a frame.
+pub static FAINT_NATIVES: Switch = Switch::new(
+    "faint_natives",
+    "paint over a native view too faint to see stays on the base plane; off, it takes the overlay plane",
+);
 
 /// Every switch.
-pub static ALL: [&Switch; 4] = [&SCROLL_COPY, &REFRESH_GRID, &PARTIAL_REPAINT, &COMMIT_NOW];
+pub static ALL: [&Switch; 5] = [
+    &SCROLL_COPY,
+    &REFRESH_GRID,
+    &PARTIAL_REPAINT,
+    &COMMIT_NOW,
+    &FAINT_NATIVES,
+];
 
 /// The switch named `name`.
 pub fn find(name: &str) -> Option<&'static Switch> {
