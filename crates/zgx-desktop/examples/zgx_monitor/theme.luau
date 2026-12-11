@@ -40,8 +40,11 @@ return {
 	inset = 6,
 	gap = 6,
 	titlebar = 40,
-	-- A sidebar row.
+	-- A sidebar row, and each tab it lists under itself (with the space
+	-- below them).
 	row = 46,
+	tab = 20,
+	tabs_foot = 6,
 	-- Frames a second for what moves with every sample (the charts'
 	-- slide, the CPU meters): a few points a second, as smooth at this rate
 	-- as at every display frame, for less of the machine being measured.
