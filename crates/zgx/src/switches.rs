@@ -73,15 +73,23 @@ pub static SCROLL_FIRST: Switch = Switch::new(
     "scroll_first",
     "apps hold their own work back while something scrolls (macOS); off, they are not told",
 );
+/// Paint over a native view too faint to see stays on the base plane, one
+/// surface a frame (`NativePlacement::seen`); off, it goes on the overlay
+/// plane as over any native view, two surfaces a frame.
+pub static FAINT_NATIVES: Switch = Switch::new(
+    "faint_natives",
+    "paint over a native view too faint to see stays on the base plane; off, it takes the overlay plane",
+);
 
 /// Every switch.
-pub static ALL: [&Switch; 6] = [
+pub static ALL: [&Switch; 7] = [
     &SCROLL_COPY,
     &REFRESH_GRID,
     &PARTIAL_REPAINT,
     &SCROLL_TIMER,
     &SCROLL_DUE,
     &SCROLL_FIRST,
+    &FAINT_NATIVES,
 ];
 
 /// The switch named `name`.
