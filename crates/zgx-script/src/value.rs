@@ -1690,7 +1690,7 @@ fn raw_shared_plain_records(
     const MAX_KEYS: usize = 24;
     let mut key_names: [&str; MAX_KEYS] = [""; MAX_KEYS];
     let mut nkeys: usize = 0;
-    let mut collect_keys = |item: &Value| {
+    for item in items.iter().take(16).chain(items.last()) {
         if let Value::Map(fields) = item {
             for (k, _) in fields.iter() {
                 let ks: &str = k;
@@ -1700,12 +1700,6 @@ fn raw_shared_plain_records(
                 }
             }
         }
-    };
-    for item in items.iter().take(16) {
-        collect_keys(item);
-    }
-    if let Some(last) = items.last() {
-        collect_keys(last);
     }
     let mut total_items = items.len();
     for item in items.iter() {
