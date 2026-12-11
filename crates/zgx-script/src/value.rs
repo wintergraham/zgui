@@ -1059,6 +1059,18 @@ pub(crate) fn to_lua(value: &Value, lua: &Lua, frozen: bool) -> mlua::Result<mlu
                 table.set_readonly(frozen);
                 return Ok(mlua::Value::Table(table));
             }
+            if items.len() >= 16 && items.iter().all(is_plain_record) {
+                let mut field_items = 0usize;
+                for item in items.iter() {
+                    if let Value::Map(fields) = item {
+                        field_items += fields.len();
+                    }
+                }
+                CONVERTED.set(CONVERTED.get() + items.len() as u64);
+                count_items(field_items);
+                let table = plain_records_table(lua, items, frozen)?;
+                return Ok(mlua::Value::Table(table));
+            }
             let table = lua.create_table_with_capacity(items.len(), 0)?;
             for (i, item) in items.iter().enumerate() {
                 table.raw_set(i + 1, to_lua(item, lua, frozen)?)?;
@@ -1066,7 +1078,7 @@ pub(crate) fn to_lua(value: &Value, lua: &Lua, frozen: bool) -> mlua::Result<mlu
             table.set_readonly(frozen);
             Ok(mlua::Value::Table(table))
         }
-        Value::Map(fields) if !fields.is_empty() && fields.iter().all(|(_, v)| is_plain(v)) => {
+        Value::Map(fields) if !fields.is_empty() && fields.iter().all(|(_, v)| is_plain_or_nil(v)) => {
             count_items(fields.len());
             let table = plain_map(lua, fields)?;
             table.set_readonly(frozen);
@@ -1151,6 +1163,15 @@ fn same_text(text: &zgx::text::Text, bytes: &[u8]) -> bool {
 fn is_plain(value: &Value) -> bool {
     matches!(value, Value::Num(_) | Value::Bool(_) | Value::Str(_))
 }
+fn is_plain_or_nil(value: &Value) -> bool {
+    matches!(value, Value::Nil | Value::Num(_) | Value::Bool(_) | Value::Str(_))
+}
+fn is_plain_record(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Map(fields) if !fields.is_empty() && fields.iter().all(|(_, v)| is_plain_or_nil(v))
+    )
+}
 /// A list of numbers, booleans and strings as a table, made through Luau's
 /// C API (`plain_list`'s inverse): through mlua each item costs more than
 /// the table (6 ms for 100,000 numbers, 0.5 here).
@@ -1197,6 +1218,9 @@ fn plain_map(lua: &Lua, fields: &[(Rc<str>, Value)]) -> mlua::Result<Table> {
         lua.exec_raw::<Table>((), |state| {
             ffi::lua_createtable(state, 0, n);
             for (key, value) in fields {
+                if matches!(value, Value::Nil) {
+                    continue;
+                }
                 ffi::lua_pushlstring(state, key.as_ptr().cast(), key.len());
                 match value {
                     Value::Num(n) => ffi::lua_pushnumber(state, *n),
@@ -1207,6 +1231,56 @@ fn plain_map(lua: &Lua, fields: &[(Rc<str>, Value)]) -> mlua::Result<Table> {
                     _ => ffi::lua_pushnil(state),
                 }
                 ffi::lua_rawset(state, -3);
+            }
+        })
+    }
+}
+/// A list of flat plain records (e.g. history, bookmarks, chats, tabs) converted
+/// in a single Luau C API protected call instead of one `exec_raw` + `Table`
+/// registry allocation per row.
+fn plain_records_table(lua: &Lua, items: &[Value], frozen: bool) -> mlua::Result<Table> {
+    use mlua::ffi;
+    let n = std::ffi::c_int::try_from(items.len())
+        .map_err(|_| mlua::Error::runtime("a list too long for a table"))?;
+    let ro = std::ffi::c_int::from(frozen);
+    // SAFETY: outer list table stays at stack top while each row table is made,
+    // filled with primitive fields, optionally marked readonly, and stored via
+    // `lua_rawseti_`. An allocation error unwinds through `exec_raw`'s protected
+    // call with nothing Rust-owned to drop (`items` is borrowed).
+    unsafe {
+        lua.exec_raw::<Table>((), |state| {
+            ffi::lua_createtable(state, n, 0);
+            for (i, item) in items.iter().enumerate() {
+                if let Value::Map(fields) = item {
+                    let nf = fields.len().min(std::ffi::c_int::MAX as usize) as std::ffi::c_int;
+                    ffi::lua_createtable(state, 0, nf);
+                    for (key, value) in fields.iter() {
+                        if matches!(value, Value::Nil) {
+                            continue;
+                        }
+                        ffi::lua_pushlstring(state, key.as_ptr().cast(), key.len());
+                        match value {
+                            Value::Num(num) => ffi::lua_pushnumber(state, *num),
+                            Value::Bool(b) => {
+                                ffi::lua_pushboolean(state, std::ffi::c_int::from(*b))
+                            }
+                            Value::Str(s) => {
+                                ffi::lua_pushlstring(state, s.as_ptr().cast(), s.len());
+                            }
+                            _ => ffi::lua_pushnil(state),
+                        }
+                        ffi::lua_rawset(state, -3);
+                    }
+                    if ro != 0 {
+                        ffi::lua_setreadonly(state, -1, ro);
+                    }
+                } else {
+                    ffi::lua_pushnil(state);
+                }
+                ffi::lua_rawseti_(state, -2, i as std::ffi::c_int + 1);
+            }
+            if ro != 0 {
+                ffi::lua_setreadonly(state, -1, ro);
             }
         })
     }

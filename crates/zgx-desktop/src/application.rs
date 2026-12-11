@@ -2227,12 +2227,13 @@ impl Host {
                 }
                 self.force = false;
             }
-        } else {
+        } else if zgx::profile::has_frame_work() {
             // Nothing on screen changed (an animation of something out of
             // sight, layout that moved nothing): no frame is drawn, but what
             // this turn did is its own frame to the profiler, not added to
             // whichever frame draws next. Thirty such turns between two drawn
-            // frames read as one 40 ms frame.
+            // frames read as one 40 ms frame. Empty wakeups (e.g. external timers
+            // with zero UI work) are not counted as frames.
             zgx::profile::note(|| "nothing on screen changed: not drawn".into());
             zgx::profile::frame();
         }
@@ -4377,8 +4378,10 @@ impl Host {
         self.context.ui.refresh_text_geometry();
         self.ime_geometry = None;
         self.force = true;
-        self.context.ui.try_prepare_frame()?;
-        self.context.ui.restore_zoom_anchors(anchors);
+        if !anchors.is_empty() {
+            self.context.ui.try_prepare_frame()?;
+            self.context.ui.restore_zoom_anchors(anchors);
+        }
         Ok(())
     }
     /// The platform's drag moved or ended, at a global point: the window's

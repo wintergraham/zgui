@@ -56,6 +56,12 @@ pub const LEVELS: [f64; 17] = [
 #[doc(hidden)]
 pub struct Anchors(Vec<(NodeId, NodeId, f32)>);
 
+impl Anchors {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 impl Ui {
     /// The window's zoom: 1 at 100%.
     pub fn zoom(&self) -> f64 {
@@ -176,6 +182,7 @@ impl Ui {
     /// again, once the zoom's layout is done.
     #[doc(hidden)]
     pub fn restore_zoom_anchors(&mut self, anchors: Anchors) {
+        let mut moved = false;
         for (viewport, anchor, was) in anchors.0 {
             let delta = {
                 let scene = self.scene.borrow();
@@ -197,6 +204,9 @@ impl Ui {
                     delta_y: delta,
                 },
             );
+            moved = true;
+        }
+        if moved {
             self.prepare_frame();
         }
     }
