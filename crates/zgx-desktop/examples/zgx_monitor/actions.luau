@@ -161,6 +161,14 @@ function M.toggle_sidebar()
 	M.set_sidebar(not state.sidebar_open:peek())
 end
 
+function M.toggle_exclude_self()
+	state.exclude_self:set(not state.exclude_self:peek())
+end
+
+function M.show_overall()
+	M.show(data.OVERALL)
+end
+
 -- List the tree of the processes named `name`, or every process for "", and
 -- show the largest of them.
 function M.attach(name: string)
@@ -206,10 +214,26 @@ end
 -- Show the process `by` rows from the active panel's in the list.
 function M.step(by: number)
 	local rows = data.rows
-	if #rows == 0 then
+	local current = M.pid_of(active:peek())
+	if current == data.OVERALL then
+		if by > 0 and #rows > 0 then
+			data.hold()
+			M.show(rows[1].pid)
+			M.reveal(1)
+		end
 		return
 	end
-	local index = row_of(M.pid_of(active:peek()))
+	if #rows == 0 then
+		if by < 0 then
+			M.show(data.OVERALL)
+		end
+		return
+	end
+	local index = row_of(current)
+	if index == 1 and by < 0 then
+		M.show(data.OVERALL)
+		return
+	end
 	local next = if index then math.clamp(index + by, 1, #rows) elseif by > 0 then 1 else #rows
 	data.hold()
 	M.show(rows[next].pid)

@@ -100,5 +100,42 @@ return function(): Node
 		controls.tool(icons.split_down, function()
 			actions.split("column")
 		end),
+		ui.menu {
+			open = state.settings_open,
+			label = "Settings",
+			placement = { side = "bottom", align = "end" },
+			p = 5,
+			gap = 0,
+			rounded = 12,
+			items = "stretch",
+			anchor = ui.button {
+				id = "settings",
+				w = 28,
+				h = 28,
+				p = 0,
+				rounded = 8,
+				items = "center",
+				justify = "center",
+				shrink = 0,
+				bg = theme.clear,
+				hover = { bg = "#ffffff14" },
+				active = { bg = "#ffffff1f" },
+				focus = { border = 0 },
+				on_click = ui.toggle(state.settings_open),
+				ui.svg { code = icons.sliders, w = 15, h = 15, tint = theme.secondary },
+			},
+			ui.menu_item {
+				label = "Exclude monitor from totals",
+				checked = state.exclude_self,
+				keep_open = true,
+				on_click = actions.toggle_exclude_self,
+			},
+			ui.separator {},
+			ui.menu_item {
+				label = "Show Overall",
+				shortcut = "⌘0",
+				on_click = actions.show_overall,
+			},
+		},
 	}
 end

@@ -144,6 +144,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "attach_pid",
                 attach_pid.map_or(Value::Nil, |pid| num(pid as f32)),
             );
+            host.shared("self_pid", num(std::process::id() as f32));
             host.shared("error", error.as_str());
             host.shared("interval", INTERVAL.as_millis() as f64);
             host.shared("capacity", CAPACITY as f64);

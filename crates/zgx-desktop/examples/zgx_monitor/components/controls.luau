@@ -109,7 +109,16 @@ function M.chip(pid: number?): Node
 			color = theme.text,
 		},
 		ui.text {
-			if pid then tostring(pid) else "",
+			function()
+				if not pid then
+					return ""
+				end
+				if data.is_overall(pid) then
+					local n = (data.scope:get()).count
+					return `{n} procs`
+				end
+				return tostring(pid)
+			end,
 			shrink = 0,
 			text_size = 11.5,
 			tabular = true,

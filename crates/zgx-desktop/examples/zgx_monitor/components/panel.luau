@@ -81,10 +81,16 @@ return ui.component(function(props: Props)
 		local d = drop:get()
 		return if d.kind == "process" and d.zone == "center" and d.target == pane then d.pid else nil
 	end
-	local function alive(): boolean
-		local p = shown()
-		return p ~= nil and data.proc(p) ~= nil
-	end
+		local function alive(): boolean
+			local p = shown()
+			if not p then
+				return false
+			end
+			if data.is_overall(p) then
+				return (data.scope:get()).count > 0
+			end
+			return data.proc(p) ~= nil
+		end
 	local header_hover = ui.use_state(false)
 
 	local header = ui.row {
@@ -138,19 +144,30 @@ return ui.component(function(props: Props)
 			weight = 600,
 			color = theme.text,
 		},
-		ui.text {
-			function()
-				local p = shown()
-				if not p then
-					return ""
-				end
-				return if alive() then tostring(p) else `{p} · exited`
-			end,
-			shrink = 0,
-			text_size = 11.5,
-			tabular = true,
-			color = theme.tertiary,
-		},
+			ui.text {
+				function()
+					local p = shown()
+					if not p then
+						return ""
+					end
+					if data.is_overall(p) then
+						local s = data.scope:get()
+						local attached = state.attached:get()
+						local unit = if s.count == 1 then "process" else "processes"
+						local prefix = if attached ~= "" then `{attached} · ` else ""
+						local excl = if s.excluded_self then " · excl. monitor" else ""
+						return `{prefix}{s.count} {unit}{excl}`
+					end
+					if not alive() then
+						return `{p} · exited`
+					end
+					return if data.is_excluded(p) then `{p} · excluded from totals` else tostring(p)
+				end,
+				shrink = 0,
+				text_size = 11.5,
+				tabular = true,
+				color = theme.tertiary,
+			},
 		ui.div { grow = 1, min_w = 4 },
 		-- The grip, while the pointer is on the header.
 		ui.row {

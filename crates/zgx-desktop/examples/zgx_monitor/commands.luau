@@ -24,18 +24,21 @@ function M.declare()
 	ui.command { menu = "Panel", separator = true }
 	command("close_panel", "Close Panel", "Panel", "cmd+w", actions.close_active)
 
-	command("toggle_sidebar", "Toggle Sidebar", "View", "cmd+ctrl+s", actions.toggle_sidebar)
-	command("find", "Find Process", "View", "cmd+f", function()
-		if not state.sidebar_open:peek() then
-			actions.set_sidebar(true)
-		end
-		local field = state.search:peek()
-		if field then
-			field:focus()
-			field:select_all()
-		end
-	end)
-	ui.command { menu = "View", separator = true }
+		command("toggle_sidebar", "Toggle Sidebar", "View", "cmd+ctrl+s", actions.toggle_sidebar)
+		command("show_overall", "Show Overall", "View", "cmd+0", actions.show_overall)
+		command("find", "Find Process", "View", "cmd+f", function()
+			if not state.sidebar_open:peek() then
+				actions.set_sidebar(true)
+			end
+			local field = state.search:peek()
+			if field then
+				field:focus()
+				field:select_all()
+			end
+		end)
+		ui.command { menu = "View", separator = true }
+		command("toggle_exclude_self", "Toggle Monitor Exclusion", "View", nil, actions.toggle_exclude_self)
+		ui.command { menu = "View", separator = true }
 	for n, sort in { "cpu", "gpu", "memory", "name" } :: { state.Sort } do
 		local title = ({ cpu = "Sort by CPU", gpu = "Sort by GPU", memory = "Sort by Memory", name = "Sort by Name" })[sort]
 		command("sort_" .. sort, title, "View", "cmd+" .. n, function()

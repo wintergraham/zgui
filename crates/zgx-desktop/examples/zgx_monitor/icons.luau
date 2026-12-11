@@ -20,4 +20,5 @@ return {
 	target = icon('<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5"/>'),
 	chevron = icon('<path d="m7 10 5 5 5-5"/>'),
 	pulse = icon('<path d="M3.5 12h4l2.5-6 4 12 2.5-6h4"/>'),
+	sliders = icon('<path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2"/><circle cx="9" cy="16" r="2"/>'),
 }

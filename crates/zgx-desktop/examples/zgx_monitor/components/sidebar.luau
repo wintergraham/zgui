@@ -11,6 +11,7 @@ local Row = require("./process_row")
 local format = require("@lib/format")
 
 local query, sort = state.query, state.sort
+local METER = 44
 
 local M = {}
 
@@ -207,6 +208,181 @@ local function sorting(): Node
 	}
 end
 
+-- Pinned row aggregating every included process in the current scope, acting
+-- like a process row: click to show, + to open beside, drag onto any panel.
+local function overall_row(): Node
+	local hovered = ui.state("overall_hovered", false)
+	local function selected(): boolean
+		return (state.pids:get())[state.active:get()] == data.OVERALL
+	end
+	local function open(): boolean
+		for _, pid in state.pids:get() do
+			if pid == data.OVERALL then
+				return true
+			end
+		end
+		return false
+	end
+	local function fill(s: data.Scope): number
+		return -METER * (1 - math.min(s.cpu / 100, 1))
+	end
+	local meter: Element? = nil
+	local shown = 0
+	ui.effect(function()
+		local to = fill(data.scope:get())
+		local el = meter
+		if el and math.abs(to - shown) >= 0.5 then
+			shown = to
+			anime.animate(el, { x = to, duration = 400, ease = "outCubic", frameRate = theme.sample_fps })
+		end
+	end)
+	return ui.column {
+		w_full = true,
+		shrink = 0,
+		ui.div {
+			w_full = true,
+			h = theme.row,
+			px = 8,
+			py = 1,
+			ui.row {
+				id = "overall-row",
+				relative = true,
+				w_full = true,
+				h_full = true,
+				pl = 10,
+				pr = 6,
+				gap = 9,
+				items = "center",
+				rounded = 9,
+				hover = { bg = theme.hover },
+				on_hover = function(inside)
+					hovered:set(inside)
+				end,
+				on_click = function()
+					actions.show(data.OVERALL)
+				end,
+				context_menu = function()
+					return {
+						ui.menu_item {
+							label = "Exclude monitor from totals",
+							checked = state.exclude_self,
+							on_click = actions.toggle_exclude_self,
+						},
+					}
+				end,
+				on_drag = function(): state.Payload
+					state.dragging:set { kind = "process", pid = data.OVERALL }
+					return { kind = "process", pid = data.OVERALL }
+				end,
+				drag_preview = function(payload: state.Payload)
+					return controls.chip(payload.pid)
+				end,
+				on_drag_end = function()
+					state.dragging:set {}
+					state.drop:set {}
+				end,
+				ui.show(
+					selected,
+					ui.div {
+						absolute = true,
+						left = 0,
+						top = 0,
+						w_full = true,
+						h_full = true,
+						rounded = 9,
+						bg = "#ffffff12",
+						border = 1,
+						border_color = "#ffffff12",
+						layout_id = "selected-process",
+						layout_duration = 220,
+						layout_ease = "outQuint",
+					}
+				),
+				ui.div {
+					w = 5,
+					h = 5,
+					rounded = 3,
+					shrink = 0,
+					bg = theme.accent,
+					opacity = function()
+						return if open() then 1 else 0
+					end,
+				},
+				ui.column {
+					grow = 1,
+					shrink = 1,
+					min_w = 0,
+					gap = 3,
+					ui.text {
+						"Overall",
+						truncate = true,
+						text_size = 12.5,
+						weight = 500,
+						color = theme.text,
+					},
+					ui.text {
+						function()
+							local s = data.scope:get()
+							local unit = if s.count == 1 then "process" else "processes"
+							local gpu = if s.gpu >= 0.05 then ` · GPU {format.percent(s.gpu)}` else ""
+							return `{s.count} {unit} · {format.memory(s.mem)}{gpu}`
+						end,
+						truncate = true,
+						text_size = 10.5,
+						tabular = true,
+						color = theme.tertiary,
+					},
+				},
+				ui.column {
+					shrink = 0,
+					items = "end",
+					gap = 5,
+					ui.text {
+						function()
+							return format.percent((data.scope:get()).cpu)
+						end,
+						text_size = 12,
+						tabular = true,
+						color = theme.secondary,
+					},
+					ui.div {
+						w = METER,
+						h = 3,
+						rounded = 2,
+						overflow = "hidden",
+						bg = "#ffffff14",
+						ui.div {
+							w = METER,
+							h = 3,
+							rounded = 2,
+							bg = "$monitor.cpu",
+							x = -METER,
+							on_mount = function(el)
+								meter = el
+								shown = fill(data.scope:peek())
+								anime.utils.set(el, { x = shown })
+							end,
+						},
+					},
+				},
+				ui.row {
+					shrink = 0,
+					opacity = ui.tween(hovered, { duration = 120 }),
+					controls.tool(icons.plus, function()
+						actions.split("row", data.OVERALL)
+					end, 22, 13),
+				},
+			},
+		},
+		ui.div {
+			mx = 14,
+			my = 3,
+			h = 1,
+			bg = theme.line,
+		},
+	}
+end
+
 local function list(): Node
 	return ui.list {
 		count = data.count,
@@ -231,7 +407,14 @@ local function footer(): Node
 	return ui.row {
 		w_full = true,
 		h = function()
-			return if data.counted:get() ~= "" then 50 else 34
+			local lines = 1
+			if data.counted:get() ~= "" then
+				lines += 1
+			end
+			if (data.scope:get()).excluded_self then
+				lines += 1
+			end
+			return 18 + lines * 16
 		end,
 		shrink = 0,
 		px = 16,
@@ -261,22 +444,70 @@ local function footer(): Node
 			),
 			ui.text {
 				function()
+					local scope = data.scope:get()
 					if state.attached:get() ~= "" then
-						local scope = data.scope:get()
 						return `{scope.count} processes · {format.percent(scope.cpu)} CPU · {format.percent(scope.gpu)} GPU · {format.memory(
 							scope.mem
 						)}`
 					end
 					local s: data.Summary = data.summary:get() or {}
-					local count, cpu = s.count or 0, s.cpu or 0
+					local count = if scope.excluded_self
+						then math.max((s.count or (scope.count + 1)) - 1, 0)
+						else (s.count or 0)
+					local cpu = if scope.excluded_self
+						then math.max((s.cpu or (scope.cpu + scope.self_cpu)) - scope.self_cpu, 0)
+						else (s.cpu or 0)
 					local text = `{count} processes · {format.percent(cpu)} CPU`
-					return if s.gpu then `{text} · {string.format("%.0f", s.gpu)}% GPU` else text
+					if s.gpu then
+						local gpu = if scope.excluded_self then math.max(s.gpu - scope.self_gpu, 0) else s.gpu
+						return `{text} · {string.format("%.0f", gpu)}% GPU`
+					end
+					return text
 				end,
 				truncate = true,
 				text_size = 11,
 				tabular = true,
 				color = theme.tertiary,
 			},
+			ui.show(
+				function()
+					return (data.scope:get()).excluded_self
+				end,
+				ui.row {
+					w_full = true,
+					gap = 6,
+					items = "center",
+					ui.text {
+						function()
+							local name = (data.scope:get()).self_name or "monitor"
+							return `Excludes {name}`
+						end,
+						grow = 1,
+						shrink = 1,
+						min_w = 0,
+						truncate = true,
+						text_size = 10.5,
+						color = theme.quaternary,
+					},
+					ui.button {
+						id = "include-monitor",
+						px = 5,
+						py = 1,
+						rounded = 5,
+						shrink = 0,
+						bg = theme.clear,
+						hover = { bg = theme.hover },
+						focus = { border = 0 },
+						on_click = actions.toggle_exclude_self,
+						ui.text {
+							"Include",
+							text_size = 10.5,
+							weight = 500,
+							color = theme.tertiary,
+						},
+					},
+				}
+			),
 		},
 	}
 end
@@ -299,6 +530,7 @@ function M.Sidebar(): Node
 			attacher(),
 			search(),
 			sorting(),
+			overall_row(),
 			list(),
 			footer(),
 		},

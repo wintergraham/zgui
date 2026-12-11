@@ -23,6 +23,7 @@ M.launched = ui.shared("launched", nil :: number?):peek()
 -- started.
 M.attach_name = ui.shared("attach", ""):peek()
 M.attach_pid = ui.shared("attach_pid", nil :: number?):peek()
+M.self_pid = ui.shared("self_pid", nil :: number?):peek()
 M.error = ui.shared("error", "")
 -- Milliseconds between samples, and how many a history keeps.
 M.interval = ui.shared("interval", 500):peek()
@@ -50,6 +51,9 @@ M.area = ui.state("area", { w = 0, h = 0 })
 -- The process name whose tree the sidebar lists, or "" for every process.
 M.attached = ui.state("attached", "")
 M.attach_open = ui.state("attach_open", false)
+M.settings_open = ui.state("settings_open", false)
+-- Whether this monitor's own process is left out of totals and the Overall view.
+M.exclude_self = ui.persist("exclude_self", true)
 M.query = ui.state("query", "")
 M.sort = ui.persist("sort", "cpu" :: Sort)
 -- The sidebar's width when open, whether it is, and the width it shows

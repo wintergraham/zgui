@@ -500,3 +500,106 @@ fn sampling_many_processes_holds_steady_memory() {
         last / 1024
     );
 }
+
+#[test]
+fn self_process_is_excluded_from_totals_by_default_and_toggles() {
+    let h = Harness::new(|runtime| {
+        let host = ScriptHost::new(runtime, APP);
+        host.shared("launched", 100.);
+        host.shared("self_pid", 104.);
+        host.shared("procs", procs(0.));
+        host.action("close_window", |_| {});
+        host
+    });
+    h.ui.scene.borrow_mut().resize(1200., 760.);
+    assert_eq!(h.host.error().get(), None);
+    let mut app = App { h, tick: 0. };
+    app.sample();
+
+    // Attach to proc1 (proc1, proc3, proc4 where proc4 is self_pid).
+    let trigger = app.topmost("All processes");
+    app.click(trigger);
+    let item = app.topmost("proc1");
+    app.click(item);
+    app.sample();
+
+    let texts = app.texts();
+    assert!(
+        texts.iter().any(|t| t.contains("104 ·") && t.contains("excluded")),
+        "self row marked excluded: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.starts_with("2 processes ·") && t.contains("500 MB")),
+        "totals exclude self (proc1 150 MB + proc3 350 MB = 500 MB): {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Excludes proc4"),
+        "footer indicates monitor excluded: {texts:?}"
+    );
+
+    // Toggle setting to include monitor in totals.
+    app.run("toggle_exclude_self");
+    let texts = app.texts();
+    assert!(
+        texts.iter().any(|t| t.starts_with("3 processes ·") && t.contains("950 MB")),
+        "totals include self once toggled (500 + 450 = 950 MB): {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t == "Excludes proc4"),
+        "exclusion notice hidden when included: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("104 ·") && t.contains("monitor") && !t.contains("excluded")),
+        "self row marked monitor when included: {texts:?}"
+    );
+}
+
+#[test]
+fn overall_aggregates_included_processes_into_a_panel_and_follows_exclusion() {
+    let h = Harness::new(|runtime| {
+        let host = ScriptHost::new(runtime, APP);
+        host.shared("launched", 100.);
+        host.shared("self_pid", 104.);
+        host.shared("procs", procs(0.));
+        host.action("close_window", |_| {});
+        host
+    });
+    h.ui.scene.borrow_mut().resize(1200., 760.);
+    assert_eq!(h.host.error().get(), None);
+    let mut app = App { h, tick: 0. };
+    app.sample();
+
+    // Attach to proc1 (proc1 + proc3, with proc4 excluded).
+    let trigger = app.topmost("All processes");
+    app.click(trigger);
+    let item = app.topmost("proc1");
+    app.click(item);
+    app.sample();
+    app.sample();
+
+    // Click the pinned Overall row in the sidebar.
+    let overall = app.topmost("Overall");
+    app.click(overall);
+    assert_eq!(app.panel_names(), ["Overall"]);
+    let texts = app.texts();
+    assert!(
+        texts.iter().any(|t| t == "proc1 · 2 processes · excl. monitor"),
+        "overall panel header shows scope and exclusion: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "500 MB"),
+        "overall panel tile sums included memory: {texts:?}"
+    );
+
+    // Toggling monitor exclusion updates the Overall panel immediately.
+    app.run("toggle_exclude_self");
+    let texts = app.texts();
+    assert!(
+        texts.iter().any(|t| t == "proc1 · 3 processes"),
+        "overall panel header updates when monitor is included: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "950 MB"),
+        "overall panel tile sums all processes when monitor is included: {texts:?}"
+    );
+}

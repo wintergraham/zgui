@@ -27,19 +27,24 @@ return function(index: number): Node
 		local p = proc()
 		return p ~= nil and (state.pids:get())[state.active:get()] == p.pid
 	end
-	-- Shown in some panel.
-	local function open(): boolean
-		local p = proc()
-		if not p then
+		-- Shown in some panel.
+		local function open(): boolean
+			local p = proc()
+			if not p then
+				return false
+			end
+			for _, pid in state.pids:get() do
+				if pid == p.pid then
+					return true
+				end
+			end
 			return false
 		end
-		for _, pid in state.pids:get() do
-			if pid == p.pid then
-				return true
-			end
+		-- This monitor's own process, excluded from totals.
+		local function excluded(): boolean
+			local p = proc()
+			return p ~= nil and data.is_excluded(p.pid)
 		end
-		return false
-	end
 	-- Where the meter's fill sits for a process's load.
 	local function fill(p: data.Proc?): number
 		return -METER * (1 - (if p then math.min(p.cpu / 100, 1) else 0))
@@ -80,21 +85,34 @@ return function(index: number): Node
 					actions.show(p.pid)
 				end
 			end,
-			context_menu = function()
-				local p = now()
-				if not p then
-					return nil
-				end
-				local name = p.name
-				return {
-					ui.menu_item {
-						label = `Attach to {name}`,
-						on_click = function()
-							actions.attach(name)
-						end,
-					},
-				}
-			end,
+				context_menu = function()
+					local p = now()
+					if not p then
+						return nil
+					end
+					local name = p.name
+					local items: { Node } = {}
+					if data.is_self(p.pid) then
+						table.insert(
+							items,
+							ui.menu_item {
+								label = if state.exclude_self:peek() then "Include in totals" else "Exclude from totals",
+								on_click = actions.toggle_exclude_self,
+							}
+						)
+						table.insert(items, ui.separator {})
+					end
+					table.insert(
+						items,
+						ui.menu_item {
+							label = `Attach to {name}`,
+							on_click = function()
+								actions.attach(name)
+							end,
+						}
+					)
+					return items
+				end,
 			on_drag = function(): state.Payload?
 				local p = now()
 				if not p then
@@ -140,44 +158,52 @@ return function(index: number): Node
 					return if open() then 1 else 0
 				end,
 			},
-			ui.column {
-				grow = 1,
-				shrink = 1,
-				min_w = 0,
-				gap = 3,
-				ui.text {
-					function()
-						local p = proc()
-						return if p then p.label or p.name else ""
+				ui.column {
+					grow = 1,
+					shrink = 1,
+					min_w = 0,
+					gap = 3,
+					opacity = function()
+						return if excluded() then 0.45 else 1
 					end,
-					truncate = true,
-					text_size = 12.5,
-					weight = 500,
-					color = theme.text,
+					ui.text {
+						function()
+							local p = proc()
+							return if p then p.label or p.name else ""
+						end,
+						truncate = true,
+						text_size = 12.5,
+						weight = 500,
+						color = theme.text,
+					},
+					ui.text {
+						function()
+							local p = proc()
+							if not p then
+								return ""
+							end
+							local gpu = if p.gpu >= 0.05 then ` · GPU {format.percent(p.gpu)}` else ""
+							local tag = if data.is_excluded(p.pid)
+								then " · excluded"
+								elseif data.is_self(p.pid) then " · monitor"
+								elseif p.name == state.attached:get() then " · attached"
+								elseif p.pid == state.launched then " · launched"
+								else ""
+							return `{p.pid} · {format.memory(p.mem)}{gpu}{tag}`
+						end,
+						truncate = true,
+						text_size = 10.5,
+						tabular = true,
+						color = theme.tertiary,
+					},
 				},
-				ui.text {
-					function()
-						local p = proc()
-						if not p then
-							return ""
-						end
-						local gpu = if p.gpu >= 0.05 then ` · GPU {format.percent(p.gpu)}` else ""
-						local tag = if p.name == state.attached:get()
-							then " · attached"
-							elseif p.pid == state.launched then " · launched"
-							else ""
-						return `{p.pid} · {format.memory(p.mem)}{gpu}{tag}`
+				ui.column {
+					shrink = 0,
+					items = "end",
+					gap = 5,
+					opacity = function()
+						return if excluded() then 0.45 else 1
 					end,
-					truncate = true,
-					text_size = 10.5,
-					tabular = true,
-					color = theme.tertiary,
-				},
-			},
-			ui.column {
-				shrink = 0,
-				items = "end",
-				gap = 5,
 				ui.text {
 					function()
 						local p = proc()
