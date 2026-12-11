@@ -345,6 +345,29 @@ fn an_apps_labels_name_its_rows_and_its_counts_follow_the_attached_tree() {
 }
 
 #[test]
+fn a_process_that_draws_several_tabs_lists_them_and_the_filter_finds_each() {
+    let mut app = App::new();
+    let tab = |title: &str| map(&[("pid", num(102.)), ("title", Value::Str(title.into()))]);
+    app.h.host.shared("tabs", Value::Nil).set(Value::List(
+        vec![tab("Front page"), tab("Same title"), tab("Same title"), tab("Last page")].into(),
+    ));
+    app.settle();
+    let listed = |texts: &[String]| texts.iter().filter(|t| t.contains("page") || t.contains("title")).count();
+    assert_eq!(listed(&app.texts()), 4, "{:?}", app.texts());
+    // The rows below make room for them.
+    let next = app.texts().iter().position(|t| t == "proc1").map(|_| app.row("proc1")).unwrap();
+    assert!(next.y > app.row("Last page").y, "{next:?}");
+
+    app.h.ui.dispatch(InputEvent::Text("last".into()));
+    app.settle();
+    let texts = app.texts();
+    assert_eq!(listed(&texts), 1, "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Last page"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.starts_with("102 ·")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.starts_with("101 ·")), "{texts:?}");
+}
+
+#[test]
 fn attaching_lists_a_process_and_what_it_started_until_all_are_chosen() {
     let mut app = App::new();
     let trigger = app.topmost("All processes");
