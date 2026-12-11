@@ -44,6 +44,18 @@ pub fn frame_due() -> Option<Instant> {
 pub(crate) fn set_frame_due(at: Option<Instant>) {
     FRAME.set(at);
 }
+static SCROLLING: AtomicBool = AtomicBool::new(false);
+/// Whether a window is scrolling (a trackpad, a wheel, a fling), from its first
+/// event until it has come to rest: every refresh then has something new to
+/// show. Always `false` off macOS.
+pub fn scrolling() -> bool {
+    SCROLLING.load(Ordering::SeqCst) && zgx::switches::SCROLL_FIRST.on()
+}
+/// What [`scrolling`] says from here on.
+#[cfg(target_os = "macos")]
+pub(crate) fn set_scrolling(on: bool) {
+    SCROLLING.store(on, Ordering::SeqCst);
+}
 /// The display link asked for a frame: one that was coming is due now. On
 /// the link's thread.
 #[cfg(target_os = "macos")]
