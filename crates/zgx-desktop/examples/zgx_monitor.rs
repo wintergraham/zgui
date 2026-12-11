@@ -157,6 +157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 procs: host.shared("procs", Value::List(Rc::new([]))),
                 summary: host.shared("summary", Value::Nil),
                 counts: host.shared("counts", Value::List(Rc::new([]))),
+                tabs: host.shared("tabs", Value::List(Rc::new([]))),
                 watch: host.shared("watch", Value::List(Rc::new([]))),
             };
             // A panel opening on a process shows its last minute at once,
@@ -282,6 +283,8 @@ struct Sampler {
     summary: zgx_script::Shared,
     /// `{ owner, label, count }`: what apps count of their own.
     counts: zgx_script::Shared,
+    /// `{ pid, title }`: the tabs of each process that draws several.
+    tabs: zgx_script::Shared,
     /// The pids the script's panels show (it writes this).
     watch: zgx_script::Shared,
 }
@@ -311,6 +314,11 @@ impl Sampler {
                 ])
             })
             .collect();
+        let tabs: Vec<Value> = labels
+            .tabs
+            .into_iter()
+            .map(|(pid, title)| map([("pid", num(pid as f32)), ("title", Value::Str(title))]))
+            .collect();
         let cpu: f32 = procs.iter().map(|p| p.2).sum();
         let summary = map([
             ("count", num(procs.len() as f32)),
@@ -336,6 +344,7 @@ impl Sampler {
             self.procs.set(Value::List(rows.into()));
             self.summary.set(summary);
             self.counts.set(Value::List(counts.into()));
+            self.tabs.set(Value::List(tabs.into()));
             self.publish_history();
         });
     }
@@ -449,7 +458,8 @@ fn sample(
 /// What apps call their own processes: a process can't be renamed for other
 /// tools on macOS, so an app that wants its helpers told apart writes
 /// `<temp>/zgx-monitor/labels-<its pid>`, one `pid<TAB>label` per line, and
-/// `#<TAB>label<TAB>count` for a total of its own (its open tabs, say). The
+/// `#<TAB>label<TAB>count` for a total of its own (its open tabs, say), and
+/// `@<TAB>pid<TAB>title` for each tab of a process that draws several. The
 /// heartbeat says someone is reading; an app stops writing when it goes stale.
 #[cfg(target_os = "macos")]
 mod labels {
@@ -463,6 +473,8 @@ mod labels {
         pub names: HashMap<i32, Rc<str>>,
         /// An app's pid, what it counts and how many.
         pub counts: Vec<(i32, Rc<str>, f32)>,
+        /// A process and a tab it draws, where it draws several.
+        pub tabs: Vec<(i32, Rc<str>)>,
     }
 
     pub fn read() -> Labels {
@@ -507,6 +519,12 @@ mod labels {
                     {
                         labels.counts.push((owner, label.into(), count));
                     }
+                } else if let Some(tab) = line.strip_prefix("@\t") {
+                    if let Some((pid, title)) = tab.split_once('\t')
+                        && let Ok(pid) = pid.parse()
+                    {
+                        labels.tabs.push((pid, title.into()));
+                    }
                 } else if let Some((pid, label)) = line.split_once('\t')
                     && let Ok(pid) = pid.parse()
                     && !label.is_empty()
@@ -524,6 +542,7 @@ mod labels {
     pub struct Labels {
         pub names: std::collections::HashMap<i32, std::rc::Rc<str>>,
         pub counts: Vec<(i32, std::rc::Rc<str>, f32)>,
+        pub tabs: Vec<(i32, std::rc::Rc<str>)>,
     }
     pub fn read() -> Labels {
         Labels::default()

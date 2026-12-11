@@ -180,7 +180,13 @@ end
 
 -- Scroll the process list just enough to show row `index`.
 function M.reveal(index: number)
-	local top, bottom = (index - 1) * theme.row, index * theme.row
+	local top = 0
+	local heights = data.heights:peek()
+	for i = 1, index - 1 do
+		top += heights[i] or theme.row
+	end
+	-- A row taller than the list shows from its top.
+	local bottom = math.min(top + (heights[index] or theme.row), top + state.list_h:peek())
 	local offset, viewport = state.list_offset:peek(), state.list_h:peek()
 	local target = offset
 	if top < offset then

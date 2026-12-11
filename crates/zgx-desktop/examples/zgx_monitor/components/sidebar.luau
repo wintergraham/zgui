@@ -209,8 +209,7 @@ end
 
 local function list(): Node
 	return ui.list {
-		count = data.count,
-		height = theme.row,
+		heights = data.heights,
 		overscan = 4,
 		offset = state.list_offset,
 		w_full = true,
