@@ -1164,7 +1164,10 @@ fn is_plain(value: &Value) -> bool {
     matches!(value, Value::Num(_) | Value::Bool(_) | Value::Str(_))
 }
 fn is_plain_or_nil(value: &Value) -> bool {
-    matches!(value, Value::Nil | Value::Num(_) | Value::Bool(_) | Value::Str(_))
+    matches!(
+        value,
+        Value::Nil | Value::Num(_) | Value::Bool(_) | Value::Str(_) | Value::Text(_)
+    )
 }
 fn is_plain_record(value: &Value) -> bool {
     matches!(
@@ -1228,6 +1231,7 @@ fn plain_map(lua: &Lua, fields: &[(Rc<str>, Value)]) -> mlua::Result<Table> {
                     Value::Str(s) => {
                         ffi::lua_pushlstring(state, s.as_ptr().cast(), s.len());
                     }
+                    Value::Text(t) => push_text(state, t),
                     _ => ffi::lua_pushnil(state),
                 }
                 ffi::lua_rawset(state, -3);
@@ -1267,6 +1271,7 @@ fn plain_records_table(lua: &Lua, items: &[Value], frozen: bool) -> mlua::Result
                             Value::Str(s) => {
                                 ffi::lua_pushlstring(state, s.as_ptr().cast(), s.len());
                             }
+                            Value::Text(t) => push_text(state, t),
                             _ => ffi::lua_pushnil(state),
                         }
                         ffi::lua_rawset(state, -3);
@@ -1548,6 +1553,17 @@ fn raw_shared(lua: &Lua, value: &Value) -> mlua::Result<Table> {
     };
     let (tables, ids) = (cache.tables.clone(), cache.ids.clone());
     drop(cache);
+    // Fast path for large homogeneous arrays of flat records (history, bookmarks,
+    // chats, tabs): intern up to 24 unique field keys once on the Lua stack and
+    // file only the outer list table in `tables`/`ids`/`held` (skipping 40,000+
+    // per-row weak-table + HashMap inserts on a 20k-row open). `derive()` clones
+    // the outer list table directly and only replaces changed entries.
+    if let Value::List(items) = value
+        && items.len() >= 128
+        && items.iter().all(is_plain_record)
+    {
+        return raw_shared_plain_records(lua, value, items, &tables, &ids);
+    }
     struct Made<'a> {
         filed: Vec<&'a Value>,
         items: usize,
@@ -1650,6 +1666,129 @@ fn raw_shared(lua: &Lua, value: &Value) -> mlua::Result<Table> {
     }
     CONVERTED.set(CONVERTED.get() + made.filed.len() as u64);
     count_items(made.items);
+    let table = table?;
+    sweep(lua)?;
+    Ok(table)
+}
+/// Fast `raw_shared` for large arrays of flat plain records (e.g. 20k history,
+/// 10k bookmarks, 20k chats, 1k tabs): interns up to 24 field keys once on the
+/// Lua stack and files only the outer list in `tables`/`ids`/`held`.
+fn raw_shared_plain_records(
+    lua: &Lua,
+    value: &Value,
+    items: &[Value],
+    tables: &Table,
+    ids: &Table,
+) -> mlua::Result<Table> {
+    use mlua::ffi;
+    use std::ffi::{c_int, c_void};
+    let n = c_int::try_from(items.len())
+        .map_err(|_| mlua::Error::runtime("a list too long for a table"))?;
+    // Pre-collect up to 24 unique field keys from the first few rows (and last
+    // row) so we intern each key once onto the Lua stack instead of hashing
+    // 120,000+ strings across 20,000 rows.
+    const MAX_KEYS: usize = 24;
+    let mut key_names: [&str; MAX_KEYS] = [""; MAX_KEYS];
+    let mut nkeys: usize = 0;
+    let mut collect_keys = |item: &Value| {
+        if let Value::Map(fields) = item {
+            for (k, _) in fields.iter() {
+                let ks: &str = k;
+                if nkeys < MAX_KEYS && !key_names[..nkeys].contains(&ks) {
+                    key_names[nkeys] = ks;
+                    nkeys += 1;
+                }
+            }
+        }
+    };
+    for item in items.iter().take(16) {
+        collect_keys(item);
+    }
+    if let Some(last) = items.last() {
+        collect_keys(last);
+    }
+    let mut total_items = items.len();
+    for item in items.iter() {
+        if let Value::Map(fields) = item {
+            total_items += fields.len();
+        }
+    }
+    let list_id = identity(value) as *mut c_void;
+    // SAFETY: `exec_raw` pushes `tables` (slot 1) and `ids` (slot 2). We push
+    // `nkeys` interned key strings at slots `3..3+nkeys`, then create the outer
+    // list table and each row table, file the outer table in `tables`/`ids`,
+    // move the outer table into slot 1, and `lua_settop(state, 1)` so only the
+    // result remains. All borrowed `&Value` data has no Rust Drop guards.
+    let table = unsafe {
+        lua.exec_raw::<Table>((tables, ids), |state| {
+            const TABLES: c_int = 1;
+            const IDS: c_int = 2;
+            const KEY_BASE: c_int = 3;
+            ffi::luaL_checkstack(state, (nkeys + 8) as c_int, c"stack overflow".as_ptr());
+            for j in 0..nkeys {
+                let k = key_names[j];
+                ffi::lua_pushlstring(state, k.as_ptr().cast(), k.len());
+            }
+            ffi::lua_createtable(state, n, 0);
+            for (i, item) in items.iter().enumerate() {
+                if let Value::Map(fields) = item {
+                    let nf = fields.len().min(c_int::MAX as usize) as c_int;
+                    ffi::lua_createtable(state, 0, nf);
+                    for (key, val) in fields.iter() {
+                        if matches!(val, Value::Nil) {
+                            continue;
+                        }
+                        let ks: &str = key;
+                        let mut slot: c_int = 0;
+                        for j in 0..nkeys {
+                            if key_names[j] == ks {
+                                slot = KEY_BASE + j as c_int;
+                                break;
+                            }
+                        }
+                        if slot != 0 {
+                            ffi::lua_pushvalue(state, slot);
+                        } else {
+                            ffi::lua_pushlstring(state, ks.as_ptr().cast(), ks.len());
+                        }
+                        match val {
+                            Value::Num(num) => ffi::lua_pushnumber(state, *num),
+                            Value::Bool(b) => ffi::lua_pushboolean(state, c_int::from(*b)),
+                            Value::Str(s) => {
+                                ffi::lua_pushlstring(state, s.as_ptr().cast(), s.len());
+                            }
+                            Value::Text(t) => push_text(state, t),
+                            _ => ffi::lua_pushnil(state),
+                        }
+                        ffi::lua_rawset(state, -3);
+                    }
+                    ffi::lua_setreadonly(state, -1, 1);
+                } else {
+                    ffi::lua_pushnil(state);
+                }
+                ffi::lua_rawseti_(state, -2, i as c_int + 1);
+            }
+            ffi::lua_setreadonly(state, -1, 1);
+            // File only the outer list table: tables[list_id] = list, ids[list] = list_id.
+            ffi::lua_pushlightuserdata(state, list_id);
+            ffi::lua_pushvalue(state, -2);
+            ffi::lua_rawset(state, TABLES);
+            ffi::lua_pushvalue(state, -1);
+            ffi::lua_pushlightuserdata(state, list_id);
+            ffi::lua_rawset(state, IDS);
+            // Leave only the outer list table on the stack.
+            ffi::lua_replace(state, 1);
+            ffi::lua_settop(state, 1);
+        })
+    };
+    if let Some(cache) = lua.app_data_ref::<Converted>() {
+        let mut held = cache.held.borrow_mut();
+        let added = weight(value);
+        held.insert(identity(value), (value.clone(), added));
+        cache.weight.set(cache.weight.get() + added);
+    }
+    CONVERTED.set(CONVERTED.get() + 1 + items.len() as u64);
+    count_items(total_items);
     let table = table?;
     sweep(lua)?;
     Ok(table)
