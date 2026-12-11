@@ -4760,6 +4760,12 @@ impl Scene {
         self.blur_nodes.retain(live);
         self.popups.retain(live);
         self.popups_promoted.retain(live);
+        if !self.popup_anchors.is_empty() {
+            self.popup_anchors.retain(|(root, anchor)| live(root) && live(anchor));
+        }
+        if !self.platform_nodes.is_empty() {
+            self.platform_nodes.retain(live);
+        }
         self.overflow_fades.retain(|(id, _)| live(id));
         self.inert.retain(live);
         self.invalidate_layout(parent);
@@ -4813,6 +4819,12 @@ impl Scene {
         if !self.popups.is_empty() {
             self.popups.retain(|entry| *entry != id);
             self.popups_promoted.retain(|entry| *entry != id);
+        }
+        if !self.popup_anchors.is_empty() {
+            self.popup_anchors.retain(|(root, anchor)| *root != id && *anchor != id);
+        }
+        if !self.platform_nodes.is_empty() {
+            self.platform_nodes.retain(|entry| *entry != id);
         }
         if node.style.fade_overflow {
             self.overflow_fades.retain(|(entry, _)| *entry != id);

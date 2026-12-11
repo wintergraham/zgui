@@ -169,6 +169,12 @@ impl EffectAtlas {
     pub(crate) fn size(&self) -> (u32, u32) {
         (self.output.width(), self.output.height())
     }
+    /// Drop cached mask bind groups whose images are no longer live in the scene.
+    pub(crate) fn retain_masks(&mut self, live: &std::collections::HashSet<u64>) {
+        if !self.masks.is_empty() {
+            self.masks.retain(|id, _| live.contains(id));
+        }
+    }
     /// Room for `room` texels, if a shelf or the space below them has it.
     fn place(&mut self, room: (u32, u32)) -> Option<(u32, u32)> {
         let (width, height) = self.size();

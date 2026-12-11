@@ -225,7 +225,8 @@ pub struct DebugCacheStats {
     /// Their bytes.
     pub layer_bytes: usize,
 }
-const SHAPE_BUDGET: usize = 8 * 1024 * 1024;
+const SHAPE_BUDGET: usize = 16 * 1024 * 1024;
+const MAX_SHAPES: usize = 4096;
 /// Shaping frames a cached word survives without being used.
 const SHAPE_RUN_AGES: u64 = 2;
 const VERTEX_BUDGET: usize = 32 * 1024 * 1024;
@@ -4309,6 +4310,9 @@ impl GpuRenderer {
                     NodeKind::Text { .. } | NodeKind::RichText { .. }
                 )
         });
+        if !self.shaped_like.is_empty() {
+            self.shaped_like.retain(|_, id| scene.contains(*id));
+        }
         self.shaped_bytes = self.shapes.values().map(Shaped::bytes).sum();
         self.canvases.retain(scene);
         self.svgs.retain(scene);
@@ -4347,6 +4351,9 @@ impl GpuRenderer {
                 cache.retain(&live_images);
             }
             self.images.retain(|id, _| live_images.contains(id));
+            if let Some(effects) = &mut self.effects {
+                effects.retain_masks(&live_images);
+            }
         }
     }
     /// Bring `id`'s layer texture up to date. `magnification`: how much its
@@ -6980,16 +6987,25 @@ impl GpuRenderer {
                         let bytes = shaped.bytes();
                         if bytes <= SHAPE_BUDGET {
                             let mut used = self.shaped_bytes;
-                            while self.shapes.len() >= 1024 || used + bytes > SHAPE_BUDGET {
-                                let Some(id) = self
+                            if self.shapes.len() >= MAX_SHAPES || used + bytes > SHAPE_BUDGET {
+                                // Batch-evict the oldest entries down to 7/8 of budget so dense scenes
+                                // don't pay an O(N) min_by_key scan on every text node.
+                                let target_len = MAX_SHAPES - MAX_SHAPES / 8;
+                                let target_bytes = (SHAPE_BUDGET - SHAPE_BUDGET / 8).saturating_sub(bytes);
+                                let mut order: Vec<(u64, NodeId)> = self
                                     .shapes
                                     .iter()
-                                    .min_by_key(|(_, s)| s.last_used)
-                                    .map(|(id, _)| *id)
-                                else {
-                                    break;
-                                };
-                                used -= self.shapes.remove(&id).unwrap().bytes();
+                                    .map(|(id, s)| (s.last_used, *id))
+                                    .collect();
+                                order.sort_unstable_by_key(|(last_used, _)| *last_used);
+                                for (_, id) in order {
+                                    if self.shapes.len() <= target_len && used <= target_bytes {
+                                        break;
+                                    }
+                                    if let Some(removed) = self.shapes.remove(&id) {
+                                        used = used.saturating_sub(removed.bytes());
+                                    }
+                                }
                             }
                             self.shaped_bytes = used + bytes;
                             self.shapes.insert(item.id, shaped);
