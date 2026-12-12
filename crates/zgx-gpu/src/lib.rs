@@ -10715,8 +10715,42 @@ pub fn check_layer_shader(user: &str) -> Result<(), String> {
 pub fn check_fill_shader(user: &str) -> Result<(), String> {
     check_module(user, fill_source)
 }
-/// Checks `user` in the module `module` builds around it.
+/// Checks shaders on another thread from here on, for an app whose shaders
+/// ship with it and were checked as it was developed: `check_fill_shader` and
+/// `check_layer_shader` return at once, and one that doesn't compile is
+/// reported on stderr instead. Parsing and validating takes a millisecond or
+/// more each, on the thread an app's scripts load on.
+pub fn check_shaders_in_background() {
+    BACKGROUND_CHECKS.get_or_init(|| {
+        let (queue, jobs) = std::sync::mpsc::channel::<(String, fn(&str) -> String)>();
+        let _ = std::thread::Builder::new()
+            .name("zgx shader checks".into())
+            .spawn(move || {
+                for (user, module) in jobs {
+                    if let Err(error) = check_module_now(&user, module) {
+                        eprintln!("zgx: a shader does not compile: {error}");
+                    }
+                }
+            });
+        std::sync::Mutex::new(queue)
+    });
+}
+static BACKGROUND_CHECKS: std::sync::OnceLock<
+    std::sync::Mutex<std::sync::mpsc::Sender<(String, fn(&str) -> String)>>,
+> = std::sync::OnceLock::new();
+
+/// Checks `user` in the module `module` builds around it, now or on the
+/// thread `check_shaders_in_background` started.
 fn check_module(user: &str, module: fn(&str) -> String) -> Result<(), String> {
+    if let Some(queue) = BACKGROUND_CHECKS.get() {
+        let queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.send((user.to_owned(), module)).is_ok() {
+            return Ok(());
+        }
+    }
+    check_module_now(user, module)
+}
+fn check_module_now(user: &str, module: fn(&str) -> String) -> Result<(), String> {
     let source = module(user);
     // Lines before the user's code in the module `module` builds.
     let template = module("\u{1}");
