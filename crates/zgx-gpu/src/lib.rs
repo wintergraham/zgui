@@ -7322,6 +7322,28 @@ impl GpuRenderer {
             self.frame_points = points;
             return Ok(stats);
         }
+        #[cfg(target_os = "macos")]
+        zgx::profile::note(|| {
+            let mut why = Vec::new();
+            let mut say = |here: bool, what: &str| here.then(|| why.push(what.to_string()));
+            say(self.in_layer, "a layer's own frame");
+            say(self.mapped.is_none(), "no mapped buffers");
+            say(!self.texture_uploads.is_empty(), "textures to upload");
+            say(self.pending.get_mut().is_some(), "wgpu work pending");
+            say(shown.is_none() && !copies.is_empty(), "a scroll copy");
+            say(self.layer_present.is_none() && self.surface.is_some(), "wgpu's surface");
+            say(self.single_pass_format.is_some(), "a single-pass surface");
+            for draw in &draws {
+                let what = match draw.shading {
+                    Shading::Filter(_) => "a layer shader",
+                    Shading::Blend => "a blend mode",
+                    Shading::FilterBlend(_) => "a layer shader with a blend mode",
+                    _ => continue,
+                };
+                why.push(format!("{what} at {:?}", draw.bounds));
+            }
+            format!("drawn through wgpu, not straight to Metal: {}", why.join(", "))
+        });
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // Glyphs rasterized while building this frame land before any pass
         // samples them. Counted as glyph uploads, not scene render passes.
