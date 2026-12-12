@@ -2077,6 +2077,12 @@ impl Host {
         }
     }
     fn draw(&mut self) -> Result<(), Box<dyn Error>> {
+        let outer = crate::main_thread::set_drawing(true);
+        let result = self.draw_inner();
+        crate::main_thread::set_drawing(outer);
+        result
+    }
+    fn draw_inner(&mut self) -> Result<(), Box<dyn Error>> {
         if self
             .renderer_retry
             .is_some_and(|at| at <= std::time::Instant::now())

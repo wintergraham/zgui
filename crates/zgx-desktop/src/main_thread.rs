@@ -44,6 +44,17 @@ pub fn frame_due() -> Option<Instant> {
 pub(crate) fn set_frame_due(at: Option<Instant>) {
     FRAME.set(at);
 }
+static DRAWING: AtomicBool = AtomicBool::new(false);
+/// Whether the main thread is drawing a window's frame now (layout, paint,
+/// submit). Read from other threads by a host's profiler, which uses it to
+/// tell the interface's own drawing from the rest of the main thread's work.
+pub fn drawing() -> bool {
+    DRAWING.load(Ordering::Relaxed)
+}
+/// What [`drawing`] says from here on; returns what it said before.
+pub(crate) fn set_drawing(on: bool) -> bool {
+    DRAWING.swap(on, Ordering::Relaxed)
+}
 static SCROLLING: AtomicBool = AtomicBool::new(false);
 /// Whether a window is scrolling (a trackpad, a wheel, a fling), from its first
 /// event until it has come to rest: every refresh then has something new to
