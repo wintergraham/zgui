@@ -3993,7 +3993,11 @@ impl Host {
                     }
                 } else if crate::scroll_resample::enabled() {
                     // Applied on display refreshes; see `update`.
-                    let now = crate::scroll_resample::event_time();
+                    // A tape's event happened when the tape says.
+                    let played = self.wheel_tape.borrow().happened;
+                    let now = played
+                        .filter(|_| crate::scroll_resample::timed())
+                        .unwrap_or_else(crate::scroll_resample::event_time);
                     self.scroll.position = self.cursor;
                     match delta {
                         MouseScrollDelta::PixelDelta(_) => self.scroll.push_precise(now, (dx, dy)),
