@@ -591,7 +591,7 @@ pub fn corner_radii(kind: &NodeKind, bounds: Rect) -> [f32; 4] {
     })
 }
 /// Whether an item draws anything of its own.
-fn paints(item: &PaintItem<'_>) -> bool {
+pub fn paints(item: &PaintItem<'_>) -> bool {
     if item.effects.blur_radius > 0. {
         return true;
     }

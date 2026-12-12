@@ -655,8 +655,12 @@ fn copy_blocker(
     };
     let last = items.iter().rposition(content).expect("found above");
     let paints = |item: &zgx::scene::PaintItem<'_>| -> Option<Rect> {
+        // A box with no fill, border or shadow (what holds a popup when one
+        // shows, over the whole page) draws nothing to move.
+        if !zgx::native_view::paints(item) {
+            return None;
+        }
         let bounds = match item.kind {
-            NodeKind::Container(_) if item.effects.blur_radius <= 0. => return None,
             NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => quad.paint_bounds(item.bounds),
             _ => item.bounds,
         };
@@ -12740,7 +12744,7 @@ mod copy_blocker_tests {
 
     /// A node painting over a scroll view keeps its scroll from being a copy
     /// of the pixels drawn, and devtools' note names it; with nothing over
-    /// it, the same scroll copies.
+    /// it, or a box that draws nothing, the same scroll copies.
     #[test]
     fn a_node_over_a_scroll_view_is_named_as_what_keeps_it_from_copying() {
         for covered in [false, true] {
@@ -12764,7 +12768,13 @@ mod copy_blocker_tests {
             .h(100.)
             .p(8.)
             .bg(rgb(0x101820));
-            let mut root = overlay().w(160.).h(120.).bg(rgb(0x000000)).child(rows);
+            let empty = div().absolute().left(0.).top(0.).size(160., 120.).rounded(8.);
+            let mut root = overlay()
+                .w(160.)
+                .h(120.)
+                .bg(rgb(0x000000))
+                .child(rows)
+                .child(empty);
             if covered {
                 root = root.child(
                     div()
