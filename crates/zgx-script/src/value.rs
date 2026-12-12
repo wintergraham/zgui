@@ -1611,14 +1611,14 @@ fn raw_shared(lua: &Lua, value: &Value) -> mlua::Result<Table> {
     drop(cache);
     // Fast path for large homogeneous arrays of flat records (history, bookmarks,
     // chats, tabs): intern up to 24 unique field keys once on the Lua stack and
-    // file only the outer list table in `tables`/`ids`/`held` (skipping 40,000+
+    // file only the outer list table in `tables` and `held` (skipping 40,000+
     // per-row weak-table + HashMap inserts on a 20k-row open). `derive()` clones
     // the outer list table directly and only replaces changed entries.
     if let Value::List(items) = value
         && items.len() >= 128
         && items.iter().all(is_plain_record)
     {
-        return raw_shared_plain_records(lua, value, items, &tables, &ids);
+        return raw_shared_plain_records(lua, value, items, &tables);
     }
     struct Made<'a> {
         /// Each value made, with its table's address once filed.
@@ -1730,13 +1730,12 @@ fn raw_shared(lua: &Lua, value: &Value) -> mlua::Result<Table> {
 }
 /// Fast `raw_shared` for large arrays of flat plain records (e.g. 20k history,
 /// 10k bookmarks, 20k chats, 1k tabs): interns up to 24 field keys once on the
-/// Lua stack and files only the outer list in `tables`/`ids`/`held`.
+/// Lua stack and files only the outer list in `tables` and `held`.
 fn raw_shared_plain_records(
     lua: &Lua,
     value: &Value,
     items: &[Value],
     tables: &Table,
-    ids: &Table,
 ) -> mlua::Result<Table> {
     use mlua::ffi;
     use std::ffi::{c_int, c_void};
@@ -1766,16 +1765,15 @@ fn raw_shared_plain_records(
         }
     }
     let list_id = identity(value) as *mut c_void;
-    // SAFETY: `exec_raw` pushes `tables` (slot 1) and `ids` (slot 2). We push
-    // `nkeys` interned key strings at slots `3..3+nkeys`, then create the outer
-    // list table and each row table, file the outer table in `tables`/`ids`,
+    // SAFETY: `exec_raw` pushes `tables` (slot 1). We push
+    // `nkeys` interned key strings at slots `2..2+nkeys`, then create the outer
+    // list table and each row table, file the outer table in `tables`,
     // move the outer table into slot 1, and `lua_settop(state, 1)` so only the
     // result remains. All borrowed `&Value` data has no Rust Drop guards.
     let table = unsafe {
-        lua.exec_raw::<Table>((tables, ids), |state| {
+        lua.exec_raw::<Table>(tables, |state| {
             const TABLES: c_int = 1;
-            const IDS: c_int = 2;
-            const KEY_BASE: c_int = 3;
+            const KEY_BASE: c_int = 2;
             ffi::luaL_checkstack(state, (nkeys + 8) as c_int, c"stack overflow".as_ptr());
             for j in 0..nkeys {
                 let k = key_names[j];
@@ -1821,13 +1819,10 @@ fn raw_shared_plain_records(
                 ffi::lua_rawseti_(state, -2, i as c_int + 1);
             }
             ffi::lua_setreadonly(state, -1, 1);
-            // File only the outer list table: tables[list_id] = list, ids[list] = list_id.
+            // File only the outer list table: tables[list_id] = list.
             ffi::lua_pushlightuserdata(state, list_id);
             ffi::lua_pushvalue(state, -2);
             ffi::lua_rawset(state, TABLES);
-            ffi::lua_pushvalue(state, -1);
-            ffi::lua_pushlightuserdata(state, list_id);
-            ffi::lua_rawset(state, IDS);
             // Leave only the outer list table on the stack.
             ffi::lua_replace(state, 1);
             ffi::lua_settop(state, 1);
@@ -1836,7 +1831,10 @@ fn raw_shared_plain_records(
     if let Some(cache) = lua.app_data_ref::<Converted>() {
         let mut held = cache.held.borrow_mut();
         let added = weight(value);
-        held.insert(identity(value), (value.clone(), added));
+        held.hold(value, added);
+        if let Ok(table) = &table {
+            held.filed(identity(value), table.to_pointer() as usize);
+        }
         cache.weight.set(cache.weight.get() + added);
     }
     CONVERTED.set(CONVERTED.get() + 1 + items.len() as u64);
