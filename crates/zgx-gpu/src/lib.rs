@@ -7832,6 +7832,8 @@ impl GpuRenderer {
             pass.commit()
         };
         *self.metal_inflight.get_mut() = Some(committed);
+        #[cfg(target_os = "macos")]
+        present_log::log(|| "gpu committed".into());
         self.metal_frames += 1;
         stats.render_passes += 1;
         self.fresh = false;
@@ -7853,6 +7855,16 @@ impl GpuRenderer {
             return false;
         };
         buffer.waitUntilCompleted();
+        #[cfg(target_os = "macos")]
+        present_log::log(|| {
+            format!(
+                "gpu kernel {:.6} to {:.6} ran {:.6} to {:.6}",
+                buffer.kernelStartTime(),
+                buffer.kernelEndTime(),
+                buffer.GPUStartTime(),
+                buffer.GPUEndTime()
+            )
+        });
         let ran = buffer.GPUEndTime() - buffer.GPUStartTime();
         self.gpu_time
             .set((ran > 0.).then(|| std::time::Duration::from_secs_f64(ran)));
