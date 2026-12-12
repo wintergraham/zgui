@@ -261,6 +261,11 @@ pub(crate) fn attributes(
         use winit::platform::macos::WindowAttributesExtMacOS;
         attrs = attrs.with_has_shadow(false);
     }
+    #[cfg(target_os = "macos")]
+    if options.panel {
+        use winit::platform::macos::WindowAttributesExtMacOS;
+        attrs = attrs.with_panel(true);
+    }
     // An X screen of 16 or 30 bits: a visual drivers present to.
     #[cfg(target_os = "linux")]
     if !options.is_transparent()

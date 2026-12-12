@@ -2,14 +2,15 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use core_graphics::display::{CGDisplay, CGPoint};
 use monitor::VideoModeHandle;
-use objc2::rc::{autoreleasepool, Retained};
+use objc2::rc::{autoreleasepool, Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2::{class, declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
     NSAppKitVersionNumber, NSAppKitVersionNumber10_12, NSAppearance, NSAppearanceCustomization,
     NSAppearanceNameAqua, NSApplication, NSApplicationPresentationOptions, NSBackingStoreType,
@@ -31,7 +32,7 @@ use super::cursor::cursor_from_icon;
 use super::monitor::{self, flip_window_screen_coordinates, get_display_id};
 use super::observer::RunLoop;
 use super::view::WinitView;
-use super::window::WinitWindow;
+use super::window::{WinitPanel, WinitWindow};
 use super::{ffi, Fullscreen, MonitorHandle, OsError, WindowId};
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
@@ -52,6 +53,8 @@ pub struct PlatformSpecificWindowAttributes {
     pub fullsize_content_view: bool,
     pub disallow_hidpi: bool,
     pub has_shadow: bool,
+    /// zgx patch: an `NSPanel` that takes the keyboard without activating the app.
+    pub panel: bool,
     pub accepts_first_mouse: bool,
     pub tabbing_identifier: Option<String>,
     pub option_as_alt: OptionAsAlt,
@@ -70,6 +73,7 @@ impl Default for PlatformSpecificWindowAttributes {
             fullsize_content_view: false,
             disallow_hidpi: false,
             has_shadow: true,
+            panel: false,
             accepts_first_mouse: true,
             tabbing_identifier: None,
             option_as_alt: Default::default(),
@@ -378,6 +382,12 @@ declare_class!(
             let pb: Retained<NSPasteboard> = unsafe { msg_send_id![sender, draggingPasteboard] };
             let filenames = match pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
                 Some(filenames) => filenames,
+                // zgx patch: files another app writes once dropped (`promised`).
+                None if self.promised(sender, &pb).is_some() => {
+                    self.ivars().text_drag.set(false);
+                    self.queue_event(WindowEvent::HoveredFile(PathBuf::from("file")));
+                    return DRAG_COPY;
+                }
                 // zgx patch: text from another app (`platform::text_drop`).
                 None => {
                     let text = self.carries_text(sender, &pb);
@@ -441,7 +451,12 @@ declare_class!(
             }
             let filenames = match pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
                 Some(filenames) => filenames,
-                None => return false.into(),
+                None => {
+                    let taken = self.promised(sender, &pb).is_some_and(|files| self.receive(files));
+                    // The files come when they are written; the drag is over now.
+                    self.queue_event(WindowEvent::HoveredFileCancelled);
+                    return taken.into();
+                }
             };
             let filenames: Retained<NSArray<NSString>> = unsafe { Retained::cast(filenames) };
 
@@ -609,14 +624,37 @@ fn new_window(
             masks |= NSWindowStyleMask::FullSizeContentView;
         }
 
-        let window: Option<Retained<WinitWindow>> = unsafe {
-            msg_send_id![
-                super(mtm.alloc().set_ivars(())),
-                initWithContentRect: frame,
-                styleMask: masks,
-                backing: NSBackingStoreType::NSBackingStoreBuffered,
-                defer: false,
-            ]
+        // zgx patch: the panel's style has to be there as it's made; set later, the window server never hears of it and
+        // a click on the panel activates the app.
+        let window: Option<Retained<WinitWindow>> = if attrs.platform_specific.panel {
+            let panel: Option<Retained<WinitPanel>> = unsafe {
+                msg_send_id![
+                    super(mtm.alloc().set_ivars(())),
+                    initWithContentRect: frame,
+                    styleMask: masks | NSWindowStyleMask::NonactivatingPanel,
+                    backing: NSBackingStoreType::NSBackingStoreBuffered,
+                    defer: false,
+                ]
+            };
+            // SAFETY: neither class has instance variables, and a `WinitWindow` is only ever used as an `NSWindow`
+            // (messages, and its address as the window's id), which a `WinitPanel` is.
+            panel.map(|panel| {
+                unsafe {
+                    panel.setHidesOnDeactivate(false);
+                    panel.setBecomesKeyOnlyIfNeeded(false);
+                    Retained::cast(panel)
+                }
+            })
+        } else {
+            unsafe {
+                msg_send_id![
+                    super(mtm.alloc().set_ivars(())),
+                    initWithContentRect: frame,
+                    styleMask: masks,
+                    backing: NSBackingStoreType::NSBackingStoreBuffered,
+                    defer: false,
+                ]
+            }
         };
         let window = window?;
 
@@ -706,12 +744,16 @@ fn new_window(
         }
 
         // register for drag and drop operations.
-        window
-            .registerForDraggedTypes(&NSArray::from_id_slice(&[
-                unsafe { NSFilenamesPboardType }.copy(),
-                // zgx patch: text from other apps (`platform::text_drop`).
-                unsafe { NSPasteboardTypeString }.copy(),
-            ]));
+        let mut types = vec![
+            unsafe { NSFilenamesPboardType }.copy(),
+            // zgx patch: text from other apps (`platform::text_drop`).
+            unsafe { NSPasteboardTypeString }.copy(),
+        ];
+        // zgx patch: files other apps write once dropped (`WindowDelegate::promised`).
+        let promises: Retained<NSArray<NSString>> =
+            unsafe { msg_send_id![class!(NSFilePromiseReceiver), readableDraggedTypes] };
+        types.extend(promises.iter().map(|kind| kind.copy()));
+        window.registerForDraggedTypes(&NSArray::from_vec(types));
 
         Some(window)
     })
@@ -721,7 +763,107 @@ fn new_window(
 const DRAG_NONE: usize = 0;
 const DRAG_COPY: usize = 1;
 
+/// zgx patch: a drop whose files are still being written (`WindowDelegate::receive`): its window, and what has to
+/// outlive the drop until they are.
+struct Receiving {
+    serial: usize,
+    window: Weak<WindowDelegate>,
+    _receivers: Retained<NSArray<NSObject>>,
+    _queue: Retained<NSObject>,
+}
+/// How many drops' files are waited for at once; past it the oldest is given up.
+const RECEIVING_MAX: usize = 16;
+thread_local! {
+    static RECEIVING: RefCell<VecDeque<Receiving>> = const { RefCell::new(VecDeque::new()) };
+    static RECEIVED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// zgx patch: a promised file is written (or couldn't be: its path then names nothing), told to its window on the main
+/// thread.
+fn received(serial: usize, path: PathBuf) {
+    let window = RECEIVING.with(|all| {
+        all.borrow().iter().find(|drop| drop.serial == serial).and_then(|drop| drop.window.load())
+    });
+    if let Some(window) = window {
+        window.queue_event(WindowEvent::DroppedFile(path));
+    }
+}
+
 impl WindowDelegate {
+    /// zgx patch: the files another app's drag promises: an attachment dragged out of Mail or a picture out of Photos
+    /// has no path on the pasteboard, as its app writes the file only once it is dropped, where the drop says.
+    fn promised(&self, sender: &NSObject, pb: &NSPasteboard) -> Option<Retained<NSArray<NSObject>>> {
+        let source: Option<Retained<AnyObject>> = unsafe { msg_send_id![sender, draggingSource] };
+        if source.is_some() {
+            return None;
+        }
+        let receiver: *const NSObject = ptr::from_ref(class!(NSFilePromiseReceiver)).cast();
+        let options: *const NSObject = ptr::null();
+        let files: Option<Retained<NSArray<NSObject>>> = unsafe {
+            let classes: Retained<NSArray<NSObject>> = msg_send_id![class!(NSArray), arrayWithObject: receiver];
+            msg_send_id![pb, readObjectsForClasses: &*classes, options: options]
+        };
+        files.filter(|files| !files.is_empty())
+    }
+
+    /// zgx patch: have the dragging app write its promised files into a folder of this drop's own. Each is a
+    /// `DroppedFile` as it arrives, which can take a while (Mail downloads an attachment it hasn't yet).
+    fn receive(&self, receivers: Retained<NSArray<NSObject>>) -> bool {
+        let serial = RECEIVED.with(|n| n.replace(n.get() + 1));
+        let folder = std::env::temp_dir().join(format!("dropped-files/{}-{serial}", std::process::id()));
+        if let Err(error) = std::fs::create_dir_all(&folder) {
+            warn!("no folder for dropped files: {error}");
+            return false;
+        }
+        let at = NSString::from_str(&folder.to_string_lossy());
+        let (url, options, queue): (Retained<NSObject>, Retained<NSObject>, Retained<NSObject>) = unsafe {
+            (
+                msg_send_id![class!(NSURL), fileURLWithPath: &*at, isDirectory: true],
+                msg_send_id![class!(NSDictionary), dictionary],
+                msg_send_id![class!(NSOperationQueue), new],
+            )
+        };
+        RECEIVING.with(|all| {
+            let mut all = all.borrow_mut();
+            if all.len() >= RECEIVING_MAX {
+                all.pop_front();
+            }
+            all.push_back(Receiving {
+                serial,
+                window: Weak::new(self),
+                _receivers: receivers.clone(),
+                _queue: queue.clone(),
+            });
+        });
+        for receiver in receivers.iter() {
+            let folder = folder.clone();
+            // Runs on `queue`, once for each file.
+            let reader = block2::RcBlock::new(move |file: *mut NSObject, error: *mut NSObject| {
+                let path: Option<Retained<NSString>> =
+                    if file.is_null() { None } else { unsafe { msg_send_id![file, path] } };
+                if !error.is_null() {
+                    warn!("a dropped file couldn't be written");
+                }
+                let path = path.map_or_else(|| folder.join("file"), |path| PathBuf::from(path.to_string()));
+                let tell = block2::RcBlock::new(move || received(serial, path.clone()));
+                unsafe {
+                    let main: Retained<NSObject> = msg_send_id![class!(NSOperationQueue), mainQueue];
+                    let _: () = msg_send![&*main, addOperationWithBlock: &*tell];
+                }
+            });
+            unsafe {
+                let _: () = msg_send![
+                    receiver,
+                    receivePromisedFilesAtDestination: &*url,
+                    options: &*options,
+                    operationQueue: &*queue,
+                    reader: &*reader
+                ];
+            }
+        }
+        true
+    }
+
     /// zgx patch: whether the drag carries text another app's (a drag of
     /// the app's own is its windows' already) and the app takes text drops.
     fn carries_text(&self, sender: &NSObject, pb: &NSPasteboard) -> bool {
@@ -1656,8 +1798,11 @@ impl WindowDelegate {
         let is_visible = self.window().isVisible();
 
         if !is_minimized && is_visible {
-            #[allow(deprecated)]
-            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+            // zgx patch: a panel takes the keyboard and leaves the app in front where it is.
+            if !self.window().styleMask().contains(NSWindowStyleMask::NonactivatingPanel) {
+                #[allow(deprecated)]
+                NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+            }
             self.window().makeKeyAndOrderFront(None);
         }
     }

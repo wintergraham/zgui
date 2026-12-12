@@ -204,3 +204,28 @@ threw the marked text away.
     `interpretKeyEvents:` returns, so the field holds it when the input
     method reads the field again within the same key.
 12. `ZGX_TRACE_IME=1` logs what input methods ask and how each key went.
+
+## macOS: files another app writes once they are dropped
+
+winit takes a drag only with its files' paths on the pasteboard
+(`NSFilenamesPboardType`). An attachment dragged out of Mail, or a picture out
+of Photos, is a file promise: the dragging app writes the file once it is
+dropped, where the drop says. Windows refused those drags.
+
+15. Windows register for `NSFilePromiseReceiver`'s types. Another app's
+    promises hover as a file does, and a drop has them written to a folder of
+    its own in the temporary folder, each file a `WindowEvent::DroppedFile` as
+    it arrives. One that couldn't be written still comes, naming no file, for
+    the app to say so.
+
+## macOS: a panel that doesn't activate its app
+
+A bar summoned over another app (Spotlight's kind) takes the keyboard while
+that app stays in front, and gives it back on hiding. Only an `NSPanel` with
+`NSWindowStyleMaskNonactivatingPanel` does, and only when made with it: set
+later, the window server isn't told and a click activates the app.
+
+16. `WindowAttributesExtMacOS::with_panel` makes the window a `WinitPanel`
+    (`window.rs`, `window_delegate.rs`), never the main window, whose
+    Command keys go to its view rather than the menu bar.
+17. `focus_window` on a panel makes it key without activating the app.
