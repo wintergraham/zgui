@@ -159,11 +159,13 @@ pub(crate) fn animate(
         )
     };
     let autoplay = timing.autoplay;
-    let (lua2, engine, own) = (lua.clone(), ctx.engine.clone(), params.clone());
+    // Weak: the script holds the clip, so a clip holding the script's state
+    // would keep a replaced script running for as long as it was held.
+    let (weak, engine, own) = (lua.weak(), ctx.engine.clone(), params.clone());
     let builder: super::engine::Builder = Box::new(move |clip| {
         let params = &own;
         let ctx = Ctx {
-            lua: lua2.clone(),
+            lua: weak.try_upgrade().ok_or("script unloaded")?,
             vm: clip.owner.upgrade().ok_or("script unloaded")?,
             engine: engine.clone(),
         };
@@ -228,10 +230,10 @@ fn timeline(lua: &Lua, params: Option<Table>) -> mlua::Result<ClipUd> {
     };
     let timing = build::timing(&ctx, &p).map_err(rt)?;
     let autoplay = timing.autoplay;
-    let (lua2, engine) = (lua.clone(), ctx.engine.clone());
+    let (weak, engine) = (lua.weak(), ctx.engine.clone());
     let builder: super::engine::Builder = Box::new(move |clip| {
         let ctx = Ctx {
-            lua: lua2.clone(),
+            lua: weak.try_upgrade().ok_or("script unloaded")?,
             vm: clip.owner.upgrade().ok_or("script unloaded")?,
             engine: engine.clone(),
         };
