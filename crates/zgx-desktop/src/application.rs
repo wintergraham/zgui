@@ -1007,21 +1007,6 @@ const FRAME_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(5
 /// Frames presented this close together are a steady run.
 #[cfg(target_os = "macos")]
 const STEADY_GAP: std::time::Duration = std::time::Duration::from_millis(50);
-/// Sleep until `at`: a long sleep ends up to a millisecond or two late (the
-/// kernel coalesces timers in proportion to their length), so the last
-/// stretch is a short one of its own.
-#[cfg(target_os = "macos")]
-fn sleep_until(at: std::time::Instant) {
-    const SHORT: std::time::Duration = std::time::Duration::from_micros(1500);
-    let now = std::time::Instant::now();
-    if at > now + SHORT {
-        std::thread::sleep(at - now - SHORT);
-    }
-    let now = std::time::Instant::now();
-    if at > now {
-        std::thread::sleep(at - now);
-    }
-}
 /// Frames the display link paces at a fast refresh (120 Hz) are ready about
 /// 1.5 ms before a refresh point, the link firing about 2.5 ms before it:
 /// the window server shows them on the refresh after it. A few are ready
@@ -1081,6 +1066,28 @@ const INPUT_FULL_RATE: std::time::Duration = std::time::Duration::from_millis(25
 #[cfg(target_os = "macos")]
 static INPUT_LATCH: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_INPUT_LATCH").is_some_and(|v| v != "0"));
+/// Now and when the scroll event being handled was sent, in seconds on the
+/// system's uptime clock; `None` outside one. `ZGX_SCROLL_SENT=0` turns it
+/// off: scrolls are then dated by arrival.
+#[cfg(target_os = "macos")]
+fn scroll_event_times() -> Option<(f64, f64)> {
+    use objc2_app_kit::{NSApplication, NSEventType};
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_SCROLL_SENT").is_none_or(|v| v != "0"));
+    // SAFETY: QuartzCore's declaration (CABase.h): no arguments, a double.
+    #[link(name = "QuartzCore", kind = "framework")]
+    unsafe extern "C" {
+        fn CACurrentMediaTime() -> f64;
+    }
+    if !*ON {
+        return None;
+    }
+    let app = NSApplication::sharedApplication(objc2::MainThreadMarker::new()?);
+    let event = app.currentEvent()?;
+    // SAFETY: reads the uptime clock, the one event timestamps are in.
+    (event.r#type() == NSEventType::ScrollWheel)
+        .then(|| (unsafe { CACurrentMediaTime() }, event.timestamp()))
+}
 /// The refresh point steady frames present at (see `Host::refresh_grid`),
 /// and when they render before it.
 #[cfg(target_os = "macos")]
@@ -1221,6 +1228,11 @@ impl Latch {
             let over = now.saturating_duration_since(pointed).min(Self::SEND_MAX);
             self.send = (self.send.mul_f64(0.6) + over.mul_f64(0.4)).min(Self::SEND_MAX);
         }
+    }
+    /// The wait `decide` asked for ended early (`main_thread::rest`): the
+    /// handover says nothing of how long one takes (`sent`).
+    fn cut_short(&mut self) {
+        self.pointed = None;
     }
     /// The point a frame ready at `ready` presents at, the count of frames
     /// comfortably early on a later cadence that it leaves, and whether that
@@ -1494,6 +1506,9 @@ struct Host {
     startup_trim: StartupTrim,
     /// Timer tick (no native source) or watchdog deadline (native source).
     frame_deadline: Option<std::time::Instant>,
+    /// When the refresh the timer's frame being drawn is for fell due: what a
+    /// scroll's motion is sampled at (`scroll_resample::due`).
+    refresh_due: Option<std::time::Instant>,
     /// When frames started being wanted, or the last native tick since.
     frame_heartbeat: Option<std::time::Instant>,
     /// A Wayland redraw is pending on the compositor's frame callback.
@@ -1522,6 +1537,8 @@ struct Host {
     damage_check: Option<u64>,
     /// Wheel and trackpad motion waiting for display refreshes.
     scroll: crate::scroll_resample::ScrollResampler,
+    #[cfg(target_os = "macos")]
+    scroll_sent: crate::scroll_resample::SentTimes,
     /// Fingers and pens on the screen, as the pointer.
     touch: crate::touch::Touches,
     /// What had focus before a finger pressed, for a pan to give it back.
@@ -1753,6 +1770,8 @@ impl Host {
             title_press: None,
             cursor: (0., 0.),
             scroll: Default::default(),
+            #[cfg(target_os = "macos")]
+            scroll_sent: Default::default(),
             touch: Default::default(),
             touch_focus: None,
             #[cfg(windows)]
@@ -1823,6 +1842,7 @@ impl Host {
             frame_timer: crate::frame_source::FrameTimer::new(std::time::Instant::now()),
             frame_interval: crate::frame_source::DEFAULT_INTERVAL,
             frame_deadline: None,
+            refresh_due: None,
             frame_heartbeat: None,
             frame_redraw_requested: false,
             focus_memory: crate::focus_memory::FocusMemory::default(),
@@ -2212,7 +2232,7 @@ impl Host {
                         });
                     }
                     let _wait = zgx::profile::span(zgx::profile::Phase::Wait);
-                    sleep_until(at);
+                    crate::main_thread::rest(at);
                     self.latch.rendering(std::time::Instant::now());
                 }
                 if let Some(renderer) = &mut self.renderer {
@@ -2301,7 +2321,14 @@ impl Host {
                             });
                         }
                         let _wait = zgx::profile::span(zgx::profile::Phase::Wait);
-                        sleep_until(send);
+                        if crate::main_thread::rest(send) {
+                            zgx::profile::note(|| {
+                                "handed over before its refresh point: the app had work for \
+                                 the main thread"
+                                    .into()
+                            });
+                            latch.cut_short();
+                        }
                     }
                     #[cfg(target_os = "macos")]
                     if let Some(link) = link
@@ -2314,7 +2341,7 @@ impl Host {
                              frames, so two don't land on one refresh"
                                 .into()
                         });
-                        // One wakeup, not `sleep_until`'s two: running late
+                        // One wakeup, not `main_thread::rest`'s two: running late
                         // only moves it nearer the point, still before it.
                         std::thread::sleep(wait);
                     }
@@ -3991,6 +4018,11 @@ impl Host {
                 } else if crate::scroll_resample::enabled() {
                     // Applied on display refreshes; see `update`.
                     let now = std::time::Instant::now();
+                    #[cfg(target_os = "macos")]
+                    let now = match scroll_event_times() {
+                        Some((clock, sent)) => self.scroll_sent.arrival(now, clock, sent),
+                        None => now,
+                    };
                     self.scroll.position = self.cursor;
                     match delta {
                         MouseScrollDelta::PixelDelta(_) => self.scroll.push_precise(now, (dx, dy)),
@@ -4629,7 +4661,10 @@ impl Host {
                 });
                 self.scroll.flush()
             } else if self.frame_arrived {
-                self.scroll.sample(std::time::Instant::now())
+                let now = std::time::Instant::now();
+                let due = self.refresh_due.take();
+                let due = due.filter(|_| zgx::switches::SCROLL_DUE.on());
+                self.scroll.sample(due.unwrap_or(now))
             } else {
                 None
             };
@@ -4934,6 +4969,7 @@ impl Host {
             link.consumed();
         }
         self.frame_arrived = true;
+        self.refresh_due = None;
         self.frame_deadline = None;
         self.frame_heartbeat = Some(std::time::Instant::now());
         if self.frames_presented() {
@@ -4948,9 +4984,15 @@ impl Host {
         self.context.frame_mode.get() != FrameMode::OnChange
     }
     fn poll_frame_deadline(&mut self, now: std::time::Instant) {
-        if self.frame_deadline.is_some_and(|deadline| now >= deadline) {
+        if let Some(deadline) = self.frame_deadline.filter(|deadline| now >= *deadline) {
+            #[cfg(target_os = "macos")]
+            let on_grid = self.vsync_paced;
+            #[cfg(not(target_os = "macos"))]
+            let on_grid = false;
             let frame = self.frame_timer.frame(now, self.frame_interval);
             self.deliver_frame(frame);
+            self.refresh_due =
+                on_grid.then(|| crate::scroll_resample::due(deadline, now, self.frame_interval));
         }
     }
     /// The display's refresh grid (a refresh's start, and the period) for
@@ -5009,6 +5051,33 @@ impl Host {
         };
         Some((now - phase, period))
     }
+    /// When this window's next frame is due, while input has it moving
+    /// (`main_thread::frame_due`): a scroll, a fling, or within
+    /// `INPUT_FULL_RATE` of any other input.
+    #[cfg(target_os = "macos")]
+    fn frame_due(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let moving = self.scroll.active(now)
+            || self.touch.flinging()
+            || self.input_until.is_some_and(|until| now < until);
+        if !moving || !self.frames_presented() {
+            return None;
+        }
+        if self.input_draw_at.is_some() {
+            return self.input_draw_at;
+        }
+        if self.vsync_paced {
+            return self.frame_deadline;
+        }
+        // The link's next refresh, going by its last.
+        let last = self
+            .display_link
+            .as_ref()
+            .filter(|link| link.running())
+            .and(self.vsync_synced)?;
+        let since = now.saturating_duration_since(last).as_secs_f64();
+        let refreshes = (since / self.frame_interval.as_secs_f64()).floor() + 1.;
+        Some(last + self.frame_interval.mul_f64(refreshes))
+    }
     /// Start, stop or schedule this window's frame source to match demand.
     fn sync_frames(&mut self) {
         let now = std::time::Instant::now();
@@ -5035,6 +5104,7 @@ impl Host {
             let proxy = self.proxy.clone();
             let token = self.context.window.token;
             self.display_link = crate::frame_source::DisplayLink::new(window, move |frame| {
+                crate::main_thread::frame_asked();
                 let _ = proxy.send_event(Event::Frame(token, frame));
             });
         }
@@ -5059,7 +5129,8 @@ impl Host {
             // reported, and the link (a thread spinning to each refresh) runs
             // again only to resync. A window drawing every refresh
             // (`WindowContext::frame_mode`) keeps the link through scrolls.
-            let animating = wanted && rate.is_none() && (!scrolling || continuous);
+            let animating =
+                wanted && rate.is_none() && (!scrolling || continuous || !zgx::switches::SCROLL_TIMER.on());
             // Unlimited frames replace one another on the plain layer: the
             // video layer would queue them, one a refresh.
             let unlimited = self.context.frame_mode.get() == FrameMode::Unlimited;
@@ -6217,6 +6288,8 @@ impl WindowManager {
                     host.frame_interval = frame.interval;
                     host.context.ui.set_refresh_interval(frame.interval);
                     host.vsync_synced = Some(std::time::Instant::now());
+                    #[cfg(target_os = "macos")]
+                    let due = frame.time.checked_sub(frame.interval);
                     if host.vsync_paced {
                         // The timer paces: the link only reported the grid.
                         host.link_reported();
@@ -6224,6 +6297,10 @@ impl WindowManager {
                         // `about_to_wait` runs next in this same loop pass,
                         // stepping the woken animations and painting once.
                         host.deliver_frame(frame);
+                        #[cfg(target_os = "macos")]
+                        {
+                            host.refresh_due = due;
+                        }
                     }
                 }
             }
@@ -6440,6 +6517,17 @@ impl WindowManager {
             }
         }
         ready |= !self.factory.pending.borrow().is_empty();
+        #[cfg(target_os = "macos")]
+        {
+            let now = std::time::Instant::now();
+            let due = self.hosts.values().filter_map(|host| host.frame_due(now));
+            crate::main_thread::set_frame_due(due.min());
+            crate::main_thread::set_scrolling(
+                self.hosts
+                    .values()
+                    .any(|host| host.scroll.active(now) || host.touch.flinging()),
+            );
+        }
         let deadline = self
             .hosts
             .values()
