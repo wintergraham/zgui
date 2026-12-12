@@ -1040,6 +1040,11 @@ fn align_wait(
 /// presents on the plain layer for as long: `zgx_gpu`'s `RESIZE_SETTLE`).
 #[cfg(target_os = "macos")]
 const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long after a scroll the display's refreshes are still followed: a link
+/// resumed can be half a refresh off for its first dozen, so the next flick of
+/// several finds it settled.
+#[cfg(target_os = "macos")]
+const EXACT_LINGER: std::time::Duration = std::time::Duration::from_secs(1);
 /// Whether input armed to draw at once (`Host::input_arrived`) must wait:
 /// `None` draws now (no present yet, or the last is a refresh old),
 /// `Some(at)` holds until the last present plus a refresh — so input
@@ -1509,6 +1514,9 @@ struct Host {
     /// When the refresh the timer's frame being drawn is for fell due: what a
     /// scroll's motion is sampled at (`scroll_resample::due`).
     refresh_due: Option<std::time::Instant>,
+    /// Until when the window's own display link stays on (`EXACT_LINGER`).
+    #[cfg(target_os = "macos")]
+    exact_until: Option<std::time::Instant>,
     /// The refresh the timer last made a frame for.
     #[cfg(target_os = "macos")]
     refresh_served: Option<std::time::Instant>,
@@ -1846,6 +1854,8 @@ impl Host {
             frame_interval: crate::frame_source::DEFAULT_INTERVAL,
             frame_deadline: None,
             refresh_due: None,
+            #[cfg(target_os = "macos")]
+            exact_until: None,
             #[cfg(target_os = "macos")]
             refresh_served: None,
             frame_heartbeat: None,
@@ -5125,13 +5135,18 @@ impl Host {
             });
         }
         #[cfg(target_os = "macos")]
+        let presented = self.frames_presented();
+        #[cfg(target_os = "macos")]
         if let Some(link) = &mut self.display_link {
             // A scroll's frames start on the display's own refreshes: on a
             // grid half a refresh off, most finish too late for the one they
             // are for.
+            if wanted && scrolling {
+                self.exact_until = Some(now + EXACT_LINGER);
+            }
             let exact = link.follow_exactly(
-                wanted
-                    && scrolling
+                self.exact_until.is_some_and(|until| now < until)
+                    && presented
                     && !continuous
                     && zgx::switches::SCROLL_TIMER.on()
                     && zgx::switches::EXACT_GRID.on(),
