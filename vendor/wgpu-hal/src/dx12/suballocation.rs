@@ -207,7 +207,8 @@ impl<'a> DeviceAllocationContext<'a> {
         let allocation_info =
             self.error_if_would_oom_on_resource_allocation(&raw_desc, location)?;
 
-        let (resource, allocation) = if self.shared.private_caps.suballocation_supported {
+        let caps = &self.shared.private_caps;
+        let (resource, allocation) = if caps.suballocation_supported && caps.placed_textures {
             self.create_placed_texture(desc, raw_desc, allocation_info, location)?
         } else {
             self.create_committed_texture(desc, raw_desc)?

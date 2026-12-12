@@ -106,3 +106,17 @@ alternating launches), sooner than GPUI Fast's 307 ms, whose shaders are
 compiled when it is built. Tested by `crates/zgx-gpu/tests/shader_cache.rs`:
 a second device reads the shaders the first compiled (spoilt on disk, its
 pipeline fails; restored, it works) and compiles none again.
+
+## Direct3D 12: the debug layer's messages, and textures out of shared heaps
+
+`src/auxil/dxgi/exception.rs` takes gfx-rs/wgpu#11225: the debug layer's
+messages were read from the wrong memory and dropped (since wgpu 25), so
+`crates/zgx-gpu/tests/d3d12_validation.rs` passed whatever they said.
+
+`ZGX_PLACED_TEXTURES=0` (`src/dx12/adapter.rs`, `suballocation.rs`) makes
+every texture a committed resource, as upstream does on Intel's Xe (#3552).
+wgpu places textures and buffers in shared heaps and reuses their memory
+without an aliasing barrier; an AMD machine's blocks of wrong pixels are
+8 by 4 pixels of BGRA8, 128 bytes, which would fit memory of another
+resource, or stale compression data, showing through. Not shown to be the
+cause: a switch to find out, off by default.

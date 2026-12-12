@@ -2796,6 +2796,7 @@ impl GpuContext {
             "ZGX_MAPPED_UPLOADS",
             "ZGX_VERTEX_RING",
             "ZGX_DX12_VERTEX_RING",
+            "ZGX_PLACED_TEXTURES",
         ]
         .into_iter()
         .filter_map(|name| {

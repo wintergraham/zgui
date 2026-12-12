@@ -262,6 +262,7 @@ out without a new build:
 | `ZGX_GPU_POWER` | `low` or `high`: the GPU DXGI ranks first for that |
 | `ZGX_VERTEX_RING` | `0` or `1` (`ZGX_DX12_VERTEX_RING`, its older name) |
 | `ZGX_MAPPED_UPLOADS` | `0` or `1`: glyph, image and uniform writes drawn from mapped buffers rather than copied |
+| `ZGX_PLACED_TEXTURES` | `0`: every texture in a heap of its own, not one shared with other textures and buffers |
 
 ## Title bars
 

@@ -450,6 +450,10 @@ impl super::Adapter {
             casting_fully_typed_format_supported,
             // See https://github.com/gfx-rs/wgpu/issues/3552
             suballocation_supported: !info.name.contains("Iris(R) Xe"),
+            // zgx patch: `ZGX_PLACED_TEXTURES=0` gives every texture a heap
+            // of its own, as on Intel's Xe above: a switch for a tester whose
+            // AMD GPU draws blocks of stale or wrong pixels.
+            placed_textures: std::env::var_os("ZGX_PLACED_TEXTURES").is_none_or(|v| v != "0"),
             shader_model,
             max_sampler_descriptor_heap_size,
             unrestricted_buffer_texture_copy_pitch_supported,
