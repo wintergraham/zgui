@@ -661,7 +661,7 @@ impl TextEditor {
         let line = self.text.line_around(focus);
         let (base, text) = (line.start, self.text.slice(line.clone()));
         let places: Vec<usize> = if word {
-            words(text)
+            words(&text)
                 .flat_map(|(at, w)| [base + at, base + at + w.len()])
                 .chain([line.start, line.end])
                 .collect()
