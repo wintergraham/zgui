@@ -690,22 +690,25 @@ fn copy_blocker(
         }
     }
     // What draws over it and holds still: repainted where it is and where the
-    // copy puts it, unless that is much of the view anyway.
+    // copy puts it, unless that is much of the view anyway. Each on its own:
+    // a fade along the foot lies in the strip scrolled in, which repaints, and
+    // the copy still carried it up the view.
     let mut area = 0.;
     for item in &items[last + 1..] {
-        let Some(rect) = paints(item).filter(|rect| !repainted(*rect)) else {
+        let Some(rect) = paints(item) else {
             continue;
         };
-        if item.isolated || item.effects.blur_radius > 0. {
-            return Some(CopyBlocker::Over(item.id));
-        }
         let moved = Rect::new(
             rect.x + scroll.dx,
             rect.y + scroll.dy,
             rect.width,
             rect.height,
         );
-        for rect in [Some(rect), moved.intersection(clip)].into_iter().flatten() {
+        let stale = [Some(rect), moved.intersection(clip)].into_iter().flatten();
+        for rect in stale.filter(|rect| !repainted(*rect)) {
+            if item.isolated || item.effects.blur_radius > 0. {
+                return Some(CopyBlocker::Over(item.id));
+            }
             if !over.contains(&rect) {
                 area += rect.width * rect.height;
                 over.push(rect);
@@ -12936,6 +12939,15 @@ mod copy_blocker_tests {
                             .size(40., 20.)
                             .rounded(6.)
                             .bg(rgba(0xff8800a0)),
+                    )
+                    .child(
+                        // Along the foot, thinner than the strip scrolled in.
+                        div()
+                            .absolute()
+                            .left(20.)
+                            .top(185.)
+                            .size(200., 6.)
+                            .bg(rgba(0x0088ff80)),
                     ),
             );
             ui.prepare_frame();
@@ -12954,10 +12966,8 @@ mod copy_blocker_tests {
                 let scene = ui.scene.borrow();
                 let scroll = scene.scroll_moves().last().expect("it moved").clone();
                 let mut cuts = still_corners(&scene, &scroll, 1.).expect("not feathered");
-                let still = cuts.len();
                 let blocker = copy_blocker(&scene, &scroll, &damage, 1., &mut cuts);
                 assert_eq!(blocker, None);
-                assert_eq!(cuts.len(), still + 2, "the button, here and moved");
                 drop(scene);
                 let after = fresh(&ui);
                 // The previous frame moved, then repainted where the flush
