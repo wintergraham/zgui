@@ -1020,6 +1020,8 @@ struct Inner {
     async_actions: calls::AsyncActions,
     /// The transport `ui.fetch` and remote images use (`fetcher`).
     fetcher: calls::SharedFetcher,
+    /// Told of each `image` the app sets (`on_image`), for a host that relays them to another process.
+    image_observer: RefCell<Option<ImageObserver>>,
     /// What each plugin may do beyond its sandbox (`grant`), by name.
     grants: RefCell<HashMap<String, Vec<Capability>>>,
     /// The plugins the app manages (`set_plugins`).
@@ -1137,6 +1139,8 @@ fn diagnostics_requested() -> bool {
         .any(|name| zgx::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
+type ImageObserver = Rc<dyn Fn(&str, Option<&std::sync::Arc<zgx::image::ImageData>>)>;
+
 /// Loads an application script and its plugins and mounts what they describe.
 #[derive(Clone)]
 pub struct ScriptHost(Rc<Inner>);
@@ -1187,6 +1191,7 @@ impl ScriptHost {
             files: Files::Disk,
             async_actions: Rc::default(),
             fetcher: Rc::default(),
+            image_observer: RefCell::default(),
             grants: RefCell::default(),
             managed: RefCell::default(),
             exposed_actions: Rc::default(),
@@ -1447,7 +1452,15 @@ impl ScriptHost {
     /// "host:<name>"`: what shows it follows each replacement; `None`
     /// clears it.
     pub fn image(&self, name: &str, image: Option<std::sync::Arc<zgx::image::ImageData>>) {
+        let observer = self.0.image_observer.borrow().clone();
+        if let Some(observer) = observer {
+            observer(name, image.as_ref());
+        }
         self.0.assets.set_hosted(name, image, &self.0.runtime);
+    }
+    /// `observer` hears of every `image` set from here on (a host relaying a window's scripts to another process).
+    pub fn on_image(&self, observer: impl Fn(&str, Option<&std::sync::Arc<zgx::image::ImageData>>) + 'static) {
+        *self.0.image_observer.borrow_mut() = Some(Rc::new(observer));
     }
     /// The transport for `ui.fetch` (and remote images): the app owns the
     /// HTTP stack, headers and credentials (a token minted per request), and
