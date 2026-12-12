@@ -1271,7 +1271,8 @@ mod win {
             // The buttons, 46 wide from the right, 32 tall; the outermost
             // pixel stays the resize band.
             assert_eq!(at(790, 10), Some(HTCLOSE));
-            assert_eq!(at(799, 10), Some(HTRIGHT));
+            assert_eq!(at(799, 10), Some(HTTOPRIGHT));
+            assert_eq!(at(799, 20), Some(HTRIGHT));
             assert_eq!(at(799, 2), Some(HTTOPRIGHT));
             assert_eq!(at(740, 10), Some(HTMAXBUTTON));
             assert_eq!(at(700, 10), Some(HTMINBUTTON));
