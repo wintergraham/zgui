@@ -1618,7 +1618,7 @@ fn raw_shared(lua: &Lua, value: &Value) -> mlua::Result<Table> {
         && items.len() >= 128
         && items.iter().all(is_plain_record)
     {
-        return raw_shared_plain_records(lua, value, items, &tables, &ids);
+        return raw_shared_plain_records(lua, value, items);
     }
     struct Made<'a> {
         /// Each value made, with its table's address once filed.
@@ -1735,11 +1735,9 @@ fn raw_shared_plain_records(
     lua: &Lua,
     value: &Value,
     items: &[Value],
-    tables: &Table,
-    ids: &Table,
 ) -> mlua::Result<Table> {
     use mlua::ffi;
-    use std::ffi::{c_int, c_void};
+    use std::ffi::c_int;
     let n = c_int::try_from(items.len())
         .map_err(|_| mlua::Error::runtime("a list too long for a table"))?;
     // Pre-collect up to 24 unique field keys from the first few rows (and last
@@ -1765,17 +1763,13 @@ fn raw_shared_plain_records(
             total_items += fields.len();
         }
     }
-    let list_id = identity(value) as *mut c_void;
-    // SAFETY: `exec_raw` pushes `tables` (slot 1) and `ids` (slot 2). We push
-    // `nkeys` interned key strings at slots `3..3+nkeys`, then create the outer
-    // list table and each row table, file the outer table in `tables`/`ids`,
-    // move the outer table into slot 1, and `lua_settop(state, 1)` so only the
-    // result remains. All borrowed `&Value` data has no Rust Drop guards.
+    // SAFETY: `exec_raw` starts with an empty stack. We push `nkeys` interned
+    // key strings at slots `1..1+nkeys`, then create the outer list table and
+    // each row table, move the outer table into slot 1, and
+    // `lua_settop(state, 1)` so only the result remains. All borrowed `&Value` data has no Rust Drop guards.
     let table = unsafe {
-        lua.exec_raw::<Table>((tables, ids), |state| {
-            const TABLES: c_int = 1;
-            const IDS: c_int = 2;
-            const KEY_BASE: c_int = 3;
+        lua.exec_raw::<Table>((), |state| {
+            const KEY_BASE: c_int = 1;
             ffi::luaL_checkstack(state, (nkeys + 8) as c_int, c"stack overflow".as_ptr());
             for j in 0..nkeys {
                 let k = key_names[j];
@@ -1821,28 +1815,18 @@ fn raw_shared_plain_records(
                 ffi::lua_rawseti_(state, -2, i as c_int + 1);
             }
             ffi::lua_setreadonly(state, -1, 1);
-            // File only the outer list table: tables[list_id] = list, ids[list] = list_id.
-            ffi::lua_pushlightuserdata(state, list_id);
-            ffi::lua_pushvalue(state, -2);
-            ffi::lua_rawset(state, TABLES);
-            ffi::lua_pushvalue(state, -1);
-            ffi::lua_pushlightuserdata(state, list_id);
-            ffi::lua_rawset(state, IDS);
             // Leave only the outer list table on the stack.
-            ffi::lua_replace(state, 1);
+            if nkeys > 0 {
+                ffi::lua_replace(state, 1);
+            }
             ffi::lua_settop(state, 1);
         })
     };
-    if let Some(cache) = lua.app_data_ref::<Converted>() {
-        let mut held = cache.held.borrow_mut();
-        let added = weight(value);
-        held.insert(identity(value), (value.clone(), added));
-        cache.weight.set(cache.weight.get() + added);
-    }
     CONVERTED.set(CONVERTED.get() + 1 + items.len() as u64);
     count_items(total_items);
     let table = table?;
-    sweep(lua)?;
+    // Only the outer list: its rows are found through it.
+    file(lua, value, &table)?;
     Ok(table)
 }
 /// Cache `table` (read-only) as `value`'s, for `shared_part` to find, and
