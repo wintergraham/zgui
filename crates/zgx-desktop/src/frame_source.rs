@@ -21,22 +21,36 @@ pub(crate) const WATCHDOG: Duration = Duration::from_millis(250);
 pub(crate) const PERIOD_SAMPLES: usize = 8;
 /// The display's refresh period from what its link delivers: the shortest of
 /// the recent spacings between consecutive output times (`spacings`, in
-/// nanoseconds, 0 where none yet), which sit on the display's refresh grid. A
-/// missed or paused callback only lengthens a spacing, never shortens one.
+/// nanoseconds, 0 where none yet) that another agrees with to a tenth. A
+/// missed or paused callback only lengthens a spacing. A link just started
+/// shortens some too, moving from where it guessed the refreshes were to where
+/// they are (7.4 ms on a 120 Hz panel), so a spacing near the nominal period,
+/// or a whole part of it, is that: a timer stepping 0.7 ms short a refresh is
+/// half a refresh off within six.
 /// The link's nominal period stands until three spacings are known, or when
 /// none is a plausible refresh (2 to 100 ms). The mode the display reports
 /// can be another (a 60 Hz mode read on a panel refreshing at 120 Hz), which
 /// would pace full-rate content at half rate.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn refresh_period(nominal: Duration, spacings: &[u64; PERIOD_SAMPLES]) -> Duration {
-    let plausible = spacings
-        .iter()
-        .copied()
-        .filter(|ns| (2_000_000..=100_000_000).contains(ns));
-    match plausible.clone().count() >= 3 {
-        true => plausible.min().map_or(nominal, Duration::from_nanos),
-        false => nominal,
+    let mut plausible = *spacings;
+    plausible.sort_unstable();
+    let from = plausible.partition_point(|ns| *ns < 2_000_000);
+    let to = plausible.partition_point(|ns| *ns <= 100_000_000);
+    let plausible = &plausible[from..to.max(from)];
+    if plausible.len() < 3 {
+        return nominal;
     }
+    let shortest = plausible
+        .windows(2)
+        .find(|pair| pair[1] - pair[0] <= pair[0] / 10)
+        .map_or(plausible[0], |pair| pair[0]) as f64;
+    let nominal_ns = nominal.as_nanos() as f64;
+    let parts = (nominal_ns / shortest).round();
+    if parts >= 1. && (0.75..=1.02).contains(&(shortest * parts / nominal_ns)) {
+        return nominal / parts as u32;
+    }
+    Duration::from_nanos(shortest as u64)
 }
 pub(crate) fn interval_for(refresh_hz: Option<f64>) -> Duration {
     refresh_hz
@@ -58,6 +72,20 @@ impl FrameTimer {
     /// Ticks continuing a native source's: refresh `first` starts at `epoch`.
     #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn aligned(epoch: Instant, first: u64) -> Self {
+        Self { epoch, first }
+    }
+    /// These ticks moved onto a grid with a refresh at `epoch`, each keeping
+    /// the index of the one it was nearest.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn realigned(&self, epoch: Instant, interval: Duration) -> Self {
+        let period = interval.as_secs_f64();
+        let count = |span: Duration| (span.as_secs_f64() / period).round() as u64;
+        let first = match epoch.checked_duration_since(self.epoch) {
+            Some(after) => self.first + count(after),
+            None => self
+                .first
+                .saturating_sub(count(self.epoch.duration_since(epoch))),
+        };
         Self { epoch, first }
     }
     fn index(&self, at: Instant, interval: Duration) -> u64 {
@@ -148,7 +176,7 @@ mod display_link {
     //! stop only on the main thread and never while the registry lock is held,
     //! since the callback takes that lock under CoreVideo's own locks.
     use super::*;
-    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    use objc2::{DefinedClass as _, msg_send, rc::Retained, runtime::AnyObject};
     use std::{
         collections::HashMap,
         ffi::c_void,
@@ -425,6 +453,9 @@ mod display_link {
         grid: Arc<Grid>,
         /// When the window's display was last checked (an AppKit round trip).
         checked: Instant,
+        /// The window's own link, made at its first scroll (`Some(None)`:
+        /// this macOS has none).
+        exact: Option<Option<ExactLink>>,
     }
     impl DisplayLink {
         /// `deliver` runs on the link's thread, at most once per consumed
@@ -468,7 +499,35 @@ mod display_link {
                 subscriber,
                 grid,
                 checked: Instant::now(),
+                exact: None,
             })
+        }
+        /// Follow each refresh exactly, or stop (see `ExactLink`). Whether it
+        /// does.
+        pub(crate) fn follow_exactly(&mut self, on: bool) -> bool {
+            if on && self.exact.is_none() {
+                self.exact = Some(ExactLink::new(&self.view));
+            }
+            let Some(Some(exact)) = &mut self.exact else {
+                return false;
+            };
+            exact.set_paused(!on, &self.view);
+            on
+        }
+        /// When a refresh starts, and the period, if `follow_exactly` heard of
+        /// one since last asked.
+        pub(crate) fn reported(&self) -> Option<(Instant, Duration)> {
+            let (at, period) = self.exact.as_ref()?.as_ref()?.reported.take()?;
+            // SAFETY: reads the monotonic host clock.
+            let host_now = nanos(unsafe { mach_absolute_time() } as i128);
+            let now = Instant::now();
+            let ahead = at as i128 - host_now;
+            let off = Duration::from_nanos(ahead.unsigned_abs() as u64);
+            let at = match ahead >= 0 {
+                true => now + off,
+                false => now.checked_sub(off)?,
+            };
+            Some((at, Duration::from_nanos(period)))
         }
         pub(crate) fn running(&self) -> bool {
             self.subscriber.active.load(Ordering::Acquire)
@@ -556,6 +615,144 @@ mod display_link {
                 entry.subscribers.retain(|s| s.id != self.subscriber.id);
             }
             reconcile(self.display);
+        }
+    }
+
+    /// A refresh a window's own display link reported: when the one after it
+    /// starts (host time), and the period (ns).
+    type Reported = std::rc::Rc<std::cell::Cell<Option<(u64, u64)>>>;
+
+    objc2::define_class!(
+        // SAFETY: NSObject has no subclassing requirements, and the class no
+        // `Drop`.
+        #[unsafe(super(objc2::runtime::NSObject))]
+        #[thread_kind = objc2::MainThreadOnly]
+        #[name = "ZgxRefreshReport"]
+        #[ivars = Reported]
+        struct RefreshReport;
+        impl RefreshReport {
+            // SAFETY: the signature a display link's action has.
+            #[unsafe(method(refreshed:))]
+            fn refreshed(&self, link: &AnyObject) {
+                // SAFETY: CADisplayLink -targetTimestamp and -timestamp,
+                // CFTimeIntervals (doubles) on the clock mach_absolute_time is.
+                let (target, at): (f64, f64) =
+                    unsafe { (msg_send![link, targetTimestamp], msg_send![link, timestamp]) };
+                let period = target - at;
+                if (0.002..=0.1).contains(&period) {
+                    let ns = |seconds: f64| (seconds * 1e9) as u64;
+                    self.ivars().set(Some((ns(target), ns(period))));
+                }
+            }
+        }
+    );
+
+    /// `CAFrameRateRange` (CAFrameRateRange.h): three floats.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FrameRateRange {
+        minimum: f32,
+        maximum: f32,
+        preferred: f32,
+    }
+    // SAFETY: the C struct's layout and name.
+    unsafe impl objc2::Encode for FrameRateRange {
+        const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
+            "CAFrameRateRange",
+            &[f32::ENCODING, f32::ENCODING, f32::ENCODING],
+        );
+    }
+
+    /// A window's own display link (`CADisplayLink`, macOS 14), on while it
+    /// scrolls. `CVDisplayLink` says where refreshes are only roughly: for its
+    /// first 10 to 30 callbacks after a start it goes by where they were
+    /// before it stopped, up to half a refresh off, then steers towards them;
+    /// and a ProMotion panel moves its refreshes by half of one as it changes
+    /// rate. This one is right from its first callback, and asks the panel to
+    /// stay at its full rate. It only reports (see `RefreshReport`): it calls
+    /// back as late in a refresh as it thinks the app can afford, so a timer
+    /// on the grid it gives starts the frames.
+    pub(super) struct ExactLink {
+        link: Retained<AnyObject>,
+        reported: Reported,
+        paused: bool,
+    }
+    impl ExactLink {
+        fn new(view: &AnyObject) -> Option<Self> {
+            let mtm = objc2::MainThreadMarker::new()?;
+            let reported = Reported::default();
+            // SAFETY: -[NSObject respondsToSelector:] with a selector;
+            // -[NSView displayLinkWithTarget:selector:] (macOS 14, checked)
+            // with an object that has the method, which the link retains;
+            // -[CADisplayLink setPaused:], and -addToRunLoop:forMode: with the
+            // main run loop and NSRunLoopCommonModes' value.
+            unsafe {
+                let has: bool = msg_send![
+                    view,
+                    respondsToSelector: objc2::sel!(displayLinkWithTarget:selector:)
+                ];
+                if !has {
+                    return None;
+                }
+                use objc2::MainThreadOnly as _;
+                let target = RefreshReport::alloc(mtm).set_ivars(reported.clone());
+                let target: Retained<RefreshReport> = msg_send![super(target), init];
+                let link: Option<Retained<AnyObject>> = msg_send![
+                    view,
+                    displayLinkWithTarget: &*target,
+                    selector: objc2::sel!(refreshed:)
+                ];
+                let link = link?;
+                let _: () = msg_send![&*link, setPaused: true];
+                let run_loop: Retained<AnyObject> =
+                    msg_send![objc2::class!(NSRunLoop), mainRunLoop];
+                let mode = objc2_foundation::NSString::from_str("kCFRunLoopCommonModes");
+                let _: () = msg_send![&*link, addToRunLoop: &*run_loop, forMode: &*mode];
+                Some(Self {
+                    link,
+                    reported,
+                    paused: true,
+                })
+            }
+        }
+        fn set_paused(&mut self, paused: bool, view: &AnyObject) {
+            if self.paused == paused {
+                return;
+            }
+            self.paused = paused;
+            self.reported.set(None);
+            // SAFETY: NSView -window and NSWindow -screen (an object or nil),
+            // NSScreen -maximumFramesPerSecond (an NSInteger), and
+            // CADisplayLink's -setPreferredFrameRateRange: and -setPaused:,
+            // on the main thread (`DisplayLink`'s view).
+            unsafe {
+                if !paused {
+                    let window: Option<Retained<AnyObject>> = msg_send![view, window];
+                    let screen: Option<Retained<AnyObject>> = match &window {
+                        Some(window) => msg_send![&**window, screen],
+                        None => None,
+                    };
+                    if let Some(screen) = screen {
+                        let most: isize = msg_send![&*screen, maximumFramesPerSecond];
+                        let most = most as f32;
+                        if most >= 1. {
+                            let range = FrameRateRange {
+                                minimum: most,
+                                maximum: most,
+                                preferred: most,
+                            };
+                            let _: () = msg_send![&*self.link, setPreferredFrameRateRange: range];
+                        }
+                    }
+                }
+                let _: () = msg_send![&*self.link, setPaused: paused];
+            }
+        }
+    }
+    impl Drop for ExactLink {
+        fn drop(&mut self) {
+            // SAFETY: CADisplayLink -invalidate, on the main thread.
+            let _: () = unsafe { msg_send![&*self.link, invalidate] };
         }
     }
 
@@ -1059,12 +1256,21 @@ mod tests {
         // Spacings no refresh has (a pause, a stalled callback) are ignored.
         let paused = [0, 900_000_000, 1_000, 0, 0, 0, 0, 0];
         assert_eq!(refresh_period(nominal, &paused), nominal);
+        // A link steering onto the display's refreshes after a start.
+        let steering = [
+            7_358_000, 7_847_000, 8_091_000, 6_384_000, 8_449_000, 8_240_000, 4_583_000, 8_333_000,
+        ];
+        assert_eq!(
+            refresh_period(Duration::from_nanos(fast), &steering),
+            Duration::from_nanos(fast)
+        );
         // A display that switches to 60 Hz is followed once its ring turns over.
         let mut switched = [fast; PERIOD_SAMPLES];
         for at in 0..PERIOD_SAMPLES {
             switched[at] = slow;
             let period = refresh_period(Duration::from_nanos(slow), &switched);
-            let expect = if at + 1 == PERIOD_SAMPLES { slow } else { fast };
+            // One short spacing alone is no refresh rate.
+            let expect = if at + 2 >= PERIOD_SAMPLES { slow } else { fast };
             assert_eq!(period, Duration::from_nanos(expect), "{at}");
         }
     }
@@ -1112,6 +1318,22 @@ mod tests {
         assert_eq!(
             timer.next_deadline_every(epoch, interval, 1),
             epoch + interval
+        );
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_timer_moved_onto_the_displays_refreshes_keeps_counting() {
+        let epoch = Instant::now();
+        let interval = Duration::from_millis(8);
+        let timer = FrameTimer::aligned(epoch, 100);
+        // Ten refreshes on, 3 ms after where this grid had it.
+        let at = epoch + interval * 10 + Duration::from_millis(3);
+        let moved = timer.realigned(at, interval);
+        assert_eq!(moved.frame(at, interval).index, 110);
+        // Back onto one before either's start.
+        assert_eq!(
+            moved.realigned(epoch, interval).frame(epoch, interval).index,
+            100
         );
     }
     #[cfg(target_os = "macos")]

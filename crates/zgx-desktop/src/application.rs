@@ -5126,6 +5126,24 @@ impl Host {
         }
         #[cfg(target_os = "macos")]
         if let Some(link) = &mut self.display_link {
+            // A scroll's frames start on the display's own refreshes: on a
+            // grid half a refresh off, most finish too late for the one they
+            // are for.
+            let exact = link.follow_exactly(
+                wanted
+                    && scrolling
+                    && !continuous
+                    && zgx::switches::SCROLL_TIMER.on()
+                    && zgx::switches::EXACT_GRID.on(),
+            );
+            if exact && let Some((at, period)) = link.reported() {
+                self.frame_timer = self.frame_timer.realigned(at, period);
+                if self.frame_interval != period {
+                    self.frame_interval = period;
+                    self.context.ui.set_refresh_interval(period);
+                }
+                self.vsync_synced = Some(now);
+            }
             let refresh = 1. / self.frame_interval.as_secs_f64();
             // Scrolling and other input run at the display's full rate: frames
             // paced to a reduced rate (animations that asked for one) would

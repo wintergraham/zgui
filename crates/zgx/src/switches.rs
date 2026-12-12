@@ -85,6 +85,12 @@ pub static CATCH_UP: Switch = Switch::new(
     "catch_up",
     "a scroll frame held up past its refresh starts at once (macOS); off, at the next refresh",
 );
+/// While something scrolls, the window's own display link says when refreshes
+/// are (macOS 14 and later); off, the display's shared one does, once a second.
+pub static EXACT_GRID: Switch = Switch::new(
+    "exact_grid",
+    "a scroll follows each refresh of its display (macOS 14+); off, a grid read once a second",
+);
 /// Paint over a native view too faint to see stays on the base plane, one
 /// surface a frame (`NativePlacement::seen`); off, it goes on the overlay
 /// plane as over any native view, two surfaces a frame.
@@ -94,7 +100,7 @@ pub static FAINT_NATIVES: Switch = Switch::new(
 );
 
 /// Every switch.
-pub static ALL: [&Switch; 9] = [
+pub static ALL: [&Switch; 10] = [
     &SCROLL_COPY,
     &REFRESH_GRID,
     &PARTIAL_REPAINT,
@@ -103,6 +109,7 @@ pub static ALL: [&Switch; 9] = [
     &SCROLL_DUE,
     &SCROLL_FIRST,
     &CATCH_UP,
+    &EXACT_GRID,
     &FAINT_NATIVES,
 ];
 
