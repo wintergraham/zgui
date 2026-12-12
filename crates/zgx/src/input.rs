@@ -4,10 +4,26 @@ use crate::{
     scene::{NodeId, Scene},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
+
+thread_local! {
+    /// How many times `answer_now` was called.
+    static ANSWERS: Cell<u64> = const { Cell::new(0) };
+}
+/// Draw what changed this turn at once, as the answer to a press or a key
+/// does, rather than at the next refresh: for input that reached the app some
+/// other way than through its windows (a menu's shortcut, a click a native
+/// view or a later task answers). Still at most a frame a refresh.
+pub fn answer_now() {
+    ANSWERS.with(|n| n.set(n.get() + 1));
+}
+/// How many times `answer_now` was called, for a host to see a new one.
+pub fn answers() -> u64 {
+    ANSWERS.with(Cell::get)
+}
 
 /// The modifier keys held during an event.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

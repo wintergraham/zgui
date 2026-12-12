@@ -1409,6 +1409,9 @@ struct Host {
     /// than at the next tick (Windows: any input; macOS: typing).
     #[cfg(any(target_os = "macos", windows))]
     input_arrived: bool,
+    /// The last `zgx::input::answer_now` this window drew for.
+    #[cfg(any(target_os = "macos", windows))]
+    answers: u64,
     /// When the input a coming frame answers arrived: its frame presents
     /// as soon as it is ready rather than holding for the refresh grid
     /// (`refresh_grid`), and `ZGX_PRESENT_LOG` times it (`input->commit`).
@@ -1777,6 +1780,8 @@ impl Host {
             input_until: None,
             #[cfg(any(target_os = "macos", windows))]
             input_arrived: false,
+            #[cfg(any(target_os = "macos", windows))]
+            answers: zgx::input::answers(),
             #[cfg(target_os = "macos")]
             input_at: None,
             #[cfg(target_os = "macos")]
@@ -4711,6 +4716,17 @@ impl Host {
             self.input_seen = Some(at);
             self.input_at = Some(at);
             self.input_arrived |= immediate && !*INPUT_LATCH;
+        }
+        // Input the app heard outside `Ui` (a menu's shortcut, another
+        // view's click) that it has now answered (`answer_now`).
+        #[cfg(any(target_os = "macos", windows))]
+        if self.answers != zgx::input::answers() {
+            self.answers = zgx::input::answers();
+            #[cfg(target_os = "macos")]
+            let latched = *INPUT_LATCH;
+            #[cfg(windows)]
+            let latched = false;
+            self.input_arrived |= !latched;
         }
         // A key typed while frames follow the refresh draws at once: waiting
         // for the next refresh's frame cost it a refresh (8 ms at 120 Hz)
