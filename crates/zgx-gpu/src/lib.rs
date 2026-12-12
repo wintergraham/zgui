@@ -602,7 +602,7 @@ fn texel_at(texture: &wgpu::Texture, x: u32, y: u32) -> wgpu::TexelCopyTextureIn
 }
 /// How much of a scroll view what draws over it may repaint for its scroll to
 /// still be worth a copy (`copy_blocker`).
-const STILL_SHARE: f32 = 0.25;
+const STILL_SHARE: f32 = 0.5;
 /// What keeps a scroll move from being a copy of the pixels drawn
 /// (`copy_blocker`), for devtools' note on the frame (`zgx inspect frames`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -696,7 +696,7 @@ fn copy_blocker(
         let Some(rect) = paints(item).filter(|rect| !repainted(*rect)) else {
             continue;
         };
-        if item.isolated || item.mask().is_some() || item.effects.blur_radius > 0. {
+        if item.isolated || item.effects.blur_radius > 0. {
             return Some(CopyBlocker::Over(item.id));
         }
         let moved = Rect::new(
