@@ -1381,6 +1381,39 @@ impl ScriptHost {
             .borrow_mut()
             .insert(name.into(), Rc::new(action));
     }
+    /// The names of the actions registered with [`ScriptHost::action`], for a
+    /// host that relays them from another process.
+    pub fn action_names(&self) -> Vec<String> {
+        self.0.actions.borrow().keys().cloned().collect()
+    }
+    /// The names of the functions registered with [`ScriptHost::function`].
+    pub fn function_names(&self) -> Vec<String> {
+        self.0.functions.borrow().keys().cloned().collect()
+    }
+    /// Runs the action registered as `name`, as a script's `ui.invoke` would;
+    /// whether there was one.
+    pub fn run_action(&self, name: &str, arg: Value) -> bool {
+        let action = self.0.actions.borrow().get(name).cloned();
+        match action {
+            Some(action) => {
+                action(arg);
+                true
+            }
+            None => false,
+        }
+    }
+    /// Every `ui.shared` value now, by key, in key order.
+    pub fn shared_values(&self) -> Vec<(String, Value)> {
+        self.0
+            .shared
+            .entries()
+            .into_iter()
+            .map(|(key, signal)| {
+                let value = signal.with_untracked(Clone::clone);
+                (key, value)
+            })
+            .collect()
+    }
     /// Registers a Rust function scripts call for its value now, with
     /// `ui.call_sync(name, arg)`: a read of data the host keeps (the rows a
     /// virtualized list shows of a large diff), so the data never has to

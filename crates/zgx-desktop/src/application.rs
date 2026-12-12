@@ -2127,6 +2127,9 @@ impl Host {
         }
     }
     fn draw_frame(&mut self) -> Result<(), Box<dyn Error>> {
+        if crate::main_thread::draw_disabled() {
+            return Ok(());
+        }
         self.sync_ime_cancellation();
         let Some(window) = self.window.clone() else {
             self.context.ui.cancel_interactions();

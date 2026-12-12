@@ -55,6 +55,17 @@ pub fn drawing() -> bool {
 pub(crate) fn set_drawing(on: bool) -> bool {
     DRAWING.swap(on, Ordering::Relaxed)
 }
+static HEADLESS_DRAW: AtomicBool = AtomicBool::new(false);
+/// Stops every window drawing from here on (`true`): no layout, no paint, no
+/// present. For a process whose windows hold only native views another
+/// process shows (a browser engine whose interface runs elsewhere): its
+/// scripts and native views keep working, its frames cost nothing.
+pub fn set_draw_disabled(off: bool) {
+    HEADLESS_DRAW.store(off, Ordering::Relaxed);
+}
+pub(crate) fn draw_disabled() -> bool {
+    HEADLESS_DRAW.load(Ordering::Relaxed)
+}
 static SCROLLING: AtomicBool = AtomicBool::new(false);
 /// Whether a window is scrolling (a trackpad, a wheel, a fling), from its first
 /// event until it has come to rest: every refresh then has something new to
