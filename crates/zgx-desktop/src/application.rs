@@ -1365,6 +1365,15 @@ fn appearance_of(theme: winit::window::Theme) -> zgx::theme::Appearance {
         winit::window::Theme::Dark => zgx::theme::Appearance::Dark,
     }
 }
+/// The menus' shortcuts as `options`' window binds them. A panel binds none:
+/// its Command keys are its own (`WindowOptions::panel`), and bound here they
+/// would be taken before its views hear them.
+fn menu_keys(options: &WindowOptions, menus: &[crate::AppMenu]) -> zgx::actions::Keymap {
+    if cfg!(target_os = "macos") && options.panel {
+        return zgx::actions::Keymap::new();
+    }
+    crate::app_menu::keymap(menus)
+}
 struct Host {
     #[cfg(target_os = "linux")]
     file_surface: Option<u32>,
@@ -1615,7 +1624,7 @@ impl Host {
         let menu_model = ui.signal(windows.menus());
         let menu_binding = ui
             .input
-            .bind_keys(root, crate::app_menu::keymap(&windows.menus()));
+            .bind_keys(root, menu_keys(&options, &windows.menus()));
         let fallback = proxy.clone();
         let menus = windows.menus.clone();
         let closed = handle.closed.clone();
@@ -6229,7 +6238,7 @@ impl WindowManager {
                         .context
                         .ui
                         .input
-                        .bind_keys(root, crate::app_menu::keymap(&menus));
+                        .bind_keys(root, menu_keys(&host.options, &menus));
                 }
             }
             #[cfg(target_os = "macos")]
