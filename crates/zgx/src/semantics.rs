@@ -275,6 +275,8 @@ pub struct SemanticRevision {
 struct SemanticEntry {
     node: SemanticNode,
     revision: u64,
+    /// Its label waits for its content to be read (`defer_name`).
+    name_due: bool,
 }
 /// The accessibility information of a document's nodes, with revisions a
 /// host uses to send only what changed.
@@ -298,6 +300,8 @@ pub struct Semantics {
     /// The text node showing a field's text (`set_text_node`), whose lines
     /// assistive technology is given the geometry of: few nodes have one.
     text_nodes: HashMap<NodeId, NodeId>,
+    /// Nodes whose label waits for their content (`defer_name`).
+    names_due: Vec<NodeId>,
 }
 impl Default for Semantics {
     fn default() -> Self {
@@ -316,6 +320,7 @@ impl Default for Semantics {
             long: HashMap::new(),
             errors: HashMap::new(),
             text_nodes: HashMap::new(),
+            names_due: Vec::new(),
         }
     }
 }
@@ -375,7 +380,9 @@ impl Semantics {
         if self.buried_count == 0 {
             self.buried = Vec::new();
         }
-        self.nodes.remove(&id);
+        if self.nodes.remove(&id).is_some_and(|entry| entry.name_due) {
+            self.names_due.retain(|due| *due != id);
+        }
         self.long.remove(&id);
         if !self.errors.is_empty() {
             self.errors.remove(&id);
@@ -397,6 +404,7 @@ impl Semantics {
                 SemanticEntry {
                     node,
                     revision: self.revision,
+                    name_due: false,
                 },
             );
         }
@@ -565,6 +573,34 @@ impl Semantics {
         self.revision = self.revision.wrapping_add(1);
         entry.revision = self.revision;
     }
+    /// `id`'s content names it and changed, and holds too much to read at
+    /// every change: its label is worked out once for all of them, before
+    /// assistive technology next reads (`take_names_due`).
+    pub(crate) fn defer_name(&mut self, id: NodeId) {
+        if let Some(entry) = self.nodes.get_mut(&id)
+            && !std::mem::replace(&mut entry.name_due, true)
+        {
+            self.names_due.push(id);
+        }
+    }
+    /// Whether `id`'s label waits already.
+    pub(crate) fn name_due(&self, id: NodeId) -> bool {
+        !self.names_due.is_empty() && self.nodes.get(&id).is_some_and(|entry| entry.name_due)
+    }
+    /// Whether any label waits (`defer_name`).
+    pub(crate) fn names_wait(&self) -> bool {
+        !self.names_due.is_empty()
+    }
+    /// The nodes whose labels wait, to name now.
+    pub(crate) fn take_names_due(&mut self) -> Vec<NodeId> {
+        let due = std::mem::take(&mut self.names_due);
+        for id in &due {
+            if let Some(entry) = self.nodes.get_mut(id) {
+                entry.name_due = false;
+            }
+        }
+        due
+    }
     /// What is wrong with field `id`'s value (`aria-invalid` and
     /// `aria-errormessage`), or `None` while it is fine; an equal one
     /// changes nothing.
@@ -629,7 +665,10 @@ impl Semantics {
         if self.buried(id) {
             return self.forget(id);
         }
-        if self.nodes.remove(&id).is_some() {
+        if let Some(entry) = self.nodes.remove(&id) {
+            if entry.name_due {
+                self.names_due.retain(|due| *due != id);
+            }
             self.long.remove(&id);
             if !self.errors.is_empty() {
                 self.errors.remove(&id);
@@ -650,6 +689,7 @@ impl Semantics {
             self.errors.retain(|id, _| scene.contains(*id));
         }
         if self.nodes.len() != count {
+            self.names_due.retain(|id| scene.contains(*id));
             self.revision = self.revision.wrapping_add(1);
         }
     }

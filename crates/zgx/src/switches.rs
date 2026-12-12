@@ -61,6 +61,24 @@ pub static COMMIT_NOW: Switch = Switch::new(
     "commit_now",
     "a frame reaches the window server as it is handed over (macOS); off, when the main thread next rests",
 );
+/// The timer paces scrolls on the display's refresh grid (macOS); off, the
+/// display link asks for each of their frames.
+pub static SCROLL_TIMER: Switch = Switch::new(
+    "scroll_timer",
+    "a timer paces scrolls on the refresh grid (macOS); off, the display link does",
+);
+/// A scroll's frame shows its motion as of the refresh it is for (macOS); off,
+/// as of when it got to start.
+pub static SCROLL_DUE: Switch = Switch::new(
+    "scroll_due",
+    "scrolls move by refresh, however late a frame starts (macOS); off, by when it starts",
+);
+/// Apps hear of a scroll under way, to hold other work back
+/// (`zgx_desktop::scrolling`); off, they never do.
+pub static SCROLL_FIRST: Switch = Switch::new(
+    "scroll_first",
+    "apps hold their own work back while something scrolls (macOS); off, they are not told",
+);
 /// Paint over a native view too faint to see stays on the base plane, one
 /// surface a frame (`NativePlacement::seen`); off, it goes on the overlay
 /// plane as over any native view, two surfaces a frame.
@@ -70,11 +88,14 @@ pub static FAINT_NATIVES: Switch = Switch::new(
 );
 
 /// Every switch.
-pub static ALL: [&Switch; 5] = [
+pub static ALL: [&Switch; 8] = [
     &SCROLL_COPY,
     &REFRESH_GRID,
     &PARTIAL_REPAINT,
     &COMMIT_NOW,
+    &SCROLL_TIMER,
+    &SCROLL_DUE,
+    &SCROLL_FIRST,
     &FAINT_NATIVES,
 ];
 
