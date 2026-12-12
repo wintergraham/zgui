@@ -600,6 +600,9 @@ fn texel_at(texture: &wgpu::Texture, x: u32, y: u32) -> wgpu::TexelCopyTextureIn
         aspect: wgpu::TextureAspect::All,
     }
 }
+/// How much of a scroll view what draws over it may repaint for its scroll to
+/// still be worth a copy (`copy_blocker`).
+const STILL_SHARE: f32 = 0.25;
 /// What keeps a scroll move from being a copy of the pixels drawn
 /// (`copy_blocker`), for devtools' note on the frame (`zgx inspect frames`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -640,12 +643,15 @@ impl CopyBlocker {
 /// keeps it from it otherwise: its content is one contiguous run of paint
 /// items free of masks, layers and filters; beneath it the clip shows a
 /// single opaque rectangle (or the window background); above it nothing
-/// paints in the clip outside this frame's damage.
+/// paints in the clip outside this frame's damage but what is small enough to
+/// repaint (a fade along an edge, a button): those go to `over`, each where it
+/// is and where the copy puts it.
 fn copy_blocker(
     scene: &Scene,
     scroll: &zgx::scene::ScrollMove,
     damage: &[Rect],
     scale: f32,
+    over: &mut Vec<Rect>,
 ) -> Option<CopyBlocker> {
     let clip = scroll.clip;
     let items = scene.layer_items_within(None, Some(&[clip]));
@@ -660,14 +666,12 @@ fn copy_blocker(
         if !zgx::native_view::paints(item) {
             return None;
         }
-        let bounds = match item.kind {
-            NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => quad.paint_bounds(item.bounds),
-            _ => item.bounds,
-        };
         if item.effects.opacity <= 0. {
             return None;
         }
-        bounds.intersection(item.clip?)?.intersection(clip)
+        zgx::native_view::paint_bounds(item)
+            .intersection(item.clip?)?
+            .intersection(clip)
     };
     let repainted = |rect: Rect| {
         damage.iter().any(|d| {
@@ -685,11 +689,31 @@ fn copy_blocker(
             return Some(CopyBlocker::Effect(item.id));
         }
     }
-    if let Some(over) = items[last + 1..]
-        .iter()
-        .find(|item| paints(item).is_some_and(|rect| !repainted(rect)))
-    {
-        return Some(CopyBlocker::Over(over.id));
+    // What draws over it and holds still: repainted where it is and where the
+    // copy puts it, unless that is much of the view anyway.
+    let mut area = 0.;
+    for item in &items[last + 1..] {
+        let Some(rect) = paints(item).filter(|rect| !repainted(*rect)) else {
+            continue;
+        };
+        if item.isolated || item.mask().is_some() || item.effects.blur_radius > 0. {
+            return Some(CopyBlocker::Over(item.id));
+        }
+        let moved = Rect::new(
+            rect.x + scroll.dx,
+            rect.y + scroll.dy,
+            rect.width,
+            rect.height,
+        );
+        for rect in [Some(rect), moved.intersection(clip)].into_iter().flatten() {
+            if !over.contains(&rect) {
+                area += rect.width * rect.height;
+                over.push(rect);
+            }
+        }
+        if area > clip.width * clip.height * STILL_SHARE {
+            return Some(CopyBlocker::Over(item.id));
+        }
     }
     // Content opaque across the whole clip (a list's rows) hides whatever
     // lies under it, before the move and after.
@@ -7970,6 +7994,7 @@ impl GpuRenderer {
                 })
             })();
             // Why it repaints, for devtools (`zgx inspect frames`).
+            let mut over = Vec::new();
             let refused: Result<_, fn(&Scene) -> String> = match pixels {
                 _ if !zgx::switches::SCROLL_COPY.on() => {
                     Err(|_| "switched off (zgx inspect switch scroll_copy on)".into())
@@ -7995,7 +8020,7 @@ impl GpuRenderer {
                 Some(copy) => Ok(copy),
             };
             match refused {
-                Ok(copy) => match copy_blocker(scene, scroll, damage, self.scale) {
+                Ok(copy) => match copy_blocker(scene, scroll, damage, self.scale, &mut over) {
                     None => match still_corners(scene, scroll, self.scale) {
                         Some(corners) => {
                             zgx::profile::note(|| {
@@ -8003,6 +8028,7 @@ impl GpuRenderer {
                             });
                             copies.push(copy);
                             repaint.extend(corners);
+                            repaint.append(&mut over);
                         }
                         None => {
                             zgx::profile::note(|| {
@@ -12780,8 +12806,8 @@ mod copy_blocker_tests {
                     div()
                         .absolute()
                         .left(40.)
-                        .top(40.)
-                        .size(30., 30.)
+                        .top(20.)
+                        .size(80., 60.)
                         .bg(rgba(0xffffff80)),
                 );
             }
@@ -12793,7 +12819,7 @@ mod copy_blocker_tests {
             let damage = ui.scene.borrow_mut().flush().damage;
             let scene = ui.scene.borrow();
             let scroll = scene.scroll_moves().last().expect("it moved").clone();
-            let blocker = copy_blocker(&scene, &scroll, &damage, 1.);
+            let blocker = copy_blocker(&scene, &scroll, &damage, 1., &mut Vec::new());
             if covered {
                 let Some(blocker @ CopyBlocker::Over(_)) = blocker else {
                     panic!("the square over the list keeps it from copying: {blocker:?}");
@@ -12842,7 +12868,10 @@ mod copy_blocker_tests {
             let damage = ui.scene.borrow_mut().flush().damage;
             let scene = ui.scene.borrow();
             let scroll = scene.scroll_moves().last().expect("it moved").clone();
-            assert_eq!(copy_blocker(&scene, &scroll, &damage, 1.), None);
+            assert_eq!(
+                copy_blocker(&scene, &scroll, &damage, 1., &mut Vec::new()),
+                None
+            );
             let corners = still_corners(&scene, &scroll, 1.).expect("not feathered");
             if radius == 0. {
                 assert!(corners.is_empty(), "{corners:?}");
@@ -12866,7 +12895,8 @@ mod copy_blocker_tests {
     /// the card's outer width is: the copy, with what the planner repaints
     /// drawn fresh over it, matches a fresh render. Before, the card's clip
     /// didn't hold the whole view, so nothing repainted and its corners and
-    /// edge were stamped down the page.
+    /// edge were stamped down the page. A button holding still over the list
+    /// repaints the same way.
     #[test]
     fn a_scroll_view_past_its_cards_rounded_clip_repaints_what_the_clip_cuts() {
         let (w, h) = (300_usize, 200_usize);
@@ -12897,7 +12927,16 @@ mod copy_blocker_tests {
                     .h(h as f32)
                     .bg(rgb(0))
                     .p(8.)
-                    .child(card),
+                    .child(card)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(150.)
+                            .top(90.)
+                            .size(40., 20.)
+                            .rounded(6.)
+                            .bg(rgba(0xff8800a0)),
+                    ),
             );
             ui.prepare_frame();
             ui.scene.borrow_mut().flush();
@@ -12914,8 +12953,11 @@ mod copy_blocker_tests {
                 let damage = ui.scene.borrow_mut().flush().damage;
                 let scene = ui.scene.borrow();
                 let scroll = scene.scroll_moves().last().expect("it moved").clone();
-                assert_eq!(copy_blocker(&scene, &scroll, &damage, 1.), None);
-                let cuts = still_corners(&scene, &scroll, 1.).expect("not feathered");
+                let mut cuts = still_corners(&scene, &scroll, 1.).expect("not feathered");
+                let still = cuts.len();
+                let blocker = copy_blocker(&scene, &scroll, &damage, 1., &mut cuts);
+                assert_eq!(blocker, None);
+                assert_eq!(cuts.len(), still + 2, "the button, here and moved");
                 drop(scene);
                 let after = fresh(&ui);
                 // The previous frame moved, then repainted where the flush

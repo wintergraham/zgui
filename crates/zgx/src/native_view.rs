@@ -611,7 +611,7 @@ pub fn paints(item: &PaintItem<'_>) -> bool {
     }
 }
 /// Where an item's own paint can land, in its space.
-fn paint_bounds(item: &PaintItem<'_>) -> Rect {
+pub fn paint_bounds(item: &PaintItem<'_>) -> Rect {
     match item.kind {
         NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => quad.paint_bounds(item.bounds),
         NodeKind::Svg(svg) => svg.paint_bounds(item.bounds),
