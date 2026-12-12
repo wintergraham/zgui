@@ -241,21 +241,25 @@ pub(crate) fn link(lua: &Lua, engine: &Rc<Engine>, clip: Rc<Clip>, params: Rc<Sc
         shown: Cell::new(0.),
         smoothing: Cell::new(false),
     });
-    let (lua, weak_engine, linked) = (
-        lua.clone(),
+    let (weak_lua, weak_engine, linked) = (
+        lua.weak(),
         Rc::downgrade(engine),
         Rc::new(RefCell::new(None)),
     );
     let keep = linked.clone();
     engine.defer(Rc::new(move || {
-        let (Some(engine), Some(vm)) = (weak_engine.upgrade(), observer.owner.upgrade()) else {
+        let (Some(engine), Some(vm), Some(lua)) = (
+            weak_engine.upgrade(),
+            observer.owner.upgrade(),
+            weak_lua.try_upgrade(),
+        ) else {
             return true;
         };
         if keep.borrow().is_some() {
             return true;
         }
         let ctx = super::build::Ctx {
-            lua: lua.clone(),
+            lua,
             vm,
             engine: engine.clone(),
         };
