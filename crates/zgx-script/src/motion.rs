@@ -160,14 +160,19 @@ fn start(engine: &Rc<Engine>, vm: Weak<Vm>, writes: Vec<(Target, Key, f64, f64)>
 /// Moves `element` holds its node by: from where it was laid out (`dx`,
 /// `dy` from where it is now), plus what a move in flight holds it by, to
 /// nothing. The offset goes over the node's own translation, so a script's
-/// `x` and `y` animations compose with it.
-fn hold(element: &Rc<Element>, dx: f32, dy: f32) -> [(Target, Key, f64, f64); 2] {
+/// `x` and `y` animations compose with it. An axis it neither moved nor is
+/// held along has nothing to ease (a list's rows move along one).
+fn hold(
+    element: &Rc<Element>,
+    dx: f32,
+    dy: f32,
+) -> impl Iterator<Item = (Target, Key, f64, f64)> + use<> {
     let (ox, oy) = element.offset();
     let target = Target::Element(element.clone());
-    [
-        (target.clone(), Key::OffsetX, (ox + dx) as f64, 0.),
-        (target, Key::OffsetY, (oy + dy) as f64, 0.),
-    ]
+    [(Key::OffsetX, ox, ox + dx), (Key::OffsetY, oy, oy + dy)]
+        .into_iter()
+        .filter(|(_, held, from)| *held != 0. || *from != 0.)
+        .map(move |(key, _, from)| (target.clone(), key, from as f64, 0.))
 }
 
 /// A view `element` animates: its values go to the view's root on the
@@ -500,6 +505,29 @@ pub(crate) fn each(
     })
 }
 
+/// How far past the window's edges a row still slides, beyond its move's own
+/// length (a spring's overshoot): its shadow, and what a scroll during the
+/// slide brings in.
+const OUT_OF_SIGHT: f32 = 400.;
+/// The window, from the corner of `region`: what can show of its rows
+/// whatever clips them. `None` where that isn't known from translations
+/// alone (under a scale or a rotation, or in a popup with a window of its
+/// own).
+fn window_in(scene: &Scene, region: zgx::scene::NodeId) -> Option<Rect> {
+    let at = scene.bounds(region);
+    let plain = scene.transformed_bounds(region) == at
+        && !scene.popups().iter().any(|p| scene.is_within(region, *p));
+    let window = scene.bounds(scene.root());
+    plain.then(|| {
+        Rect::new(
+            window.x - at.x,
+            window.y - at.y,
+            window.width,
+            window.height,
+        )
+    })
+}
+
 /// After the layout pass a list change brought: every row that moved holds
 /// where it was and slides to its new place. One pass over the rows, reading
 /// bounds layout already computed.
@@ -520,6 +548,7 @@ fn slide_rows(rows: &RefCell<Rows>, region: &NodeHandle, motion: &EachMotion, vm
             return;
         }
         let origin = scene.layout_bounds(region.node());
+        let window = window_in(&scene, region.node());
         // In the rows' order, not the map's: what the moves damage comes in
         // the same order every run. (Every row with an element is shown.)
         for row in &st.shown {
@@ -538,6 +567,19 @@ fn slide_rows(rows: &RefCell<Rows>, region: &NodeHandle, motion: &EachMotion, vm
             let (dx, dy) = (x0 - x1, y0 - y1);
             if dx.abs() < 0.01 && dy.abs() < 0.01 {
                 continue;
+            }
+            // Out of sight from where it was to where it is: it is there.
+            // (One still moving carries on from where it shows.)
+            if let Some(window) = window
+                && element.offset() == (0., 0.)
+            {
+                let b = scene.layout_bounds(node);
+                let way = Rect::new(x1, y1, b.width, b.height)
+                    .union(Rect::new(x0, y0, b.width, b.height))
+                    .expand(OUT_OF_SIGHT + dx.abs().max(dy.abs()));
+                if !way.intersects(window) {
+                    continue;
+                }
             }
             writes.extend(hold(element, dx, dy));
         }

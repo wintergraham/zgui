@@ -1057,6 +1057,7 @@ pub(crate) struct UiStorage {
     observed_sizes: RefCell<crate::scene::NodeMap<Signal<(f32, f32)>>>,
     observed_bounds: RefCell<crate::scene::NodeMap<Signal<Rect>>>,
     observed_visibility: RefCell<crate::scene::NodeMap<Signal<bool>>>,
+    moved_above: RefCell<MovedAbove>,
     /// Run once after the next frame preparation's layout.
     after_layout: RefCell<Vec<Box<dyn FnOnce()>>>,
     after_settled: RefCell<Vec<Box<dyn FnOnce()>>>,
@@ -1329,6 +1330,7 @@ impl Ui {
             observed_sizes: RefCell::default(),
             observed_bounds: RefCell::default(),
             observed_visibility: RefCell::default(),
+            moved_above: RefCell::default(),
             after_layout: RefCell::new(Vec::new()),
             after_settled: RefCell::new(Vec::new()),
             layout_listeners: RefCell::default(),
@@ -2232,6 +2234,16 @@ impl Ui {
     /// until a reader asks for its tree, and off again when it leaves.
     pub fn set_assistive_technology(&self, listening: bool) {
         self.storage.assistive.set(listening);
+        if listening {
+            self.refresh_names();
+        }
+    }
+    /// Work out the names that wait for a reader: an element named by its
+    /// content (a button) that holds a lot is named again once a frame, and
+    /// only while assistive technology reads. Call it before reading
+    /// `SemanticNode::label` at any other time.
+    pub fn refresh_names(&self) {
+        crate::compose::name_deferred(self);
     }
     /// Whether assistive technology reads the semantics (see
     /// `set_assistive_technology`).
@@ -2654,6 +2666,8 @@ impl Ui {
             self.storage
                 .bounds_geometry_revision
                 .set(Some(geometry_revision));
+            // What each observer is told, if it isn't what it was told last: a scroll moves a few of the hundreds a long
+            // list keeps, and the rest need no copy of their signal nor a write that changes nothing.
             let (sizes, bounds): (Vec<_>, Vec<_>) = {
                 let scene = self.scene.borrow();
                 let sizes = if layout_changed {
@@ -2662,26 +2676,30 @@ impl Ui {
                     content
                         .iter()
                         .filter(|(node, _)| scene.contains(**node))
-                        .map(|(node, signal)| {
-                            (*node, signal.clone(), allocated_content_size(&scene, *node))
-                        })
+                        .map(|(node, signal)| (node, signal, allocated_content_size(&scene, *node)))
                         .chain(own.iter().filter(|(node, _)| scene.contains(**node)).map(
                             |(node, signal)| {
                                 let b = scene.layout_bounds(*node);
-                                (*node, signal.clone(), (b.width, b.height))
+                                (node, signal, (b.width, b.height))
                             },
                         ))
+                        .filter(|(_, signal, now)| signal.with_untracked(|was| was != now))
+                        .map(|(node, signal, now)| (*node, signal.clone(), now))
                         .collect()
                 } else {
                     Vec::new()
                 };
                 let bounds = if geometry_changed {
+                    let mut moved = self.storage.moved_above.borrow_mut();
+                    moved.start();
                     self.storage
                         .observed_bounds
                         .borrow()
                         .iter()
                         .filter(|(node, _)| scene.contains(**node))
-                        .map(|(node, signal)| (*node, signal.clone(), scene.bounds(*node)))
+                        .map(|(node, signal)| (node, signal, moved.bounds(&scene, *node)))
+                        .filter(|(_, signal, now)| signal.with_untracked(|was| was != now))
+                        .map(|(node, signal, now)| (*node, signal.clone(), now))
                         .collect()
                 } else {
                     Vec::new()
@@ -2800,6 +2818,9 @@ impl Ui {
             && self.scene.borrow().contains(id)
         {
             self.input.focus(&self.scene, Some(id));
+        }
+        if self.assistive_technology() {
+            self.refresh_names();
         }
         self.sync_selection();
     }
@@ -5908,6 +5929,66 @@ mod ownership_tests {
     }
 }
 
+/// `Scene::bounds` of many nodes in one pass: each node above them is looked
+/// at once, not once for every observed node under it. Few nodes are
+/// translated, so what is kept of one is the nearest translated node from it
+/// up: the same sum, in the same order, as `Scene::bounds` works out (the
+/// rest add zero).
+#[derive(Default)]
+struct MovedAbove {
+    /// By slot: the pass that looked at the node, and the node it found.
+    nearest: Vec<(u32, Option<NodeId>)>,
+    pass: u32,
+    path: Vec<usize>,
+}
+impl MovedAbove {
+    /// A new pass over the scene as it is now.
+    fn start(&mut self) {
+        self.pass = self.pass.wrapping_add(1);
+        if self.pass == 0 {
+            self.nearest.clear();
+            self.pass = 1;
+        }
+    }
+    /// The nearest translated node from `id` up.
+    fn from(&mut self, scene: &Scene, id: Option<NodeId>) -> Option<NodeId> {
+        let mut at = id;
+        let found = loop {
+            let Some(id) = at else { break None };
+            let slot = id.slot();
+            if slot >= self.nearest.len() {
+                self.nearest.resize(slot + 1, (0, None));
+            }
+            let (pass, nearest) = self.nearest[slot];
+            if pass == self.pass {
+                break nearest;
+            }
+            self.path.push(slot);
+            let t = scene.transform(id);
+            if t.x != 0. || t.y != 0. {
+                break Some(id);
+            }
+            at = scene.parent(id);
+        };
+        for slot in self.path.drain(..) {
+            self.nearest[slot] = (self.pass, found);
+        }
+        found
+    }
+    fn bounds(&mut self, scene: &Scene, node: NodeId) -> Rect {
+        let mut moved = scene.transform(node);
+        let mut at = self.from(scene, scene.parent(node));
+        while let Some(id) = at {
+            let t = scene.transform(id);
+            moved.x += t.x;
+            moved.y += t.y;
+            at = self.from(scene, scene.parent(id));
+        }
+        let b = scene.layout_bounds(node);
+        Rect::new(b.x + moved.x, b.y + moved.y, b.width, b.height)
+    }
+}
+
 fn allocated_content_size(scene: &Scene, node: NodeId) -> (f32, f32) {
     // Its own box: a size, whatever moved it.
     let bounds = scene.layout_bounds(node);
@@ -5921,6 +6002,36 @@ fn allocated_content_size(scene: &Scene, node: NodeId) -> (f32, f32) {
 #[cfg(test)]
 mod content_size_observer_tests {
     use super::*;
+
+    #[test]
+    fn bounds_worked_out_together_are_those_worked_out_apart() {
+        let mut scene = Scene::new(400., 300.);
+        let mut nodes = vec![scene.root()];
+        let mut moved = MovedAbove::default();
+        for i in 1..200_usize {
+            let parent = nodes[(i * 7919) % nodes.len()];
+            nodes.push(scene.append(
+                parent,
+                NodeKind::Container(Layout::Overlay),
+                fixed(50., 20.),
+            ));
+        }
+        for pass in 0..4 {
+            for (i, node) in nodes.iter().enumerate().skip(1) {
+                let (x, y) = match (i + pass) % 5 {
+                    0 => (0.1 * i as f32, 0.),
+                    1 => (0., 1. / 3. - i as f32),
+                    _ => (0., 0.),
+                };
+                scene.set_transform(*node, crate::scene::Transform { x, y });
+            }
+            scene.prepare_layout();
+            moved.start();
+            for node in &nodes {
+                assert_eq!(moved.bounds(&scene, *node), scene.bounds(*node));
+            }
+        }
+    }
 
     #[test]
     fn resize_subscriber_can_remove_itself_and_another_observed_subtree() {

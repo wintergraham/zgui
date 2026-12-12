@@ -2366,6 +2366,7 @@ struct Prepared {
     mapped_uploads: bool,
     vertex_ring: bool,
     fills: Arc<FillCache>,
+    layer_fills: Arc<FillCache>,
     /// The pipelines compiled ahead (warm.rs).
     #[cfg(target_os = "macos")]
     ahead: warm::Owner,
@@ -2444,6 +2445,11 @@ struct GpuContextInner {
     /// Shader fills' pipelines by their source, compiled ahead by
     /// `compile_made_fills` or in the frame that first needs one.
     fills: Arc<FillCache>,
+    /// Layer shaders' pipelines, as `fills`.
+    layer_fills: Arc<FillCache>,
+    /// Blended layers' pipelines by their layer shader's source (empty:
+    /// plain), each compiled in the frame that first needs it.
+    blends: FillCache,
     /// The pipelines compiled ahead (warm.rs), kept with the context.
     #[cfg(target_os = "macos")]
     #[allow(dead_code)]
@@ -2473,19 +2479,31 @@ fn compile_fill(device: &wgpu::Device, layout: &wgpu::PipelineLayout, user: &str
         fill_pipeline(device, &module, layout, "zgx_fill")
     })
 }
+/// A layer shader's pipeline from its source, if it compiles.
+fn compile_layer_fill(device: &wgpu::Device, layout: &wgpu::PipelineLayout, user: &str) -> Option<wgpu::RenderPipeline> {
+    let source = filter_source(user);
+    fill_validates(&source).then(|| {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("layer shader"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        fill_pipeline(device, &module, layout, "zgx_filter")
+    })
+}
 /// Compile every shader fill the scripts make, as they make them, on
 /// threads of their own: a fill's first frame then finds its pipeline ready
 /// instead of compiling it (70 to 450 ms on Direct3D 12, about 120 ms on
 /// Metal with no shader cache) while the window waits. A launch makes a
 /// dozen or more at once, so `FILL_THREADS` compile beside each other. On
 /// macOS they queue with the rest compiled ahead (warm.rs), layer shaders
-/// first (compiled as `prepare_filter` will), then the fills, then the
+/// first (for `prepare_filter`, in `layers`), then the fills, then the
 /// fills for frames encoded with Metal directly (`metal_frame::warm_fill`).
 /// Ends once the context is gone.
 fn compile_made_fills(
     device: wgpu::Device,
     layout: wgpu::PipelineLayout,
     cache: std::sync::Weak<FillCache>,
+    #[cfg(target_os = "macos")] layers: std::sync::Weak<FillCache>,
     #[cfg(target_os = "macos")] ahead: warm::Kept,
 ) {
     let alive = cache.clone();
@@ -2493,15 +2511,14 @@ fn compile_made_fills(
     let compile = move |source: Arc<str>, layer: bool| {
         let (device, layout, cache) = (device.clone(), layout.clone(), cache.clone());
         if layer {
+            let layers = layers.clone();
             ahead.spawn(warm::Priority::Layers, move || {
-                let source = filter_source(&source);
-                fill_validates(&source).then(|| {
-                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("layer shader"),
-                        source: wgpu::ShaderSource::Wgsl(source.into()),
-                    });
-                    fill_pipeline(&device, &module, &layout, "zgx_filter")
-                })
+                let layers = layers.upgrade()?;
+                if layers.get(&source).is_none() {
+                    let pipeline = compile_layer_fill(&device, &layout, &source);
+                    layers.insert(source, pipeline);
+                }
+                None::<()>
             });
             return;
         }
@@ -2836,10 +2853,13 @@ impl GpuContext {
         let ahead = warm::start(&device, &quad_layout);
         // The scripts make their fills meanwhile (the first window's load).
         let fills = Arc::new(FillCache::default());
+        let layer_fills = Arc::new(FillCache::default());
         compile_made_fills(
             device.clone(),
             quad_layout.clone(),
             Arc::downgrade(&fills),
+            #[cfg(target_os = "macos")]
+            Arc::downgrade(&layer_fills),
             #[cfg(target_os = "macos")]
             ahead.0.clone(),
         );
@@ -2864,6 +2884,7 @@ impl GpuContext {
             mapped_uploads,
             vertex_ring,
             fills,
+            layer_fills,
             #[cfg(target_os = "macos")]
             ahead,
         })
@@ -2884,6 +2905,7 @@ impl GpuContext {
             mapped_uploads,
             vertex_ring,
             fills,
+            layer_fills,
             #[cfg(target_os = "macos")]
             ahead,
         } = prepared;
@@ -2916,6 +2938,8 @@ impl GpuContext {
                 mapped_uploads,
                 vertex_ring,
                 fills,
+                layer_fills,
+                blends: FillCache::default(),
                 #[cfg(target_os = "macos")]
                 ahead,
             }),
@@ -4682,20 +4706,12 @@ impl GpuRenderer {
         if let Some(compiled) = self.filter_pipelines.get(&shader.id()) {
             return compiled.is_some();
         }
-        let source = filter_source(shader.source());
-        let pipeline = fill_validates(&source).then(|| {
-            let module = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("layer shader"),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                });
-            fill_pipeline(
-                &self.device,
-                &module,
-                &self.context.inner.quad_layout,
-                "zgx_filter",
-            )
+        // Compiled ahead or by another window, as `prepare_fill`'s; else now.
+        let layers = &self.context.inner.layer_fills;
+        let pipeline = layers.get(shader.source()).unwrap_or_else(|| {
+            let pipeline = compile_layer_fill(&self.device, &self.context.inner.quad_layout, shader.source());
+            layers.insert(shader.source().into(), pipeline.clone());
+            pipeline
         });
         self.filter_pipelines.insert(shader.id(), pipeline);
         self.filter_pipelines[&shader.id()].is_some()
@@ -4739,6 +4755,12 @@ impl GpuRenderer {
         if let Some(compiled) = self.blend_pipelines.get(&key) {
             return compiled.is_some();
         }
+        // Compiled by another window; else now.
+        let user = shader.map_or("", |shader| shader.source());
+        if let Some(pipeline) = self.context.inner.blends.get(user) {
+            self.blend_pipelines.insert(key, pipeline);
+            return self.blend_pipelines[&key].is_some();
+        }
         let (source, entry) = match shader {
             Some(shader) => (filter_source(shader.source()), "zgx_filter_blended"),
             None => (blend_source(), "zgx_blended"),
@@ -4753,6 +4775,7 @@ impl GpuRenderer {
             let (_, layout) = self.blend_layouts();
             blend_pipeline(&self.device, &module, layout, entry)
         });
+        self.context.inner.blends.insert(user.into(), pipeline.clone());
         self.blend_pipelines.insert(key, pipeline);
         self.blend_pipelines[&key].is_some()
     }
@@ -10224,6 +10247,12 @@ impl GpuRenderer {
         });
         Ok(renderer)
     }
+    /// Test hook: `debug_for_layer` into a layer of its own, shown nowhere.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn debug_presenting(width: u32, height: u32) -> Result<Self, GpuError> {
+        Self::debug_for_layer(objc2_quartz_core::CALayer::new(), width, height)
+    }
     /// Test hook: draw plain quads with the basic shader, or every quad with
     /// the full shader.
     pub fn debug_split_shading(&mut self, split: bool) {
@@ -10777,8 +10806,29 @@ fn check_module(user: &str, module: fn(&str) -> String) -> Result<(), String> {
     .map(|_| ())
     .map_err(|e| format!("{}{}", place(e.location(&source)), e.as_inner()))
 }
-/// Whether `source` (a shader fill's whole module) is valid WGSL.
+/// Whether `source` (a shader fill's whole module) is valid WGSL. The ones
+/// that are stay known by hash: each is asked about by a thread compiling
+/// ahead and again by every window's first frame with it, and parsing one
+/// takes milliseconds.
 pub(crate) fn fill_validates(source: &str) -> bool {
+    static VALID: std::sync::Mutex<std::collections::BTreeSet<(u64, usize)>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        source.hash(&mut hasher);
+        (hasher.finish(), source.len())
+    };
+    if VALID.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        return true;
+    }
+    let valid = validates(source);
+    if valid {
+        VALID.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+    }
+    valid
+}
+fn validates(source: &str) -> bool {
     let Ok(module) = wgpu::naga::front::wgsl::parse_str(source) else {
         return false;
     };
