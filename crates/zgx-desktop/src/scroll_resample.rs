@@ -28,6 +28,34 @@ pub(crate) fn enabled() -> bool {
     *ENABLED.get_or_init(|| zgx::env::var_os("ZGX_SCROLL_RESAMPLE").is_none_or(|v| v != "0"))
 }
 
+/// `ZGX_SCROLL_TIMES=0` times input as it is handled and refreshes as they
+/// are drawn, to compare.
+pub(crate) fn timed() -> bool {
+    static TIMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TIMED.get_or_init(|| zgx::env::var_os("ZGX_SCROLL_TIMES").is_none_or(|v| v != "0"))
+}
+
+/// When the wheel event being handled happened. Events wait while a frame is
+/// drawn, so several are handled at once: timed as they are handled, even
+/// motion reads as a stop and a jump. macOS says when the trackpad moved.
+pub(crate) fn event_time() -> Instant {
+    let now = Instant::now();
+    #[cfg(target_os = "macos")]
+    if timed()
+        && let Some(mtm) = objc2::MainThreadMarker::new()
+        && let Some(event) = objc2_app_kit::NSApplication::sharedApplication(mtm).currentEvent()
+        && event.r#type() == objc2_app_kit::NSEventType::ScrollWheel
+    {
+        // Seconds the machine has been up, not counting sleep.
+        let ago = objc2_foundation::NSProcessInfo::processInfo().systemUptime()
+            - event.timestamp();
+        if (0. ..0.1).contains(&ago) {
+            return now.checked_sub(Duration::from_secs_f64(ago)).unwrap_or(now);
+        }
+    }
+    now
+}
+
 #[derive(Default)]
 pub(crate) struct ScrollResampler {
     /// Arrival time and cumulative position of each buffered event.
@@ -37,6 +65,9 @@ pub(crate) struct ScrollResampler {
     applied: (f32, f32),
     /// Smoothed spacing between continuous events.
     interval: Option<Duration>,
+    /// How long events take to reach the app, smoothed towards the quickest:
+    /// a refresh can only show what had arrived by then.
+    lag: Duration,
     /// Wheel distance not yet applied, and when it last advanced.
     wheel: (f32, f32),
     wheel_at: Option<Instant>,
@@ -59,6 +90,14 @@ impl ScrollResampler {
     }
     /// Buffer pixel-precise motion that arrived at `now`.
     pub fn push_precise(&mut self, now: Instant, delta: (f32, f32)) {
+        let late = now.elapsed().min(MAX_DELAY);
+        self.lag = if late < self.lag {
+            late
+        } else {
+            self.lag.mul_f32(0.95) + late.mul_f32(0.05)
+        };
+        // In the order they came, whatever their times say.
+        let now = self.last_input.map_or(now, |last| now.max(last));
         let last = self.last_input.replace(now);
         match last {
             Some(last) if now.duration_since(last) < STALL => {
@@ -149,9 +188,7 @@ impl ScrollResampler {
         (delta != (0., 0.)).then_some(delta)
     }
     fn delay(&self) -> Duration {
-        self.interval
-            .unwrap_or(Duration::from_millis(8))
-            .clamp(MIN_DELAY, MAX_DELAY)
+        (self.interval.unwrap_or(Duration::from_millis(8)) + self.lag).clamp(MIN_DELAY, MAX_DELAY)
     }
     /// Cumulative position at `time`, linear between the events around it.
     fn position_at(&self, time: Instant) -> (f32, f32) {

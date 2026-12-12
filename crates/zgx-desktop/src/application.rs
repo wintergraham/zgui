@@ -1481,6 +1481,8 @@ struct Host {
     /// runs, paints wait for it so input between refreshes cannot present
     /// extra frames (which would queue drawables and block the UI thread).
     frame_arrived: bool,
+    /// When the last refresh delivered began (`refresh_at`).
+    refresh_began: Option<std::time::Instant>,
     /// The frame being drawn is the one a display refresh asked for (not
     /// input's, drawn at once): it may wait to be handed over (`align_wait`).
     #[cfg(target_os = "macos")]
@@ -1815,6 +1817,7 @@ impl Host {
             #[cfg(target_os = "macos")]
             latch: Latch::default(),
             frame_arrived: false,
+            refresh_began: None,
             #[cfg(target_os = "macos")]
             refresh_frame: false,
             trim_at: None,
@@ -3990,7 +3993,7 @@ impl Host {
                     }
                 } else if crate::scroll_resample::enabled() {
                     // Applied on display refreshes; see `update`.
-                    let now = std::time::Instant::now();
+                    let now = crate::scroll_resample::event_time();
                     self.scroll.position = self.cursor;
                     match delta {
                         MouseScrollDelta::PixelDelta(_) => self.scroll.push_precise(now, (dx, dy)),
@@ -4629,7 +4632,13 @@ impl Host {
                 });
                 self.scroll.flush()
             } else if self.frame_arrived {
-                self.scroll.sample(std::time::Instant::now())
+                let now = std::time::Instant::now();
+                let delta = self.scroll.sample(self.refresh_at(now));
+                zgx_gpu::present_log::log(|| {
+                    let (dx, dy) = delta.unwrap_or_default();
+                    format!("scroll-step {dx:.2} {dy:.2}")
+                });
+                delta
             } else {
                 None
             };
@@ -4928,7 +4937,18 @@ impl Host {
             link.consumed();
         }
     }
+    /// When the refresh a frame starting `now` belongs to began: scrolled
+    /// motion is taken as of then, not as of when the thread got to it, or a
+    /// frame started 3 ms late moves 3 ms further than the one before it and
+    /// the next that much less, at an even rate on screen.
+    fn refresh_at(&self, now: std::time::Instant) -> std::time::Instant {
+        self.refresh_began
+            .filter(|_| crate::scroll_resample::timed())
+            .filter(|at| *at <= now && now.duration_since(*at) < self.frame_interval * 2)
+            .unwrap_or(now)
+    }
     fn deliver_frame(&mut self, frame: Frame) {
+        self.refresh_began = frame.time.checked_sub(frame.interval);
         #[cfg(any(target_os = "macos", windows))]
         if let Some(link) = &self.display_link {
             link.consumed();
