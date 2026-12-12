@@ -342,6 +342,12 @@ impl Drop for Transaction {
     }
 }
 
+/// Send what is committed to the window server now, rather than as the run
+/// loop next sleeps.
+pub(crate) fn commit_now() {
+    CATransaction::flush();
+}
+
 /// What cut views ask where input goes (`hitTest:` runs inside AppKit's
 /// event dispatch, possibly re-entrantly while zgx holds its state).
 pub(crate) struct Router {

@@ -55,9 +55,15 @@ pub static PARTIAL_REPAINT: Switch = Switch::new(
     "partial_repaint",
     "frames paint only what changed; off, the whole window every frame",
 );
+/// A frame goes to the window server as it is handed over (macOS); off, when
+/// the thread next waits for events.
+pub static COMMIT_NOW: Switch = Switch::new(
+    "commit_now",
+    "a frame reaches the window server as it is handed over (macOS); off, when the main thread next rests",
+);
 
 /// Every switch.
-pub static ALL: [&Switch; 3] = [&SCROLL_COPY, &REFRESH_GRID, &PARTIAL_REPAINT];
+pub static ALL: [&Switch; 4] = [&SCROLL_COPY, &REFRESH_GRID, &PARTIAL_REPAINT, &COMMIT_NOW];
 
 /// The switch named `name`.
 pub fn find(name: &str) -> Option<&'static Switch> {

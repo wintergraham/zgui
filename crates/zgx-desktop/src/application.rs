@@ -2319,6 +2319,16 @@ impl Host {
                 // Commits the transaction (macOS; elsewhere there is none).
                 #[allow(dropping_copy_types)]
                 drop(transaction);
+                // Anything else that touched a layer this turn (AppKit, an
+                // embedded view) opened an implicit transaction round this
+                // one, and Core Animation sends that only once the run loop
+                // is about to sleep: with work queued behind the frame it
+                // stayed unseen until that was done, two to four refreshes
+                // after it was drawn.
+                #[cfg(target_os = "macos")]
+                if zgx::switches::COMMIT_NOW.on() {
+                    crate::native_host::commit_now();
+                }
                 // What `input_draw_hold` paces input and unpaced frames from.
                 #[cfg(windows)]
                 {
