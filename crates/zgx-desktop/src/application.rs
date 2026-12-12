@@ -1509,6 +1509,9 @@ struct Host {
     /// When the refresh the timer's frame being drawn is for fell due: what a
     /// scroll's motion is sampled at (`scroll_resample::due`).
     refresh_due: Option<std::time::Instant>,
+    /// The refresh the timer last made a frame for.
+    #[cfg(target_os = "macos")]
+    refresh_served: Option<std::time::Instant>,
     /// When frames started being wanted, or the last native tick since.
     frame_heartbeat: Option<std::time::Instant>,
     /// A Wayland redraw is pending on the compositor's frame callback.
@@ -1843,6 +1846,8 @@ impl Host {
             frame_interval: crate::frame_source::DEFAULT_INTERVAL,
             frame_deadline: None,
             refresh_due: None,
+            #[cfg(target_os = "macos")]
+            refresh_served: None,
             frame_heartbeat: None,
             frame_redraw_requested: false,
             focus_memory: crate::focus_memory::FocusMemory::default(),
@@ -5000,6 +5005,10 @@ impl Host {
             self.deliver_frame(frame);
             self.refresh_due =
                 on_grid.then(|| crate::scroll_resample::due(deadline, now, self.frame_interval));
+            #[cfg(target_os = "macos")]
+            {
+                self.refresh_served = self.refresh_due;
+            }
         }
     }
     /// The display's refresh grid (a refresh's start, and the period) for
@@ -5171,11 +5180,19 @@ impl Host {
                         // (whole refreshes apart, on the same ones), so the
                         // cadence holds as the link and the timer take turns.
                         let every = rate.map_or(1, |rate| zgx::frame::divisor(refresh, rate));
-                        self.frame_deadline = Some(self.frame_timer.next_deadline_every(
-                            now,
-                            self.frame_interval,
-                            every,
-                        ));
+                        // The last frame took until after the next refresh
+                        // fell due: started now, one can still make it. Waiting
+                        // for the one after would cost the scroll two.
+                        let missed = self
+                            .refresh_served
+                            .filter(|_| scrolling && every == 1 && zgx::switches::CATCH_UP.on())
+                            .and_then(|served| {
+                                self.frame_timer.missed(served, now, self.frame_interval)
+                            });
+                        self.frame_deadline = Some(missed.unwrap_or_else(|| {
+                            self.frame_timer
+                                .next_deadline_every(now, self.frame_interval, every)
+                        }));
                     }
                 } else {
                     link.set_preferred_rate(rate);

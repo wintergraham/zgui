@@ -79,6 +79,12 @@ pub static SCROLL_FIRST: Switch = Switch::new(
     "scroll_first",
     "apps hold their own work back while something scrolls (macOS); off, they are not told",
 );
+/// A refresh that fell due while the scroll's last frame was still being made
+/// gets its frame at once (macOS); off, the next refresh does.
+pub static CATCH_UP: Switch = Switch::new(
+    "catch_up",
+    "a scroll frame held up past its refresh starts at once (macOS); off, at the next refresh",
+);
 /// Paint over a native view too faint to see stays on the base plane, one
 /// surface a frame (`NativePlacement::seen`); off, it goes on the overlay
 /// plane as over any native view, two surfaces a frame.
@@ -88,7 +94,7 @@ pub static FAINT_NATIVES: Switch = Switch::new(
 );
 
 /// Every switch.
-pub static ALL: [&Switch; 8] = [
+pub static ALL: [&Switch; 9] = [
     &SCROLL_COPY,
     &REFRESH_GRID,
     &PARTIAL_REPAINT,
@@ -96,6 +102,7 @@ pub static ALL: [&Switch; 8] = [
     &SCROLL_TIMER,
     &SCROLL_DUE,
     &SCROLL_FIRST,
+    &CATCH_UP,
     &FAINT_NATIVES,
 ];
 

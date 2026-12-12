@@ -91,6 +91,20 @@ impl FrameTimer {
         let next = (current / every + 1) * every;
         self.epoch + interval.mul_f64(next.saturating_sub(self.first) as f64)
     }
+    /// The refresh that fell due while the frame for `served` was being made,
+    /// when a frame started `now` can still be ready for it: the last one by
+    /// `now`, less than half a refresh ago.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn missed(
+        &self,
+        served: Instant,
+        now: Instant,
+        interval: Duration,
+    ) -> Option<Instant> {
+        let last = self.next_deadline(now, interval).checked_sub(interval)?;
+        (last > served + interval / 2 && now.saturating_duration_since(last) < interval / 2)
+            .then_some(last)
+    }
     /// The frame for the boundary at or before `now`. It is expected on screen
     /// one refresh later, once rendered.
     pub(crate) fn frame(&self, now: Instant, interval: Duration) -> Frame {
@@ -1099,6 +1113,23 @@ mod tests {
             timer.next_deadline_every(epoch, interval, 1),
             epoch + interval
         );
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_frame_that_ran_past_the_next_refresh_leaves_it_due_while_there_is_time() {
+        let epoch = Instant::now();
+        let interval = Duration::from_millis(8);
+        let timer = FrameTimer::aligned(epoch, 0);
+        let served = epoch + interval * 4;
+        let at = |ms: u64| served + Duration::from_millis(ms);
+        // Done within its own refresh: the next is still to come.
+        assert_eq!(timer.missed(served, at(5), interval), None);
+        // Just past the next one: that one, now.
+        assert_eq!(timer.missed(served, at(9), interval), Some(at(8)));
+        // Too late to be ready for it: the one after.
+        assert_eq!(timer.missed(served, at(13), interval), None);
+        // Held up for two: the last.
+        assert_eq!(timer.missed(served, at(18), interval), Some(at(16)));
     }
     #[test]
     fn missing_or_bogus_refresh_rates_fall_back_to_60_hz() {
