@@ -4,6 +4,31 @@ use crate::text::{LONG, Text, TextValue as Buffer, TextValue};
 use std::{borrow::Cow, collections::VecDeque, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Whether a full stop or colon between letters ends a word, as it does in
+/// Windows' text fields: a double click on "com" in "example.com" takes "com"
+/// alone. Unicode's own rule, kept elsewhere, makes the whole name one word.
+pub(crate) const DOTS_END_WORDS: bool = cfg!(target_os = "windows");
+
+/// The words of `text` and where each starts, as word movement takes them.
+pub(crate) fn words(text: &str) -> impl DoubleEndedIterator<Item = (usize, &str)> {
+    words_split(text, DOTS_END_WORDS)
+}
+
+fn words_split(text: &str, dots: bool) -> impl DoubleEndedIterator<Item = (usize, &str)> {
+    text.unicode_word_indices()
+        .flat_map(move |(at, word)| word_parts(word, dots).map(move |(i, part)| (at + i, part)))
+}
+
+/// `word` in the parts its full stops and colons leave, if they end words
+/// here (`dots`). A number keeps its point.
+pub(crate) fn word_parts(word: &str, dots: bool) -> impl DoubleEndedIterator<Item = (usize, &str)> {
+    let split = dots && word.chars().any(char::is_alphabetic);
+    let start = word.as_ptr() as usize;
+    word.split(move |c| split && matches!(c, '.' | ':'))
+        .filter(|part| !part.is_empty())
+        .map(move |part| (part.as_ptr() as usize - start, part))
+}
+
 // What an editor holds its text in: a string while short (edited in place,
 // as fast as one is), chunks while long ([`Text`]): an edit is then its own
 // size, and the text shared with its binding, layout and semantics, not
@@ -517,7 +542,7 @@ impl TextEditor {
         let pos = self.selection.focus;
         let back = |text: &str| {
             if word {
-                text.unicode_word_indices().map(|(i, _)| i).next_back()
+                words(text).map(|(i, _)| i).next_back()
             } else {
                 text.grapheme_indices(true).map(|(i, _)| i).next_back()
             }
@@ -543,9 +568,7 @@ impl TextEditor {
         let len = self.text.len();
         let on = |text: &str, at: usize| {
             if word {
-                text.unicode_word_indices()
-                    .next()
-                    .map(|(i, w)| at + i + w.len())
+                words(text).next().map(|(i, w)| at + i + w.len())
             } else {
                 text.graphemes(true).next().map(|g| at + g.len())
             }
@@ -638,7 +661,7 @@ impl TextEditor {
         let line = self.text.line_around(focus);
         let (base, text) = (line.start, self.text.slice(line.clone()));
         let places: Vec<usize> = if word {
-            text.unicode_word_indices()
+            words(text)
                 .flat_map(|(at, w)| [base + at, base + at + w.len()])
                 .chain([line.start, line.end])
                 .collect()
@@ -1017,6 +1040,26 @@ mod tests {
         let end = editor.selection().focus;
         editor.set_selection(end, end);
         editor.insert(text);
+    }
+    /// On Windows a name's dots end its words; a number keeps its point.
+    #[test]
+    fn dots_between_letters_end_words_where_asked() {
+        let split = |text, dots| words_split(text, dots).collect::<Vec<_>>();
+        assert_eq!(
+            split("at sub.example.com 3.14", true),
+            [
+                (0, "at"),
+                (3, "sub"),
+                (7, "example"),
+                (15, "com"),
+                (19, "3.14")
+            ]
+        );
+        assert_eq!(split("example.com", false), [(0, "example.com")]);
+        assert_eq!(
+            words_split("example.com", true).next_back(),
+            Some((8, "com"))
+        );
     }
     /// Finishing a composition commits it as typing and tells the host;
     /// with none it changes nothing.
