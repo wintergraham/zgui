@@ -104,6 +104,16 @@ struct Gesture {
     /// Where the pointer is: held past a scroll viewport's edge, the
     /// viewport scrolls toward it.
     pointer: (f32, f32),
+    /// Where the press was, and the text it landed on.
+    pressed: Pressed,
+}
+
+/// Where a press on text was, and the text node there with its place then.
+#[derive(Clone, Copy)]
+struct Pressed {
+    at: (f32, f32),
+    node: NodeId,
+    origin: (f32, f32),
 }
 
 /// Where a point in a virtual list's row lies in the list: the row's index
@@ -565,7 +575,9 @@ pub(crate) fn mount_root(ui: &mut Ui, root: NodeId, mut style: SelectionStyle) {
                         return;
                     }
                 }
-                if ui.drag_selection(root, x, y) {
+                if ui.slid_under_press(root, x, y, cx.drag_threshold())
+                    || ui.drag_selection(root, x, y)
+                {
                     cx.prevent_default();
                 }
             }
@@ -670,6 +682,7 @@ impl Ui {
             self.set_selection(None, None, None);
             return false;
         };
+        let pressed = self.pressed_on(hit.point.node, x, y);
         let extend = modifiers.shift && state.root == Some(root) && state.anchor.is_some();
         // A shift-press extending words or paragraphs selected: by those.
         let units = state.units.filter(|(_, _, made)| {
@@ -682,6 +695,7 @@ impl Ui {
                 edges,
                 dragged: false,
                 pointer: (x, y),
+                pressed,
             });
             drop(state);
             return self.drag_selection(root, x, y);
@@ -704,11 +718,46 @@ impl Ui {
             edges: if extend { (anchor, anchor) } else { edges },
             dragged: false,
             pointer: (x, y),
+            pressed,
         });
         state.units = (unit != Unit::Character).then_some((unit, edges, (anchor, edges.1)));
         drop(state);
         self.set_selection(Some(root), Some(anchor), Some(edges.1));
         true
+    }
+    /// A press at `x`, `y` on text `node`, as `slid_under_press` reads it.
+    fn pressed_on(&self, node: NodeId, x: f32, y: f32) -> Pressed {
+        let bounds = self.scene.borrow().bounds(node);
+        Pressed {
+            at: (x, y),
+            node,
+            origin: (bounds.x, bounds.y),
+        }
+    }
+    /// Whether the pointer, now at `x`, `y`, still rests where it pressed
+    /// (within `slop`) while the text pressed has moved from under it or is
+    /// gone: a section unfolding, a transcript following its end. A click's
+    /// jitter would then select from that text to whatever came there; only
+    /// a drag does. Text that stays put selects from the first move.
+    fn slid_under_press(&self, root: NodeId, x: f32, y: f32, slop: f32) -> bool {
+        let state = self.selection_state().borrow();
+        let Some(gesture) = state
+            .gesture
+            .as_ref()
+            .filter(|g| g.root == root && !g.dragged)
+        else {
+            return false;
+        };
+        let Pressed { at, node, origin } = gesture.pressed;
+        if (x - at.0).hypot(y - at.1) > slop {
+            return false;
+        }
+        let scene = self.scene.borrow();
+        if !scene.contains(node) {
+            return true;
+        }
+        let bounds = scene.bounds(node);
+        (bounds.x - origin.0).hypot(bounds.y - origin.1) > 0.5
     }
     /// The pointer moved to `x`, `y` during a gesture in `root`.
     fn drag_selection(&self, root: NodeId, x: f32, y: f32) -> bool {
@@ -1479,6 +1528,7 @@ impl Ui {
             return false;
         };
         let (anchor, focus) = hit.edges(Unit::Word);
+        let pressed = self.pressed_on(hit.point.node, x, y);
         {
             let mut state = self.selection_state().borrow_mut();
             state.active_root = Some(root);
@@ -1496,6 +1546,7 @@ impl Ui {
                 edges: (anchor, focus),
                 dragged: true,
                 pointer: (x, y),
+                pressed,
             });
         }
         self.set_selection(Some(root), Some(anchor), Some(focus));
@@ -2526,18 +2577,22 @@ fn row_copy(scene: &Scene, row: NodeId, point: TextPoint) -> Option<(Rc<str>, us
     Some((out.into(), at?))
 }
 
-/// The text node at `row`, if its row is mounted.
-fn resolve_row(
+/// The row node at `row`'s index, if the list has it mounted.
+fn mounted_row(
     rows: &HashMap<NodeId, crate::reactive::Signal<usize>>,
     scene: &Scene,
     row: &RowAddress,
 ) -> Option<NodeId> {
-    let mounted = scene.children(row.content).iter().find(|child| {
+    scene.children(row.content).iter().copied().find(|child| {
         rows.get(child)
             .is_some_and(|index| index.with_untracked(|index| *index) == row.index)
-    })?;
-    let mut at = *mounted;
-    for index in &row.path {
+    })
+}
+
+/// The text node `path` leads to in the mounted row `row`, if one is there.
+fn text_in_row(scene: &Scene, row: NodeId, path: &[u32]) -> Option<NodeId> {
+    let mut at = row;
+    for index in path {
         at = *scene.children(at).get(*index as usize)?;
     }
     matches!(
@@ -2560,13 +2615,19 @@ fn revive(
     let Some(row) = row.filter(|row| scene.contains(row.content)) else {
         return End::Gone;
     };
-    match resolve_row(rows, scene, row) {
-        Some(node) => End::Live(TextPoint {
+    // Scrolled away, the end waits for its row. With the row there and the
+    // text not (a section folded shut, a label swapped), it is gone, as text
+    // removed outside a list is: parked, it would stand for the whole row,
+    // and even a click's empty selection would show all of it selected.
+    let Some(mounted) = mounted_row(rows, scene, row) else {
+        return End::Parked(row.clone(), point.offset);
+    };
+    text_in_row(scene, mounted, &row.path).map_or(End::Gone, |node| {
+        End::Live(TextPoint {
             node,
             offset: point.offset,
-        }),
-        None => End::Parked(row.clone(), point.offset),
-    }
+        })
+    })
 }
 
 fn live(end: &End) -> Option<TextPoint> {

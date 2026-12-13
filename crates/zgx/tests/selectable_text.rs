@@ -1508,3 +1508,223 @@ fn a_cancelled_press_on_a_control_in_text_leaves_nothing_to_select_with() {
     ui.prepare_frame();
     assert!(!ui.has_text_selection(), "{:?}", ui.selected_text());
 }
+
+/// A transcript: a measured list whose only message holds a toggle, the
+/// steps it folds away and an answer.
+fn transcript(ui: &mut Ui, open: zgx::reactive::Signal<bool>) -> zgx::compose::ViewHandle {
+    let offset = ui.signal(0.);
+    let heights = VariableHeights::new(&ui.runtime, 2, 20.);
+    let handle =
+        ui.mount(
+            measured_virtual_list(
+                offset,
+                heights,
+                0,
+                |index| index,
+                move |_, index, _| {
+                    if index == 1 {
+                        return text("Next message");
+                    }
+                    let (shown, toggle) = (open.clone(), open.clone());
+                    column()
+                        .child(button().child(text("Worked for 4s")).id("toggle").on_click(
+                            move || {
+                                toggle.set(!toggle.get());
+                            },
+                        ))
+                        .child(switch(
+                            move || shown.get(),
+                            |shown, _| match shown {
+                                true => column()
+                                    .child(text("Opened the page").id("step"))
+                                    .child(text("Read the prices")),
+                                false => column(),
+                            },
+                        ))
+                        .child(text("The answer"))
+                        .child(text("Its second paragraph"))
+                },
+            )
+            .w(300.)
+            .h(200.)
+            .text_size(10.)
+            .line_height(20.)
+            .selectable(true),
+        );
+    ui.prepare_frame();
+    handle
+}
+
+#[test]
+fn folding_away_the_text_last_clicked_in_a_list_row_selects_nothing() {
+    // A trace unfolded, clicked in, then folded (ASK-714): the caret the
+    // click left was in text the fold removed, and its row is still there.
+    let mut ui = Ui::new(400., 300.);
+    let open = ui.signal(false);
+    let view = transcript(&mut ui, open.clone());
+    let click = |ui: &mut Ui, id: &str| {
+        let at = ui.scene.borrow().bounds(view.find(id).unwrap());
+        press(ui, at.x + 8., at.y + 8., false);
+        release(ui, at.x + 8., at.y + 8.);
+        ui.prepare_frame();
+    };
+    click(&mut ui, "toggle");
+    assert!(open.get());
+    click(&mut ui, "step");
+    assert!(!ui.has_text_selection());
+    click(&mut ui, "toggle");
+    assert!(!open.get());
+    assert_eq!(ui.selected_text(), "");
+    assert!(highlighted(&ui).is_empty(), "{:?}", highlighted(&ui));
+}
+
+#[test]
+fn text_folded_out_of_a_list_row_ends_the_selection_reaching_it() {
+    let mut ui = Ui::new(400., 300.);
+    let open = ui.signal(true);
+    let view = transcript(&mut ui, open.clone());
+    let step = ui.scene.borrow().bounds(view.find("step").unwrap());
+    // From a step down into the answer: the fold takes the start away.
+    drag(&mut ui, (step.x + 6., step.y + 10.), (30., step.y + 50.));
+    assert_eq!(ui.selected_text(), "pened the page\nRead the prices\nThe a");
+    open.set(false);
+    ui.prepare_frame();
+    assert_eq!(ui.selected_text(), "");
+    assert!(ui.text_selection().is_none());
+    // Within text that stays, it keeps through the fold.
+    let answer = ui.scene.borrow().bounds(texts(&ui)[1]);
+    drag(&mut ui, (0., answer.y + 10.), (30., answer.y + 30.));
+    assert_eq!(ui.selected_text(), "The answer\nIts s");
+    open.set(true);
+    ui.prepare_frame();
+    assert_eq!(ui.selected_text(), "The answer\nIts s");
+}
+
+#[test]
+fn a_fast_click_that_moves_a_little_lands_in_and_out_of_selectable_text() {
+    // A press, two moves within its slop (the last just before the release)
+    // and the release, at once, as a quick click arrives. (0.1.6 lost these
+    // to a `PointerCancel` the desktop host sent before that last move; the
+    // fault was in the host, which this test does not run.)
+    let mut ui = Ui::new(400., 300.);
+    let (inside, outside) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let act = |name: &str, count: &Rc<Cell<i32>>| {
+        let count = count.clone();
+        button()
+            .child(text(name))
+            .id(name)
+            .on_click(move || count.set(count.get() + 1))
+    };
+    let view = ui.mount(
+        column()
+            .w(300.)
+            .text_size(10.)
+            .line_height(20.)
+            .child(column().selectable(true).children([
+                text("Before"),
+                act("Inside", &inside),
+                text("After"),
+            ]))
+            .child(act("Outside", &outside)),
+    );
+    ui.prepare_frame();
+    for (name, count) in [("Inside", &inside), ("Outside", &outside)] {
+        let at = ui.scene.borrow().bounds(view.find(name).unwrap());
+        let (x, y) = (at.x + 10., at.y + at.height / 2.);
+        // Twice and three times in a row too: a double click on a control is
+        // two clicks, and selects no word.
+        for clicks in 1..=3 {
+            move_to(&mut ui, x, y);
+            press(&mut ui, x, y, false);
+            move_to(&mut ui, x + 1., y);
+            move_to(&mut ui, x + 2., y + 1.);
+            release(&mut ui, x + 2., y + 1.);
+            assert_eq!(count.get(), clicks, "{name}");
+            assert!(!ui.has_text_selection(), "{name}: {}", ui.selected_text());
+        }
+    }
+}
+
+#[test]
+fn a_drag_from_a_link_in_a_list_row_selects_and_does_not_open_it() {
+    let mut ui = Ui::new(400., 300.);
+    let opened = Rc::new(Cell::new(0));
+    let count = opened.clone();
+    let offset = ui.signal(0.);
+    ui.mount(
+        virtual_list(
+            offset,
+            20.,
+            0,
+            || 3,
+            |index| index,
+            move |_, index, _| {
+                let count = count.clone();
+                rich_text()
+                    .child(text_span("see "))
+                    .child(
+                        text_span(format!("link {index}"))
+                            .on_click(move || count.set(count.get() + 1)),
+                    )
+                    .child(text_span(" there"))
+                    .into()
+            },
+        )
+        .w(300.)
+        .h(100.)
+        .text_size(10.)
+        .line_height(20.)
+        .selectable(true),
+    );
+    ui.prepare_frame();
+    // Characters 6 points wide: "link 0" spans 24 to 60.
+    press(&mut ui, 30., 10., false);
+    release(&mut ui, 31., 10.);
+    assert_eq!(opened.get(), 1);
+    assert!(!ui.has_text_selection());
+    drag(&mut ui, (36., 10.), (36., 30.));
+    assert_eq!(opened.get(), 1);
+    assert_eq!(ui.selected_text(), "nk 0 there\nsee li");
+}
+
+#[test]
+fn text_sliding_under_a_resting_press_is_not_dragged_over() {
+    // A trace unfolding moves its steps up past the pointer; a second click
+    // there lands on them mid-way, and a click's own jitter is no drag.
+    let mut ui = Ui::new(400., 300.);
+    let top = ui.signal(60.);
+    let follow = top.clone();
+    ui.mount(
+        column()
+            .w(300.)
+            .text_size(10.)
+            .line_height(20.)
+            .selectable(true)
+            .child(column().reactive_style(move || zgx::style::Styles::new().h(follow.get())))
+            .children([text("First step"), text("Second step"), text("Third step")]),
+    );
+    ui.prepare_frame();
+    let slide = |ui: &mut Ui, to: f32| {
+        top.set(to);
+        ui.prepare_frame();
+    };
+    press(&mut ui, 30., 70., false);
+    slide(&mut ui, 40.);
+    move_to(&mut ui, 30.5, 70.);
+    slide(&mut ui, 20.);
+    move_to(&mut ui, 30., 71.);
+    release(&mut ui, 30., 71.);
+    assert_eq!(ui.selected_text(), "");
+    // Dragged, it selects from the text pressed to the text it reaches.
+    slide(&mut ui, 0.);
+    press(&mut ui, 30., 10., false);
+    slide(&mut ui, 20.);
+    move_to(&mut ui, 30., 50.);
+    release(&mut ui, 30., 50.);
+    assert_eq!(ui.selected_text(), " step\nSecon");
+    // Text that stays where it is selects from the first character crossed.
+    press(&mut ui, 18., 70., false);
+    move_to(&mut ui, 21.5, 70.);
+    release(&mut ui, 21.5, 70.);
+    assert_eq!(ui.selected_text(), "r");
+}
