@@ -147,7 +147,8 @@ enum Event {
     /// An event, with the token of the launch that sent it (Linux).
     Application(crate::ApplicationEvent, Option<String>),
     MenuAction(u64, crate::MenuAction),
-    MenuFallback(u64, crate::MenuAction),
+    /// With whether its key is held and repeating.
+    MenuFallback(u64, crate::MenuAction, bool),
     MenusChanged,
     #[cfg(target_os = "linux")]
     NativeFiles(u64, crate::wayland_data::FileEvent),
@@ -155,7 +156,8 @@ enum Event {
     #[cfg(target_os = "linux")]
     AppearanceChanged,
     #[cfg(target_os = "macos")]
-    NativeMenuAction(crate::MenuAction),
+    /// With whether its key is held and repeating.
+    NativeMenuAction(crate::MenuAction, bool),
     Wake(u64),
     /// The window's zoom changed (`Ui::set_zoom`): its content scale follows.
     Zoom(u64),
@@ -675,11 +677,17 @@ pub struct WindowContext {
     native_diagnostics: crate::native_host::NativeDiagnosticsHandle,
     close_requested: Option<Box<dyn FnMut() -> bool>>,
     closed: Option<Box<dyn FnOnce()>>,
-    menu_action: Option<Box<dyn FnMut(crate::MenuAction)>>,
+    menu_action: Option<Box<dyn FnMut(crate::MenuAction, bool)>>,
 }
 impl WindowContext {
     /// Application command fallback after focused component action routing.
-    pub fn on_menu_action(&mut self, handler: impl FnMut(crate::MenuAction) + 'static) {
+    pub fn on_menu_action(&mut self, mut handler: impl FnMut(crate::MenuAction) + 'static) {
+        self.on_menu_action_held(move |action, _| handler(action));
+    }
+    /// [`Self::on_menu_action`], told too whether the action's shortcut is held
+    /// and repeating: a command that switches something on and off answers the
+    /// first press alone, one that steps along goes on with each.
+    pub fn on_menu_action_held(&mut self, handler: impl FnMut(crate::MenuAction, bool) + 'static) {
         self.menu_action = Some(Box::new(handler));
     }
     /// A rendered menu bar for Linux; macOS normally uses the system menu bar.
@@ -914,7 +922,9 @@ impl Application {
         {
             let wake = proxy.clone();
             muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
-                let _ = wake.send_event(Event::NativeMenuAction(crate::MenuAction(event.id.0)));
+                let held = crate::app_menu::current_key_held();
+                let _ =
+                    wake.send_event(Event::NativeMenuAction(crate::MenuAction(event.id.0), held));
             }));
             // With none of the app's own, still the application and Window
             // menus every Mac app has: checked now, made once the first frame
@@ -1379,6 +1389,9 @@ struct Host {
     file_surface: Option<u32>,
     menu_binding: zgx::actions::KeymapBinding,
     _menu_listener: zgx::input::InputBinding,
+    /// The key being dispatched is held and repeating, for the menu shortcut
+    /// it may be.
+    key_held: Rc<std::cell::Cell<bool>>,
     options: WindowOptions,
     state: WindowState,
     context: WindowContext,
@@ -1628,6 +1641,8 @@ impl Host {
         let fallback = proxy.clone();
         let menus = windows.menus.clone();
         let closed = handle.closed.clone();
+        let key_held = Rc::new(std::cell::Cell::new(false));
+        let menu_held = key_held.clone();
         let menu_listener = ui.input.listen(root, move |event| {
             if event.phase == zgx::input::EventPhase::Capture
                 || event.default_prevented()
@@ -1639,7 +1654,11 @@ impl Host {
                 && let Some(action) = action.downcast_ref::<crate::MenuAction>()
                 && crate::app_menu::enabled_action(&menus.borrow(), action)
             {
-                let _ = fallback.send_event(Event::MenuFallback(token, action.clone()));
+                let _ = fallback.send_event(Event::MenuFallback(
+                    token,
+                    action.clone(),
+                    menu_held.get(),
+                ));
                 event.prevent_default();
             }
         });
@@ -1758,6 +1777,7 @@ impl Host {
             file_surface: None,
             menu_binding,
             _menu_listener: menu_listener,
+            key_held,
             options,
             state: WindowState::default(),
             context,
@@ -4210,12 +4230,18 @@ impl Host {
                             && self.clipboard_key(&key);
                         #[cfg(not(windows))]
                         let cut = false;
-                        prevented = cut
-                            || self.dispatch_prevented(InputEvent::KeyDown {
+                        self.key_held.set(event.repeat);
+                        let dispatched = if cut {
+                            Ok(true)
+                        } else {
+                            self.dispatch_prevented(InputEvent::KeyDown {
                                 key: key.clone(),
                                 modifiers: self.modifiers,
                                 repeat: event.repeat,
-                            })?;
+                            })
+                        };
+                        self.key_held.set(false);
+                        prevented = dispatched?;
                         if !prevented {
                             prevented = self.clipboard_key(&key);
                         }
@@ -5821,7 +5847,7 @@ impl WindowManager {
             crate::x11_startup::complete(&window, &token);
         }
     }
-    fn menu_action(&mut self, token: u64, action: crate::MenuAction) {
+    fn menu_action(&mut self, token: u64, action: crate::MenuAction, held: bool) {
         // The window's zoom items, which zgx puts in the View menu.
         if let Some(zoom) = crate::app_menu::zoom_action(&action) {
             if let Some(host) = self.hosts.get(&token)
@@ -5877,7 +5903,7 @@ impl WindowManager {
                 return;
             }
             if let Some(callback) = &mut host.context.menu_action {
-                callback(action);
+                callback(action, held);
             }
         }
     }
@@ -6104,14 +6130,14 @@ impl WindowManager {
                     }
                 }
             }
-            Event::MenuAction(token, action) => self.menu_action(token, action),
-            Event::MenuFallback(token, action) => {
+            Event::MenuAction(token, action) => self.menu_action(token, action, false),
+            Event::MenuFallback(token, action, held) => {
                 if crate::app_menu::enabled_action(&self.factory.menus.borrow(), &action)
                     && let Some(host) = self.hosts.get_mut(&token)
                     && !host.context.window.is_closed()
                     && let Some(callback) = &mut host.context.menu_action
                 {
-                    callback(action);
+                    callback(action, held);
                 }
             }
             #[cfg(target_os = "linux")]
@@ -6242,7 +6268,7 @@ impl WindowManager {
                 }
             }
             #[cfg(target_os = "macos")]
-            Event::NativeMenuAction(action) => {
+            Event::NativeMenuAction(action, held) => {
                 // The key window: winit reports a window unfocused while a
                 // native view in it (a web page, a terminal) has first
                 // responder, so ask AppKit too.
@@ -6270,7 +6296,7 @@ impl WindowManager {
                         }
                     });
                 if let Some(token) = focused {
-                    self.menu_action(token, action);
+                    self.menu_action(token, action, held);
                 }
             }
             Event::WindowCommand(token, command) => {
