@@ -1408,6 +1408,11 @@ impl ScriptHost {
         }
     }
     /// Every `ui.shared` value now, by key, in key order.
+    /// Every shared value's signal, by key: a relay reads `version()` to
+    /// skip the values that haven't changed without copying them.
+    pub fn shared_signals(&self) -> Vec<(String, Signal<Value>)> {
+        self.0.shared.entries()
+    }
     pub fn shared_values(&self) -> Vec<(String, Value)> {
         self.0
             .shared
