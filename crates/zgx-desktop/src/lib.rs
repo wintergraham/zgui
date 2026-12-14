@@ -73,6 +73,9 @@ mod window_snapshot;
 #[cfg(windows)]
 #[path = "window_snapshot_windows.rs"]
 mod window_snapshot;
+#[cfg(target_os = "linux")]
+#[path = "window_snapshot_linux.rs"]
+mod window_snapshot;
 mod zoom_store;
 pub use window_place::Tabbing;
 #[cfg(target_os = "linux")]
