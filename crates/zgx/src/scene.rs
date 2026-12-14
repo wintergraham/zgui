@@ -1937,6 +1937,10 @@ struct Way {
     parent: bool,
 }
 static MIRROR_PHYSICAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// This thread's own answer, over the app's.
+    static MIRROR_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// Whether right to left mirrors a node's physical edges too (`pl`, `pr`,
 /// `left`, `right`, margins), as a mirrored window does (Windows'
@@ -1947,8 +1951,14 @@ pub fn set_mirror_physical(mirror: bool) {
     MIRROR_PHYSICAL.store(mirror, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The same for the scenes of this thread alone (`None`: as the app), for a
+/// program that draws several interfaces at once, each on its own thread.
+pub fn set_mirror_physical_here(mirror: Option<bool>) {
+    MIRROR_HERE.set(mirror);
+}
+
 fn mirror_physical() -> bool {
-    MIRROR_PHYSICAL.load(std::sync::atomic::Ordering::Relaxed)
+    MIRROR_HERE.get().unwrap_or_else(|| MIRROR_PHYSICAL.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Whether `style` lays out as given, or by `laid_out_style`.
