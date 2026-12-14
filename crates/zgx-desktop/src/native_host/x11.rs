@@ -13,7 +13,7 @@ use x11rb::{
     connection::{Connection, RequestConnection as _},
     protocol::{
         shape::{self, ConnectionExt as _},
-        xproto::{ConfigureWindowAux, ConnectionExt as _, InputFocus, Rectangle, StackMode, Window},
+        xproto::{ConfigureWindowAux, ConnectionExt as _, InputFocus, MapState, Rectangle, StackMode, Window},
     },
     rust_connection::RustConnection,
 };
@@ -47,6 +47,10 @@ pub(crate) struct Surfaces {
     clips: Vec<(NodeId, Clip)>,
     holes: Vec<Hole>,
     focus: Option<NodeId>,
+    /// The window in a native view that had the keyboard last.
+    inner: Option<Window>,
+    /// Another window has the keyboard.
+    away: bool,
     zgx_focus: Option<NodeId>,
     zoom: f32,
     shape: bool,
@@ -177,6 +181,8 @@ impl Surfaces {
             clips: Vec::new(),
             holes: Vec::new(),
             focus: None,
+            inner: None,
+            away: false,
             zgx_focus: None,
             zoom: 1.,
             shape,
@@ -401,12 +407,35 @@ impl Surfaces {
         let focus = self.connection.get_input_focus().ok()?.reply().ok()?.focus;
         (focus > 1).then_some(focus)
     }
-    /// The native view whose window (or a window inside it) has keyboard focus.
-    fn focused_view(&self) -> Option<NodeId> {
+    /// The native view whose window (or a window inside it) has keyboard focus, and that window.
+    fn focused_window(&self) -> Option<(NodeId, Window)> {
         let focus = self.input_focus()?;
         self.clips
             .iter()
-            .find_map(|(node, clip)| self.within(focus, clip.window).then_some(*node))
+            .find_map(|(node, clip)| self.within(focus, clip.window).then_some((*node, focus)))
+    }
+    fn focused_view(&self) -> Option<NodeId> {
+        self.focused_window().map(|(node, _)| node)
+    }
+    /// Whether the keyboard is with this window or a native view in it.
+    pub fn has_keyboard(&self) -> bool {
+        self.input_focus().is_some_and(|focus| self.within(focus, self.parent))
+    }
+    /// The window that takes the keyboard for the native view in `view`: the one inside it that
+    /// had it last, or the one in front, while in sight.
+    fn keyboard_window(&self, view: Window) -> Window {
+        let in_sight = |window: &Window| {
+            let state = self.connection.get_window_attributes(*window).ok();
+            state
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|reply| reply.map_state == MapState::VIEWABLE)
+        };
+        let last = self.inner.filter(|inner| self.within(*inner, view)).filter(in_sight);
+        last.or_else(|| {
+            let tree = self.connection.query_tree(view).ok()?.reply().ok()?;
+            tree.children.into_iter().rev().find(|child| in_sight(child))
+        })
+        .unwrap_or(view)
     }
     fn focus_window(&self, window: Window) {
         let _ = self
@@ -423,7 +452,25 @@ impl Surfaces {
     /// Agree zgx's focus with the window that has X11's keyboard focus.
     pub fn sync_focus(&mut self, ui: &Ui, natives: &NativeViews) {
         self.follow_zgx_focus(ui, natives);
-        let focused = self.focused_view();
+        // Another window has the keyboard: zgx's focus stays where it was. Back with this one,
+        // which is given it whole, it returns to the native view that had it.
+        if !self.has_keyboard() {
+            self.away = true;
+            return;
+        }
+        let focused = self.focused_window();
+        if std::mem::take(&mut self.away)
+            && focused.is_none()
+            && let Some(node) = self.focus
+            && let Some((_, clip)) = self.clips.iter().find(|(other, clip)| *other == node && clip.shown)
+        {
+            self.focus_window(self.keyboard_window(clip.window));
+            return;
+        }
+        if let Some((_, window)) = focused {
+            self.inner = Some(window);
+        }
+        let focused = focused.map(|(node, _)| node);
         if focused == self.focus {
             return;
         }
@@ -453,7 +500,7 @@ impl Surfaces {
         });
         if let Some(window) = window {
             if !self.input_focus().is_some_and(|focus| self.within(focus, window)) {
-                self.focus_window(window);
+                self.focus_window(self.keyboard_window(window));
             }
         } else if self.focused_view().is_some() {
             self.focus_window(self.parent);

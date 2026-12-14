@@ -747,6 +747,10 @@ impl NativeHost {
             surfaces.sync_focus(ui, &self.natives);
         }
     }
+    /// Whether the keyboard is with the window or a native view in it.
+    pub fn has_keyboard(&self) -> bool {
+        self.surfaces.as_ref().is_some_and(x11::Surfaces::has_keyboard)
+    }
     pub fn trim(&mut self) {}
 }
 

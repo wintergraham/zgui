@@ -229,3 +229,15 @@ later, the window server isn't told and a click activates the app.
     (`window.rs`, `window_delegate.rs`), never the main window, whose
     Command keys go to its view rather than the menu bar.
 17. `focus_window` on a panel makes it key without activating the app.
+
+## X11: the keyboard is the window's own, wherever the pointer is
+
+X11 sends a key to the window the pointer is in, if that is inside the one
+with the focus. With the focus on the window itself, and the pointer resting
+on a window embedded in it (a web page of another toolkit's), what was typed
+into zgx's field went to the page.
+
+18. Each window has a child of no size, off its edge, that takes the focus it
+    is given (`keyboard_window`, `window.rs`). Its keys and its focus are the
+    window's (`event_processor.rs`): `Focused(false)` when the focus goes to
+    an embedded window, as on Windows.

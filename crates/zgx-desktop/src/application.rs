@@ -4140,7 +4140,10 @@ impl Host {
                     .window
                     .as_ref()
                     .is_some_and(|window| crate::window_chrome::in_front(window));
-                #[cfg(not(windows))]
+                // On Linux likewise, to a page embedded in it.
+                #[cfg(target_os = "linux")]
+                let in_front = self.native.has_keyboard();
+                #[cfg(not(any(windows, target_os = "linux")))]
                 let in_front = false;
                 // A drag the platform has goes on: it deactivates as that
                 // ends (`Handoff`).
