@@ -1097,11 +1097,19 @@ fn scroll_event_times() -> Option<(f64, f64)> {
 /// Started. AppKit still distinguishes them during native scroll dispatch.
 /// A queued event may no longer be current, so only trust matching starts.
 #[cfg(target_os = "macos")]
-fn momentum_start() -> Option<bool> {
+fn momentum_start(window: Option<isize>, delta: MouseScrollDelta, scale: f64) -> Option<bool> {
     use objc2_app_kit::{NSApplication, NSEventPhase, NSEventType};
     let app = NSApplication::sharedApplication(objc2::MainThreadMarker::new()?);
     let event = app.currentEvent()?;
-    if event.r#type() != NSEventType::ScrollWheel {
+    if event.r#type() != NSEventType::ScrollWheel
+        || Some(event.windowNumber()) != window
+        || !event.hasPreciseScrollingDeltas()
+    {
+        return None;
+    }
+    // Use the same conversion as winit's scrollWheel: handler.
+    let points = LogicalPosition::new(event.scrollingDeltaX(), event.scrollingDeltaY());
+    if MouseScrollDelta::PixelDelta(points.to_physical(scale)) != delta {
         return None;
     }
     let start = NSEventPhase::Began | NSEventPhase::MayBegin;
@@ -4020,9 +4028,10 @@ impl Host {
                 {
                     #[cfg(target_os = "macos")]
                     let momentum = if phase == winit::event::TouchPhase::Started
+                        && matches!(self.trackpad, Trackpad::Lifted(_))
                         && self.wheel_tape.borrow().happened.is_none()
                     {
-                        momentum_start()
+                        momentum_start(self.window_number, delta, self.scale_factor)
                     } else {
                         None
                     };
@@ -7045,19 +7054,13 @@ impl Trackpad {
         let (next, gesture) = match (phase, *self) {
             // A blocked main thread can deliver the coast long after lift.
             // Estimate from arrival times only for tapes and missing phases.
-            (TouchPhase::Started, Trackpad::Momentum) if momentum != Some(false) => {
-                (Trackpad::Momentum, None)
+            (TouchPhase::Started, Trackpad::Lifted(at))
+                if momentum.unwrap_or_else(|| now.saturating_duration_since(at) < MOMENTUM) =>
+            {
+                (Trackpad::Momentum, Some(ScrollGesture::MomentumBegan))
             }
-            (TouchPhase::Started, previous) => {
-                let coast = momentum.unwrap_or_else(|| {
-                    matches!(previous, Trackpad::Lifted(at) if now.saturating_duration_since(at) < MOMENTUM)
-                });
-                if coast {
-                    (Trackpad::Momentum, Some(ScrollGesture::MomentumBegan))
-                } else {
-                    (Trackpad::Fingers, Some(ScrollGesture::Began))
-                }
-            }
+            (TouchPhase::Started, Trackpad::Momentum) => (Trackpad::Momentum, None),
+            (TouchPhase::Started, _) => (Trackpad::Fingers, Some(ScrollGesture::Began)),
             (TouchPhase::Ended | TouchPhase::Cancelled, Trackpad::Fingers) => {
                 (Trackpad::Lifted(now), Some(ScrollGesture::Ended))
             }
@@ -7854,10 +7857,13 @@ mod tests {
         assert_eq!(pad.phase(Ended, at(1100), None), Some(G::Ended));
         assert_eq!(pad.phase(Started, at(1500), None), Some(Began));
         assert_eq!(pad.phase(Ended, at(1520), None), Some(G::Ended));
-        // A stalled switch delays delivery of a native coast beyond the
-        // fallback window. A fresh touch can also interrupt that coast.
+        // A stalled switch delays a native coast beyond the fallback
+        // window. A fresh touch can also come sooner than the estimate.
         assert_eq!(pad.phase(Started, at(1601), Some(true)), Some(MomentumBegan));
-        assert_eq!(pad.phase(Started, at(1610), Some(false)), Some(Began));
+        assert_eq!(pad.phase(Ended, at(1610), None), Some(MomentumEnded));
+        assert_eq!(pad.phase(Started, at(1615), None), Some(Began));
+        assert_eq!(pad.phase(Ended, at(1620), None), Some(G::Ended));
+        assert_eq!(pad.phase(Started, at(1640), Some(false)), Some(Began));
     }
     #[test]
     fn wheel_down_is_positive_in_logical_scene_coordinates() {
