@@ -5,9 +5,10 @@
 //! windows, so there native views stay unsupported (placeholders).
 //!
 //! There is no overlay plane yet: zgx paint over a native view draws under
-//! it. The boxes of overlay paint that take the pointer are cut out of the
-//! views' shapes instead, so menus and popovers show (and take input) there.
-//! Rounded clips are left square.
+//! it. The boxes of overlay paint that take the pointer, and those with a
+//! solid fill (tooltips), are cut out of the views' shapes instead, so menus
+//! and popovers show (and take input) there. Corners are cut pixel by pixel,
+//! aliased, as Windows' regions are.
 use x11rb::{
     connection::{Connection, RequestConnection as _},
     protocol::{
@@ -19,15 +20,16 @@ use x11rb::{
 use zgx::{
     input::InputDispatcher,
     native_view::{NativeContent, NativePlacement, NativeViews, PlaneSplit},
-    scene::{NodeId, Rect, RoundRect, Scene},
+    scene::{NodeId, NodeKind, Rect, RoundRect, Scene},
     widgets::Ui,
 };
 
 /// The macOS host's frame transaction has no counterpart here.
 pub(crate) struct Transaction;
 
-/// An overlay box taking the pointer: its rounded box and its ancestors' clip (window points).
-type Hole = (RoundRect, Option<Rect>);
+/// An overlay box cut out of native views: its rounded box, its ancestors' clip (window points) and the native views
+/// inside it, which it doesn't cut.
+type Hole = (RoundRect, Option<Rect>, Vec<NodeId>);
 
 struct Clip {
     window: Window,
@@ -61,8 +63,63 @@ fn pixels(rect: Rect, scale: f32, origin: (i32, i32)) -> (i32, i32, i32, i32) {
     )
 }
 
+/// Device pixels wholly inside `rect` relative to `origin`: a native view's
+/// visible part (see `child.rs`).
+fn inner_pixels(rect: Rect, scale: f32, origin: (i32, i32)) -> Box4 {
+    let (ceil, floor) = (
+        |v: f32| (v * scale - 0.01).ceil() as i32,
+        |v: f32| (v * scale + 0.01).floor() as i32,
+    );
+    (
+        ceil(rect.x) - origin.0,
+        ceil(rect.y) - origin.1,
+        floor(rect.x + rect.width) - origin.0,
+        floor(rect.y + rect.height) - origin.1,
+    )
+}
+
+/// `(left, top, right, bottom)`, in pixels.
+type Box4 = (i32, i32, i32, i32);
+
+fn intersect(a: Box4, b: Box4) -> Option<Box4> {
+    let (l, t, r, b) = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
+    (l < r && t < b).then_some((l, t, r, b))
+}
+
+/// The strips outside a rounded box's corners, one row of pixels each.
+fn corners(round: &RoundRect, scale: f32, origin: (i32, i32)) -> Vec<Box4> {
+    let (left, top, right, bottom) = pixels(round.rect, scale, origin);
+    let side = (right - left).min(bottom - top).max(0);
+    let mut strips = Vec::new();
+    // Top-left, top-right, bottom-right, bottom-left.
+    for (corner, radius) in round.radii.iter().enumerate() {
+        let radius = (radius * scale).max(0.).min(side as f32 * 0.5);
+        for row in 0..radius.ceil() as i32 {
+            let dy = radius - row as f32 - 0.5;
+            let inside = (radius * radius - dy * dy).max(0.).sqrt();
+            let span = (radius - inside).floor() as i32;
+            if span <= 0 {
+                continue;
+            }
+            let y = if corner < 2 { top + row } else { bottom - 1 - row };
+            let x = if corner == 0 || corner == 3 { left } else { right - span };
+            strips.push((x, y, x + span, y + 1));
+        }
+    }
+    strips
+}
+
+/// A rounded box as boxes that don't overlap.
+fn round_boxes(round: &RoundRect, scale: f32, origin: (i32, i32)) -> Vec<Box4> {
+    let mut boxes = vec![pixels(round.rect, scale, origin)];
+    for strip in corners(round, scale, origin) {
+        boxes = boxes.into_iter().flat_map(|from| subtract(from, strip)).collect();
+    }
+    boxes
+}
+
 /// `(left, top, right, bottom)` boxes covering `from` less `cut`.
-fn subtract(from: (i32, i32, i32, i32), cut: (i32, i32, i32, i32)) -> Vec<(i32, i32, i32, i32)> {
+fn subtract(from: Box4, cut: Box4) -> Vec<Box4> {
     let (l, t, r, b) = from;
     let (cl, ct, cr, cb) = (cut.0.max(l), cut.1.max(t), cut.2.min(r), cut.3.min(b));
     if cl >= cr || ct >= cb {
@@ -80,6 +137,15 @@ fn rectangle((l, t, r, b): (i32, i32, i32, i32)) -> Rectangle {
         y: t as i16,
         width: (r - l) as u16,
         height: (b - t) as u16,
+    }
+}
+
+/// Whether `node` fills its box with a colour that hides what is under it.
+fn solid(scene: &Scene, node: NodeId) -> bool {
+    match scene.kind(node) {
+        NodeKind::Panel { quad, .. } | NodeKind::Quad(quad) => quad.fill.3 >= 230,
+        NodeKind::Rect(color) => color.3 >= 230,
+        _ => false,
     }
 }
 
@@ -132,14 +198,28 @@ impl Surfaces {
     pub fn differs(&self, split: &PlaneSplit, previous: &PlaneSplit) -> bool {
         split.natives() != previous.natives()
     }
-    /// Note the overlay boxes that take the pointer: cut out of native views
-    /// at the next `apply`. Returns whether they changed.
+    /// Note the overlay boxes that take the pointer or are solid: cut out of
+    /// native views at the next `apply`. Returns whether they changed. A
+    /// translucent box the pointer passes through (a veil over a page) is
+    /// left under the view: cut out, it would take the page with it.
     pub fn cut_outs(&mut self, scene: &Scene, input: &InputDispatcher, split: &PlaneSplit) -> bool {
         let holes: Vec<Hole> = split
             .overlay_boxes()
             .iter()
-            .filter(|(node, ..)| input.try_receives_pointer(scene, *node) == Some(true))
-            .map(|(_, round, clip)| (*round, *clip))
+            .filter(|(node, ..)| {
+                let takes = input.try_receives_pointer(scene, *node) == Some(true)
+                    && split.passes_pointer(scene, input, *node) == Some(false);
+                takes || solid(scene, *node)
+            })
+            .map(|(node, round, clip)| {
+                let inside = split
+                    .natives()
+                    .iter()
+                    .filter(|placement| scene.ancestors(placement.node).any(|a| a == *node))
+                    .map(|placement| placement.node)
+                    .collect();
+                (*round, *clip, inside)
+            })
             .collect();
         let changed = holes != self.holes;
         self.holes = holes;
@@ -239,11 +319,11 @@ impl Surfaces {
         };
         let holes: Vec<Hole> = holes
             .iter()
-            .filter(|(round, within)| {
+            .filter(|(round, within, inside)| {
                 let reach = within.map_or(Some(round.rect), |within| round.rect.intersection(within));
-                reach.is_some_and(|reach| reach.intersects(visible))
+                !inside.contains(&placement.node) && reach.is_some_and(|reach| reach.intersects(visible))
             })
-            .copied()
+            .cloned()
             .collect();
         let moved = !clip.shown
             || clip
@@ -256,15 +336,26 @@ impl Surfaces {
         let (left, top, right, bottom) = pixels(placement.frame, scale, (0, 0));
         let origin = (left, top);
         if self.shape {
-            // The visible part less cut-outs, as rectangles in the view's own pixels.
-            let mut boxes = vec![pixels(visible, scale, origin)];
-            for (round, within) in &holes {
-                let mut cut = pixels(round.rect, scale, origin);
-                if let Some(within) = within {
-                    let (l, t, r, b) = pixels(*within, scale, origin);
-                    cut = (cut.0.max(l), cut.1.max(t), cut.2.min(r), cut.3.min(b));
+            // The visible part, rounded by each rounded clip, less cut-outs, in the view's own pixels.
+            let mut boxes = vec![inner_pixels(visible, scale, origin)];
+            for round in &placement.rounded {
+                let within = pixels(round.rect, scale, origin);
+                boxes = boxes.into_iter().filter_map(|from| intersect(from, within)).collect();
+                for strip in corners(round, scale, origin) {
+                    boxes = boxes.into_iter().flat_map(|from| subtract(from, strip)).collect();
                 }
-                boxes = boxes.into_iter().flat_map(|from| subtract(from, cut)).collect();
+            }
+            for (round, within, _) in &holes {
+                let within = within.map(|within| pixels(within, scale, origin));
+                for cut in round_boxes(round, scale, origin) {
+                    let cut = match within {
+                        Some(within) => intersect(cut, within),
+                        None => Some(cut),
+                    };
+                    if let Some(cut) = cut {
+                        boxes = boxes.into_iter().flat_map(|from| subtract(from, cut)).collect();
+                    }
+                }
             }
             let rectangles: Vec<Rectangle> = boxes.into_iter().map(rectangle).collect();
             let _ = self.connection.shape_rectangles(
