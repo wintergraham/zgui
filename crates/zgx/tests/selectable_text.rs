@@ -1709,6 +1709,8 @@ fn text_sliding_under_a_resting_press_is_not_dragged_over() {
         ui.prepare_frame();
     };
     press(&mut ui, 30., 70., false);
+    // (A move before it slides is no drag either.)
+    move_to(&mut ui, 30., 70.);
     slide(&mut ui, 40.);
     move_to(&mut ui, 30.5, 70.);
     slide(&mut ui, 20.);
@@ -1727,4 +1729,90 @@ fn text_sliding_under_a_resting_press_is_not_dragged_over() {
     move_to(&mut ui, 21.5, 70.);
     release(&mut ui, 21.5, 70.);
     assert_eq!(ui.selected_text(), "r");
+}
+
+#[test]
+fn text_swapped_under_a_caret_in_a_list_row_selects_nothing() {
+    // A run works on in an open trace: the step clicked was the live one, and
+    // the next step swaps its label for another (ASK-714). Nobody touches the
+    // pointer.
+    let mut ui = Ui::new(400., 300.);
+    let offset = ui.signal(0.);
+    let heights = VariableHeights::new(&ui.runtime, 1, 20.);
+    let done = ui.signal(false);
+    let state = done.clone();
+    ui.mount(
+        measured_virtual_list(
+            offset,
+            heights,
+            0,
+            |index| index,
+            move |_, _, _| {
+                let state = state.clone();
+                column()
+                    .child(text("Worked for 4s"))
+                    .child(switch(
+                        move || state.get(),
+                        |done, _| match done {
+                            // Its mark takes the place the label had.
+                            true => row().child(column()).child(text("Read the page")),
+                            false => row().child(text("Reading the page")),
+                        },
+                    ))
+                    .child(text("The answer"))
+            },
+        )
+        .w(300.)
+        .h(200.)
+        .text_size(10.)
+        .line_height(20.)
+        .selectable(true),
+    );
+    ui.prepare_frame();
+    for count in 1..=2 {
+        done.set(false);
+        ui.prepare_frame();
+        let label = ui.scene.borrow().bounds(texts(&ui)[1]);
+        move_to(&mut ui, 200., 290.);
+        for _ in 0..count {
+            press(&mut ui, label.x + 20., label.y + 10., false);
+            release(&mut ui, label.x + 20., label.y + 10.);
+        }
+        assert_eq!(ui.selected_text(), if count == 2 { "Reading" } else { "" });
+        done.set(true);
+        ui.prepare_frame();
+        assert_eq!(ui.selected_text(), "", "{count} clicks");
+        assert!(highlighted(&ui).is_empty());
+    }
+}
+
+#[test]
+fn text_arriving_over_a_resting_press_is_not_dragged_over() {
+    // The text pressed stays where it was, under a label fading in over it.
+    let mut ui = Ui::new(400., 300.);
+    let swapped = ui.signal(false);
+    let over = swapped.clone();
+    document(
+        &mut ui,
+        vec![overlay().children([
+            text("Reading the page"),
+            switch(
+                move || over.get(),
+                |over, _| {
+                    if over {
+                        text("Read the page")
+                    } else {
+                        column()
+                    }
+                },
+            ),
+        ])],
+    );
+    press(&mut ui, 30., 10., false);
+    move_to(&mut ui, 30., 10.);
+    swapped.set(true);
+    ui.prepare_frame();
+    move_to(&mut ui, 30.5, 10.);
+    release(&mut ui, 30.5, 10.);
+    assert_eq!(ui.selected_text(), "");
 }
