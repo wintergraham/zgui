@@ -2619,6 +2619,17 @@ fn compile_made_fills(
 /// macOS (warm.rs).
 #[cfg(not(target_os = "macos"))]
 const FILL_THREADS: usize = 4;
+const UNPRESENTABLE: &str = "the GPU presents nothing to the window";
+/// Linux: contexts made from now on draw on the processor (Mesa's lavapipe).
+static SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Linux: make every later context on a software driver, for a system whose
+/// GPU drivers offer a window a surface and then refuse it a swap chain (some
+/// hybrid NVIDIA laptops, under Xwayland): nothing would ever draw there.
+/// `ZGX_GPU_SOFTWARE=1` starts so. Whether it wasn't on already.
+pub fn draw_in_software() -> bool {
+    !SOFTWARE.swap(true, std::sync::atomic::Ordering::Relaxed)
+        && switch("ZGX_GPU_SOFTWARE") != Some(true)
+}
 impl GpuContext {
     /// A context on the system's GPU, found without a window.
     pub fn new() -> Result<Self, GpuError> {
@@ -2680,6 +2691,9 @@ impl GpuContext {
         } else {
             &[wgpu::Backends::PRIMARY]
         };
+        let software = cfg!(target_os = "linux")
+            && (SOFTWARE.load(std::sync::atomic::Ordering::Relaxed)
+                || switch("ZGX_GPU_SOFTWARE") == Some(true));
         keep_compiled_shaders();
         let power = power_preference();
         let mut found = Err(GpuError("no graphics backend".into()));
@@ -2725,7 +2739,7 @@ impl GpuContext {
                     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                         power_preference: power,
                         compatible_surface: surface.as_ref(),
-                        force_fallback_adapter: false,
+                        force_fallback_adapter: software,
                     }))
                 }
             };
@@ -3049,6 +3063,11 @@ impl GpuError {
     /// frame draws once what is visible fits.
     pub fn is_over_texture_budget(&self) -> bool {
         self.0.starts_with(TEXTURE_BUDGET)
+    }
+    /// Whether the GPU took the window's surface but makes no swap chain on
+    /// it (Linux; see `draw_in_software`).
+    pub fn is_unpresentable(&self) -> bool {
+        self.0 == UNPRESENTABLE
     }
     /// Whether a window's surface can't be drawn with the context's adapter
     /// (make a context for that window instead).
@@ -3520,6 +3539,8 @@ impl GpuRenderer {
         #[cfg(not(windows))]
         let own_surfaces = false;
         let mut translucent_alpha = wgpu::CompositeAlphaMode::Auto;
+        #[cfg(target_os = "linux")]
+        let mut unpresentable = false;
         let config = surface.as_ref().map(|s| {
             let mut c = s
                 .get_default_config(adapter, width, height)
@@ -3581,10 +3602,24 @@ impl GpuRenderer {
                 c.usage |= wgpu::TextureUsages::COPY_DST;
             }
             if !own_surfaces {
+                #[cfg(target_os = "linux")]
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 s.configure(&device, &c);
+                #[cfg(target_os = "linux")]
+                if let Some(error) = pollster::block_on(scope.pop()) {
+                    eprintln!(
+                        "zgx: {} can't present to the window: {error}",
+                        context.inner.info.name
+                    );
+                    unpresentable = true;
+                }
             }
             c
         });
+        #[cfg(target_os = "linux")]
+        if unpresentable {
+            return Err(GpuError(UNPRESENTABLE.into()));
+        }
         #[cfg(not(windows))]
         let _ = translucent_alpha;
         if let Some(c) = &config {

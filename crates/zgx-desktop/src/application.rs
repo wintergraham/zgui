@@ -2795,11 +2795,21 @@ impl Host {
         for context in contexts {
             match (self.native).renderer_for(window.clone(), Some(&context), transparent) {
                 Ok(renderer) => return Ok(renderer),
-                Err(error) if error.is_surface_incompatible() => continue,
+                Err(error) if error.is_surface_incompatible() || error.is_unpresentable() => {
+                    continue;
+                }
                 Err(error) => return Err(error.into()),
             }
         }
-        let renderer = (self.native).renderer_for(window.clone(), None, transparent)?;
+        let renderer = match (self.native).renderer_for(window.clone(), None, transparent) {
+            // The GPU can't show the window at all: slower on the processor
+            // beats a window that never draws.
+            Err(error) if error.is_unpresentable() && zgx_gpu::draw_in_software() => {
+                eprintln!("zgx: drawing without the GPU");
+                (self.native).renderer_for(window.clone(), None, transparent)?
+            }
+            renderer => renderer?,
+        };
         for font in self.context.windows.fonts.iter() {
             font.install(&mut renderer.text_system().borrow_mut());
         }
