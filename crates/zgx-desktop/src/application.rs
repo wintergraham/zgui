@@ -4023,6 +4023,10 @@ impl Host {
                 );
                 // A trackpad gesture's phase: its start goes before its
                 // motion, its end after all of it.
+                #[cfg(target_os = "macos")]
+                let continuing_touch = matches!(self.trackpad, Trackpad::Fingers)
+                    && phase != winit::event::TouchPhase::Started
+                    && matches!(delta, MouseScrollDelta::PixelDelta(_));
                 let gesture = if cfg!(target_os = "macos")
                     && matches!(delta, MouseScrollDelta::PixelDelta(_))
                 {
@@ -4088,6 +4092,18 @@ impl Host {
                     };
                     // A tape's event happened when the tape says.
                     let now = self.wheel_tape.borrow().happened.unwrap_or(now);
+                    #[cfg(target_os = "macos")]
+                    if continuing_touch {
+                        if let Some((delta_x, delta_y)) = self.scroll.drain_stalled_touch(now) {
+                            let (x, y) = self.scroll.position;
+                            self.dispatch(InputEvent::Scroll {
+                                x,
+                                y,
+                                delta_x,
+                                delta_y,
+                            })?;
+                        }
+                    }
                     self.scroll.position = self.cursor;
                     match delta {
                         MouseScrollDelta::PixelDelta(_) => self.scroll.push_precise(now, (dx, dy)),
