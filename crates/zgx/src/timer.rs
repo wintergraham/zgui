@@ -4,6 +4,7 @@
 //! the loop fires them as it wakes for its own deadlines, and a timer costs no
 //! thread wake-ups or cross-thread messages.
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     future::Future,
     pin::Pin,
@@ -20,6 +21,8 @@ struct Driver {
     changed: Condvar,
     next: AtomicU64,
     host: Mutex<Host>,
+    /// How far its clock has been moved on ([`Hosted::skip`]), in nanoseconds.
+    skipped: AtomicU64,
 }
 #[derive(Default)]
 struct Host {
@@ -28,18 +31,29 @@ struct Host {
     /// The scheduler thread is running.
     thread: bool,
 }
-fn driver() -> &'static Arc<Driver> {
+thread_local! {
+    /// This thread's own timers: see [`own`].
+    static OWN: RefCell<Option<Arc<Driver>>> = const { RefCell::new(None) };
+}
+fn driver() -> Arc<Driver> {
     static DRIVER: OnceLock<Arc<Driver>> = OnceLock::new();
-    DRIVER.get_or_init(|| {
-        Arc::new(Driver {
+    OWN.with(|own| own.borrow().clone())
+        .unwrap_or_else(|| DRIVER.get_or_init(Driver::new).clone())
+}
+impl Driver {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
             waiters: Mutex::new(BTreeMap::new()),
             changed: Condvar::new(),
             next: AtomicU64::new(1),
             host: Mutex::default(),
+            skipped: AtomicU64::new(0),
         })
-    })
-}
-impl Driver {
+    }
+    /// The time its sleeps go by.
+    fn now(&self) -> Instant {
+        Instant::now() + Duration::from_nanos(self.skipped.load(Ordering::Relaxed))
+    }
     /// The earliest deadline changed: wake whoever fires timers.
     fn notify(self: &Arc<Self>) {
         let (wake, spawn) = {
@@ -87,7 +101,7 @@ impl Driver {
                     waiters = self.changed.wait(waiters).unwrap();
                     continue;
                 };
-                let now = Instant::now();
+                let now = self.now();
                 if deadline > now {
                     waiters = self
                         .changed
@@ -124,6 +138,14 @@ fn due(waiters: &mut BTreeMap<(Instant, u64), Waker>, now: Instant) -> Vec<Waker
 pub fn host(wake: impl Fn() + Send + Sync + 'static) -> Hosted {
     driver().host(Arc::new(wake))
 }
+/// Timers of this thread's own, which nothing but the returned [`Hosted`]
+/// fires and whose clock it can move on. For drawing without a window, where a
+/// state's end is wanted and not the wait for it.
+pub fn own() -> Hosted {
+    let driver = Driver::new();
+    OWN.with(|own| *own.borrow_mut() = Some(driver.clone()));
+    driver.host(Arc::new(|| {}))
+}
 /// An event loop's hold on the timers: see [`host`]. Dropping it returns them
 /// to the scheduler thread.
 pub struct Hosted {
@@ -133,10 +155,17 @@ pub struct Hosted {
 impl Hosted {
     /// Wake every sleep whose deadline has passed.
     pub fn fire(&self) {
-        let ready = due(&mut self.driver.waiters.lock().unwrap(), Instant::now());
+        let now = self.driver.now();
+        let ready = due(&mut self.driver.waiters.lock().unwrap(), now);
         for waker in ready {
             waker.wake();
         }
+    }
+    /// Moves the clock of these timers on by `by` without waiting: sleeps due
+    /// in that time are ready at the next [`Self::fire`].
+    pub fn skip(&self, by: Duration) {
+        let by = by.as_nanos() as u64;
+        self.driver.skipped.fetch_add(by, Ordering::Relaxed);
     }
     /// The earliest pending deadline.
     pub fn deadline(&self) -> Option<Instant> {
@@ -170,7 +199,7 @@ pub struct Sleep {
 }
 /// A future that resolves `duration` from now.
 pub fn sleep(duration: Duration) -> Sleep {
-    sleep_until(Instant::now() + duration)
+    sleep_until(driver().now() + duration)
 }
 /// A future that resolves at `deadline` (at once if it has passed).
 pub fn sleep_until(deadline: Instant) -> Sleep {
@@ -182,7 +211,7 @@ pub fn sleep_until(deadline: Instant) -> Sleep {
 impl Future for Sleep {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if Instant::now() >= self.deadline {
+        if driver().now() >= self.deadline {
             if let Some((d, id)) = self.registration.take() {
                 let removed = d.waiters.lock().unwrap().remove(&(self.deadline, id));
                 drop(removed);
@@ -190,7 +219,7 @@ impl Future for Sleep {
             return Poll::Ready(());
         }
         if self.registration.is_none() {
-            let d = driver().clone();
+            let d = driver();
             let id = d.next.fetch_add(1, Ordering::Relaxed);
             self.registration = Some((d, id));
         }
@@ -241,6 +270,26 @@ mod tests {
         }
     }
     #[test]
+    fn a_threads_own_timers_wait_for_its_clock() {
+        std::thread::spawn(|| {
+            let hosted = own();
+            let c = Arc::new(Count(AtomicUsize::new(0)));
+            let w = Waker::from(c.clone());
+            let mut cx = Context::from_waker(&w);
+            let mut future = sleep(Duration::from_secs(3600));
+            assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
+            hosted.skip(Duration::from_secs(3599));
+            hosted.fire();
+            assert_eq!(c.0.load(Ordering::SeqCst), 0);
+            hosted.skip(Duration::from_secs(1));
+            hosted.fire();
+            assert_eq!(c.0.load(Ordering::SeqCst), 1);
+            assert!(Pin::new(&mut future).poll(&mut cx).is_ready());
+        })
+        .join()
+        .unwrap();
+    }
+    #[test]
     fn cancellation_unregisters_and_deadline_wakes_once() {
         let c = Arc::new(Count(AtomicUsize::new(0)));
         let w = Waker::from(c.clone());
@@ -276,12 +325,7 @@ mod hosted_tests {
     }
     #[test]
     fn hosted_timers_fire_from_the_loop_and_return_to_the_thread() {
-        let driver = Arc::new(Driver {
-            waiters: Mutex::new(BTreeMap::new()),
-            changed: Condvar::new(),
-            next: AtomicU64::new(1),
-            host: Mutex::default(),
-        });
+        let driver = Driver::new();
         let woken = Arc::new(AtomicUsize::new(0));
         let hosted = driver.host(Arc::new({
             let woken = woken.clone();
@@ -361,12 +405,8 @@ mod waker_cleanup_tests {
     #[test]
     fn replacement_and_cancellation_drop_user_wakers_outside_timer_lock() {
         for mode in ["cancel", "replace", "ready"] {
-            let driver = Arc::new(Driver {
-                waiters: Mutex::new(BTreeMap::new()),
-                changed: Condvar::new(),
-                next: AtomicU64::new(2),
-                host: Mutex::default(),
-            });
+            let driver = Driver::new();
+            driver.next.store(2, Ordering::Relaxed);
             let locked = Arc::new(AtomicBool::new(false));
             let dropped = Arc::new(AtomicBool::new(false));
             let deadline = if mode == "ready" {
