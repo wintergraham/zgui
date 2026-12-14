@@ -111,7 +111,7 @@ impl ScrollResampler {
     /// the previous batch at its own pointer position before push_precise
     /// resets the interpolation window. Leave discrete wheel easing alone.
     #[cfg(target_os = "macos")]
-    pub fn drain_stalled_touch(&mut self, now: Instant) -> Option<(f32, f32)> {
+    pub fn drain_stalled_touch(&mut self, now: Instant) -> Option<(Instant, (f32, f32))> {
         // A wheel event can also have changed the target in the meantime.
         let last = self.points.back()?.0;
         if self.applied == self.received
@@ -127,7 +127,7 @@ impl ScrollResampler {
         );
         self.applied = self.received;
         self.points.clear();
-        Some(delta)
+        Some((last, delta))
     }
     /// Buffer pixel-precise motion that arrived at `now`.
     pub fn push_precise(&mut self, now: Instant, delta: (f32, f32)) {
@@ -365,7 +365,10 @@ mod tests {
         let mut delivered = Vec::new();
         for (ms, dx) in [(0, 0.), (1, 4.), (89, 3.), (283, 2.), (284, 0.)] {
             let at = start + ms * MS;
-            delivered.extend(motion.drain_stalled_touch(at));
+            if let Some((last, delta)) = motion.drain_stalled_touch(at) {
+                assert_eq!(last, start + if ms == 89 { MS } else { 89 * MS });
+                delivered.push(delta);
+            }
             motion.push_precise(at, (dx, 0.));
         }
         delivered.extend(motion.flush());

@@ -4094,13 +4094,15 @@ impl Host {
                     let now = self.wheel_tape.borrow().happened.unwrap_or(now);
                     #[cfg(target_os = "macos")]
                     if continuing_touch {
-                        if let Some((delta_x, delta_y)) = self.scroll.drain_stalled_touch(now) {
+                        if let Some((last, (delta_x, delta_y))) = self.scroll.drain_stalled_touch(now) {
                             let (x, y) = self.scroll.position;
-                            self.dispatch(InputEvent::Scroll {
-                                x,
-                                y,
-                                delta_x,
-                                delta_y,
+                            zgx::input::Trackpad::with_buffered_motion(last, || {
+                                self.dispatch(InputEvent::Scroll {
+                                    x,
+                                    y,
+                                    delta_x,
+                                    delta_y,
+                                })
                             })?;
                         }
                     }
