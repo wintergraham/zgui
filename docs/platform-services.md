@@ -78,7 +78,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A selected `MenuAction` routes through the focused component's typed action
 handlers first. Call `prevent_default()` there to mark it handled; otherwise
-`WindowContext::on_menu_action` receives it. Native macOS selection targets the
+`WindowContext::on_menu_action` receives it. `on_menu_action_held` is the same, told
+also whether the shortcut is held and repeating, so a toggle can answer the first press alone. Native macOS selection targets the
 focused live window; explicit `WindowHandle::dispatch_menu_action` targets that
 handle's window. Unknown and disabled identifiers do not dispatch. `WindowFactory::set_menus` replaces the validated model for current and future
 windows. `set_menu_state(action, enabled, checked)` updates command state without

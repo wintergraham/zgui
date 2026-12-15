@@ -268,6 +268,9 @@ mod win {
     /// Resize bands inside a frameless window's edges, in logical pixels:
     /// it has no frame outside them to take the pointer.
     const RESIZE_BAND: f64 = 5.;
+    /// How far along an edge from a corner resizes both ways, as a framed
+    /// window's corners do: the band's own square is too small to find.
+    const RESIZE_CORNER: f64 = 16.;
     /// Windows 11's window corner radius, in logical pixels.
     const CORNER_RADIUS: f64 = 8.;
 
@@ -876,16 +879,21 @@ mod win {
                 });
             }
         }
-        Some(match (top, bottom, left, right) {
+        if !(top || bottom || left || right) {
+            return None;
+        }
+        let reach = (RESIZE_CORNER * scale).round() as i32;
+        let (by_left, by_right) = (x < reach, x >= width - reach);
+        let (by_top, by_bottom) = (y < reach, y >= height - reach);
+        Some(match (by_top, by_bottom, by_left, by_right) {
             (true, _, true, _) => HTTOPLEFT,
             (true, _, _, true) => HTTOPRIGHT,
             (_, true, true, _) => HTBOTTOMLEFT,
             (_, true, _, true) => HTBOTTOMRIGHT,
-            (true, ..) => HTTOP,
-            (_, true, ..) => HTBOTTOM,
-            (.., true, _) => HTLEFT,
-            (.., true) => HTRIGHT,
-            _ => return None,
+            _ if top => HTTOP,
+            _ if bottom => HTBOTTOM,
+            _ if left => HTLEFT,
+            _ => HTRIGHT,
         })
     }
 
@@ -1263,14 +1271,22 @@ mod win {
             // The buttons, 46 wide from the right, 32 tall; the outermost
             // pixel stays the resize band.
             assert_eq!(at(790, 10), Some(HTCLOSE));
-            assert_eq!(at(799, 10), Some(HTRIGHT));
+            assert_eq!(at(799, 10), Some(HTTOPRIGHT));
+            assert_eq!(at(799, 20), Some(HTRIGHT));
             assert_eq!(at(799, 2), Some(HTTOPRIGHT));
             assert_eq!(at(740, 10), Some(HTMAXBUTTON));
             assert_eq!(at(700, 10), Some(HTMINBUTTON));
             assert_eq!(at(640, 10), None, "left of the buttons");
             assert_eq!(at(790, 40), None, "below the buttons");
             // Without buttons (`Titlebar::Hidden`) the corner resizes.
-            assert_eq!(hit((790, 2), size, 1., false, false, false), Some(HTTOP));
+            let bare = |x, y| hit((x, y), size, 1., false, false, false);
+            assert_eq!(bare(770, 2), Some(HTTOP));
+            // A corner reaches 16 along both its edges, and no further in.
+            assert_eq!(bare(790, 2), Some(HTTOPRIGHT));
+            assert_eq!(bare(799, 15), Some(HTTOPRIGHT));
+            assert_eq!(bare(799, 16), Some(HTRIGHT));
+            assert_eq!(bare(15, 599), Some(HTBOTTOMLEFT));
+            assert_eq!(bare(10, 590), None);
         }
 
         #[test]
