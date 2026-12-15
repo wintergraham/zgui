@@ -861,6 +861,11 @@ impl Scene {
                     force_width: Some(child_layout.size.width),
                     force_height: Some(child_layout.size.height),
                 };
+                // Taffy has already fixed this box. Arrange (or shift)
+                // obtains the full measurement under these constraints
+                // when this placement is used. Doing it here too lays out
+                // descendants for every discarded probe of the parent.
+                // Hidden subtrees still need their special zero layout.
                 if self
                     .node(child)
                     .style
@@ -869,8 +874,6 @@ impl Scene {
                     .is_some_and(|options| options.display == Some(ViewDisplay::None))
                 {
                     self.measure_hidden(child, child_constraints);
-                } else {
-                    self.measure(child, child_constraints);
                 }
                 (
                     child,
