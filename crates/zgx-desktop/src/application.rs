@@ -1120,6 +1120,34 @@ fn scroll_event_times() -> Option<(f64, f64)> {
     (event.r#type() == NSEventType::ScrollWheel)
         .then(|| (unsafe { CACurrentMediaTime() }, event.timestamp()))
 }
+/// winit calls both the first finger motion and the first momentum event
+/// Started. AppKit still distinguishes them during native scroll dispatch.
+/// A queued event may no longer be current, so only trust matching starts.
+#[cfg(target_os = "macos")]
+fn momentum_start(window: Option<isize>, delta: MouseScrollDelta, scale: f64) -> Option<bool> {
+    use objc2_app_kit::{NSApplication, NSEventPhase, NSEventType};
+    let app = NSApplication::sharedApplication(objc2::MainThreadMarker::new()?);
+    let event = app.currentEvent()?;
+    if event.r#type() != NSEventType::ScrollWheel
+        || Some(event.windowNumber()) != window
+        || !event.hasPreciseScrollingDeltas()
+    {
+        return None;
+    }
+    // Use the same conversion as winit's scrollWheel: handler.
+    let points = LogicalPosition::new(event.scrollingDeltaX(), event.scrollingDeltaY());
+    if MouseScrollDelta::PixelDelta(points.to_physical(scale)) != delta {
+        return None;
+    }
+    let start = NSEventPhase::Began | NSEventPhase::MayBegin;
+    if event.momentumPhase().intersects(start) {
+        Some(true)
+    } else if event.phase().intersects(start) {
+        Some(false)
+    } else {
+        None
+    }
+}
 /// The refresh point steady frames present at (see `Host::refresh_grid`),
 /// and when they render before it.
 #[cfg(target_os = "macos")]
@@ -4042,10 +4070,25 @@ impl Host {
                 );
                 // A trackpad gesture's phase: its start goes before its
                 // motion, its end after all of it.
+                #[cfg(target_os = "macos")]
+                let continuing_touch = matches!(self.trackpad, Trackpad::Fingers)
+                    && phase != winit::event::TouchPhase::Started
+                    && matches!(delta, MouseScrollDelta::PixelDelta(_));
                 let gesture = if cfg!(target_os = "macos")
                     && matches!(delta, MouseScrollDelta::PixelDelta(_))
                 {
-                    self.trackpad.phase(phase, std::time::Instant::now())
+                    #[cfg(target_os = "macos")]
+                    let momentum = if phase == winit::event::TouchPhase::Started
+                        && matches!(self.trackpad, Trackpad::Lifted(_))
+                        && self.wheel_tape.borrow().happened.is_none()
+                    {
+                        momentum_start(self.window_number, delta, self.scale_factor)
+                    } else {
+                        None
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let momentum = None;
+                    self.trackpad.phase(phase, std::time::Instant::now(), momentum)
                 } else {
                     None
                 };
@@ -4096,6 +4139,20 @@ impl Host {
                     };
                     // A tape's event happened when the tape says.
                     let now = self.wheel_tape.borrow().happened.unwrap_or(now);
+                    #[cfg(target_os = "macos")]
+                    if continuing_touch {
+                        if let Some((last, (delta_x, delta_y))) = self.scroll.drain_stalled_touch(now) {
+                            let (x, y) = self.scroll.position;
+                            zgx::input::Trackpad::with_buffered_motion(last, || {
+                                self.dispatch(InputEvent::Scroll {
+                                    x,
+                                    y,
+                                    delta_x,
+                                    delta_y,
+                                })
+                            })?;
+                        }
+                    }
                     self.scroll.position = self.cursor;
                     match delta {
                         MouseScrollDelta::PixelDelta(_) => self.scroll.push_precise(now, (dx, dy)),
@@ -7063,13 +7120,16 @@ impl Trackpad {
         &mut self,
         phase: winit::event::TouchPhase,
         now: std::time::Instant,
+        momentum: Option<bool>,
     ) -> Option<zgx::input::ScrollGesture> {
         use winit::event::TouchPhase;
         use zgx::input::ScrollGesture;
         const MOMENTUM: std::time::Duration = std::time::Duration::from_millis(50);
         let (next, gesture) = match (phase, *self) {
+            // A blocked main thread can deliver the coast long after lift.
+            // Estimate from arrival times only for tapes and missing phases.
             (TouchPhase::Started, Trackpad::Lifted(at))
-                if now.saturating_duration_since(at) < MOMENTUM =>
+                if momentum.unwrap_or_else(|| now.saturating_duration_since(at) < MOMENTUM) =>
             {
                 (Trackpad::Momentum, Some(ScrollGesture::MomentumBegan))
             }
@@ -7859,17 +7919,25 @@ mod tests {
         let start = std::time::Instant::now();
         let at = |ms| start + std::time::Duration::from_millis(ms);
         let mut pad = Trackpad::Idle;
-        assert_eq!(pad.phase(Started, at(0)), Some(Began));
-        assert_eq!(pad.phase(Moved, at(8)), None);
-        assert_eq!(pad.phase(Ended, at(16)), Some(G::Ended));
+        assert_eq!(pad.phase(Started, at(0), None), Some(Began));
+        assert_eq!(pad.phase(Moved, at(8), None), None);
+        assert_eq!(pad.phase(Ended, at(16), None), Some(G::Ended));
         // A start right after the lift is the flick's momentum.
-        assert_eq!(pad.phase(Started, at(24)), Some(MomentumBegan));
-        assert_eq!(pad.phase(Moved, at(32)), None);
-        assert_eq!(pad.phase(Ended, at(400)), Some(MomentumEnded));
+        assert_eq!(pad.phase(Started, at(24), None), Some(MomentumBegan));
+        assert_eq!(pad.phase(Moved, at(32), None), None);
+        assert_eq!(pad.phase(Ended, at(400), None), Some(MomentumEnded));
         // Lifted without a flick, a later touch is a new gesture.
-        assert_eq!(pad.phase(Started, at(1000)), Some(Began));
-        assert_eq!(pad.phase(Ended, at(1100)), Some(G::Ended));
-        assert_eq!(pad.phase(Started, at(1500)), Some(Began));
+        assert_eq!(pad.phase(Started, at(1000), None), Some(Began));
+        assert_eq!(pad.phase(Ended, at(1100), None), Some(G::Ended));
+        assert_eq!(pad.phase(Started, at(1500), None), Some(Began));
+        assert_eq!(pad.phase(Ended, at(1520), None), Some(G::Ended));
+        // A stalled switch delays a native coast beyond the fallback
+        // window. A fresh touch can also come sooner than the estimate.
+        assert_eq!(pad.phase(Started, at(1601), Some(true)), Some(MomentumBegan));
+        assert_eq!(pad.phase(Ended, at(1610), None), Some(MomentumEnded));
+        assert_eq!(pad.phase(Started, at(1615), None), Some(Began));
+        assert_eq!(pad.phase(Ended, at(1620), None), Some(G::Ended));
+        assert_eq!(pad.phase(Started, at(1640), Some(false)), Some(Began));
     }
     #[test]
     fn wheel_down_is_positive_in_logical_scene_coordinates() {

@@ -106,6 +106,29 @@ impl ScrollResampler {
                 .last_input
                 .is_some_and(|at| now.duration_since(at) < LINGER)
     }
+    /// A busy main thread can hear consecutive batches of the same touch
+    /// more than STALL apart without processing a refresh in between. Send
+    /// the previous batch at its own pointer position before push_precise
+    /// resets the interpolation window. Leave discrete wheel easing alone.
+    #[cfg(target_os = "macos")]
+    pub fn drain_stalled_touch(&mut self, now: Instant) -> Option<(Instant, (f32, f32))> {
+        // A wheel event can also have changed the target in the meantime.
+        let last = self.points.back()?.0;
+        if self.applied == self.received
+            || self.last_input != Some(last)
+            || self.wheel_at.is_some()
+            || now.saturating_duration_since(last) < STALL
+        {
+            return None;
+        }
+        let delta = (
+            self.received.0 - self.applied.0,
+            self.received.1 - self.applied.1,
+        );
+        self.applied = self.received;
+        self.points.clear();
+        Some((last, delta))
+    }
     /// Buffer pixel-precise motion that arrived at `now`.
     pub fn push_precise(&mut self, now: Instant, delta: (f32, f32)) {
         // Never before the event ahead of it (`SentTimes` dates events back).
@@ -330,6 +353,27 @@ mod tests {
         let rest = resampler.sample(start + 200 * MS).unwrap_or_default().1;
         assert!((first + rest - 24.).abs() < 1e-3);
         assert!(!resampler.pending());
+    }
+
+    // A short cancelled swipe received in batches with no refresh before
+    // lift. The last two points alone would not pass the axis threshold.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn touch_batches_across_a_stall_keep_their_motion() {
+        let start = Instant::now();
+        let mut motion = ScrollResampler::default();
+        let mut delivered = Vec::new();
+        for (ms, dx) in [(0, 0.), (1, 4.), (89, 3.), (283, 2.), (284, 0.)] {
+            let at = start + ms * MS;
+            if let Some((last, delta)) = motion.drain_stalled_touch(at) {
+                assert_eq!(last, start + if ms == 89 { MS } else { 89 * MS });
+                delivered.push(delta);
+            }
+            motion.push_precise(at, (dx, 0.));
+        }
+        delivered.extend(motion.flush());
+        assert_eq!(delivered, [(4., 0.), (3., 0.), (2., 0.)]);
+        assert!(!motion.pending());
     }
 
     #[test]

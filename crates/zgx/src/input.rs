@@ -12,6 +12,7 @@ use std::{
 thread_local! {
     /// How many times `answer_now` was called.
     static ANSWERS: Cell<u64> = const { Cell::new(0) };
+    static BUFFERED_MOTION: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 /// Draw what changed this turn at once, as the answer to a press or a key
 /// does, rather than at the next refresh: for input that reached the app some
@@ -145,6 +146,26 @@ pub enum Trackpad {
     Momentum,
 }
 impl Trackpad {
+    /// Dispatch the tail of a stalled batch with the time of its last input.
+    /// A gesture recognizer can then distinguish a pause from a fresh flick.
+    #[doc(hidden)]
+    pub fn with_buffered_motion<R>(at: Instant, dispatch: impl FnOnce() -> R) -> R {
+        struct Reset(Option<Instant>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BUFFERED_MOTION.set(self.0);
+            }
+        }
+        let _reset = Reset(BUFFERED_MOTION.replace(Some(at)));
+        dispatch()
+    }
+
+    /// Age of a buffered scroll batch, only while dispatching it.
+    #[doc(hidden)]
+    pub fn buffered_motion_age() -> Option<Duration> {
+        BUFFERED_MOTION.get().map(|at| at.elapsed())
+    }
+
     /// What the trackpad is doing in `runtime`'s windows now, followed:
     /// read in an effect, it runs again as the phase changes. Its windows
     /// share it (they share one trackpad); a script host, which has the
