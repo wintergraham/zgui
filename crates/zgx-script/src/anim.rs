@@ -79,6 +79,7 @@ pub(crate) fn drive(cx: &mut Context, anim: &Anim) -> Signal<f32> {
                     Some(hz) => frames.next().max_rate(hz).await,
                     None => frames.next().await,
                 };
+                let start = zgx::frame::loop_start(start);
                 let cycles = (frame.time - start).as_secs_f32() * 1000. / ms;
                 let phase = if yoyo {
                     let p = cycles % 2.;

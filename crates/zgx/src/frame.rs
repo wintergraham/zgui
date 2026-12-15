@@ -64,6 +64,22 @@ struct Waiter {
     frame: Option<Frame>,
 }
 
+thread_local! {
+    /// When `restart_loops` last ran on this thread.
+    static RESTARTED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+/// Every endless animation that goes by when it started (a loop, a mask's
+/// sweep) starts now instead, on this thread: for drawing the same picture
+/// whatever was drawn before.
+pub fn restart_loops() {
+    RESTARTED.set(Some(Instant::now()));
+}
+/// When an endless animation that started at `start` did, since the last
+/// [`restart_loops`].
+pub fn loop_start(start: Instant) -> Instant {
+    RESTARTED.get().map_or(start, |at| start.max(at))
+}
+
 impl FrameClock {
     /// A clock with no requests waiting.
     pub fn new() -> Self {

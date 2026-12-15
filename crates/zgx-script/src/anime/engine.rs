@@ -308,7 +308,7 @@ impl Clip {
     ) -> Rc<Self> {
         let id = engine.next_id.get() + 1;
         engine.next_id.set(id);
-        Rc::new(Self {
+        let clip = Rc::new(Self {
             id,
             engine: Rc::downgrade(engine),
             owner,
@@ -327,7 +327,9 @@ impl Clip {
             keep: RefCell::default(),
             site: RefCell::default(),
             deferring: Cell::new(false),
-        })
+        });
+        engine.note_made(&clip);
+        clip
     }
     pub fn engine(&self) -> Option<Rc<Engine>> {
         self.engine.upgrade()
@@ -969,6 +971,8 @@ pub(crate) struct Engine {
     pending: RefCell<Vec<Rc<dyn Fn() -> bool>>>,
     /// Clips kept without playing (scroll-linked), until their script goes.
     held: RefCell<Vec<Rc<Clip>>>,
+    /// Every clip made, playing or not, for `restart_loops`: kept only for a host that asks (`keep_made`).
+    made: RefCell<Option<Vec<Weak<Clip>>>>,
     /// Scopes being added to (`createScope():add(fn)`), innermost last.
     pub(crate) scopes: RefCell<Vec<(Option<mlua::Table>, Weak<super::api::Scope>)>>,
 }
@@ -999,6 +1003,7 @@ impl Engine {
             tickers: RefCell::default(),
             pending: RefCell::default(),
             held: RefCell::default(),
+            made: RefCell::default(),
             scopes: RefCell::default(),
         })
     }
@@ -1044,6 +1049,43 @@ impl Engine {
             rate = Some(rate.map_or(cap, |r: f64| r.max(cap)));
         }
         rate
+    }
+    pub fn keep_made(&self) {
+        self.made.borrow_mut().get_or_insert_default();
+    }
+    fn note_made(&self, clip: &Rc<Clip>) {
+        if let Some(made) = &mut *self.made.borrow_mut() {
+            // The ones gone are let go as the list would grow.
+            if made.len() == made.capacity() {
+                made.retain(|c| c.strong_count() > 0);
+            }
+            made.push(Rc::downgrade(clip));
+        }
+    }
+    /// Takes every endless loop back to its start, playing or paused, as it
+    /// was made: see [`ScriptHost::restart_clocks`](crate::ScriptHost::restart_clocks).
+    pub fn restart_loops(&self) {
+        let made: Vec<_> = self.made.borrow().iter().flatten().filter_map(Weak::upgrade).collect();
+        self.runtime.clone().batch(|| {
+            for clip in made {
+                let s = clip.state.borrow();
+                if s.completed || !s.advanced && s.time == 0. || clip.timing.borrow().loops.is_finite() {
+                    continue;
+                }
+                let shows = s.began;
+                drop(s);
+                {
+                    let mut s = clip.state.borrow_mut();
+                    (s.time, s.iteration, s.banked, s.rendered) = (0., 0., 0., None);
+                }
+                if shows {
+                    clip.render(0., self, true);
+                }
+            }
+            self.flush();
+        });
+        self.unseen.set(false);
+        self.wake.notify();
     }
     pub fn is_active(&self) -> bool {
         !self.paused.get()
@@ -1161,6 +1203,14 @@ impl Engine {
                 if self.elements.mounted_since_watch() {
                     self.attach_pending();
                 }
+            }
+            // A host whose clocks restart: each frame is as late as it says and comes to every clip, whatever else
+            // plays, so a clip's time is its own.
+            if self.made.borrow().is_some() {
+                let before = frames.last();
+                let frame = frames.next().await;
+                self.tick(before.map_or(0., |b| (frame.time - b.time).as_secs_f64() * 1000.));
+                continue;
             }
             let mut last: Option<Instant> = None;
             let mut stalled = false;

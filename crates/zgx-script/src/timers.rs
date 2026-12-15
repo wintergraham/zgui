@@ -51,6 +51,46 @@ pub(crate) struct Timers {
     pending: RefCell<Vec<Pending>>,
     /// `set_paused`'s hold on every timer: `fire`s wait it out.
     gate: Rc<Gate>,
+    /// Moves on for every timer to wait its whole time again (`restart`).
+    round: Rc<Round>,
+}
+/// How often `Timers::restart` ran, and who is waiting to hear of it.
+#[derive(Default)]
+struct Round {
+    /// A host that restarts its timers (`Timers::keep`): no other lists them.
+    on: Cell<bool>,
+    number: Cell<u64>,
+    /// A waker per waiting timer, which each poll adds anew.
+    wakers: RefCell<Vec<std::task::Waker>>,
+}
+impl Round {
+    /// `period` from now, or from the last `Timers::restart` since.
+    async fn wait(&self, period: Duration) {
+        if !self.on.get() {
+            return zgx::timer::sleep(period).await;
+        }
+        loop {
+            let from = self.number.get();
+            let mut sleep = std::pin::pin!(zgx::timer::sleep(period));
+            let restarted = std::future::poll_fn(|cx| {
+                if self.number.get() != from {
+                    return Poll::Ready(true);
+                }
+                if sleep.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(false);
+                }
+                let mut wakers = self.wakers.borrow_mut();
+                if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                    wakers.push(cx.waker().clone());
+                }
+                Poll::Pending
+            })
+            .await;
+            if !restarted {
+                return;
+            }
+        }
+    }
 }
 impl Timers {
     pub fn set_tasks(&self, tasks: zgx::compose::Tasks) {
@@ -64,6 +104,17 @@ impl Timers {
     /// already made wait out the pause.
     pub fn set_paused(&self, paused: bool) {
         self.gate.set(paused);
+    }
+    /// Keep what `restart` needs, for timers started from now on.
+    pub fn keep(&self) {
+        self.round.on.set(true);
+    }
+    /// Every timer waits its whole time again from now.
+    pub fn restart(&self) {
+        self.round.number.set(self.round.number.get() + 1);
+        for waker in self.round.wakers.take() {
+            waker.wake();
+        }
     }
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + 'static) {
         match &*self.tasks.borrow() {
@@ -81,10 +132,10 @@ impl Timers {
     ) -> Stop {
         let alive = Rc::new(Cell::new(true));
         let running = alive.clone();
-        let gate = self.gate.clone();
+        let (gate, round) = (self.gate.clone(), self.round.clone());
         self.spawn(async move {
             loop {
-                zgx::timer::sleep(period).await;
+                round.wait(period).await;
                 if !running.get() {
                     return;
                 }

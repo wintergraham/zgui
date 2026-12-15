@@ -5927,6 +5927,7 @@ impl NodeHandle {
                 // The style's offset is where each sweep starts; a restyle
                 // puts it back there.
                 let origin = *from.get_or_insert(mask.offset);
+                let start = crate::frame::loop_start(start);
                 let t =
                     (frame.time.saturating_duration_since(start).as_secs_f64() % period) / period;
                 mask.offset = (origin.0 + by.0 * t as f32, origin.1 + by.1 * t as f32);

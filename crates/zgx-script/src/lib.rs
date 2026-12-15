@@ -1279,6 +1279,27 @@ impl ScriptHost {
     pub fn error_banner(self, show: bool) -> Self {
         self.configure(|inner| inner.show_errors = show)
     }
+    /// Keeps what [`restart_clocks`](Self::restart_clocks) needs. Before the
+    /// scripts load.
+    pub fn restartable(self) -> Self {
+        self.0.engine.keep_made();
+        self.0.timers.keep();
+        self
+    }
+    /// Every endless animation goes back to its start: where it is from now
+    /// on doesn't depend on how long it has been up. For drawing one state
+    /// after another from one load of the scripts
+    /// ([`restartable`](Self::restartable)).
+    pub fn restart_loops(&self) {
+        self.0.engine.restart_loops();
+        zgx::frame::restart_loops();
+    }
+    /// The same, and every `ui.every` and `ui.after` waits its whole time
+    /// again.
+    pub fn restart_clocks(&self) {
+        self.restart_loops();
+        self.0.timers.restart();
+    }
     /// Call `hook` with each script error (a failed load, an error in a
     /// handler): for an app's log or crash reports.
     pub fn on_error(&self, hook: impl Fn(&str) + 'static) {
