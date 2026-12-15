@@ -131,15 +131,26 @@ where
             }),
     };
 
-    // Measure node
-    let measured_size = measure_function(
-        match run_mode {
-            RunMode::ComputeSize => known_dimensions,
-            RunMode::PerformLayout => Size::NONE,
-            RunMode::PerformHiddenLayout => unreachable!(),
-        },
-        available_space,
-    );
+    // zgx: if both dimensions are fixed and margins cannot collapse
+    // through the leaf, only the optional content size uses this probe.
+    // Keep the usual clamping and aspect ratio calculation below.
+    let measured_size = if !cfg!(feature = "content_size")
+        && has_styles_preventing_being_collapsed_through
+        && node_size.width.is_some()
+        && node_size.height.is_some()
+        && run_mode == RunMode::PerformLayout
+    {
+        Size::ZERO
+    } else {
+        measure_function(
+            match run_mode {
+                RunMode::ComputeSize => known_dimensions,
+                RunMode::PerformLayout => Size::NONE,
+                RunMode::PerformHiddenLayout => unreachable!(),
+            },
+            available_space,
+        )
+    };
     let clamped_size = known_dimensions
         .or(node_size)
         .unwrap_or(measured_size + content_box_inset.sum_axes())

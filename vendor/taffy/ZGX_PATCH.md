@@ -20,5 +20,11 @@ the gaps.
    sets each item's offset to the gap before it (none before the first;
    the last in a reversed line), then adds its auto margins as before.
 
-Drop the fork when a taffy release keeps the gaps (the zgx test is
-`crates/zgx/tests/layout_gaps.rs`).
+2. In `src/compute/leaf.rs`, when built without `content_size`, omit
+   the final measurement of a leaf whose two dimensions are already
+   known and whose margins cannot collapse through it. zgx reads only
+   the allocated boxes. Each leaf can itself be a whole zgx tree.
+
+Before dropping the fork, check both the gaps
+(`crates/zgx/tests/layout_gaps.rs`) and the cost of measuring nested
+flex and grid containers.
