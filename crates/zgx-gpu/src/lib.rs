@@ -8073,6 +8073,9 @@ impl GpuRenderer {
     fn flush_pending(&self) {
         #[cfg(target_os = "macos")]
         self.finish_direct();
+        self.submit_pending();
+    }
+    fn submit_pending(&self) {
         let Some(mut pending) = self.pending.borrow_mut().take() else {
             return;
         };
@@ -10392,7 +10395,7 @@ impl GpuRenderer {
         if let Some(mapped) = self.mapped.as_mut() {
             mapped.get_mut().submitted();
         }
-        let mut pixels = self.read_texture(&drawable)?;
+        let mut pixels = self.copy_texture(&drawable).rgba()?;
         for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
@@ -10404,9 +10407,21 @@ impl GpuRenderer {
             return Err(GpuError::device_lost(&reason));
         }
         self.flush_pending();
-        self.read_texture(&self.target)
+        self.copy_texture(&self.target).rgba()
     }
-    fn read_texture(&self, texture: &wgpu::Texture) -> Result<Vec<u8>, GpuError> {
+    /// Queue a copy of the current target into CPU-readable memory. The
+    /// caller can prepare another frame before it needs the pixels.
+    pub fn begin_readback(&self) -> Result<PendingReadback, GpuError> {
+        if let Some(reason) = self.context.lost() {
+            return Err(GpuError::device_lost(&reason));
+        }
+        // Direct Metal frames are already committed on the very same
+        // queue. Leave their completion bookkeeping to the usual flush
+        // before any of their resources are written again.
+        self.submit_pending();
+        Ok(self.copy_texture(&self.target))
+    }
+    fn copy_texture(&self, texture: &wgpu::Texture) -> PendingReadback {
         let stride = (self.width * 4).div_ceil(256) * 256;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
@@ -10427,31 +10442,68 @@ impl GpuRenderer {
             },
             texture.size(),
         );
-        self.queue.submit([encoder.finish()]);
+        let submission = self.queue.submit([encoder.finish()]);
         let (tx, rx) = std::sync::mpsc::channel();
         buffer.map_async(wgpu::MapMode::Read, .., move |r| {
             let _ = tx.send(r);
         });
+        PendingReadback {
+            device: self.device.clone(),
+            buffer,
+            submission,
+            rx,
+            stride: stride as usize,
+            width: self.width as usize,
+            bgra: texture.format() == wgpu::TextureFormat::Bgra8Unorm,
+        }
+    }
+}
+
+/// A snapshot in flight, independent of subsequent renders and resizes.
+pub struct PendingReadback {
+    device: wgpu::Device,
+    buffer: wgpu::Buffer,
+    submission: wgpu::SubmissionIndex,
+    rx: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    stride: usize,
+    width: usize,
+    bgra: bool,
+}
+impl PendingReadback {
+    /// Wait for the copy and read the mapped target directly, in
+    /// premultiplied BGRA8 rows with the given byte stride.
+    pub fn with_bgra<T>(self, read: impl FnOnce(&[u8], usize) -> T) -> Result<T, GpuError> {
         self.device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(self.submission),
+                timeout: None,
+            })
             .map_err(|e| GpuError(e.to_string()))?;
-        rx.recv()
+        self.rx
+            .recv()
             .map_err(|e| GpuError(e.to_string()))?
             .map_err(|e| GpuError(e.to_string()))?;
-        let mapped = buffer.get_mapped_range(..);
-        let mut pixels = Vec::with_capacity((self.width * self.height * 4) as usize);
-        for row in mapped.chunks(stride as usize) {
-            pixels.extend_from_slice(&row[..self.width as usize * 4]);
-        }
-        // Retained textures are BGRA (see `FORMAT`); callers read RGBA.
-        if texture.format() == wgpu::TextureFormat::Bgra8Unorm {
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
-        }
+        let mapped = self.buffer.get_mapped_range(..);
+        let result = read(&mapped, self.stride);
         drop(mapped);
-        buffer.unmap();
-        Ok(pixels)
+        self.buffer.unmap();
+        Ok(result)
+    }
+    /// Wait for tightly packed RGBA pixels, as in `GpuRenderer::readback`.
+    pub fn rgba(self) -> Result<Vec<u8>, GpuError> {
+        let (width, bgra) = (self.width, self.bgra);
+        self.with_bgra(|mapped, stride| {
+            let mut pixels = Vec::with_capacity(mapped.len() / stride * width * 4);
+            for row in mapped.chunks_exact(stride) {
+                pixels.extend_from_slice(&row[..width * 4]);
+            }
+            if bgra {
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+            }
+            pixels
+        })
     }
 }
 /// The most bytes of image textures (and native surfaces) one frame may
