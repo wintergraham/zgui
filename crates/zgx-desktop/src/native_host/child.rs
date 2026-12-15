@@ -614,7 +614,10 @@ impl Surfaces {
                     let _ = SetFocus(Some(hwnd));
                 }
             }
-        } else if self.focused_view().is_some() {
+        } else if now.is_some() && self.focused_view().is_some() {
+            // Onto zgx content only: focus that went nowhere (the focused node
+            // was taken down, as a closing page's field is) leaves the keyboard
+            // where the app put it, often a native view it just focused.
             unsafe {
                 let _ = SetFocus(Some(self.parent));
             }
