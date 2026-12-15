@@ -3353,6 +3353,10 @@ fn with_events(
                     && let Ok(t) = point(*x, *y)
                     && t.set("dx", *delta_x)
                         .and_then(|_| t.set("dy", *delta_y))
+                        .and_then(|_| match zgx::input::Trackpad::buffered_motion_age() {
+                            Some(age) => t.set("age_ms", age.as_secs_f64() * 1000.),
+                            None => Ok(()),
+                        })
                         .is_ok()
                     && run(h, &vm, &actions, t).is_some_and(|v| v.as_boolean() == Some(true))
                 {

@@ -5684,6 +5684,10 @@ fn editor_word_segment(text: &str, index: usize) -> (usize, usize) {
         .find(|(start, segment)| index < start + segment.len())
         .or_else(|| text.split_word_bound_indices().next_back())
         .unwrap_or((0, ""));
+    let (start, segment) = crate::text_edit::word_parts(segment, crate::text_edit::DOTS_END_WORDS)
+        .map(|(at, part)| (start + at, part))
+        .find(|(at, part)| (*at..at + part.len()).contains(&index))
+        .unwrap_or((start, segment));
     let end = start + segment.len();
     let start = text
         .grapheme_indices(true)

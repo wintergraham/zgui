@@ -1083,6 +1083,18 @@ fn offer_key(event: &objc2_app_kit::NSEvent) -> bool {
             .is_some_and(|menu| menu.performKeyEquivalent(event))
 }
 /// Test hook: ⌘`key` pressed before the menu bar is made, as the host
+/// Whether AppKit is dispatching a key that is held and repeating.
+#[cfg(target_os = "macos")]
+pub(crate) fn current_key_held() -> bool {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return false;
+    };
+    objc2_app_kit::NSApplication::sharedApplication(mtm)
+        .currentEvent()
+        .is_some_and(|event| {
+            event.r#type() == objc2_app_kit::NSEventType::KeyDown && event.isARepeat()
+        })
+}
 /// handles one (`WindowManager::window_event_turn`): `menus` are made the
 /// menu bar then and offered the key. Whether an item took it.
 #[cfg(target_os = "macos")]

@@ -147,7 +147,8 @@ enum Event {
     /// An event, with the token of the launch that sent it (Linux).
     Application(crate::ApplicationEvent, Option<String>),
     MenuAction(u64, crate::MenuAction),
-    MenuFallback(u64, crate::MenuAction),
+    /// With whether its key is held and repeating.
+    MenuFallback(u64, crate::MenuAction, bool),
     MenusChanged,
     #[cfg(target_os = "linux")]
     NativeFiles(u64, crate::wayland_data::FileEvent),
@@ -155,7 +156,8 @@ enum Event {
     #[cfg(target_os = "linux")]
     AppearanceChanged,
     #[cfg(target_os = "macos")]
-    NativeMenuAction(crate::MenuAction),
+    /// With whether its key is held and repeating.
+    NativeMenuAction(crate::MenuAction, bool),
     Wake(u64),
     /// The window's zoom changed (`Ui::set_zoom`): its content scale follows.
     Zoom(u64),
@@ -675,11 +677,17 @@ pub struct WindowContext {
     native_diagnostics: crate::native_host::NativeDiagnosticsHandle,
     close_requested: Option<Box<dyn FnMut() -> bool>>,
     closed: Option<Box<dyn FnOnce()>>,
-    menu_action: Option<Box<dyn FnMut(crate::MenuAction)>>,
+    menu_action: Option<Box<dyn FnMut(crate::MenuAction, bool)>>,
 }
 impl WindowContext {
     /// Application command fallback after focused component action routing.
-    pub fn on_menu_action(&mut self, handler: impl FnMut(crate::MenuAction) + 'static) {
+    pub fn on_menu_action(&mut self, mut handler: impl FnMut(crate::MenuAction) + 'static) {
+        self.on_menu_action_held(move |action, _| handler(action));
+    }
+    /// [`Self::on_menu_action`], told too whether the action's shortcut is held
+    /// and repeating: a command that switches something on and off answers the
+    /// first press alone, one that steps along goes on with each.
+    pub fn on_menu_action_held(&mut self, handler: impl FnMut(crate::MenuAction, bool) + 'static) {
         self.menu_action = Some(Box::new(handler));
     }
     /// A rendered menu bar for Linux; macOS normally uses the system menu bar.
@@ -914,7 +922,9 @@ impl Application {
         {
             let wake = proxy.clone();
             muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
-                let _ = wake.send_event(Event::NativeMenuAction(crate::MenuAction(event.id.0)));
+                let held = crate::app_menu::current_key_held();
+                let _ =
+                    wake.send_event(Event::NativeMenuAction(crate::MenuAction(event.id.0), held));
             }));
             // With none of the app's own, still the application and Window
             // menus every Mac app has: checked now, made once the first frame
@@ -1092,6 +1102,34 @@ fn scroll_event_times() -> Option<(f64, f64)> {
     // SAFETY: reads the uptime clock, the one event timestamps are in.
     (event.r#type() == NSEventType::ScrollWheel)
         .then(|| (unsafe { CACurrentMediaTime() }, event.timestamp()))
+}
+/// winit calls both the first finger motion and the first momentum event
+/// Started. AppKit still distinguishes them during native scroll dispatch.
+/// A queued event may no longer be current, so only trust matching starts.
+#[cfg(target_os = "macos")]
+fn momentum_start(window: Option<isize>, delta: MouseScrollDelta, scale: f64) -> Option<bool> {
+    use objc2_app_kit::{NSApplication, NSEventPhase, NSEventType};
+    let app = NSApplication::sharedApplication(objc2::MainThreadMarker::new()?);
+    let event = app.currentEvent()?;
+    if event.r#type() != NSEventType::ScrollWheel
+        || Some(event.windowNumber()) != window
+        || !event.hasPreciseScrollingDeltas()
+    {
+        return None;
+    }
+    // Use the same conversion as winit's scrollWheel: handler.
+    let points = LogicalPosition::new(event.scrollingDeltaX(), event.scrollingDeltaY());
+    if MouseScrollDelta::PixelDelta(points.to_physical(scale)) != delta {
+        return None;
+    }
+    let start = NSEventPhase::Began | NSEventPhase::MayBegin;
+    if event.momentumPhase().intersects(start) {
+        Some(true)
+    } else if event.phase().intersects(start) {
+        Some(false)
+    } else {
+        None
+    }
 }
 /// The refresh point steady frames present at (see `Host::refresh_grid`),
 /// and when they render before it.
@@ -1365,11 +1403,23 @@ fn appearance_of(theme: winit::window::Theme) -> zgx::theme::Appearance {
         winit::window::Theme::Dark => zgx::theme::Appearance::Dark,
     }
 }
+/// The menus' shortcuts as `options`' window binds them. A panel binds none:
+/// its Command keys are its own (`WindowOptions::panel`), and bound here they
+/// would be taken before its views hear them.
+fn menu_keys(options: &WindowOptions, menus: &[crate::AppMenu]) -> zgx::actions::Keymap {
+    if cfg!(target_os = "macos") && options.panel {
+        return zgx::actions::Keymap::new();
+    }
+    crate::app_menu::keymap(menus)
+}
 struct Host {
     #[cfg(target_os = "linux")]
     file_surface: Option<u32>,
     menu_binding: zgx::actions::KeymapBinding,
     _menu_listener: zgx::input::InputBinding,
+    /// The key being dispatched is held and repeating, for the menu shortcut
+    /// it may be.
+    key_held: Rc<std::cell::Cell<bool>>,
     options: WindowOptions,
     state: WindowState,
     context: WindowContext,
@@ -1615,10 +1665,12 @@ impl Host {
         let menu_model = ui.signal(windows.menus());
         let menu_binding = ui
             .input
-            .bind_keys(root, crate::app_menu::keymap(&windows.menus()));
+            .bind_keys(root, menu_keys(&options, &windows.menus()));
         let fallback = proxy.clone();
         let menus = windows.menus.clone();
         let closed = handle.closed.clone();
+        let key_held = Rc::new(std::cell::Cell::new(false));
+        let menu_held = key_held.clone();
         let menu_listener = ui.input.listen(root, move |event| {
             if event.phase == zgx::input::EventPhase::Capture
                 || event.default_prevented()
@@ -1630,7 +1682,11 @@ impl Host {
                 && let Some(action) = action.downcast_ref::<crate::MenuAction>()
                 && crate::app_menu::enabled_action(&menus.borrow(), action)
             {
-                let _ = fallback.send_event(Event::MenuFallback(token, action.clone()));
+                let _ = fallback.send_event(Event::MenuFallback(
+                    token,
+                    action.clone(),
+                    menu_held.get(),
+                ));
                 event.prevent_default();
             }
         });
@@ -1749,6 +1805,7 @@ impl Host {
             file_surface: None,
             menu_binding,
             _menu_listener: menu_listener,
+            key_held,
             options,
             state: WindowState::default(),
             context,
@@ -3995,10 +4052,25 @@ impl Host {
                 );
                 // A trackpad gesture's phase: its start goes before its
                 // motion, its end after all of it.
+                #[cfg(target_os = "macos")]
+                let continuing_touch = matches!(self.trackpad, Trackpad::Fingers)
+                    && phase != winit::event::TouchPhase::Started
+                    && matches!(delta, MouseScrollDelta::PixelDelta(_));
                 let gesture = if cfg!(target_os = "macos")
                     && matches!(delta, MouseScrollDelta::PixelDelta(_))
                 {
-                    self.trackpad.phase(phase, std::time::Instant::now())
+                    #[cfg(target_os = "macos")]
+                    let momentum = if phase == winit::event::TouchPhase::Started
+                        && matches!(self.trackpad, Trackpad::Lifted(_))
+                        && self.wheel_tape.borrow().happened.is_none()
+                    {
+                        momentum_start(self.window_number, delta, self.scale_factor)
+                    } else {
+                        None
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let momentum = None;
+                    self.trackpad.phase(phase, std::time::Instant::now(), momentum)
                 } else {
                     None
                 };
@@ -4049,6 +4121,20 @@ impl Host {
                     };
                     // A tape's event happened when the tape says.
                     let now = self.wheel_tape.borrow().happened.unwrap_or(now);
+                    #[cfg(target_os = "macos")]
+                    if continuing_touch {
+                        if let Some((last, (delta_x, delta_y))) = self.scroll.drain_stalled_touch(now) {
+                            let (x, y) = self.scroll.position;
+                            zgx::input::Trackpad::with_buffered_motion(last, || {
+                                self.dispatch(InputEvent::Scroll {
+                                    x,
+                                    y,
+                                    delta_x,
+                                    delta_y,
+                                })
+                            })?;
+                        }
+                    }
                     self.scroll.position = self.cursor;
                     match delta {
                         MouseScrollDelta::PixelDelta(_) => self.scroll.push_precise(now, (dx, dy)),
@@ -4210,12 +4296,18 @@ impl Host {
                             && self.clipboard_key(&key);
                         #[cfg(not(windows))]
                         let cut = false;
-                        prevented = cut
-                            || self.dispatch_prevented(InputEvent::KeyDown {
+                        self.key_held.set(event.repeat);
+                        let dispatched = if cut {
+                            Ok(true)
+                        } else {
+                            self.dispatch_prevented(InputEvent::KeyDown {
                                 key: key.clone(),
                                 modifiers: self.modifiers,
                                 repeat: event.repeat,
-                            })?;
+                            })
+                        };
+                        self.key_held.set(false);
+                        prevented = dispatched?;
                         if !prevented {
                             prevented = self.clipboard_key(&key);
                         }
@@ -5821,7 +5913,7 @@ impl WindowManager {
             crate::x11_startup::complete(&window, &token);
         }
     }
-    fn menu_action(&mut self, token: u64, action: crate::MenuAction) {
+    fn menu_action(&mut self, token: u64, action: crate::MenuAction, held: bool) {
         // The window's zoom items, which zgx puts in the View menu.
         if let Some(zoom) = crate::app_menu::zoom_action(&action) {
             if let Some(host) = self.hosts.get(&token)
@@ -5877,7 +5969,7 @@ impl WindowManager {
                 return;
             }
             if let Some(callback) = &mut host.context.menu_action {
-                callback(action);
+                callback(action, held);
             }
         }
     }
@@ -6104,14 +6196,14 @@ impl WindowManager {
                     }
                 }
             }
-            Event::MenuAction(token, action) => self.menu_action(token, action),
-            Event::MenuFallback(token, action) => {
+            Event::MenuAction(token, action) => self.menu_action(token, action, false),
+            Event::MenuFallback(token, action, held) => {
                 if crate::app_menu::enabled_action(&self.factory.menus.borrow(), &action)
                     && let Some(host) = self.hosts.get_mut(&token)
                     && !host.context.window.is_closed()
                     && let Some(callback) = &mut host.context.menu_action
                 {
-                    callback(action);
+                    callback(action, held);
                 }
             }
             #[cfg(target_os = "linux")]
@@ -6238,11 +6330,11 @@ impl WindowManager {
                         .context
                         .ui
                         .input
-                        .bind_keys(root, crate::app_menu::keymap(&menus));
+                        .bind_keys(root, menu_keys(&host.options, &menus));
                 }
             }
             #[cfg(target_os = "macos")]
-            Event::NativeMenuAction(action) => {
+            Event::NativeMenuAction(action, held) => {
                 // The key window: winit reports a window unfocused while a
                 // native view in it (a web page, a terminal) has first
                 // responder, so ask AppKit too.
@@ -6270,7 +6362,7 @@ impl WindowManager {
                         }
                     });
                 if let Some(token) = focused {
-                    self.menu_action(token, action);
+                    self.menu_action(token, action, held);
                 }
             }
             Event::WindowCommand(token, command) => {
@@ -7007,13 +7099,16 @@ impl Trackpad {
         &mut self,
         phase: winit::event::TouchPhase,
         now: std::time::Instant,
+        momentum: Option<bool>,
     ) -> Option<zgx::input::ScrollGesture> {
         use winit::event::TouchPhase;
         use zgx::input::ScrollGesture;
         const MOMENTUM: std::time::Duration = std::time::Duration::from_millis(50);
         let (next, gesture) = match (phase, *self) {
+            // A blocked main thread can deliver the coast long after lift.
+            // Estimate from arrival times only for tapes and missing phases.
             (TouchPhase::Started, Trackpad::Lifted(at))
-                if now.saturating_duration_since(at) < MOMENTUM =>
+                if momentum.unwrap_or_else(|| now.saturating_duration_since(at) < MOMENTUM) =>
             {
                 (Trackpad::Momentum, Some(ScrollGesture::MomentumBegan))
             }
@@ -7803,17 +7898,25 @@ mod tests {
         let start = std::time::Instant::now();
         let at = |ms| start + std::time::Duration::from_millis(ms);
         let mut pad = Trackpad::Idle;
-        assert_eq!(pad.phase(Started, at(0)), Some(Began));
-        assert_eq!(pad.phase(Moved, at(8)), None);
-        assert_eq!(pad.phase(Ended, at(16)), Some(G::Ended));
+        assert_eq!(pad.phase(Started, at(0), None), Some(Began));
+        assert_eq!(pad.phase(Moved, at(8), None), None);
+        assert_eq!(pad.phase(Ended, at(16), None), Some(G::Ended));
         // A start right after the lift is the flick's momentum.
-        assert_eq!(pad.phase(Started, at(24)), Some(MomentumBegan));
-        assert_eq!(pad.phase(Moved, at(32)), None);
-        assert_eq!(pad.phase(Ended, at(400)), Some(MomentumEnded));
+        assert_eq!(pad.phase(Started, at(24), None), Some(MomentumBegan));
+        assert_eq!(pad.phase(Moved, at(32), None), None);
+        assert_eq!(pad.phase(Ended, at(400), None), Some(MomentumEnded));
         // Lifted without a flick, a later touch is a new gesture.
-        assert_eq!(pad.phase(Started, at(1000)), Some(Began));
-        assert_eq!(pad.phase(Ended, at(1100)), Some(G::Ended));
-        assert_eq!(pad.phase(Started, at(1500)), Some(Began));
+        assert_eq!(pad.phase(Started, at(1000), None), Some(Began));
+        assert_eq!(pad.phase(Ended, at(1100), None), Some(G::Ended));
+        assert_eq!(pad.phase(Started, at(1500), None), Some(Began));
+        assert_eq!(pad.phase(Ended, at(1520), None), Some(G::Ended));
+        // A stalled switch delays a native coast beyond the fallback
+        // window. A fresh touch can also come sooner than the estimate.
+        assert_eq!(pad.phase(Started, at(1601), Some(true)), Some(MomentumBegan));
+        assert_eq!(pad.phase(Ended, at(1610), None), Some(MomentumEnded));
+        assert_eq!(pad.phase(Started, at(1615), None), Some(Began));
+        assert_eq!(pad.phase(Ended, at(1620), None), Some(G::Ended));
+        assert_eq!(pad.phase(Started, at(1640), Some(false)), Some(Began));
     }
     #[test]
     fn wheel_down_is_positive_in_logical_scene_coordinates() {
