@@ -1407,6 +1407,13 @@ impl ScriptHost {
             None => false,
         }
     }
+    /// Runs the function registered as `name` with [`ScriptHost::function`],
+    /// as a script's `ui.call_sync` would: its value, or `None` if there's
+    /// no such function. For a host that answers another process's calls.
+    pub fn run_function(&self, name: &str, arg: Value) -> Option<Value> {
+        let function = self.0.functions.borrow().get(name).cloned();
+        function.map(|function| function(arg))
+    }
     /// Every `ui.shared` value now, by key, in key order.
     /// Every shared value's signal, by key: a relay reads `version()` to
     /// skip the values that haven't changed without copying them.
