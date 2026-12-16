@@ -360,10 +360,9 @@ impl GpuRenderer {
             return Ok(());
         }
         for want in &wanted {
-            if let Some((image, _)) = &want.mask
-                && !self.images.contains_key(&image.id())
-            {
-                self.upload_image(image)?;
+            // A mask that can't be made draws as none (`blank_bind`).
+            if let Some((image, _)) = &want.mask {
+                self.ensure_image(image, &mut crate::GpuStats::default());
             }
         }
         let frame = self.layer_frame;

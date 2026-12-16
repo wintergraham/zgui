@@ -158,6 +158,9 @@ pub struct GpuStats {
     pub glyph_uploads: usize,
     /// Images uploaded to textures.
     pub image_uploads: usize,
+    /// Images left out of the frame, their textures past the budget
+    /// (`GpuRenderer::ensure_image`); the rest of it drew.
+    pub images_dropped: usize,
     /// Native GPU imports/conversions, never CPU image uploads.
     pub native_surface_imports: usize,
     /// Native surfaces converted to a drawable format.
@@ -224,6 +227,12 @@ pub struct DebugCacheStats {
     pub layer_textures: usize,
     /// Their bytes.
     pub layer_bytes: usize,
+    /// Images drawn from a texture smaller than their pixels, which passed
+    /// the device's largest texture or one image's share of the budget.
+    pub images_fitted: usize,
+    /// Images left out of a frame that drew the rest, their texture not made
+    /// (`GpuRenderer::ensure_image`).
+    pub images_dropped: usize,
 }
 const SHAPE_BUDGET: usize = 16 * 1024 * 1024;
 const MAX_SHAPES: usize = 4096;
@@ -1630,6 +1639,7 @@ impl GpuStats {
         self.shaped_nodes += made.shaped_nodes;
         self.glyph_uploads += made.glyph_uploads;
         self.image_uploads += made.image_uploads;
+        self.images_dropped += made.images_dropped;
         self.canvas_rasterizations += made.canvas_rasterizations;
         self.canvas_quads += made.canvas_quads;
         self.svg_rasterizations += made.svg_rasterizations;
@@ -3011,6 +3021,38 @@ impl GpuContext {
     }
 }
 const TEXTURE_BUDGET: &str = "texture budget: ";
+/// Failures to inject into the next frames a renderer draws, to test how an
+/// app recovers. Debug builds only: in a release build these do nothing.
+pub mod inject {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static FRAME_FAILURES: AtomicU32 = AtomicU32::new(0);
+    static DEVICE_LOSSES: AtomicU32 = AtomicU32::new(0);
+    /// The next `count` frames drawn (by any renderer) fail with a plain
+    /// `GpuError`, as a driver's or a bug's would.
+    pub fn fail_frames(count: u32) {
+        if cfg!(debug_assertions) {
+            FRAME_FAILURES.store(count, Ordering::Relaxed);
+        }
+    }
+    /// The next frame drawn loses its renderer's device, as a driver reset would.
+    pub fn lose_device() {
+        if cfg!(debug_assertions) {
+            DEVICE_LOSSES.store(1, Ordering::Relaxed);
+        }
+    }
+    #[cfg(debug_assertions)]
+    pub(crate) fn take(renderer: &super::GpuRenderer) -> Option<super::GpuError> {
+        let take = |count: &AtomicU32| {
+            count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+        };
+        if take(&DEVICE_LOSSES) {
+            renderer.context.debug_lose_device();
+        }
+        take(&FRAME_FAILURES).then(|| super::GpuError("injected frame failure (debug)".into()))
+    }
+}
 /// A target `width` by `height` the device can make: at least a pixel (a
 /// minimized window reports none), at most its largest texture (a window
 /// spanning several high-density displays can pass it). Past it the window
@@ -3247,6 +3289,14 @@ pub struct GpuRenderer {
     /// Image textures: each bound for the quads, its size in bytes, and,
     /// where the CPU wrote its texels, the texture (see `render_direct`).
     images: FxHashMap<u64, (wgpu::BindGroup, usize, Option<wgpu::Texture>)>,
+    /// Images uploaded smaller than their pixels (`fit_texture`), and images
+    /// left out of a frame (`ensure_image`), counted for tests and reports.
+    images_fitted: usize,
+    images_dropped: usize,
+    /// When `ensure_image` last said it left one out.
+    image_dropped_logged: Option<std::time::Instant>,
+    /// A frame left an image out: the next repaints the whole window.
+    redraw_dropped: bool,
     #[cfg(target_os = "macos")]
     native_surfaces: Option<native_surface::SurfaceCache>,
     /// The next present joins the Core Animation transaction that resized the layer.
@@ -3795,6 +3845,10 @@ impl GpuRenderer {
             visible_glyphs: Vec::new(),
             background: Color(0, 0, 0, 0),
             images: FxHashMap::default(),
+            images_fitted: 0,
+            images_dropped: 0,
+            image_dropped_logged: None,
+            redraw_dropped: false,
             #[cfg(target_os = "macos")]
             native_surfaces: None,
             #[cfg(target_os = "macos")]
@@ -3855,6 +3909,8 @@ impl GpuRenderer {
             vertex_buffers: self.mapped.as_ref().map_or(1, |ring| ring.borrow().len()),
             layer_textures: self.layers.len(),
             layer_bytes: self.layers.values().map(|l| l.bytes).sum(),
+            images_fitted: self.images_fitted,
+            images_dropped: self.images_dropped,
         }
     }
     /// At the first frame, a swap chain made opaque under a background that
@@ -4072,7 +4128,20 @@ impl GpuRenderer {
         {
             self.idle = false;
         }
+        #[cfg(debug_assertions)]
+        if let Some(error) = inject::take(self) {
+            return Err(error);
+        }
         let presented = std::mem::take(&mut self.present_stats);
+        // The last frame left an image out: this one tries it again, over
+        // the whole window (only what changed would miss where it goes).
+        let whole;
+        let damage = if std::mem::take(&mut self.redraw_dropped) {
+            whole = [scene.bounds(scene.root())];
+            &whole[..]
+        } else {
+            damage
+        };
         let rendered = {
             let _span = zgx::profile::span(zgx::profile::Phase::Paint);
             self.render_inner(scene, damage)
@@ -4344,6 +4413,7 @@ impl GpuRenderer {
         stats.shaped_nodes += layer_stats.shaped_nodes;
         stats.glyph_uploads += layer_stats.glyph_uploads;
         stats.image_uploads += layer_stats.image_uploads;
+        stats.images_dropped += layer_stats.images_dropped;
         stats.native_surface_imports += layer_stats.native_surface_imports;
         stats.native_surface_conversions += layer_stats.native_surface_conversions;
         stats.canvas_rasterizations += layer_stats.canvas_rasterizations;
@@ -4638,6 +4708,7 @@ impl GpuRenderer {
         stats.shaped_nodes += result.shaped_nodes;
         stats.glyph_uploads += result.glyph_uploads;
         stats.image_uploads += result.image_uploads;
+        stats.images_dropped += result.images_dropped;
         stats.canvas_rasterizations += result.canvas_rasterizations;
         stats.svg_rasterizations += result.svg_rasterizations;
         stats.geometry_rebuilds += result.geometry_rebuilds;
@@ -6241,11 +6312,8 @@ impl GpuRenderer {
                                 .and_then(|d| d.background.as_ref())
                                 && let Some(quad) =
                                     background_quad(image, *fit, style, bounds, opacity, edge_fade)
+                                && self.ensure_image(image, &mut stats)
                             {
-                                if !self.images.contains_key(&image.id()) {
-                                    self.upload_image(image)?;
-                                    stats.image_uploads += 1;
-                                }
                                 quads.push(quad);
                                 canvas_image = Some(image.id());
                             }
@@ -6267,12 +6335,9 @@ impl GpuRenderer {
                             };
                             if let Some((shader, image)) = shaded
                                 && self.prepare_fill(shader)
+                                && image.is_none_or(|image| self.ensure_image(image, &mut stats))
                             {
                                 if let Some(image) = image {
-                                    if !self.images.contains_key(&image.id()) {
-                                        self.upload_image(image)?;
-                                        stats.image_uploads += 1;
-                                    }
                                     canvas_image = Some(image.id());
                                 }
                                 let uniforms = Region::uniforms(scene.shader_uniforms(item.id));
@@ -6319,11 +6384,8 @@ impl GpuRenderer {
                                     ramp
                                 }
                             };
-                            if !self.images.contains_key(&ramp.id()) {
-                                self.upload_image(&ramp)?;
-                                stats.image_uploads += 1;
-                            }
                             insert_in::<MODE, _, _>(&mut self.node_ramps, item.id, key);
+                            if self.ensure_image(&ramp, &mut stats) {
                             canvas_image = Some(ramp.id());
                             quads.push(Quad {
                                 rect: fade,
@@ -6340,6 +6402,7 @@ impl GpuRenderer {
                                 ),
                                 mask: NO_MASK,
                             });
+                            }
                             quads.extend(inset_quads(style, bounds, opacity, edge_fade));
                             if ring && !later {
                                 quads.push(ring_quad(style, bounds, opacity, edge_fade));
@@ -6442,9 +6505,8 @@ impl GpuRenderer {
                                 image.height() as f32 / atlas,
                             ]
                         } else {
-                            if !self.images.contains_key(&image.id()) {
-                                self.upload_image(&image)?;
-                                stats.image_uploads += 1;
+                            if !self.ensure_image(&image, &mut stats) {
+                                continue;
                             }
                             canvas_image = Some(image.id());
                             [0., 0., 1., 1.]
@@ -6497,36 +6559,14 @@ impl GpuRenderer {
                 #[cfg(target_os = "macos")]
                 NodeKind::NativeSurface(frame) => {
                     // (Never kept, so never patched: `changes_unmarked`.)
-                    if MODE != PATCH && !self.images.contains_key(&frame.id()) {
-                        let bytes = frame.width() as usize
-                            * frame.height() as usize
-                            * if frame.format() == zgx::native_surface::SurfaceFormat::Bgra {
-                                4
-                            } else {
-                                6
-                            };
-                        if bytes + self.images.values().map(|e| e.1).sum::<usize>() > IMAGE_BUDGET
-                        {
-                            return Err(GpuError::over_texture_budget(
-                                "visible image and native surface textures exceed 160 MiB",
-                            ));
-                        }
-                        if self.native_surfaces.is_none() {
-                            self.native_surfaces = Some(native_surface::SurfaceCache::new(
-                                &self.device,
-                                &self.queue,
-                            )?);
-                        }
-                        let cache = self.native_surfaces.as_mut().unwrap();
-                        cache.import(frame.clone())?;
-                        stats.native_surface_imports += 1;
-                        stats.native_surface_conversions += usize::from(
-                            frame.format() == zgx::native_surface::SurfaceFormat::Nv12FullRange,
-                        );
-                        let view = cache.texture(frame.id()).create_view(&Default::default());
-                        let bytes = cache.bytes(frame.id());
-                        let bind = self.texture_bind(&view, "native CoreVideo frame");
-                        self.images.insert(frame.id(), (bind, bytes, None));
+                    // One that can't be shown (past the budget or the texture
+                    // size, a frame CoreVideo won't give) is left out.
+                    if MODE != PATCH
+                        && !self.images.contains_key(&frame.id())
+                        && let Err(error) = self.import_surface(frame, &mut stats)
+                    {
+                        self.image_dropped(&error, &mut stats);
+                        continue;
                     }
                     canvas_image = Some(frame.id());
                     quads.push(Quad {
@@ -6546,9 +6586,8 @@ impl GpuRenderer {
                     {
                         continue;
                     }
-                    if !self.images.contains_key(&image.id()) {
-                        self.upload_image(image)?;
-                        stats.image_uploads += 1;
+                    if !self.ensure_image(image, &mut stats) {
+                        continue;
                     }
                     let transform = image.paint_transform(bounds);
                     let transformed = image.transform() != zgx::affine::Affine::IDENTITY;
@@ -6608,8 +6647,9 @@ impl GpuRenderer {
                         ),
                         _ => unreachable!(),
                     };
+                    // Text no size can draw draws nothing; the rest of the frame does.
                     if !font_size.is_finite() || font_size <= 0. {
-                        return Err(GpuError("font size must be finite and positive".into()));
+                        continue;
                     }
                     // Colour-only rich changes (fades, highlights) keep glyph
                     // positions: recolour the cached shape instead of re-shaping.
@@ -9012,18 +9052,88 @@ impl GpuRenderer {
                 debug_assert!(false, "a fresh raster without pixels");
                 return Ok(None);
             };
-            self.upload_image(&pixels)?;
-            stats.image_uploads += 1;
+            if !self.ensure_image(&pixels, stats) {
+                return Ok(None);
+            }
         }
         self.canvases.uploaded(node);
         Ok(Some(found.id))
     }
-    fn upload_image(&mut self, image: &zgx::image::ImageData) -> Result<(), GpuError> {
-        if image.width() > self.device.limits().max_texture_dimension_2d
-            || image.height() > self.device.limits().max_texture_dimension_2d
-        {
-            return Err(GpuError("image exceeds GPU texture dimensions".into()));
+    /// Whether `image` can be drawn, its texture made now if it had none.
+    /// One that can't be made (the frame's images past their budget) is left
+    /// out of this frame, which draws the rest, and the next frame repaints
+    /// the whole window to bring it back once it fits: one image never fails
+    /// a frame. Said at most every few seconds.
+    fn ensure_image(&mut self, image: &zgx::image::ImageData, stats: &mut GpuStats) -> bool {
+        if self.images.contains_key(&image.id()) {
+            return true;
         }
+        match self.upload_image(image) {
+            Ok(()) => {
+                stats.image_uploads += 1;
+                true
+            }
+            Err(error) => {
+                self.image_dropped(&error, stats);
+                false
+            }
+        }
+    }
+    /// An image (or native surface) is left out of this frame for `error`:
+    /// the next frame repaints the window to try it again.
+    fn image_dropped(&mut self, error: &GpuError, stats: &mut GpuStats) {
+        self.images_dropped += 1;
+        stats.images_dropped += 1;
+        self.redraw_dropped = true;
+        let now = std::time::Instant::now();
+        if self
+            .image_dropped_logged
+            .is_none_or(|at| now.duration_since(at).as_secs() >= 5)
+        {
+            self.image_dropped_logged = Some(now);
+            eprintln!("zgx: an image is left out of the frame: {error}");
+        }
+    }
+    /// Import a CoreVideo `frame` for drawing, as `upload_image` uploads an image.
+    #[cfg(target_os = "macos")]
+    fn import_surface(
+        &mut self,
+        frame: &std::rc::Rc<zgx::native_surface::NativeSurface>,
+        stats: &mut GpuStats,
+    ) -> Result<(), GpuError> {
+        let bytes = frame.width() as usize
+            * frame.height() as usize
+            * if frame.format() == zgx::native_surface::SurfaceFormat::Bgra {
+                4
+            } else {
+                6
+            };
+        if bytes + self.images.values().map(|e| e.1).sum::<usize>() > IMAGE_BUDGET {
+            return Err(GpuError::over_texture_budget(
+                "visible image and native surface textures exceed 160 MiB",
+            ));
+        }
+        if self.native_surfaces.is_none() {
+            self.native_surfaces = Some(native_surface::SurfaceCache::new(
+                &self.device,
+                &self.queue,
+            )?);
+        }
+        let Some(cache) = self.native_surfaces.as_mut() else {
+            return Ok(());
+        };
+        cache.import(frame.clone())?;
+        stats.native_surface_imports += 1;
+        stats.native_surface_conversions += usize::from(
+            frame.format() == zgx::native_surface::SurfaceFormat::Nv12FullRange,
+        );
+        let view = cache.texture(frame.id()).create_view(&Default::default());
+        let bytes = cache.bytes(frame.id());
+        let bind = self.texture_bind(&view, "native CoreVideo frame");
+        self.images.insert(frame.id(), (bind, bytes, None));
+        Ok(())
+    }
+    fn upload_image(&mut self, image: &zgx::image::ImageData) -> Result<(), GpuError> {
         let mut pixels = image.pixels().to_vec();
         for pixel in pixels.as_chunks_mut::<4>().0 {
             // Opaque pixels (most of a window's snapshot) are as they are.
@@ -9035,13 +9145,28 @@ impl GpuRenderer {
                 *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
             }
         }
+        // Larger than the device makes a texture (a full-page screenshot,
+        // a decoration rastered over a very tall box: Metal stops at 16384)
+        // or than one image may take of the budget: drawn from a smaller
+        // texture, its aspect kept, instead of failing the frame. Draws
+        // sample it by fractions of the image, so they don't change.
+        let (width, height, mut pixels) = fit_texture(
+            image.width(),
+            image.height(),
+            pixels,
+            self.device.limits().max_texture_dimension_2d,
+            MAX_IMAGE_TEXELS,
+        );
+        if (width, height) != (image.width(), image.height()) {
+            self.images_fitted += 1;
+        }
         // A mip chain costs a third of the texels again, and turns shrinking
         // past 2x from bilinear blur into trilinear sampling: how a favicon
         // drawn at 16pt keeps its edge on a 2x screen. Worth it for images
         // this small; a window snapshot's chain is real memory for mip levels
         // no draw ever reaches.
-        let mips = if image.width().max(image.height()) <= MIP_IMAGE_MAX {
-            mip_chain(image.width(), image.height(), &pixels)
+        let mips = if width.max(height) <= MIP_IMAGE_MAX {
+            mip_chain(width, height, &pixels)
         } else {
             Vec::new()
         };
@@ -9059,12 +9184,12 @@ impl GpuRenderer {
         let texture = sampled_texture(
             &self.device,
             self.unified,
-            image.width(),
-            image.height(),
+            width,
+            height,
             1 + mips.len() as u32,
             "image",
         );
-        self.write_texels(&texture, (0, 0, image.width(), image.height()), &mut pixels);
+        self.write_texels(&texture, (0, 0, width, height), &mut pixels);
         for (index, (width, height, mut texels)) in mips.into_iter().enumerate() {
             self.write_mip(&texture, index as u32 + 1, width, height, &mut texels);
         }
@@ -9246,10 +9371,10 @@ impl GpuRenderer {
         for glyph in &glyphs[first..end] {
             // As `glyph`, through another lookup: `glyph` keeps its one caller.
             let size = f32::from_bits(glyph.key.font_size_bits);
+            // Larger than the atlas rasters (text over 2048 device pixels):
+            // left out, as a glyph with no outline is, not the frame failed.
             if !size.is_finite() || size > MAX_ATLAS as f32 {
-                return Err(GpuError(
-                    "glyph font size exceeds atlas raster limit".into(),
-                ));
+                continue;
             }
             let entry = match self.entries.get_mut(&AtlasKey::from(glyph.key)) {
                 Some(entry) => *entry,
@@ -9271,9 +9396,7 @@ impl GpuRenderer {
     ) -> Result<Option<AtlasEntry>, GpuError> {
         let size = f32::from_bits(key.font_size_bits);
         if !size.is_finite() || size > MAX_ATLAS as f32 {
-            return Err(GpuError(
-                "glyph font size exceeds atlas raster limit".into(),
-            ));
+            return Ok(None);
         }
         if let Some(entry) = get_in::<MODE, _, _>(&mut self.entries, &AtlasKey::from(key)) {
             return Ok(*entry);
@@ -10460,6 +10583,58 @@ impl GpuRenderer {
 /// 46 MB and 34 MB, which with the window's other images passed 64 MiB and
 /// failed every frame of the sweep. Only what shows is kept.
 const IMAGE_BUDGET: usize = 160 * 1024 * 1024;
+/// The most texels one image's texture has: half the budget, so one image
+/// never fills it alone (a larger one is drawn from a smaller texture,
+/// `fit_texture`). A 6K display's whole-window snapshot (6016 by 3384) fits.
+const MAX_IMAGE_TEXELS: usize = IMAGE_BUDGET / 2 / 4;
+/// `pixels`, premultiplied RGBA8 `width` by `height`, made to fit a texture
+/// of at most `limit` texels a side and `max_texels` in all: averaged down
+/// by the smallest whole factor that fits, its aspect kept (within a texel).
+/// Returned as they are when they fit already.
+fn fit_texture(
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    limit: u32,
+    max_texels: usize,
+) -> (u32, u32, Vec<u8>) {
+    let limit = limit.max(1);
+    let fits = |factor: u32| {
+        let (w, h) = (width.div_ceil(factor), height.div_ceil(factor));
+        w <= limit && h <= limit && (w as usize) * (h as usize) <= max_texels.max(1)
+    };
+    if fits(1) {
+        return (width, height, pixels);
+    }
+    let mut factor = width.max(height).div_ceil(limit).max(2);
+    while !fits(factor) {
+        factor += 1;
+    }
+    let (w, h) = (width.div_ceil(factor), height.div_ceil(factor));
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    let stride = width as usize * 4;
+    for oy in 0..h {
+        let (y0, y1) = (oy * factor, ((oy + 1) * factor).min(height));
+        for ox in 0..w {
+            let (x0, x1) = (ox * factor, ((ox + 1) * factor).min(width));
+            let mut sum = [0u32; 4];
+            for y in y0..y1 {
+                let row = &pixels[y as usize * stride..][x0 as usize * 4..x1 as usize * 4];
+                for texel in row.as_chunks::<4>().0 {
+                    for channel in 0..4 {
+                        sum[channel] += u32::from(texel[channel]);
+                    }
+                }
+            }
+            let count = (y1 - y0) * (x1 - x0);
+            let at = (oy as usize * w as usize + ox as usize) * 4;
+            for channel in 0..4 {
+                out[at + channel] = ((sum[channel] + count / 2) / count) as u8;
+            }
+        }
+    }
+    (w, h, out)
+}
 /// A frame a window showed (`GpuRenderer::shown_frame`), its pixels
 /// readable while it is held.
 #[cfg(target_os = "macos")]
