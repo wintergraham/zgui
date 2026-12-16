@@ -5973,6 +5973,19 @@ impl NodeHandle {
     pub fn select_all(&self) -> bool {
         self.editor().map(|editor| editor.select_all()).is_some()
     }
+    /// Composite the node's subtree through `shader` from now on, or with
+    /// `None` as it is again (see `Scene::set_layer_shader`): an effect that
+    /// comes and goes, without restyling or remounting the subtree, which
+    /// paints as a cached layer only while it has one. Its uniforms stay.
+    pub fn set_layer_shader(&self, shader: Option<std::sync::Arc<crate::decoration::FillShader>>) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let mut scene = ui.scene.borrow_mut();
+        if scene.contains(self.node) {
+            scene.set_layer_shader(self.node, shader);
+        }
+    }
     /// A picture of the node as the window last showed it, at most
     /// `max_width` pixels wide (see `Ui::snapshot`).
     pub fn snapshot(&self, max_width: u32) -> Option<std::sync::Arc<crate::image::ImageData>> {

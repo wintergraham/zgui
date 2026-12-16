@@ -182,6 +182,7 @@ declare extern type Element with
 	function selection(self): (number?, number?)
 	function push_history(self, token: number): boolean
 	function snapshot(self, max_width: number?): string?
+	function set_layer_shader(self, shader: LayerShader?): ()
 end
 ```
 
@@ -197,6 +198,7 @@ end
 | `selection()` | an input's anchor and focus (where the caret is); nil for other elements |
 | `push_history(token)` | a step of the script's own in an input's undo history, between the edits of its text: undo and redo reaching it call the input's `on_history(token, how)` ([controls](controls.md#input-and-textarea)). `token` is a whole number from 0. False for other elements |
 | `snapshot(max_width?)` | a picture of it as the window last showed it, at most `max_width` pixels wide (480 if not given): the `src` of an image showing it (`ui.image { src = el:snapshot(240) }`, a pane's thumbnail), replaced on each call and forgotten as its node goes. Nil if it is not laid out or the host takes none (the desktop host on macOS takes them); native views in it (a page, a terminal) show as what is under them, so ask a terminal itself (`term:snapshot`) |
+| `set_layer_shader(shader)` | composites its subtree through a `ui.layer_shader` from now on, or as it is again with nil, without restyling or remounting it: an effect only while something runs (the subtree is a cached layer only while it has one). Its `layer_params` and `layerParam` animations carry on. For an element whose props set no `layer_shader` of their own, which a restyle would put back |
 
 A ref (`ui.ref()`, given to nodes as `ref = r`) answers `r:get()` and `r.element` (its first mounted element, else nil), `r:peek()` (the same, without following), `r.mounted`, `r.count`, `r:elements()` (every mounted node sharing it, in document order), and `r.width` and `r.height` (its element's laid-out size, nil while none is mounted). Reading `get`, `element`, `mounted`, `count`, `elements`, `width` or `height` in an effect or a computed follows the ref (and `width` and `height` follow layout resizing the element), so an effect that needs the element runs again once it mounts. A ref has no `focus` or other element methods: ask its element (`local el = r:get(); if el then el:focus() end`).
 

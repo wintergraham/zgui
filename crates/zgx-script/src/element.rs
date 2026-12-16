@@ -1300,6 +1300,26 @@ impl UserData for ElementUd {
             }
             Ok(Some(env.host_image(&name, image)))
         });
+        // Composite the element's subtree through a `ui.layer_shader` from
+        // now on, or as it is again with nil, without restyling or remounting
+        // it: an effect only while something runs. Its `layer_params` and
+        // `layerParam` animations carry on. For an element whose props set
+        // no `layer_shader` of their own (a restyle puts that one back).
+        methods.add_method("set_layer_shader", |_, e, shader: Option<mlua::AnyUserData>| {
+            let shader = match shader {
+                Some(ud) => Some(
+                    ud.borrow::<crate::node::LayerShaderUd>()
+                        .map_err(|_| mlua::Error::runtime("set_layer_shader takes a ui.layer_shader or nil"))?
+                        .0
+                        .clone(),
+                ),
+                None => None,
+            };
+            if let Some(handle) = e.0.handle.get() {
+                handle.set_layer_shader(shader);
+            }
+            Ok(())
+        });
         methods.add_method("has_class", |_, e, class: String| {
             Ok(e.0.classes.iter().any(|c| **c == *class))
         });

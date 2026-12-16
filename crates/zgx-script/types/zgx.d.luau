@@ -702,6 +702,11 @@ declare extern type Element with
 	-- replaced on each call. Nil if it is not laid out or the host takes
 	-- none; native views in it show as what is under them.
 	function snapshot(self, max_width: number?): string?
+	-- Composite its subtree through a layer shader from now on, or as it is
+	-- again with nil, without restyling or remounting it (an effect only
+	-- while something runs); its `layer_params` and `layerParam` animations
+	-- carry on. For an element whose props set no `layer_shader` of their own.
+	function set_layer_shader(self, shader: LayerShader?): ()
 	-- Clear keyboard focus if it is on the element or inside it.
 	function blur(self): ()
 end
