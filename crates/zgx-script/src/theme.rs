@@ -29,6 +29,19 @@ pub(crate) fn override_of(value: &Value) -> Result<ThemeOverride, String> {
                     }
                     continue;
                 }
+                // A bare word on a font token is a family, as in a theme
+                // (parsed without the token's kind it is text, which the
+                // scope refuses for the platform's sans-serif). Linux only
+                // until Ask's macOS and Windows windows are looked at with
+                // it: there the platform's face has stood in unnoticed.
+                #[cfg(target_os = "linux")]
+                if let Value::Str(text) = value
+                    && key.starts_with("font.")
+                    && let Ok(next) = over.clone().with_expr(token(key), text)
+                {
+                    over = next;
+                    continue;
+                }
                 for (name, input) in inputs(key, value)? {
                     over = over.with(token(&name), input);
                 }

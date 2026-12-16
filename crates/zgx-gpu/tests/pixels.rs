@@ -560,9 +560,8 @@ fn image_cache_reclaims_removed_nodes_and_rejects_oversized_allocations() {
     assert_eq!(gpu.debug_cache_stats().image_bytes, 0);
     scene.set_effects(hidden, Effects::default());
     let d = scene.flush().damage;
-    let error = gpu.render(&scene, &d).unwrap_err();
-    assert!(error.0.contains("64 MiB"));
-    assert_eq!(gpu.debug_cache_stats().image_bytes, 0);
+    // Shown, it draws: one image never fails the frame.
+    assert_eq!(gpu.render(&scene, &d).unwrap().images_dropped, 0);
 }
 
 #[test]
@@ -903,7 +902,7 @@ fn layer_longer_than_a_texture_renders_coarser() {
 }
 
 #[test]
-fn image_count_budget_fails_the_frame_and_recovers_after_removal() {
+fn image_count_budget_drops_one_image_and_recovers_after_removal() {
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
     let mut scene = Scene::new(8., 8.);
@@ -923,7 +922,8 @@ fn image_count_budget_fails_the_frame_and_recovers_after_removal() {
         })
         .collect();
     let d = scene.flush().damage;
-    assert!(gpu.render(&scene, &d).unwrap_err().0.contains("16384"));
+    // The image past the count is left out; the frame draws the rest.
+    assert_eq!(gpu.render(&scene, &d).unwrap().images_dropped, 1);
     scene.remove(images[0]);
     let d = scene.flush().damage;
     gpu.render(&scene, &d).unwrap();
@@ -931,7 +931,7 @@ fn image_count_budget_fails_the_frame_and_recovers_after_removal() {
 }
 
 #[test]
-fn images_over_the_byte_budget_fail_only_the_frame() {
+fn images_over_the_byte_budget_drop_only_the_image() {
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
     let mut scene = Scene::new(8., 8.);
@@ -953,12 +953,78 @@ fn images_over_the_byte_budget_fail_only_the_frame() {
         scene.append(stack, large(), fixed(8., 8.)),
     );
     let d = scene.flush().damage;
-    assert!(gpu.render(&scene, &d).unwrap_err().is_over_texture_budget());
-    scene.remove(third);
-    scene.flush();
-    // As the app does after a failed frame: the whole window, not just what changed.
-    gpu.render(&scene, &[scene.bounds(scene.root())]).unwrap();
+    // The third is left out of the frame, which draws the other two.
+    assert_eq!(gpu.render(&scene, &d).unwrap().images_dropped, 1);
     assert_eq!(gpu.readback().unwrap()[..4], [255, 0, 0, 255]);
+    scene.remove(third);
+    let d = scene.flush().damage;
+    assert_eq!(gpu.render(&scene, &d).unwrap().images_dropped, 0);
+    assert_eq!(gpu.readback().unwrap()[..4], [255, 0, 0, 255]);
+}
+
+/// An image wider or taller than the device's largest texture (a full-page
+/// screenshot, the guard card's crop of a tall element) draws from a smaller
+/// texture with its aspect kept, instead of failing every frame with "image
+/// exceeds GPU texture dimensions", which closed Ask (Sentry 7901718017).
+#[test]
+fn an_image_past_the_texture_size_draws_downscaled() {
+    let _gpu_fixture = gpu_fixture();
+    for (width, height) in [(20_000u32, 400u32), (400, 20_000)] {
+        let mut gpu = GpuRenderer::new(40, 40).unwrap();
+        let limit = gpu.context().max_texture_dimension();
+        assert!(width.max(height) > limit, "the test needs an image past {limit}");
+        let mut scene = Scene::new(40., 40.);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+        // Red, its last column or row of pixels blue: the far end draws too.
+        let mut pixels = [255, 0, 0, 255].repeat((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                if (width > height && x >= width - width / 10) || (height > width && y >= height - height / 10) {
+                    let at = ((y * width + x) * 4) as usize;
+                    pixels[at..at + 4].copy_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+        }
+        let image = zgx::image::ImageData::new(width, height, pixels).unwrap();
+        scene.append(
+            scene.root(),
+            NodeKind::Image(std::sync::Arc::new(image)),
+            fixed(40., 40.),
+        );
+        let d = scene.flush().damage;
+        let stats = gpu.render(&scene, &d).unwrap();
+        assert_eq!(stats.images_dropped, 0);
+        assert_eq!(gpu.debug_cache_stats().images_fitted, 1);
+        assert_eq!(gpu.debug_cache_stats().image_textures, 1);
+        // Contain-fitted in the 40 by 40 box: the near end red, the far end blue.
+        let shown = gpu.readback().unwrap();
+        let pixel = |x: usize, y: usize| shown[(y * 40 + x) * 4..][..4].to_vec();
+        let (near, far) = if width > height {
+            (pixel(1, 20), pixel(39, 20))
+        } else {
+            (pixel(20, 1), pixel(20, 39))
+        };
+        assert_eq!(near, [255, 0, 0, 255], "{width}x{height}");
+        assert_eq!(far, [0, 0, 255, 255], "{width}x{height}");
+    }
+}
+
+/// One image larger than half the budget is drawn from a smaller texture,
+/// so it alone can't take every frame over the budget.
+#[test]
+fn an_image_larger_than_its_share_of_the_budget_draws_downscaled() {
+    let _gpu_fixture = gpu_fixture();
+    let mut gpu = GpuRenderer::new(8, 8).unwrap();
+    let side = 8000u32;
+    let mut scene = Scene::new(8., 8.);
+    let image = zgx::image::ImageData::new(side, side, [0, 255, 0, 255].repeat((side * side) as usize)).unwrap();
+    scene.append(scene.root(), NodeKind::Image(std::sync::Arc::new(image)), fixed(8., 8.));
+    let d = scene.flush().damage;
+    assert_eq!(gpu.render(&scene, &d).unwrap().images_dropped, 0);
+    let stats = gpu.debug_cache_stats();
+    assert_eq!(stats.images_fitted, 1);
+    assert!(stats.image_bytes <= 80 * 1024 * 1024 + 1024 * 1024, "{}", stats.image_bytes);
+    assert_eq!(gpu.readback().unwrap()[..4], [0, 255, 0, 255]);
 }
 
 #[test]

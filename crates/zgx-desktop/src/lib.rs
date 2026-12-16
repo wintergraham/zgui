@@ -73,6 +73,9 @@ mod window_snapshot;
 #[cfg(windows)]
 #[path = "window_snapshot_windows.rs"]
 mod window_snapshot;
+#[cfg(target_os = "linux")]
+#[path = "window_snapshot_linux.rs"]
+mod window_snapshot;
 mod zoom_store;
 pub use window_place::Tabbing;
 #[cfg(target_os = "linux")]
@@ -120,7 +123,7 @@ pub mod accessibility;
 pub mod application;
 pub use application::{
     Application, FrameMode, PresentStats, TaskSpawner, WindowContext, WindowFactory, WindowHandle,
-    WindowOptions, panic_is_contained,
+    Recovery, WindowOptions, on_recovery, panic_is_contained,
 };
 
 #[cfg(windows)]

@@ -38,6 +38,9 @@ use crate::platform_impl::x11::{
     ScrollOrientation, UnownedWindow, WindowId,
 };
 
+/// zgx patch: `XINotifyPointer`.
+const NOTIFY_POINTER: c_int = 5;
+
 /// The maximum amount of X modifiers to replay.
 pub const MAX_MOD_REPLAY_LEN: usize = 32;
 
@@ -148,6 +151,15 @@ impl EventProcessor {
         F: FnMut(&RootAEL, Event<T>),
     {
         let event_type = xev.get_type();
+
+        // zgx patch: a key sent to a window's `keyboard_window` is the window's, for the input
+        // method too.
+        if event_type == xlib::KeyPress || event_type == xlib::KeyRelease {
+            let key: &mut XKeyEvent = xev.as_mut();
+            if let Some(owner) = self.keyboard_owner(key.window as xproto::Window) {
+                key.window = owner as XWindow;
+            }
+        }
 
         // If we have IME disabled, don't try to `filter_event`, since only IME can consume them
         // and forward back. This is not desired for e.g. games since some IMEs may delay the input
@@ -388,6 +400,18 @@ impl EventProcessor {
         }
 
         result
+    }
+
+    /// zgx patch: the window `keyboard` is the `keyboard_window` of.
+    fn keyboard_owner(&self, keyboard: xproto::Window) -> Option<xproto::Window> {
+        let wt = Self::window_target(&self.target);
+        let windows = wt.windows.borrow();
+        windows
+            .iter()
+            .find(|(_, window)| {
+                window.upgrade().is_some_and(|window| window.keyboard_window() == keyboard)
+            })
+            .map(|(id, _)| id.0 as xproto::Window)
     }
 
     // NOTE: we avoid `self` to not borrow the entire `self` as not mut.
@@ -1375,13 +1399,27 @@ impl EventProcessor {
         F: FnMut(&RootAEL, Event<T>),
     {
         let wt = Self::window_target(&self.target);
-        let window = xev.event as xproto::Window;
 
         // Set the timestamp.
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
+        // zgx patch: the window has the keyboard when its `keyboard_window` does, which it hands
+        // the focus it is given. Without a window manager to give it, keys go where the pointer
+        // is (`Pointer`).
+        let (window, (dx, dy)) = match self.keyboard_owner(xev.event as xproto::Window) {
+            Some(owner) => (owner, super::window::KEYBOARD_WINDOW_AT),
+            None => {
+                let window = xev.event as xproto::Window;
+                if xev.detail != NOTIFY_POINTER {
+                    self.with_window(window, |window| window.focus_keyboard_window());
+                    return;
+                }
+                (window, (0, 0))
+            },
+        };
+
         if let Some(ime) = wt.ime.as_ref() {
-            ime.borrow_mut().focus(xev.event).expect("Failed to focus input context");
+            ime.borrow_mut().focus(window as XWindow).expect("Failed to focus input context");
         }
 
         if self.active_window == Some(window) {
@@ -1393,7 +1431,8 @@ impl EventProcessor {
         wt.update_listen_device_events(true);
 
         let window_id = mkwid(window);
-        let position = PhysicalPosition::new(xev.event_x, xev.event_y);
+        let position =
+            PhysicalPosition::new(xev.event_x + f64::from(dx), xev.event_y + f64::from(dy));
 
         if let Some(window) = self.with_window(window, Arc::clone) {
             window.shared_state_lock().has_focus = true;
@@ -1434,17 +1473,23 @@ impl EventProcessor {
         F: FnMut(&RootAEL, Event<T>),
     {
         let wt = Self::window_target(&self.target);
-        let window = xev.event as xproto::Window;
 
         // Set the timestamp.
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
+
+        // zgx patch: as `xinput2_focused`.
+        let window = match self.keyboard_owner(xev.event as xproto::Window) {
+            Some(owner) => owner,
+            None if xev.detail == NOTIFY_POINTER => xev.event as xproto::Window,
+            None => return,
+        };
 
         if !self.window_exists(window) {
             return;
         }
 
         if let Some(ime) = wt.ime.as_ref() {
-            ime.borrow_mut().unfocus(xev.event).expect("Failed to unfocus input context");
+            ime.borrow_mut().unfocus(window as XWindow).expect("Failed to unfocus input context");
         }
 
         if self.active_window.take() == Some(window) {
