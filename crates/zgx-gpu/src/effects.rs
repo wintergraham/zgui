@@ -360,9 +360,16 @@ impl GpuRenderer {
             return Ok(());
         }
         for want in &wanted {
-            // A mask that can't be made draws as none (`blank_bind`).
+            // A mask that can't be made draws as none (`blank_bind`). Masks are read by their own pixel positions, so
+            // one too large for a texture isn't downscaled (`fit_texture`) but left out.
             if let Some((image, _)) = &want.mask {
-                self.ensure_image(image, &mut crate::GpuStats::default());
+                let limit = self.device.limits().max_texture_dimension_2d;
+                if image.width() <= limit
+                    && image.height() <= limit
+                    && image.width() as usize * image.height() as usize <= crate::MAX_IMAGE_TEXELS
+                {
+                    self.ensure_image(image, &mut crate::GpuStats::default());
+                }
             }
         }
         let frame = self.layer_frame;

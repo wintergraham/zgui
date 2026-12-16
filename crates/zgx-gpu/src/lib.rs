@@ -4715,6 +4715,9 @@ impl GpuRenderer {
         stats.vertex_buffer_allocations += result.vertex_buffer_allocations;
         stats.layer_repaints += 1;
         stats.damaged_pixels += result.damaged_pixels;
+        // An image left out of it (`ensure_image`): kept as drawn, but with a revision no scene has, so the next
+        // frame paints the layer again and tries the image again.
+        let revision = if result.images_dropped > 0 { u64::MAX } else { revision };
         self.layers.insert(
             id,
             LayerCache {
@@ -9134,6 +9137,22 @@ impl GpuRenderer {
         Ok(())
     }
     fn upload_image(&mut self, image: &zgx::image::ImageData) -> Result<(), GpuError> {
+        let limit = self.device.limits().max_texture_dimension_2d;
+        // The budget first, at the size it will be uploaded: an image dropped for it is tried again each frame, and
+        // copying a huge one only to drop it would be most of that frame.
+        let (fit_w, fit_h) = fitted_size(image.width(), image.height(), limit, MAX_IMAGE_TEXELS);
+        let texels = fit_w as usize * fit_h as usize * 4;
+        let estimate = if fit_w.max(fit_h) <= MIP_IMAGE_MAX { texels + texels / 3 } else { texels };
+        if estimate + self.images.values().map(|entry| entry.1).sum::<usize>() > IMAGE_BUDGET {
+            return Err(GpuError::over_texture_budget(
+                "visible image textures exceed the 160 MiB budget",
+            ));
+        }
+        if self.images.len() >= MAX_IMAGES {
+            return Err(GpuError::over_texture_budget(&format!(
+                "visible images exceed the budget of {MAX_IMAGES}"
+            )));
+        }
         let mut pixels = image.pixels().to_vec();
         for pixel in pixels.as_chunks_mut::<4>().0 {
             // Opaque pixels (most of a window's snapshot) are as they are.
@@ -9150,13 +9169,8 @@ impl GpuRenderer {
         // or than one image may take of the budget: drawn from a smaller
         // texture, its aspect kept, instead of failing the frame. Draws
         // sample it by fractions of the image, so they don't change.
-        let (width, height, mut pixels) = fit_texture(
-            image.width(),
-            image.height(),
-            pixels,
-            self.device.limits().max_texture_dimension_2d,
-            MAX_IMAGE_TEXELS,
-        );
+        let (width, height, mut pixels) =
+            fit_texture(image.width(), image.height(), pixels, limit, MAX_IMAGE_TEXELS);
         if (width, height) != (image.width(), image.height()) {
             if self.images_fitted == 0 {
                 eprintln!(
@@ -9178,16 +9192,6 @@ impl GpuRenderer {
             Vec::new()
         };
         let bytes = pixels.len() + mips.iter().map(|level| level.2.len()).sum::<usize>();
-        if bytes + self.images.values().map(|entry| entry.1).sum::<usize>() > IMAGE_BUDGET {
-            return Err(GpuError::over_texture_budget(
-                "visible image textures exceed the 160 MiB budget",
-            ));
-        }
-        if self.images.len() >= MAX_IMAGES {
-            return Err(GpuError::over_texture_budget(&format!(
-                "visible images exceed the budget of {MAX_IMAGES}"
-            )));
-        }
         let texture = sampled_texture(
             &self.device,
             self.unified,
@@ -10594,6 +10598,28 @@ const IMAGE_BUDGET: usize = 160 * 1024 * 1024;
 /// never fills it alone (a larger one is drawn from a smaller texture,
 /// `fit_texture`). A 6K display's whole-window snapshot (6016 by 3384) fits.
 const MAX_IMAGE_TEXELS: usize = IMAGE_BUDGET / 2 / 4;
+/// The smallest whole factor that shrinks `width` by `height` to fit a texture of at most `limit` a side and
+/// `max_texels` in all (1: it fits).
+fn fit_factor(width: u32, height: u32, limit: u32, max_texels: usize) -> u32 {
+    let limit = limit.max(1);
+    let fits = |factor: u32| {
+        let (w, h) = (width.div_ceil(factor), height.div_ceil(factor));
+        w <= limit && h <= limit && (w as usize) * (h as usize) <= max_texels.max(1)
+    };
+    if fits(1) {
+        return 1;
+    }
+    let mut factor = width.max(height).div_ceil(limit).max(2);
+    while !fits(factor) {
+        factor += 1;
+    }
+    factor
+}
+/// The size `fit_texture` makes a `width` by `height` image.
+fn fitted_size(width: u32, height: u32, limit: u32, max_texels: usize) -> (u32, u32) {
+    let factor = fit_factor(width, height, limit, max_texels);
+    (width.div_ceil(factor), height.div_ceil(factor))
+}
 /// `pixels`, premultiplied RGBA8 `width` by `height`, made to fit a texture
 /// of at most `limit` texels a side and `max_texels` in all: averaged down
 /// by the smallest whole factor that fits, its aspect kept (within a texel).
@@ -10605,17 +10631,9 @@ fn fit_texture(
     limit: u32,
     max_texels: usize,
 ) -> (u32, u32, Vec<u8>) {
-    let limit = limit.max(1);
-    let fits = |factor: u32| {
-        let (w, h) = (width.div_ceil(factor), height.div_ceil(factor));
-        w <= limit && h <= limit && (w as usize) * (h as usize) <= max_texels.max(1)
-    };
-    if fits(1) {
+    let factor = fit_factor(width, height, limit, max_texels);
+    if factor == 1 {
         return (width, height, pixels);
-    }
-    let mut factor = width.max(height).div_ceil(limit).max(2);
-    while !fits(factor) {
-        factor += 1;
     }
     let (w, h) = (width.div_ceil(factor), height.div_ceil(factor));
     let mut out = vec![0u8; w as usize * h as usize * 4];
