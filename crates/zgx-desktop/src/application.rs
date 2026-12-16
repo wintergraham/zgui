@@ -1451,6 +1451,11 @@ struct Host {
     shown_check: Option<std::time::Instant>,
     /// When a frame over the texture budget was last reported.
     over_budget_logged: Option<std::time::Instant>,
+    /// When frames failed (`draw`) in the last few seconds, when the renderer
+    /// was last made again for them, and when that was last reported.
+    frame_failures: Vec<std::time::Instant>,
+    rebuilds: Vec<std::time::Instant>,
+    frame_failure_logged: Option<std::time::Instant>,
     /// The banner saying something failed (`show_error`), once one has.
     error_banner: Option<(Signal<String>, zgx::compose::ViewHandle)>,
     adapter: Option<accesskit_winit::Adapter>,
@@ -1832,6 +1837,9 @@ impl Host {
             #[cfg(windows)]
             shown_check: Some(std::time::Instant::now() + SHOWN_CHECK_EVERY),
             over_budget_logged: None,
+            frame_failures: Vec::new(),
+            rebuilds: Vec::new(),
+            frame_failure_logged: None,
             error_banner: None,
             adapter: None,
             tree: AccessibilityTree::new(),
@@ -2170,6 +2178,7 @@ impl Host {
                         .is_some_and(|renderer| renderer.context().lost().is_some()) =>
             {
                 eprintln!("zgx: {error}; making a new renderer");
+                recovered(Recovery::DeviceLost, &error.to_string());
                 self.recover_renderer();
                 Ok(())
             }
@@ -2191,7 +2200,57 @@ impl Host {
                 self.force = true;
                 Ok(())
             }
+            // Any other GPU failure is this frame's, not the app's: the frame
+            // is skipped and the next paints the whole window. Failing again
+            // and again, the window's renderer (its target, caches, images
+            // and layers, on the shared device) is made afresh; still failing
+            // after a few of those, frames keep being skipped, no faster than
+            // something else wakes the window, and the app is told, so it can
+            // choose.
+            Err(error) if error.downcast_ref::<zgx_gpu::GpuError>().is_some() => {
+                self.frame_failed(&error.to_string());
+                Ok(())
+            }
             other => other,
+        }
+    }
+    fn frame_failed(&mut self, message: &str) {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        self.force = true;
+        self.frame_failures
+            .retain(|at| now.duration_since(*at) < Duration::from_secs(10));
+        self.frame_failures.push(now);
+        self.rebuilds
+            .retain(|at| now.duration_since(*at) < Duration::from_secs(60));
+        let quiet = self
+            .frame_failure_logged
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(5));
+        if self.frame_failures.len() < FAILURES_BEFORE_REBUILD {
+            if !quiet {
+                self.frame_failure_logged = Some(now);
+                eprintln!("zgx: {message}; skipping the frame");
+                recovered(Recovery::FrameSkipped, message);
+            }
+        } else if self.rebuilds.len() < REBUILDS_A_MINUTE {
+            self.frame_failures.clear();
+            self.rebuilds.push(now);
+            self.frame_failure_logged = Some(now);
+            eprintln!("zgx: {message}, again and again; making a new renderer");
+            recovered(Recovery::RendererRebuilt, message);
+            self.recover_renderer();
+        } else {
+            if !quiet {
+                self.frame_failure_logged = Some(now);
+                eprintln!("zgx: {message}, even on new renderers; skipping frames");
+                recovered(Recovery::RendererFailing, message);
+            }
+            // A failure every frame would otherwise draw (and fail) at the
+            // display's rate for good.
+            return;
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
         }
     }
     fn draw_frame(&mut self) -> Result<(), Box<dyn Error>> {
@@ -6031,9 +6090,26 @@ impl WindowManager {
                 continue;
             }
             if self.active {
-                host.create_window(event_loop)?;
-                self.native
-                    .insert(host.window.as_ref().unwrap().id(), token);
+                // A window that can't open (its surface or renderer not made)
+                // while others are open closes; they keep going. The first
+                // window failing is the app's to report.
+                if let Err(error) = host.create_window(event_loop) {
+                    if !self
+                        .hosts
+                        .values()
+                        .any(|other| other.window.is_some() && !other.context.window.is_closed())
+                    {
+                        return Err(error);
+                    }
+                    eprintln!("zgx: a window didn't open ({error}); the others keep running");
+                    recovered(Recovery::WindowNotOpened, &error.to_string());
+                    host.context.window.close();
+                    continue;
+                }
+                let Some(window) = host.window.as_ref() else {
+                    continue;
+                };
+                self.native.insert(window.id(), token);
             }
             self.hosts.insert(token, host);
         }
@@ -6835,6 +6911,7 @@ impl WindowManager {
             return;
         }
         eprintln!("zgx: contained a panic ({message}); the app keeps running");
+        recovered(Recovery::PanicContained, &message);
         // Something kept a node's id past its removal and used it (a view rebuilt under an interaction): the turn
         // that did is dropped, as an input event to a removed node is, and the next one finds the scene as it is.
         // A bug to see in development; nothing a released app's user can act on, so no banner there.
@@ -6854,6 +6931,42 @@ impl WindowManager {
                 host.show_error(&message);
             }
         }
+    }
+}
+/// Failed frames in a few seconds after which a window's renderer is made
+/// again, and how many times a minute that is done (`Host::frame_failed`).
+const FAILURES_BEFORE_REBUILD: usize = 3;
+const REBUILDS_A_MINUTE: usize = 3;
+/// What zgx recovered from instead of ending the app, for the app to report
+/// (`on_recovery`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovery {
+    /// A frame failed to draw and was skipped; the next repaints the window.
+    FrameSkipped,
+    /// Frames kept failing: the window's renderer was made again.
+    RendererRebuilt,
+    /// Frames keep failing on new renderers too; they are skipped.
+    RendererFailing,
+    /// A window failed to open; the others are running.
+    WindowNotOpened,
+    /// The GPU device was lost (a driver reset, an eGPU unplugged): the
+    /// window's renderer was made again on a new device.
+    DeviceLost,
+    /// A panic in an event-loop turn was caught; that turn was dropped.
+    PanicContained,
+}
+static RECOVERY_HOOK: std::sync::OnceLock<fn(Recovery, &str)> = std::sync::OnceLock::new();
+/// Have `hook` told, on the UI thread, of each failure zgx recovers from
+/// rather than ending the app: what it did, and the error. At most one hook;
+/// a later call is ignored. Reports are already rate-limited (a few seconds
+/// apart per window and kind).
+pub fn on_recovery(hook: fn(Recovery, &str)) {
+    let _ = RECOVERY_HOOK.set(hook);
+}
+fn recovered(what: Recovery, message: &str) {
+    if let Some(hook) = RECOVERY_HOOK.get() {
+        // The hook's own failure is not the frame's.
+        let _ = std::panic::catch_unwind(|| hook(what, message));
     }
 }
 thread_local! {

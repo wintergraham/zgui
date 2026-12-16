@@ -123,7 +123,7 @@ pub mod accessibility;
 pub mod application;
 pub use application::{
     Application, FrameMode, PresentStats, TaskSpawner, WindowContext, WindowFactory, WindowHandle,
-    WindowOptions, panic_is_contained,
+    Recovery, WindowOptions, on_recovery, panic_is_contained,
 };
 
 #[cfg(windows)]
