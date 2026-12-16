@@ -502,7 +502,10 @@ impl Surfaces {
             if !self.input_focus().is_some_and(|focus| self.within(focus, window)) {
                 self.focus_window(self.keyboard_window(window));
             }
-        } else if self.focused_view().is_some() {
+        } else if self.focus.is_some() && self.focused_view() == self.focus {
+            // Only from the view that held it at the last check, as on macOS: one
+            // that took it since (the app handing a page the keyboard as a field
+            // lets go, as Escape in an address bar does) keeps it.
             self.focus_window(self.parent);
         }
     }
