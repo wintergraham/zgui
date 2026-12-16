@@ -2180,6 +2180,17 @@ impl ScriptHost {
 
     /// The mounted interface, with an error banner above it.
     pub fn view(&self) -> View {
+        self.view_mounting(true)
+    }
+
+    /// The scripts running without their interface mounted: their modules, state, timers, persistence and mount hooks,
+    /// but none of the view they return. For a process whose windows never draw (`zgx_desktop::set_draw_disabled`),
+    /// where the interface's nodes, layout and styles were most of what it held.
+    pub fn view_unmounted(&self) -> View {
+        self.view_mounting(false)
+    }
+
+    fn view_mounting(&self, mount: bool) -> View {
         let host = self.0.clone();
         let generation = self.0.generation.clone();
         let app = switch(
@@ -2188,7 +2199,11 @@ impl ScriptHost {
                 let current = host.current.borrow().clone();
                 // Its root's `on_key` hears what nothing focused takes.
                 current.map_or_else(div, |loaded| {
-                    let view = lower::lower(&loaded.root, &loaded.lowering).takes_unfocused_keys();
+                    let view = if mount {
+                        lower::lower(&loaded.root, &loaded.lowering).takes_unfocused_keys()
+                    } else {
+                        div()
+                    };
                     if loaded.mounted.is_empty() {
                         return view;
                     }
