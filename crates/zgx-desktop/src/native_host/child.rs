@@ -614,7 +614,7 @@ impl Surfaces {
                     let _ = SetFocus(Some(hwnd));
                 }
             }
-        } else if self.focus.is_some() && self.focused_view() == self.focus {
+        } else if now.is_some() && self.focus.is_some() && self.focused_view() == self.focus {
             // Only from the view that held it at the last check, as on macOS: one
             // that took it since (the app handing a page the keyboard as a field
             // lets go, as Escape in an address bar does) keeps it.

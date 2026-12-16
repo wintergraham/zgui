@@ -795,6 +795,10 @@ impl Window {
     ) -> Result<Self, RootOsError> {
         let window = Arc::new(UnownedWindow::new(event_loop, attribs)?);
         event_loop.windows.borrow_mut().insert(window.id(), Arc::downgrade(&window));
+        crate::platform::x11::KEYBOARD_WINDOWS
+            .lock()
+            .unwrap()
+            .push((window.id().0 as u32, window.keyboard_window()));
         Ok(Window(window))
     }
 }
@@ -804,6 +808,10 @@ impl Drop for Window {
         let window = self.deref();
         let xconn = &window.xconn;
 
+        crate::platform::x11::KEYBOARD_WINDOWS
+            .lock()
+            .unwrap()
+            .retain(|&(parent, _)| parent != window.id().0 as u32);
         if let Ok(c) = xconn.xcb_connection().destroy_window(window.id().0 as xproto::Window) {
             c.ignore_error();
         }

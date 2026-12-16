@@ -8,6 +8,18 @@ use crate::window::{Window, WindowAttributes};
 
 use crate::dpi::Size;
 
+// zgx: native children (including CEF) can transfer focus directly to the
+// keyboard child without waiting for the parent window's next FocusIn.
+pub(crate) static KEYBOARD_WINDOWS: std::sync::Mutex<Vec<(u32, u32)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The keyboard child for a winit X11 window owned by this process.
+pub fn keyboard_window(parent: u32) -> Option<u32> {
+    KEYBOARD_WINDOWS.lock().unwrap().iter().find_map(|&(window, child)| {
+        (window == parent).then_some(child)
+    })
+}
+
 /// X window type. Maps directly to
 /// [`_NET_WM_WINDOW_TYPE`](https://specifications.freedesktop.org/wm-spec/wm-spec-1.5.html).
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
