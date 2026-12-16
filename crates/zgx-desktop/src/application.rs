@@ -2260,8 +2260,14 @@ impl Host {
             window.request_redraw();
         }
     }
+    /// Whether this window draws: every window does unless its process's windows don't (`set_draw_disabled`). A
+    /// panel always does: it's no native view's host but a window of its own on screen (Ask's split engine shows its
+    /// Ask Anywhere bar itself).
+    fn draws(&self) -> bool {
+        !crate::main_thread::draw_disabled() || (cfg!(target_os = "macos") && self.options.panel)
+    }
     fn draw_frame(&mut self) -> Result<(), Box<dyn Error>> {
-        if crate::main_thread::draw_disabled() {
+        if !self.draws() {
             return Ok(());
         }
         // Held for another process's answer (`hold_frames`): asked again, so it draws once that's in or the hold ends.
@@ -3166,7 +3172,7 @@ impl Host {
         zgx::profile::mark("window created");
         // A process that never draws (`set_draw_disabled`: Ask's split engine) makes no renderer: compiling its
         // shaders and uploading its images held about 30 MB for nothing.
-        let mut renderer = if crate::main_thread::draw_disabled() {
+        let mut renderer = if !self.draws() {
             None
         } else {
             Some(self.make_renderer(&window)?)
@@ -6818,11 +6824,11 @@ impl WindowManager {
         // A process that never draws (`set_draw_disabled`) never meets a frame's deadlines (a caret's blink, a frame
         // due, a held input's draw): only a drawn frame moves them on, so past, each woke the loop again at once,
         // forever (Ask's split engine re-armed its wake timer at 5-70% of a core).
-        let draws = !crate::main_thread::draw_disabled();
         let deadline = self
             .hosts
             .values()
             .flat_map(|host| {
+                let draws = host.draws();
                 [
                     host.presentation.deadline().filter(|_| draws),
                     host.context.ui.next_interaction_deadline().filter(|_| draws),
