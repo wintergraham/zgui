@@ -66,6 +66,17 @@ pub fn set_draw_disabled(off: bool) {
 pub(crate) fn draw_disabled() -> bool {
     HEADLESS_DRAW.load(Ordering::Relaxed)
 }
+static HELD: Moment = Moment(AtomicU64::new(0));
+/// Holds every window's next frame until `until` (`None`: draws again now).
+/// For a host whose values come from another process: the frame after an
+/// input waits for that process's answer, briefly, so both show together.
+pub fn hold_frames(until: Option<Instant>) {
+    HELD.set(until);
+}
+/// Whether frames are held now ([`hold_frames`]).
+pub(crate) fn frames_held() -> bool {
+    HELD.get().is_some_and(|until| Instant::now() < until)
+}
 static SCROLLING: AtomicBool = AtomicBool::new(false);
 /// Whether a window is scrolling (a trackpad, a wheel, a fling), from its first
 /// event until it has come to rest: every refresh then has something new to

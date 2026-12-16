@@ -2188,6 +2188,13 @@ impl Host {
         if crate::main_thread::draw_disabled() {
             return Ok(());
         }
+        // Held for another process's answer (`hold_frames`): asked again, so it draws once that's in or the hold ends.
+        if crate::main_thread::frames_held() {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return Ok(());
+        }
         self.sync_ime_cancellation();
         let Some(window) = self.window.clone() else {
             self.context.ui.cancel_interactions();
