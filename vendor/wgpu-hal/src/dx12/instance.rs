@@ -193,6 +193,23 @@ impl super::Instance {
         )
     }
 
+    /// zgx patch: WARP, Direct3D 12's software rasterizer, opening no device
+    /// on any GPU, so no GPU driver is loaded into the process
+    /// (`ZGX_GPU_SOFTWARE`).
+    pub fn expose_software_adapter(&self) -> Option<crate::ExposedAdapter<super::Api>> {
+        auxil::dxgi::factory::enumerate_adapters_by(self.factory.clone(), None)
+            .into_iter()
+            .filter(|raw| {
+                // SAFETY: a COM call on a live adapter, returning its
+                // description by value.
+                unsafe { raw.GetDesc1() }.is_ok_and(|desc| {
+                    Dxgi::DXGI_ADAPTER_FLAG(desc.Flags as i32)
+                        .contains(Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE)
+                })
+            })
+            .find_map(|raw| self.expose(raw))
+    }
+
     /// zgx patch: the first adapter in DXGI's order for `power` that has
     /// Direct3D 12, a GPU before software (WARP) whatever that order.
     /// Unlike `enumerate_adapters`, it creates no device on the adapters

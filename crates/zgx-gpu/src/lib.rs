@@ -2344,6 +2344,14 @@ fn power_preference() -> wgpu::PowerPreference {
 fn switch(name: &str) -> Option<bool> {
     zgx::env::var_os(name).map(|value| value != "0")
 }
+/// `ZGX_GPU_SOFTWARE=1`: Windows draws on WARP, Direct3D 12's software
+/// rasterizer, and opens no device on a GPU, so no GPU driver runs in the
+/// process. For a machine whose driver is suspected (a host sets it before
+/// any thread starts).
+#[cfg(windows)]
+fn software_only() -> bool {
+    switch("ZGX_GPU_SOFTWARE").unwrap_or(false)
+}
 /// The adapter DXGI ranks first for `power`, a GPU before software, with a
 /// device opened on it alone (none when Direct3D 12 isn't the instance's
 /// backend). wgpu's
@@ -2364,7 +2372,11 @@ fn preferred_dx12_adapter(
     // SAFETY: the hal instance is only read (DXGI's adapters listed, one
     // exposed), never destroyed or changed.
     let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }?;
-    let exposed = hal.expose_preferred_adapter(power)?;
+    let exposed = if software_only() {
+        hal.expose_software_adapter()?
+    } else {
+        hal.expose_preferred_adapter(power)?
+    };
     // SAFETY: the adapter was exposed from this instance's own hal instance.
     Some(unsafe { instance.create_adapter_from_hal(exposed) })
 }
@@ -2725,6 +2737,11 @@ impl GpuContext {
                     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                         power_preference: power,
                         compatible_surface: surface.as_ref(),
+                        // WARP when asked (`software_only`), if the hal
+                        // above couldn't pick it.
+                        #[cfg(windows)]
+                        force_fallback_adapter: software_only(),
+                        #[cfg(not(windows))]
                         force_fallback_adapter: false,
                     }))
                 }
