@@ -3044,7 +3044,7 @@ pub mod inject {
     pub(crate) fn take(renderer: &super::GpuRenderer) -> Option<super::GpuError> {
         let take = |count: &AtomicU32| {
             count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                 .is_ok()
         };
         if take(&DEVICE_LOSSES) {
