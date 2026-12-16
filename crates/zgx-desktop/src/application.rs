@@ -2161,6 +2161,7 @@ impl Host {
                         .is_some_and(|renderer| renderer.context().lost().is_some()) =>
             {
                 eprintln!("zgx: {error}; making a new renderer");
+                recovered(Recovery::DeviceLost, &error.to_string());
                 self.recover_renderer();
                 Ok(())
             }
@@ -6906,6 +6907,9 @@ pub enum Recovery {
     RendererFailing,
     /// A window failed to open; the others are running.
     WindowNotOpened,
+    /// The GPU device was lost (a driver reset, an eGPU unplugged): the
+    /// window's renderer was made again on a new device.
+    DeviceLost,
 }
 static RECOVERY_HOOK: std::sync::OnceLock<fn(Recovery, &str)> = std::sync::OnceLock::new();
 /// Have `hook` told, on the UI thread, of each failure zgx recovers from
