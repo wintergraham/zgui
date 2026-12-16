@@ -9158,6 +9158,13 @@ impl GpuRenderer {
             MAX_IMAGE_TEXELS,
         );
         if (width, height) != (image.width(), image.height()) {
+            if self.images_fitted == 0 {
+                eprintln!(
+                    "zgx: an image of {}x{} is drawn from a {width}x{height} texture, past the GPU's limit or its share of the budget",
+                    image.width(),
+                    image.height()
+                );
+            }
             self.images_fitted += 1;
         }
         // A mip chain costs a third of the texels again, and turns shrinking
