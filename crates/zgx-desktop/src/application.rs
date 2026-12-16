@@ -6709,16 +6709,20 @@ impl WindowManager {
                     .any(|host| host.scroll.active(now) || host.touch.flinging()),
             );
         }
+        // A process that never draws (`set_draw_disabled`) never meets a frame's deadlines (a caret's blink, a frame
+        // due, a held input's draw): only a drawn frame moves them on, so past, each woke the loop again at once,
+        // forever (Ask's split engine re-armed its wake timer at 5-70% of a core).
+        let draws = !crate::main_thread::draw_disabled();
         let deadline = self
             .hosts
             .values()
             .flat_map(|host| {
                 [
-                    host.presentation.deadline(),
-                    host.context.ui.next_interaction_deadline(),
-                    host.frame_deadline,
+                    host.presentation.deadline().filter(|_| draws),
+                    host.context.ui.next_interaction_deadline().filter(|_| draws),
+                    host.frame_deadline.filter(|_| draws),
                     #[cfg(any(target_os = "macos", windows))]
-                    host.input_draw_at,
+                    host.input_draw_at.filter(|_| draws),
                     host.renderer_retry,
                     #[cfg(windows)]
                     host.shown_check,
