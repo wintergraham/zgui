@@ -44,6 +44,39 @@ pub fn frame_due() -> Option<Instant> {
 pub(crate) fn set_frame_due(at: Option<Instant>) {
     FRAME.set(at);
 }
+static DRAWING: AtomicBool = AtomicBool::new(false);
+/// Whether the main thread is drawing a window's frame now (layout, paint,
+/// submit). Read from other threads by a host's profiler, which uses it to
+/// tell the interface's own drawing from the rest of the main thread's work.
+pub fn drawing() -> bool {
+    DRAWING.load(Ordering::Relaxed)
+}
+/// What [`drawing`] says from here on; returns what it said before.
+pub(crate) fn set_drawing(on: bool) -> bool {
+    DRAWING.swap(on, Ordering::Relaxed)
+}
+static HEADLESS_DRAW: AtomicBool = AtomicBool::new(false);
+/// Stops every window drawing from here on (`true`): no layout, no paint, no
+/// present. For a process whose windows hold only native views another
+/// process shows (a browser engine whose interface runs elsewhere): its
+/// scripts and native views keep working, its frames cost nothing.
+pub fn set_draw_disabled(off: bool) {
+    HEADLESS_DRAW.store(off, Ordering::Relaxed);
+}
+pub(crate) fn draw_disabled() -> bool {
+    HEADLESS_DRAW.load(Ordering::Relaxed)
+}
+static HELD: Moment = Moment(AtomicU64::new(0));
+/// Holds every window's next frame until `until` (`None`: draws again now).
+/// For a host whose values come from another process: the frame after an
+/// input waits for that process's answer, briefly, so both show together.
+pub fn hold_frames(until: Option<Instant>) {
+    HELD.set(until);
+}
+/// Whether frames are held now ([`hold_frames`]).
+pub(crate) fn frames_held() -> bool {
+    HELD.get().is_some_and(|until| Instant::now() < until)
+}
 static SCROLLING: AtomicBool = AtomicBool::new(false);
 /// Whether a window is scrolling (a trackpad, a wheel, a fling), from its first
 /// event until it has come to rest: every refresh then has something new to

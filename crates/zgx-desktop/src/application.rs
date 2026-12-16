@@ -903,8 +903,9 @@ impl Application {
         // 300 on an RTX 4090), and this put the first content 16 to 24 ms
         // sooner. Linux makes it with the first window, as it chooses an
         // adapter by its surface (and GL needs its display).
+        // Not in a process that never draws (`set_draw_disabled`): it makes no renderer to take it.
         #[cfg(any(target_os = "macos", windows))]
-        let early_gpu = zgx_gpu::GpuContext::prepare_in_background();
+        let early_gpu = (!crate::main_thread::draw_disabled()).then(zgx_gpu::GpuContext::prepare_in_background);
         let mut event_loop = EventLoop::<Event>::with_user_event();
         // zgx installs a menu bar of its own (`app_menu`) as it resumes:
         // winit's would be made at launch only to be replaced, and would
@@ -967,7 +968,7 @@ impl Application {
             clipboard: Rc::new(RefCell::new(None)),
             gpu_contexts: Rc::new(RefCell::new(Vec::new())),
             #[cfg(any(target_os = "macos", windows))]
-            early_gpu: Rc::new(RefCell::new(Some(early_gpu))),
+            early_gpu: Rc::new(RefCell::new(early_gpu)),
             proxy: proxy.clone(),
             runtime: zgx::reactive::Runtime::new(),
         };
@@ -2159,6 +2160,12 @@ impl Host {
         }
     }
     fn draw(&mut self) -> Result<(), Box<dyn Error>> {
+        let outer = crate::main_thread::set_drawing(true);
+        let result = self.draw_inner();
+        crate::main_thread::set_drawing(outer);
+        result
+    }
+    fn draw_inner(&mut self) -> Result<(), Box<dyn Error>> {
         if self
             .renderer_retry
             .is_some_and(|at| at <= std::time::Instant::now())
@@ -2254,6 +2261,16 @@ impl Host {
         }
     }
     fn draw_frame(&mut self) -> Result<(), Box<dyn Error>> {
+        if crate::main_thread::draw_disabled() {
+            return Ok(());
+        }
+        // Held for another process's answer (`hold_frames`): asked again, so it draws once that's in or the hold ends.
+        if crate::main_thread::frames_held() {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return Ok(());
+        }
         self.sync_ime_cancellation();
         let Some(window) = self.window.clone() else {
             self.context.ui.cancel_interactions();
@@ -3147,7 +3164,13 @@ impl Host {
                 )
             });
         zgx::profile::mark("window created");
-        let mut renderer = self.make_renderer(&window)?;
+        // A process that never draws (`set_draw_disabled`: Ask's split engine) makes no renderer: compiling its
+        // shaders and uploading its images held about 30 MB for nothing.
+        let mut renderer = if crate::main_thread::draw_disabled() {
+            None
+        } else {
+            Some(self.make_renderer(&window)?)
+        };
         zgx::profile::mark("renderer made");
         self.display_scale = window.scale_factor();
         // At the zoom it was left at, kept with its frame (before the zoom's
@@ -3162,7 +3185,9 @@ impl Host {
             crate::popup_window::set_zoom(window.id(), self.context.ui.zoom());
         }
         self.scale_factor = self.content_scale();
-        renderer.set_scale_factor(self.scale_factor as f32);
+        if let Some(renderer) = renderer.as_mut() {
+            renderer.set_scale_factor(self.scale_factor as f32);
+        }
         self.context
             .ui
             .scene
@@ -3179,16 +3204,21 @@ impl Host {
             &self.context.viewport,
             size,
             self.scale_factor,
-        ) {
+        ) && let Some(renderer) = renderer.as_mut()
+        {
             renderer.resize(size.width, size.height);
         }
         let themes = self.context.ui.theme().clone();
         // Glass windows are transparent too (`WindowOptions::is_transparent`).
         if self.options.is_transparent() {
-            renderer.set_background(zgx::scene::Color(0, 0, 0, 0));
+            if let Some(renderer) = renderer.as_mut() {
+                renderer.set_background(zgx::scene::Color(0, 0, 0, 0));
+            }
         } else {
             let background = self.follow_theme_background(&window);
-            renderer.set_background(background);
+            if let Some(renderer) = renderer.as_mut() {
+                renderer.set_background(background);
+            }
             crate::window_chrome::set_opaque(&window, Some(background));
         }
         if let Some(appearance) = window.theme() {
@@ -3200,10 +3230,12 @@ impl Host {
         self.context
             .ui
             .set_elastic_scrolling(cfg!(target_os = "macos"));
-        renderer.install_text(&mut self.context.ui.scene.borrow_mut());
-        self.context.ui.refresh_text_geometry();
+        if let Some(renderer) = renderer.as_mut() {
+            renderer.install_text(&mut self.context.ui.scene.borrow_mut());
+            self.context.ui.refresh_text_geometry();
+        }
         zgx::profile::mark("text installed");
-        self.renderer = Some(renderer);
+        self.renderer = renderer;
         self.adapter = adapter;
         window.set_maximized(self.state.maximized);
         // Not shown yet, an X11 window's state is its own to set.
@@ -6783,16 +6815,20 @@ impl WindowManager {
                     .any(|host| host.scroll.active(now) || host.touch.flinging()),
             );
         }
+        // A process that never draws (`set_draw_disabled`) never meets a frame's deadlines (a caret's blink, a frame
+        // due, a held input's draw): only a drawn frame moves them on, so past, each woke the loop again at once,
+        // forever (Ask's split engine re-armed its wake timer at 5-70% of a core).
+        let draws = !crate::main_thread::draw_disabled();
         let deadline = self
             .hosts
             .values()
             .flat_map(|host| {
                 [
-                    host.presentation.deadline(),
-                    host.context.ui.next_interaction_deadline(),
-                    host.frame_deadline,
+                    host.presentation.deadline().filter(|_| draws),
+                    host.context.ui.next_interaction_deadline().filter(|_| draws),
+                    host.frame_deadline.filter(|_| draws),
                     #[cfg(any(target_os = "macos", windows))]
-                    host.input_draw_at,
+                    host.input_draw_at.filter(|_| draws),
                     host.renderer_retry,
                     #[cfg(windows)]
                     host.shown_check,

@@ -1020,6 +1020,8 @@ struct Inner {
     async_actions: calls::AsyncActions,
     /// The transport `ui.fetch` and remote images use (`fetcher`).
     fetcher: calls::SharedFetcher,
+    /// Told of each `image` the app sets (`on_image`), for a host that relays them to another process.
+    image_observer: RefCell<Option<ImageObserver>>,
     /// What each plugin may do beyond its sandbox (`grant`), by name.
     grants: RefCell<HashMap<String, Vec<Capability>>>,
     /// The plugins the app manages (`set_plugins`).
@@ -1137,6 +1139,8 @@ fn diagnostics_requested() -> bool {
         .any(|name| zgx::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
+type ImageObserver = Rc<dyn Fn(&str, Option<&std::sync::Arc<zgx::image::ImageData>>)>;
+
 /// Loads an application script and its plugins and mounts what they describe.
 #[derive(Clone)]
 pub struct ScriptHost(Rc<Inner>);
@@ -1187,6 +1191,7 @@ impl ScriptHost {
             files: Files::Disk,
             async_actions: Rc::default(),
             fetcher: Rc::default(),
+            image_observer: RefCell::default(),
             grants: RefCell::default(),
             managed: RefCell::default(),
             exposed_actions: Rc::default(),
@@ -1381,6 +1386,51 @@ impl ScriptHost {
             .borrow_mut()
             .insert(name.into(), Rc::new(action));
     }
+    /// The names of the actions registered with [`ScriptHost::action`], for a
+    /// host that relays them from another process.
+    pub fn action_names(&self) -> Vec<String> {
+        self.0.actions.borrow().keys().cloned().collect()
+    }
+    /// The names of the functions registered with [`ScriptHost::function`].
+    pub fn function_names(&self) -> Vec<String> {
+        self.0.functions.borrow().keys().cloned().collect()
+    }
+    /// Runs the action registered as `name`, as a script's `ui.invoke` would;
+    /// whether there was one.
+    pub fn run_action(&self, name: &str, arg: Value) -> bool {
+        let action = self.0.actions.borrow().get(name).cloned();
+        match action {
+            Some(action) => {
+                action(arg);
+                true
+            }
+            None => false,
+        }
+    }
+    /// Runs the function registered as `name` with [`ScriptHost::function`],
+    /// as a script's `ui.call_sync` would: its value, or `None` if there's
+    /// no such function. For a host that answers another process's calls.
+    pub fn run_function(&self, name: &str, arg: Value) -> Option<Value> {
+        let function = self.0.functions.borrow().get(name).cloned();
+        function.map(|function| function(arg))
+    }
+    /// Every `ui.shared` value now, by key, in key order.
+    /// Every shared value's signal, by key: a relay reads `version()` to
+    /// skip the values that haven't changed without copying them.
+    pub fn shared_signals(&self) -> Vec<(String, Signal<Value>)> {
+        self.0.shared.entries()
+    }
+    pub fn shared_values(&self) -> Vec<(String, Value)> {
+        self.0
+            .shared
+            .entries()
+            .into_iter()
+            .map(|(key, signal)| {
+                let value = signal.with_untracked(Clone::clone);
+                (key, value)
+            })
+            .collect()
+    }
     /// Registers a Rust function scripts call for its value now, with
     /// `ui.call_sync(name, arg)`: a read of data the host keeps (the rows a
     /// virtualized list shows of a large diff), so the data never has to
@@ -1414,7 +1464,15 @@ impl ScriptHost {
     /// "host:<name>"`: what shows it follows each replacement; `None`
     /// clears it.
     pub fn image(&self, name: &str, image: Option<std::sync::Arc<zgx::image::ImageData>>) {
+        let observer = self.0.image_observer.borrow().clone();
+        if let Some(observer) = observer {
+            observer(name, image.as_ref());
+        }
         self.0.assets.set_hosted(name, image, &self.0.runtime);
+    }
+    /// `observer` hears of every `image` set from here on (a host relaying a window's scripts to another process).
+    pub fn on_image(&self, observer: impl Fn(&str, Option<&std::sync::Arc<zgx::image::ImageData>>) + 'static) {
+        *self.0.image_observer.borrow_mut() = Some(Rc::new(observer));
     }
     /// The transport for `ui.fetch` (and remote images): the app owns the
     /// HTTP stack, headers and credentials (a token minted per request), and
@@ -2129,6 +2187,17 @@ impl ScriptHost {
 
     /// The mounted interface, with an error banner above it.
     pub fn view(&self) -> View {
+        self.view_mounting(true)
+    }
+
+    /// The scripts running without their interface mounted: their modules, state, timers, persistence and mount hooks,
+    /// but none of the view they return. For a process whose windows never draw (`zgx_desktop::set_draw_disabled`),
+    /// where the interface's nodes, layout and styles were most of what it held.
+    pub fn view_unmounted(&self) -> View {
+        self.view_mounting(false)
+    }
+
+    fn view_mounting(&self, mount: bool) -> View {
         let host = self.0.clone();
         let generation = self.0.generation.clone();
         let app = switch(
@@ -2137,7 +2206,11 @@ impl ScriptHost {
                 let current = host.current.borrow().clone();
                 // Its root's `on_key` hears what nothing focused takes.
                 current.map_or_else(div, |loaded| {
-                    let view = lower::lower(&loaded.root, &loaded.lowering).takes_unfocused_keys();
+                    let view = if mount {
+                        lower::lower(&loaded.root, &loaded.lowering).takes_unfocused_keys()
+                    } else {
+                        div()
+                    };
                     if loaded.mounted.is_empty() {
                         return view;
                     }
