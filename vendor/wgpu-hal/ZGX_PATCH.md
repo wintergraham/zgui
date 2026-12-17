@@ -84,6 +84,8 @@ enumeration. zgx-gpu (`preferred_dx12_adapter`) passes the result to
 `request_adapter` when it finds none or it cannot present to the window.
 Tested, for low power and high performance, by
 `crates/zgx-gpu/tests/adapter.rs`.
+`dx12::Instance::expose_software_adapter()` exposes WARP alone the same way,
+opening no device on a GPU, for `ZGX_GPU_SOFTWARE=1`.
 
 ## Direct3D 12: compiled shaders kept between launches
 

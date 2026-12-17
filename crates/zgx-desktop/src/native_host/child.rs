@@ -617,7 +617,8 @@ impl Surfaces {
         } else if now.is_some() && self.focus.is_some() && self.focused_view() == self.focus {
             // Only from the view that held it at the last check, as on macOS: one
             // that took it since (the app handing a page the keyboard as a field
-            // lets go, as Escape in an address bar does) keeps it.
+            // lets go, as Escape in an address bar does) keeps it, and focus that
+            // went nowhere (a closing page's field) leaves it where the app put it.
             unsafe {
                 let _ = SetFocus(Some(self.parent));
             }
