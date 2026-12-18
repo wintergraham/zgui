@@ -2909,17 +2909,13 @@ impl GpuContext {
             ..Default::default()
         }))
         .map_err(|e| GpuError(e.to_string()))?;
-        // wgpu clears a buffer of its own while creating the device and holds
-        // that command buffer until the first submission. Finish it before
-        // the context is used (below), so it is never alive beside a frame's:
-        // Metal keeps memory for as many command buffers as were ever alive
-        // at once, for good.
-        queue.submit([]);
         // A lost device (a driver reset, a GPU removed) fails what follows
         // instead of panicking, as wgpu's default handler does: renders
         // then return `GpuError::is_device_lost`, and the host makes a new
         // renderer. Other errors are logged; a validation error is a bug,
-        // which still panics in debug builds.
+        // which still panics in debug builds. Set before the first
+        // submission below: a device made while memory is short (after a
+        // game took it, ASK-821) fails that one too.
         let lost: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
         {
             let lost = lost.clone();
@@ -2952,6 +2948,12 @@ impl GpuContext {
                 eprintln!("zgx: GPU error: {error}");
             }));
         }
+        // wgpu clears a buffer of its own while creating the device and holds
+        // that command buffer until the first submission. Finish it before
+        // the context is used (below), so it is never alive beside a frame's:
+        // Metal keeps memory for as many command buffers as were ever alive
+        // at once, for good.
+        queue.submit([]);
         let (texture_layout, viewport_layout, quad_layout) = create_quad_pipelines(&device);
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shared linear"),
