@@ -8,6 +8,9 @@ use winit::event_loop::OwnedDisplayHandle;
 #[cfg(target_os = "linux")]
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
+#[cfg(target_os = "linux")]
+use crate::x11_selection::{Selection, local};
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// Text as the platform's apps take it from the clipboard. Windows': lines
@@ -60,6 +63,10 @@ impl Clipboard {
             });
         }
         let _ = display;
+        // A selection this process's embedded engine owns can't be read on
+        // the UI thread it answers on (`x11_selection`).
+        #[cfg(target_os = "linux")]
+        crate::x11_selection::start();
         Ok(Self {
             backend: Backend::Native(arboard::Clipboard::new()?),
         })
@@ -79,7 +86,16 @@ impl Clipboard {
 
     pub(crate) fn get_text(&mut self) -> Result<String> {
         match &mut self.backend {
-            Backend::Native(clipboard) => Ok(clipboard.get_text()?),
+            Backend::Native(clipboard) => {
+                #[cfg(target_os = "linux")]
+                if let Some(local) = local(Selection::Clipboard) {
+                    return local
+                        .text
+                        .clone()
+                        .ok_or_else(|| "no text on the clipboard".into());
+                }
+                Ok(clipboard.get_text()?)
+            }
             #[cfg(target_os = "linux")]
             Backend::Wayland(clipboard) => Ok(clipboard.load(false)?),
         }
@@ -114,6 +130,9 @@ impl Clipboard {
     pub(crate) fn get_primary_text(&mut self) -> Result<String> {
         match &mut self.backend {
             Backend::Native(clipboard) => {
+                if let Some(local) = local(Selection::Primary) {
+                    return local.text.clone().ok_or_else(|| "no text selected".into());
+                }
                 use arboard::{GetExtLinux, LinuxClipboardKind};
                 Ok(clipboard
                     .get()
