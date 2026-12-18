@@ -81,6 +81,8 @@ pub use window_place::Tabbing;
 #[cfg(target_os = "linux")]
 mod x11_nudge;
 #[cfg(target_os = "linux")]
+pub mod x11_selection;
+#[cfg(target_os = "linux")]
 mod x11_settings;
 #[cfg(target_os = "linux")]
 mod x11_startup;
