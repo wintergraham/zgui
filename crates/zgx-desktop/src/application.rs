@@ -1005,7 +1005,7 @@ impl Application {
             native: HashMap::new(),
             drag_over: Cell::new(None),
             carrying: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             last_focused: None,
             factory,
             active: false,
@@ -5669,8 +5669,9 @@ struct WindowManager {
     drag_over: Cell<Option<(u64, [f64; 4], std::time::Instant)>>,
     /// The window whose drag others are hearing (`carry_drag`).
     carrying: Option<u64>,
-    /// The window last focused: the one another launch raises (Linux).
-    #[cfg(target_os = "linux")]
+    /// The window last focused: the one another launch raises (Linux), and
+    /// the one a menu item chosen with no key window acts on (macOS).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     last_focused: Option<u64>,
     factory: WindowFactory,
     active: bool,
@@ -6485,7 +6486,15 @@ impl WindowManager {
                     })
                     .map(|(token, _)| *token)
                     // No key window (the app is in the background, a menu
-                    // chosen through accessibility): its only window.
+                    // chosen through accessibility, or brought forward on a
+                    // Space where none of its windows are): the one last
+                    // focused, so ⌘N there still opens a window.
+                    .or_else(|| {
+                        self.last_focused.filter(|token| {
+                            self.hosts.get(token).is_some_and(|host| !host.context.window.is_closed())
+                        })
+                    })
+                    // Else its only window.
                     .or_else(|| {
                         let mut open = self
                             .hosts
@@ -6671,7 +6680,7 @@ impl WindowManager {
             self.close(token);
             return;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if matches!(event, WindowEvent::Focused(true)) {
             self.last_focused = Some(token);
         }
@@ -8168,7 +8177,7 @@ mod tests {
             native: HashMap::new(),
             drag_over: Cell::new(None),
             carrying: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             last_focused: None,
             factory,
             active: false,
