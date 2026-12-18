@@ -2880,7 +2880,13 @@ impl Host {
             .gpu_contexts
             .borrow_mut()
             .retain(|context| context.lost().is_none());
-        match self.make_renderer(&window) {
+        // A panic while making it (wgpu's, with memory still short after a
+        // game held the GPU: ASK-821) is a renderer not made yet, not the end
+        // of trying: unwound past here, the window would draw nothing again.
+        let made =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.make_renderer(&window)))
+                .unwrap_or_else(|_| Err("making it panicked".into()));
+        match made {
             Ok(mut renderer) => {
                 renderer.set_scale_factor(self.scale_factor as f32);
                 if self.options.is_transparent() {
