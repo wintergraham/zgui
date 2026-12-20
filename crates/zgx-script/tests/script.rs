@@ -698,6 +698,34 @@ fn shader_compile_errors_are_script_errors() {
 }
 
 #[test]
+fn a_loaded_require_keeps_its_resolution_until_reload() {
+    let dir = std::env::temp_dir().join(format!("zgx-resolution-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("theme")).unwrap();
+    std::fs::write(dir.join("theme/init.luau"), r#"return "directory""#).unwrap();
+    std::fs::write(dir.join("theme.luau"), r#"return "file""#).unwrap();
+    std::fs::write(
+        dir.join("app.luau"),
+        r#"local label = ui.state("label", "")
+        local theme = require("./theme")
+        return ui.column {
+            ui.text { "{label}", id = "t" },
+            ui.button { id = "read", w = 120, h = 40, "Read",
+                on_click = function() label:set(require("./theme")) end },
+        }"#,
+    )
+    .unwrap();
+    let mut h = Harness::new(|runtime| ScriptHost::new(runtime, dir.join("app.luau")));
+    std::fs::remove_dir_all(dir.join("theme")).unwrap();
+    h.click("read");
+    assert_eq!(h.text("t"), "directory");
+    h.host.reload().unwrap();
+    h.settle();
+    h.click("read");
+    assert_eq!(h.text("t"), "file");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn modules_resolve_like_luau_and_keep_their_own_state() {
     let dir = std::env::temp_dir().join(format!("zgx-modules-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

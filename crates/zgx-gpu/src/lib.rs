@@ -1744,6 +1744,7 @@ struct Filter {
 /// over the target, mixed by dual-source blending (`mix`) where the device
 /// has it, else over a copy of the area's pixels, into the target or, at
 /// presentation, the target and a drawable of `both`'s format.
+#[derive(Clone)]
 struct BlurPipelines {
     shader: wgpu::ShaderModule,
     /// Shared by every pipeline so one bind group layout serves each.
@@ -2503,6 +2504,9 @@ struct GpuContextInner {
     /// Blended layers' pipelines by their layer shader's source (empty:
     /// plain), each compiled in the frame that first needs it.
     blends: FillCache,
+    /// The device's backdrop pipelines. Each renderer adds its own drawable format.
+    #[cfg(windows)]
+    blur: Arc<std::sync::OnceLock<BlurPipelines>>,
     /// The pipelines compiled ahead (warm.rs), kept with the context.
     #[cfg(target_os = "macos")]
     #[allow(dead_code)]
@@ -2556,7 +2560,7 @@ fn compile_made_fills(
     device: wgpu::Device,
     layout: wgpu::PipelineLayout,
     cache: std::sync::Weak<FillCache>,
-    #[cfg(target_os = "macos")] layers: std::sync::Weak<FillCache>,
+    layers: std::sync::Weak<FillCache>,
     #[cfg(target_os = "macos")] ahead: warm::Kept,
 ) {
     let alive = cache.clone();
@@ -2587,9 +2591,10 @@ fn compile_made_fills(
     };
     #[cfg(not(target_os = "macos"))]
     let compile = {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<str>>();
+        let (send, receive) = std::sync::mpsc::channel::<(Arc<str>, bool)>();
         let receive = Arc::new(std::sync::Mutex::new(receive));
         for _ in 0..FILL_THREADS {
+            let layers = layers.clone();
             let (device, layout, cache, receive) = (
                 device.clone(),
                 layout.clone(),
@@ -2601,19 +2606,20 @@ fn compile_made_fills(
                 .spawn(move || {
                     loop {
                         let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                        let Ok(source) = next else { return };
+                        let Ok((source, layer)) = next else { return };
+                        let cache = if layer { &layers } else { &cache };
                         let Some(cache) = cache.upgrade() else { return };
                         if cache.get(&source).is_none() {
-                            let pipeline = compile_fill(&device, &layout, &source);
-                            cache.insert(source.clone(), pipeline);
+                            let compile = if layer { compile_layer_fill } else { compile_fill };
+                            cache.insert(source.clone(), compile(&device, &layout, &source));
                         }
                     }
                 });
         }
         let cache = cache.clone();
         move |source: Arc<str>, layer: bool| {
-            if !layer && cache.strong_count() > 0 {
-                let _ = send.send(source);
+            if (!layer || cfg!(windows)) && cache.strong_count() > 0 {
+                let _ = send.send((source, layer));
             }
         }
     };
@@ -2930,7 +2936,6 @@ impl GpuContext {
             device.clone(),
             quad_layout.clone(),
             Arc::downgrade(&fills),
-            #[cfg(target_os = "macos")]
             Arc::downgrade(&layer_fills),
             #[cfg(target_os = "macos")]
             ahead.0.clone(),
@@ -2993,6 +2998,19 @@ impl GpuContext {
             viewport_layout: viewport_layout.clone(),
             polylines: Default::default(),
         };
+        // D3D12 can synchronously write its shader cache in CreatePipelineState.
+        // Prepare the blur passes before the first tab transition needs them.
+        #[cfg(windows)]
+        let blur = {
+            let ready = Arc::new(std::sync::OnceLock::new());
+            let (slot, device) = (ready.clone(), device.clone());
+            let _ = std::thread::Builder::new()
+                .name("zgx blur".into())
+                .spawn(move || {
+                    let _ = slot.set(BlurPipelines::new(&device));
+                });
+            ready
+        };
         Self {
             inner: Rc::new(GpuContextInner {
                 lost,
@@ -3012,6 +3030,8 @@ impl GpuContext {
                 fills,
                 layer_fills,
                 blends: FillCache::default(),
+                #[cfg(windows)]
+                blur,
                 #[cfg(target_os = "macos")]
                 ahead,
             }),
@@ -8957,7 +8977,11 @@ impl GpuRenderer {
         } = plan;
         let mixed = *mixed;
         if self.blur_pipelines.is_none() {
-            self.blur_pipelines = Some(BlurPipelines::new(&self.device));
+            #[cfg(windows)]
+            let ready = self.context.inner.blur.get().cloned();
+            #[cfg(not(windows))]
+            let ready = None;
+            self.blur_pipelines = Some(ready.unwrap_or_else(|| BlurPipelines::new(&self.device)));
         }
         let atlas = &self.blur_scratch.as_ref().expect("planned").atlas;
         let views = atlas
