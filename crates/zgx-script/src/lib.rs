@@ -2433,6 +2433,9 @@ impl ScriptHost {
     fn install_require(&self, lua: &Lua, dir: Option<PathBuf>, files: Files) -> mlua::Result<()> {
         let host = Rc::downgrade(&self.0);
         let modules: Rc<RefCell<HashMap<PathBuf, Option<mlua::Value>>>> = Rc::default();
+        // The same request can run on every render. Remember successful results before
+        // is_dir and within (both can block on disk). A reload creates a fresh VM and cache.
+        let requests = RefCell::new(HashMap::<PathBuf, mlua::Value>::new());
         let root = dir.map(|d| d.canonicalize().unwrap_or(d));
         let aliases = root
             .as_deref()
@@ -2480,7 +2483,15 @@ impl ScriptHost {
             } else {
                 root.join(&name)
             };
-            let mut path = normalize(&joined);
+            let request = normalize(&joined);
+            if let Some(value) = requests.borrow().get(&request) {
+                return Ok(value.clone());
+            }
+            let mut path = request.clone();
+            let remember = |value: mlua::Value| {
+                requests.borrow_mut().insert(request, value.clone());
+                Ok(value)
+            };
             if files.is_dir(&path) {
                 path = path.join("init.luau");
             } else if path.extension().is_none() {
@@ -2492,7 +2503,7 @@ impl ScriptHost {
                 ));
             }
             match modules.borrow().get(&path) {
-                Some(Some(value)) => return Ok(value.clone()),
+                Some(Some(value)) => return remember(value.clone()),
                 Some(None) => return Err(fail("a require cycle".into())),
                 None => {}
             }
@@ -2526,7 +2537,7 @@ impl ScriptHost {
             if let Some(took) = loading.map(|at| at.elapsed()).filter(|t| t.as_millis() >= 5) {
                 eprintln!("profile require {chunk}: {:.1} ms (its own requires included)", took.as_secs_f64() * 1e3);
             }
-            Ok(value)
+            remember(value)
         })?;
         lua.globals().set("require", require)
     }
