@@ -2745,8 +2745,11 @@ impl Ui {
                     .borrow()
                     .iter()
                     .filter(|(node, _)| scene.contains(**node))
-                    .map(|(node, signal)| {
-                        (*node, signal.clone(), scene.visible_bounds(*node).is_some())
+                    .filter_map(|(node, signal)| {
+                        let shown = scene.visible_bounds(*node).is_some();
+                        signal
+                            .with_untracked(|old| *old != shown)
+                            .then(|| (*node, signal.clone(), shown))
                     })
                     .collect()
             } else {

@@ -20,6 +20,7 @@ use zgx::{
     scene::{NodeId, PaintItem, Rect, Scene},
 };
 
+#[derive(Clone)]
 pub(crate) struct PlaneState {
     split: Rc<PlaneSplit>,
     plane: Plane,
@@ -28,6 +29,15 @@ pub(crate) struct PlaneState {
     /// The overlay surface's box in the window, in logical pixels on whole
     /// device pixels; `None` for the base plane (the whole window).
     rect: Option<Rect>,
+}
+
+impl PartialEq for PlaneState {
+    fn eq(&self, other: &Self) -> bool {
+        self.plane == other.plane
+            && self.rect == other.rect
+            && self.popup == other.popup
+            && (Rc::ptr_eq(&self.split, &other.split) || self.split == other.split)
+    }
 }
 
 impl GpuRenderer {
@@ -62,6 +72,14 @@ impl GpuRenderer {
     /// computed to each plane's renderer: layers whose division changed lose
     /// their cached textures here.
     pub fn set_plane(&mut self, split: Rc<PlaneSplit>, plane: Plane) {
+        if let Some(state) = &self.plane
+            && state.popup.is_none()
+            && state.plane == plane
+            && Rc::ptr_eq(&state.split, &split)
+        {
+            // A cached plan's changed_layers applied on its first frame.
+            return;
+        }
         for id in split.changed_layers() {
             self.layers.remove(id);
         }
@@ -222,6 +240,26 @@ impl GpuRenderer {
             state.split.filter(items, state.plane);
         }
     }
+    /// Filtering out a parent can leave its children on this plane.
+    /// Recorded inheritance stays in window space and in lockstep with
+    /// items. A split with holes allows leaf patches but not subtree splices.
+    pub(crate) fn divided(&self) -> bool {
+        self.plane
+            .as_ref()
+            .is_some_and(|state| state.plane == Plane::Overlay || state.split.has_overlay())
+    }
+    pub(crate) fn filter_inherited(
+        &self,
+        items: &[PaintItem<'_>],
+        inherited: &mut Vec<zgx::scene::Inherited>,
+    ) {
+        if let Some(state) = &self.plane {
+            let mut keep = items
+                .iter()
+                .map(|item| state.split.keeps(item, state.plane));
+            inherited.retain(|_| keep.next().unwrap_or(false));
+        }
+    }
     /// The window's top-level items this plane draws, in its space.
     pub(crate) fn plane_items<'a>(&self, mut items: Vec<PaintItem<'a>>) -> Vec<PaintItem<'a>> {
         self.plane_filter(&mut items);
@@ -230,5 +268,124 @@ impl GpuRenderer {
         };
         zgx::scene::translate_items(&mut items, -x, -y);
         items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zgx::scene::{Color, Layout, NodeKind, Style, Transform};
+
+    #[test]
+    fn cascading_blurs_on_a_native_base_match_a_fresh_draw() {
+        let mut scene = Scene::new(160., 80.);
+        let root = scene.root();
+        scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+        let rect = |r| NodeKind::Rect(Color(r, 50, 100, 255));
+        let mut draw = |kind, x, width| {
+            let id = scene.append(
+                root,
+                kind,
+                Style {
+                    width: Some(width),
+                    height: Some(32.),
+                    ..Default::default()
+                },
+            );
+            scene.set_transform(id, Transform { x, y: 8. });
+            id
+        };
+        draw(rect(1), 0., 160.);
+        let patch = draw(rect(30), 14., 5.);
+        let filter = || NodeKind::Rect(Color(0, 0, 0, 32));
+        let left = draw(filter(), 12.25, 32.);
+        let right = draw(filter(), 40.5, 32.);
+        let native = draw(NodeKind::Container(Layout::Overlay), 120., 40.);
+        scene.set_platform_painted(native, true);
+        for id in [left, right] {
+            scene.set_effects(
+                id,
+                zgx::scene::Effects {
+                    blur_radius: 3.,
+                    ..Default::default()
+                },
+            );
+        }
+        scene.flush();
+        let (split, _) = PlaneSplit::compute(&scene, &[native], &PlaneSplit::default());
+        let split = Rc::new(split);
+        let mut gpu = GpuRenderer::new(240, 120).unwrap();
+        gpu.set_scale_factor(1.5);
+        gpu.set_plane(split.clone(), Plane::Base);
+        let full = [scene.bounds(root)];
+        gpu.render(&scene, &full).unwrap();
+        scene.set_kind(patch, rect(240));
+        let expanded = scene.flush().damage;
+        assert!(expanded.iter().any(|r| r.intersects(scene.bounds(right))));
+        // The host can supply damage independently of Scene::flush.
+        // Start with only the patch to exercise the renderer's own walk.
+        let damage = [scene.bounds(patch)];
+        assert!(!damage.iter().any(|r| r.intersects(scene.bounds(right))));
+        let stats = gpu.render(&scene, &damage).unwrap();
+        // The second filter replays too, without redrawing the window.
+        assert!(stats.damaged_pixels > 50 * 48 && stats.damaged_pixels < 240 * 120);
+        let mut fresh = GpuRenderer::new_with_context(240, 120, &gpu.context()).unwrap();
+        fresh.set_scale_factor(1.5);
+        fresh.set_plane(split, Plane::Base);
+        fresh.render(&scene, &full).unwrap();
+        assert!(gpu.readback().unwrap() == fresh.readback().unwrap());
+    }
+
+    #[test]
+    fn retained_frame_native_planes_match_a_fresh_draw() {
+        let mut scene = Scene::new(100., 100.);
+        let root = scene.root();
+        scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+        let size = |v| Style {
+            width: Some(v),
+            height: Some(v),
+            ..Default::default()
+        };
+        let rect = |r| NodeKind::Rect(Color(r, 50, 100, 255));
+        let base = scene.append(root, rect(1), size(100.));
+        let native = scene.append(root, NodeKind::Container(Layout::Overlay), size(80.));
+        scene.set_platform_painted(native, true);
+        let parent = scene.append(root, NodeKind::Container(Layout::Overlay), size(60.));
+        scene.set_transform(parent, Transform { x: 20., y: 20. });
+        let overlay = scene.append(parent, rect(2), size(50.));
+        scene.flush();
+        let (split, _) = PlaneSplit::compute(&scene, &[native], &PlaneSplit::default());
+        let split = Rc::new(split);
+        assert!(split.in_overlay(overlay) && !split.in_overlay(base));
+        let mut gpu = GpuRenderer::new(100, 100).unwrap();
+        let full = [Rect::new(0., 0., 100., 100.)];
+        for (plane, id) in [(Plane::Base, base), (Plane::Overlay, overlay)] {
+            let setup = |gpu: &mut GpuRenderer| {
+                gpu.set_plane(split.clone(), plane);
+                if plane == Plane::Overlay {
+                    gpu.set_plane_rect(Rect::new(10., 10., 80., 80.));
+                }
+            };
+            setup(&mut gpu);
+            gpu.repaint_all();
+            gpu.render(&scene, &full).unwrap();
+            let key = scene.plane_revisions();
+            scene.set_kind(id, rect(91));
+            scene.flush();
+            assert_eq!(key, scene.plane_revisions());
+            setup(&mut gpu);
+            assert!(gpu.render(&scene, &full).unwrap().patched_items > 0);
+            let mut fresh = GpuRenderer::new_with_context(100, 100, &gpu.context()).unwrap();
+            setup(&mut fresh);
+            fresh.render(&scene, &full).unwrap();
+            assert!(gpu.readback().unwrap() == fresh.readback().unwrap());
+        }
+        let before = scene.plane_revisions();
+        scene.set_kind(overlay, NodeKind::Rect(Color(0, 0, 0, 0)));
+        scene.flush();
+        assert_ne!(before, scene.plane_revisions());
+        let (moved, _) = PlaneSplit::compute(&scene, &[native], &split);
+        gpu.set_plane(Rc::new(moved), Plane::Overlay);
+        assert_eq!(gpu.render(&scene, &full).unwrap().patched_items, 0);
     }
 }

@@ -669,16 +669,15 @@ enum Unread {
     General,
     Error(&'static str),
 }
-/// How deep `raw_table` reads: each level holds three stack slots, and a
-/// C function is given 20 (`LUA_MINSTACK`) without asking for more (which
-/// could raise an error out of frames holding values).
-const RAW_DEPTH: u32 = 5;
+/// Bound native recursion separately from the total state nesting limit.
+/// Reserve the walk's stack once, before holding any raw string pointers.
+const RAW_DEPTH: u32 = 12;
 /// `table` through Luau's C API, for a tree of plain values; `None` leaves
 /// it to the general walk (see `Unread::General`). Through mlua each field
 /// costs more than its value: 100,000 rows of seven fields took 95 ms.
 /// Strings are shared by the Luau string they came from, so 100,000 rows
 /// hold their seven keys once.
-fn raw_table(t: &Table, old: Option<&Value>) -> Option<mlua::Result<Value>> {
+fn raw_table(t: &Table, old: Option<&Value>, depth: u32) -> Option<mlua::Result<Value>> {
     use mlua::ffi;
     use std::ffi::c_int;
     struct Cx<'a> {
@@ -875,12 +874,15 @@ fn raw_table(t: &Table, old: Option<&Value>) -> Option<mlua::Result<Value>> {
     let mut out = Err(Unread::General);
     // SAFETY: `exec_raw` runs the closure as a C function inside a protected
     // call, the table and `ids` (or nil) its arguments at 1 and 2, with
-    // `LUA_MINSTACK` (20) slots: `read_table` needs 3 a level, 5 levels at
-    // most. `cx.held` is borrowed throughout; nothing in the walk runs
-    // code that could write it.
+    // space checked under that protection before the non-allocating
+    // walk starts. The walk uses at most three slots per level and
+    // cannot reenter script while borrowing `cx.held`.
     unsafe {
         lua.exec_raw::<()>((t, ids), |state| {
-            out = read_table(state, TABLE, old, 0, &mut cx);
+            let levels = RAW_DEPTH.min(DEPTH - depth);
+            if ffi::lua_checkstack(state, (3 * levels) as c_int) != 0 {
+                out = read_table(state, TABLE, old, RAW_DEPTH - levels, &mut cx);
+            }
         })
         .ok()?;
     }
@@ -896,7 +898,7 @@ fn table(t: &Table, old: Option<&Value>, depth: u32) -> mlua::Result<Value> {
             "state nests at most 128 tables deep (does a table hold itself?)",
         ));
     }
-    if let Some(result) = raw_table(t, old) {
+    if let Some(result) = raw_table(t, old, depth) {
         return result;
     }
     let convert = |value, old| convert_in(value, old, depth + 1);
@@ -2130,7 +2132,13 @@ impl UserData for State {
             s.change_by(
                 lua,
                 |old| {
-                    let mut next = old.clone();
+                    let fields: &[(Rc<str>, Value)] = match old {
+                        Value::Map(fields) => fields,
+                        _ => &[],
+                    };
+                    // Copy only on the first actual edit. Luau table keys
+                    // are unique, so every lookup reads the original map.
+                    let mut edits = Vec::new();
                     for pair in patch.pairs::<mlua::Value, mlua::Value>() {
                         let (key, value) = pair?;
                         let mlua::Value::String(key) = key else {
@@ -2139,14 +2147,44 @@ impl UserData for State {
                                 format!("takes string keys, not {} keys", key.type_name()),
                             ));
                         };
-                        let path = [PathKey::Key(key.to_str()?.as_ref().into())];
-                        let was = next.at(&path);
-                        replaced.set(replaced.get() + was.map_or(0, |v| 16 + SLOT + v.weight()));
+                        let key = key.to_str()?;
+                        let key: &str = &key;
+                        let at = fields.binary_search_by(|(k, _)| k.as_ref().cmp(key));
+                        let was = at.ok().map(|i| &fields[i].1);
                         let leaf = convert(value, was)?;
-                        added.set(added.get() + 16 + SLOT + leaf.weight());
-                        next = next.set_path(&path, leaf).map_err(|e| fail("patch", e))?;
+                        if !matches!(old, Value::Map(_) | Value::Nil)
+                            && !matches!(old, Value::List(items) if items.is_empty())
+                        {
+                            return old
+                                .set_path(&[PathKey::Key(key.into())], leaf)
+                                .map_err(|e| fail("patch", e));
+                        }
+                        if was == Some(&leaf) || (was.is_none() && leaf == Value::Nil) {
+                            continue;
+                        }
+                        replaced.set(replaced.get() + was.map_or(0, |v| 16 + SLOT + v.weight()));
+                        if leaf != Value::Nil {
+                            added.set(added.get() + 16 + SLOT + leaf.weight());
+                        }
+                        let name = at.map_or_else(|_| Rc::from(key), |i| fields[i].0.clone());
+                        edits.push((name, at, leaf));
                     }
-                    Ok(next)
+                    if edits.is_empty() {
+                        return Ok(old.clone());
+                    }
+                    edits.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                    let mut next = Vec::with_capacity(fields.len() + edits.len());
+                    let mut from = 0;
+                    for (key, at, value) in edits {
+                        let index = at.unwrap_or_else(|i| i);
+                        next.extend_from_slice(&fields[from..index]);
+                        from = index + usize::from(at.is_ok());
+                        if value != Value::Nil {
+                            next.push((key, value));
+                        }
+                    }
+                    next.extend_from_slice(&fields[from..]);
+                    Ok(Value::map(next))
                 },
                 |_, held| held.saturating_sub(replaced.get()) + added.get(),
             )
@@ -2493,6 +2531,50 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_frame_patch_keeps_deep_values_and_updates_rows() {
+        let mut app = crate::testing::TestApp::inline(
+            r#"
+            local tree = { v = 7 }
+            for _ = 1, 9 do tree = { tree } end
+            local doc = ui.state("doc", {a = "a", b = "", c = "c", keep = tree})
+            local rows = ui.state("rows", {"a", "b", "c"})
+            local hide = ui.state("hide", true)
+            ui.command { id = "change", run = function()
+                doc:patch({ a = ui.null, b = "b", c = "C", tail = true })
+                rows:push("d")
+            end }
+            ui.command { id = "remove", run = function()
+                rows:remove(2)
+                hide:set(false)
+            end }
+            return ui.column {
+                ui.div { hidden = hide, w = 10, h = 10, opacity = ui.loop({ duration = 1000 }) },
+                ui.text { id = "doc", function()
+                    local d = doc:get()
+                    return tostring(d.a) .. d.b .. d.c .. tostring(d.keep[1][1][1][1][1][1][1][1][1].v) .. tostring(d.tail)
+                end },
+                ui.each(rows, function(s) return ui.text { id = "row" .. s, s } end,
+                    { key = function(s) return s end })
+            }
+        "#,
+        );
+        assert_eq!(app.error(), None);
+        let c = app.find("rowc").unwrap();
+        app.frames(4);
+        assert!(app.clock.demanded_rate(60.).unwrap() < 10.);
+        assert!(app.host.run_command("change"));
+        app.settle();
+        assert_eq!(app.text("doc"), "nilbC7true");
+        assert_eq!(app.text("rowd"), "d");
+        assert!(app.host.run_command("remove"));
+        app.frames(20);
+        assert_eq!(app.error(), None);
+        assert_eq!(app.find("rowc"), Some(c));
+        assert_eq!(app.find("rowb"), None);
+        assert_eq!(app.clock.demanded_rate(60.), Some(60.));
+    }
 
     fn map(pairs: &[(&str, Value)]) -> Value {
         Value::record(pairs.iter().map(|(k, v)| (*k, v.clone())))

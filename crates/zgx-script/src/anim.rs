@@ -2,17 +2,20 @@
 //! awaits display frames only while it moves; at rest it waits on its source
 //! state and requests nothing.
 use crate::{
-    node::{Anim, Curve},
+    node::{Anim, Curve, Prop},
     value::Value,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     future::poll_fn,
     rc::Rc,
     task::{Poll, Waker},
     time::Instant,
 };
-use zgx::{compose::Context, reactive::Signal};
+use zgx::{
+    compose::{Context, NodeHandle},
+    reactive::Signal,
+};
 
 /// Wakes a task when the source state changes.
 #[derive(Default)]
@@ -45,7 +48,12 @@ fn scalar(value: &Value) -> f32 {
 }
 
 /// The animated scalar for `anim`, owned by the component in `cx`.
-pub(crate) fn drive(cx: &mut Context, anim: &Anim) -> Signal<f32> {
+pub(crate) fn drive(
+    cx: &mut Context,
+    anim: &Anim,
+    prop: Prop,
+    target: Option<Rc<OnceCell<NodeHandle>>>,
+) -> Signal<f32> {
     let frames = cx.frames();
     let curve = anim.curve.clone();
     let Some(source) = anim.source.clone() else {
@@ -62,12 +70,49 @@ pub(crate) fn drive(cx: &mut Context, anim: &Anim) -> Signal<f32> {
         };
         cx.tasks().spawn(async move {
             let start = frames.next().await.time;
+            let mut unseen = false;
             loop {
-                let frame = match fps {
+                // As in anime, keep a low-rate visibility probe. The phase
+                // still follows display time when the node reappears.
+                let rate = if unseen {
+                    Some(fps.unwrap_or(4.).min(4.))
+                } else {
+                    fps
+                };
+                let frame = match rate {
                     Some(hz) => frames.next().max_rate(hz).await,
                     None => frames.next().await,
                 };
-                let cycles = (frame.time - start).as_secs_f32() * 1000. / ms;
+                if let Some(handle) = target.as_ref().and_then(|cell| cell.get()) {
+                    let Some(scene) = handle.scene() else { return };
+                    let scene = scene.borrow();
+                    let id = handle.node();
+                    if !scene.contains(id) {
+                        return;
+                    }
+                    // A translation or size can bring itself on screen,
+                    // opacity can lift itself from zero, and a parent's
+                    // children can paint outside its own box.
+                    let paint_only = matches!(
+                        prop,
+                        Prop::Brightness
+                            | Prop::Contrast
+                            | Prop::Saturate
+                            | Prop::Tint
+                            | Prop::Bg
+                            | Prop::TextColor
+                    );
+                    unseen = !scene.layout_visible(id)
+                        || scene.ancestors(id).any(|a| scene.effects(a).opacity <= 0.)
+                        || (paint_only
+                            && scene.children(id).is_empty()
+                            && scene.popups().is_empty()
+                            && scene.visible_bounds(id).is_none());
+                    if unseen {
+                        continue;
+                    }
+                }
+                let cycles = frame.time.saturating_duration_since(start).as_secs_f32() * 1000. / ms;
                 let phase = if yoyo {
                     let p = cycles % 2.;
                     if p > 1. { 2. - p } else { p }

@@ -1508,6 +1508,31 @@ fn repaint_flags(dirty: u8) -> u8 {
         | if paint_only { repaint::PAINT_ONLY } else { 0 }
         | if box_only { repaint::BOX_ONLY } else { 0 }
 }
+fn image_id(kind: &NodeKind) -> Option<u64> {
+    match kind {
+        NodeKind::Image(image) => Some(image.id()),
+        #[cfg(target_os = "macos")]
+        NodeKind::NativeSurface(frame) => Some(frame.id()),
+        NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => {
+            match quad.decoration.as_deref()?.background.as_ref()? {
+                crate::decoration::Background::Image { image, .. }
+                | crate::decoration::Background::ShadedImage { image, .. } => Some(image.id()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+/// Kinds that can leave a texture behind when removed or replaced.
+fn texture_backed(kind: &NodeKind) -> bool {
+    match kind {
+        #[cfg(target_os = "macos")]
+        NodeKind::NativeSurface(_) => true,
+        NodeKind::Image(_) | NodeKind::Svg(_) | NodeKind::Canvas(_) => true,
+        NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => quad.decoration.is_some(),
+        _ => false,
+    }
+}
 /// Whether `new` differs from `old` in colour alone (`PAINT_ONLY`): a rect's
 /// colour, a text's colour, a box's fill or border colour (with no
 /// decoration, whose rasters are kept apart).
@@ -2385,7 +2410,8 @@ pub struct Scene {
     blur_nodes: Vec<NodeId>,
     /// `fade_overflow` nodes, with how far their content runs past each edge
     /// (top, right, bottom, left; at most the band there).
-    overflow_fades: Vec<(NodeId, [f32; 4])>,
+    overflow_fades: NodeMap<[f32; 4]>,
+    moved_fades: Vec<NodeId>,
     /// Nodes the platform paints (native views): their box is their ink.
     platform_nodes: Vec<NodeId>,
     isolation_count: usize,
@@ -2417,6 +2443,19 @@ pub struct Scene {
     /// Measures' working sets, one per level deep (`Scratch`).
     scratch: Vec<Scratch>,
     content_revision: u64,
+    /// Last change that could retire a per-node renderer cache.
+    prune_revision: u64,
+    /// Direct image users, including hidden ones. Renderers can collect
+    /// their ids without constructing any paint items.
+    image_nodes: NodeMap<u64>,
+    /// Changes that can drop a renderer-owned texture, including derived
+    /// canvas, SVG and decoration rasters.
+    image_revision: u64,
+    /// Paint can change plane membership without moving a box (opacity,
+    /// corners, ink, isolation). Geometry and structure are counted apart.
+    plane_revision: u64,
+    fade_layout: Option<u64>,
+    fade_revision: u64,
     /// The deepest stack and the item count of the last paint walk
     /// (`layer_items_within`): the next one starts at those sizes.
     walk_hints: std::cell::Cell<(usize, usize)>,
@@ -2585,7 +2624,8 @@ impl Scene {
             popup_anchors: Vec::new(),
             popups_promoted: Vec::new(),
             blur_nodes: Vec::new(),
-            overflow_fades: Vec::new(),
+            overflow_fades: NodeMap::default(),
+            moved_fades: Vec::new(),
             platform_nodes: Vec::new(),
             pending_moves: Vec::new(),
             pixel_scale: 0.,
@@ -2615,6 +2655,12 @@ impl Scene {
             measure_depth: 0,
             scratch: Vec::new(),
             content_revision: 0,
+            prune_revision: 0,
+            image_nodes: NodeMap::default(),
+            image_revision: 0,
+            plane_revision: 0,
+            fade_layout: None,
+            fade_revision: 0,
             walk_hints: Default::default(),
             layout_roots: Vec::new(),
             overfull: Vec::new(),
@@ -2992,8 +3038,13 @@ impl Scene {
             return;
         }
         // A renderer keeps mask textures for the images nodes show.
-        if old.map(|old| old.image.id()) != mask.as_ref().map(|mask| mask.image.id()) {
+        let previous = old.map(|old| old.image.id());
+        if previous != mask.as_ref().map(|mask| mask.image.id()) {
             self.content_revision = self.content_revision.wrapping_add(1);
+            if previous.is_some() {
+                self.prune_revision = self.content_revision;
+                self.image_revision = self.image_revision.wrapping_add(1);
+            }
         }
         // A mask only hides: what it reveals or hides lies within what the
         // subtree paints anyway.
@@ -4486,21 +4537,23 @@ impl Scene {
         // Renderer caches are keyed by node and kind; only a different kind or
         // a replaced texture-backed resource can leave one stale. Text and
         // colour changes, which animate every frame, do not.
-        let resource = |kind: &NodeKind| {
-            #[cfg(target_os = "macos")]
-            if matches!(kind, NodeKind::NativeSurface(_)) {
-                return true;
-            }
-            match kind {
-                NodeKind::Image(_) | NodeKind::Svg(_) | NodeKind::Canvas(_) => true,
-                NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => quad.decoration.is_some(),
-                _ => false,
-            }
-        };
-        if std::mem::discriminant(&self.node(id).kind) != std::mem::discriminant(&kind)
-            || resource(&self.node(id).kind)
-        {
+        let old = &self.node(id).kind;
+        let old_image = image_id(old);
+        let new_image = image_id(&kind);
+        let replaced = texture_backed(old) && (old_image.is_none() || old_image != new_image);
+        if std::mem::discriminant(old) != std::mem::discriminant(&kind) || texture_backed(old) {
             self.content_revision = self.content_revision.wrapping_add(1);
+            self.prune_revision = self.content_revision;
+        }
+        if old_image != new_image {
+            if let Some(image) = new_image {
+                self.image_nodes.insert(id, image);
+            } else {
+                self.image_nodes.remove(&id);
+            }
+        }
+        if replaced {
+            self.image_revision = self.image_revision.wrapping_add(1);
         }
         let container_layout = |kind: &NodeKind| match kind {
             NodeKind::Container(layout) | NodeKind::Panel { layout, .. } => Some(*layout),
@@ -4550,7 +4603,21 @@ impl Scene {
         {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
         }
-        let colour = paints_only(&self.node(id).kind, &kind);
+        let old = &self.node(id).kind;
+        let colour = paints_only(old, &kind);
+        // A colour alone can still add/remove ink or a border pass.
+        if colour
+            && match (old, &kind) {
+                (NodeKind::Rect(a), NodeKind::Rect(b)) => (a.3 == 0) != (b.3 == 0),
+                (NodeKind::Quad(a), NodeKind::Quad(b))
+                | (NodeKind::Panel { quad: a, .. }, NodeKind::Panel { quad: b, .. }) => {
+                    (a.fill.3 == 0) != (b.fill.3 == 0) || a.has_border() != b.has_border()
+                }
+                _ => false,
+            }
+        {
+            self.plane_revision = self.plane_revision.wrapping_add(1);
+        }
         self.node_mut(id).kind = kind;
         self.invalidate(id, if colour { PAINT | PAINT_ONLY } else { PAINT });
         if !layout_unchanged {
@@ -4638,11 +4705,14 @@ impl Scene {
             }
         };
         self.node_mut(parent).children.push(id);
+        if let Some(image) = image_id(&self.node(id).kind) {
+            self.image_nodes.insert(id, image);
+        }
         if let Some(given) = given {
             self.given_styles.insert(id, given);
         }
         if overflow_fade {
-            self.overflow_fades.push((id, [0.; 4]));
+            self.overflow_fades.insert(id, [0.; 4]);
         }
         self.dirty.push(id);
         self.invalidate_layout(parent);
@@ -4653,6 +4723,7 @@ impl Scene {
     /// the root.
     pub fn remove(&mut self, id: NodeId) {
         self.content_revision = self.content_revision.wrapping_add(1);
+        self.prune_revision = self.content_revision;
         assert_ne!(id, self.root, "cannot remove scene root");
         self.damage_subtree(id);
         let parent = self.node(id).parent.unwrap();
@@ -4686,8 +4757,11 @@ impl Scene {
     /// the root.
     pub(crate) fn kill(&mut self, id: NodeId) -> Vec<NodeId> {
         self.content_revision = self.content_revision.wrapping_add(1);
+        self.prune_revision = self.content_revision;
         assert_ne!(id, self.root, "cannot remove scene root");
-        self.add_damage(self.viewport);
+        if self.layout_visible(id) {
+            self.add_damage(self.viewport);
+        }
         let parent = self.node(id).parent.unwrap();
         self.node_mut(parent).children.retain(|child| *child != id);
         let mut ids = vec![id];
@@ -4700,7 +4774,12 @@ impl Scene {
                 .checked_add(1)
                 .expect("node generation exhausted");
             slot.dead = true;
-            ids.extend_from_slice(&slot.node.as_ref().unwrap().children);
+            let node = slot.node.as_ref().unwrap();
+            if texture_backed(&node.kind) || node.image_mask.is_some() {
+                self.image_nodes.remove(&id);
+                self.image_revision = self.image_revision.wrapping_add(1);
+            }
+            ids.extend_from_slice(&node.children);
         }
         self.dead += ids.len();
         let slots = &self.slots;
@@ -4708,7 +4787,7 @@ impl Scene {
         self.blur_nodes.retain(live);
         self.popups.retain(live);
         self.popups_promoted.retain(live);
-        self.overflow_fades.retain(|(id, _)| live(id));
+        self.overflow_fades.retain(|id, _| live(id));
         self.inert.retain(live);
         self.invalidate_layout(parent);
         self.children_changed(parent);
@@ -4755,6 +4834,10 @@ impl Scene {
     fn free_subtree(&mut self, id: NodeId) {
         let node = self.slots[id.index as usize].node.take().unwrap();
         self.forget(id, &node);
+        if texture_backed(&node.kind) || node.image_mask.is_some() {
+            self.image_nodes.remove(&id);
+            self.image_revision = self.image_revision.wrapping_add(1);
+        }
         if node.effects.blur_radius > 0.0 {
             self.blur_nodes.retain(|entry| *entry != id);
         }
@@ -4763,7 +4846,7 @@ impl Scene {
             self.popups_promoted.retain(|entry| *entry != id);
         }
         if node.style.fade_overflow {
-            self.overflow_fades.retain(|(entry, _)| *entry != id);
+            self.overflow_fades.remove(&id);
         }
         for child in node.children {
             crate::deep(0, || self.free_subtree(child));
@@ -4939,14 +5022,19 @@ impl Scene {
             || old.text_options != style.text_options
             || old.layout_options != style.layout_options;
         let overflow_fade = old.fade_overflow != style.fade_overflow;
+        // Invalidate the old allocation before the new display:none
+        // boundary stops propagation. Showing traverses the new style.
+        if !display_none(old) && display_none(&style) {
+            self.invalidate_layout(id);
+        }
         if paints {
             self.damage_subtree(id);
         }
         if overflow_fade {
             match style.fade_overflow {
-                true => self.overflow_fades.push((id, [0.; 4])),
-                false => self.overflow_fades.retain(|(entry, _)| *entry != id),
-            }
+                true => self.overflow_fades.insert(id, [0.; 4]),
+                false => self.overflow_fades.remove(&id),
+            };
         }
         if own_visible(&self.node(id).style) != own_visible(&style) {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
@@ -5022,6 +5110,7 @@ impl Scene {
         if self.node(id).transform == transform {
             return;
         }
+        self.moving_under_fades(id);
         if self.node(id).scroll_copy {
             // Resolved at flush: a copy plus the exposed strip, or full damage.
             match self.pending_moves.iter_mut().find(|(node, ..)| *node == id) {
@@ -5094,6 +5183,8 @@ impl Scene {
         }
         if (self.node(id).effects.opacity <= 0.) != (effects.opacity <= 0.) {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
+            // A newly shown subtree may have scrolled while hidden.
+            self.fade_layout = None;
         }
         let old_blur = self.node(id).effects.blur_radius > 0.0;
         if !old_blur && effects.blur_radius > 0.0 {
@@ -5154,6 +5245,7 @@ impl Scene {
             return;
         }
         self.effects_changing(id, &effects);
+        self.moving_under_fades(id);
         let mut context = None;
         // A leaf staying in the flat, unfiltered world (no blur changing
         // what it paints, either way) damages both its places as one
@@ -5199,6 +5291,8 @@ impl Scene {
     fn effects_changing(&mut self, id: NodeId, effects: &Effects) {
         if (self.node(id).effects.opacity <= 0.) != (effects.opacity <= 0.) {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
+            // A newly shown subtree may have scrolled while hidden.
+            self.fade_layout = None;
         }
         let old_blur = self.node(id).effects.blur_radius > 0.0;
         if !old_blur && effects.blur_radius > 0.0 {
@@ -5235,6 +5329,9 @@ impl Scene {
     /// `own`: the node itself changed, not one it lays out (`CHANGED`).
     #[inline(always)]
     fn invalidate_with(&mut self, id: NodeId, flags: u8, keep_reads: bool, own: bool) {
+        if flags & COMPOSITE != 0 || flags & (PAINT | PAINT_ONLY) == PAINT {
+            self.plane_revision = self.plane_revision.wrapping_add(1);
+        }
         if self.isolation_count + self.promoted_count > 0 {
             let mut current = Some(id);
             while let Some(ancestor) = current {
@@ -5244,13 +5341,16 @@ impl Scene {
                 {
                     node.layer_revision = node.layer_revision.wrapping_add(1);
                 }
+                if display_none(&node.style) {
+                    break;
+                }
                 current = node.parent;
             }
         }
         let mut current = Some(id);
         while let Some(ancestor) = current {
             let node = self.node(ancestor);
-            if node.bounds_valid.replace(0) & BOUNDS_VALID == 0 {
+            if node.bounds_valid.replace(0) & BOUNDS_VALID == 0 || display_none(&node.style) {
                 break;
             }
             current = node.parent;
@@ -5289,8 +5389,9 @@ impl Scene {
         let mut first = true;
         let mut marked = 0u64;
         let (mut parent, mut ink) = loop {
+            let boundary = !first && self.is_layout_boundary(current);
             let node = self.node_mut(current);
-            let boundary = !first && Self::is_layout_boundary(node);
+            let hidden = display_none(&node.style);
             let parent = node.parent;
             let ink = node.bounds_valid.replace(0);
             node.dirty |= LAYOUT;
@@ -5310,6 +5411,9 @@ impl Scene {
             if !node.queued {
                 node.queued = true;
                 self.dirty.push(current);
+            }
+            if hidden {
+                return;
             }
             if boundary {
                 if self.layout_roots.last() != Some(&current) {
@@ -5334,12 +5438,15 @@ impl Scene {
                 if ink & BOUNDS_VALID != 0 {
                     ink = node.bounds_valid.replace(0);
                 }
+                if display_none(&node.style) {
+                    break;
+                }
                 parent = node.parent;
             }
         } else if ink & BOUNDS_VALID != 0 {
             while let Some(id) = parent {
                 let node = self.node(id);
-                if node.bounds_valid.replace(0) & BOUNDS_VALID == 0 {
+                if node.bounds_valid.replace(0) & BOUNDS_VALID == 0 || display_none(&node.style) {
                     break;
                 }
                 parent = node.parent;
@@ -5353,22 +5460,71 @@ impl Scene {
     /// so its children say where it stops, and a child growing past that
     /// grows it again. At its size, content past it changes nothing (its
     /// floor is the lesser of the two).
-    fn is_layout_boundary(node: &Node) -> bool {
-        let (Some(width), Some(height), Some(measured)) = (
-            node.style.width,
-            node.style.height,
-            node.measurement.as_ref(),
-        ) else {
+    fn is_layout_boundary(&self, id: NodeId) -> bool {
+        let node = self.node(id);
+        let s = &node.style;
+        let (Some(parent), Some(measured)) = (node.parent, node.measurement.as_ref()) else {
             return false;
         };
-        matches!(node.kind, NodeKind::Container(_) | NodeKind::Panel { .. })
-            && node.parent.is_some()
-            && node.style.layout_options.is_none()
-            // A row or column shrinks it along its axis alone: at its size
-            // on both, it was not shrunk.
-            && (node.style.flex_shrink == 0.
-                || node.style.absolute
-                || (measured.size.0 >= width && measured.size.1 >= height))
+        // measure_hidden uses a sentinel, never a definite allocation.
+        if measured.constraints.force_width == Some(f32::INFINITY)
+            || node.contents
+            || !matches!(node.kind, NodeKind::Container(_) | NodeKind::Panel { .. })
+            || s.layout_options.as_deref().is_some_and(|options| {
+                let mut layout = *options;
+                layout.clip_x = None;
+                layout.clip_y = None;
+                !layout.is_empty()
+            })
+        {
+            return false;
+        }
+        // A percentage resolved for just the final flex allocation may
+        // have been intrinsic in an earlier probe. Accept it only for
+        // absolute children or a definite, ordinary parent on that axis.
+        let outer = self.node(parent);
+        let definite = |axis: Option<f32>| {
+            s.absolute
+                || (axis.is_some()
+                    && clips(s)
+                    && !outer.contents
+                    && outer.advanced_layout.is_none())
+        };
+        let Some(width) = s.width.or_else(|| {
+            percentage(
+                s.width_percent,
+                measured
+                    .constraints
+                    .percent_width
+                    .filter(|_| definite(outer.style.width)),
+            )
+        }) else {
+            return false;
+        };
+        let Some(height) = s.height.or_else(|| {
+            percentage(
+                s.height_percent,
+                measured
+                    .constraints
+                    .percent_height
+                    .filter(|_| definite(outer.style.height)),
+            )
+        }) else {
+            return false;
+        };
+        if s.flex_shrink == 0.
+            || s.absolute
+            || (measured.size.0 >= width && measured.size.1 >= height)
+        {
+            return true;
+        }
+        // In the ordinary flex pass clipping or an explicit main-axis
+        // minimum replaces the content-dependent automatic minimum.
+        !outer.contents
+            && outer.advanced_layout.is_none()
+            && (clips(s)
+                || (s.min_width.is_some() || measured.size.0 >= width)
+                    && (s.min_height.is_some() || measured.size.1 >= height))
     }
     /// Mark every ancestor up to the root, ignoring boundaries.
     fn invalidate_layout_to_root(&mut self, mut id: NodeId) {
@@ -7691,7 +7847,10 @@ impl Scene {
                 report.composite_nodes += 1;
             }
             let node = self.node_mut(*id);
-            node.dirty = 0;
+            // arrange clears LAYOUT. A mutation under display:none did
+            // not arrange: keep its measurements stale until revealed,
+            // including cached child ids invalidated by a removal.
+            node.dirty &= LAYOUT;
             node.queued = false;
         }
         self.dirty = dirty;
@@ -7851,12 +8010,39 @@ impl Scene {
             }
         }
     }
+    /// Between layouts, only translations inside a viewport can change
+    /// its measured overflow. Moving the viewport itself moves both sides.
+    fn moving_under_fades(&mut self, id: NodeId) {
+        if self.overflow_fades.is_empty() || self.fade_layout != Some(self.layout_revision) {
+            return;
+        }
+        let mut at = self.node(id).parent;
+        while let Some(parent) = at {
+            let node = self.node(parent);
+            at = node.parent;
+            if node.style.fade_overflow && self.moved_fades.last() != Some(&parent) {
+                self.moved_fades.push(parent);
+            }
+        }
+    }
     /// How far each `fade_overflow` node's content runs past its edges, now
     /// that layout and scrolling have placed it; where that changes a band,
     /// repaint what the node shows.
     fn measure_overflow_fades(&mut self) {
-        for index in 0..self.overflow_fades.len() {
-            let (id, before) = self.overflow_fades[index];
+        let mut pending = std::mem::take(&mut self.moved_fades);
+        if self.fade_layout != Some(self.layout_revision) {
+            self.fade_layout = Some(self.layout_revision);
+            pending.clear();
+            pending.extend(self.overflow_fades.keys().copied());
+        }
+        for id in pending.drain(..) {
+            let Some(&before) = self.overflow_fades.get(&id) else {
+                continue;
+            };
+            let (bounds, effects, clip) = self.world(id);
+            if effects.opacity <= 0. {
+                continue;
+            }
             let node = self.node(id);
             let own = node.bounds;
             // What scrolls may sit a level or two down (a scroll view's
@@ -7907,20 +8093,20 @@ impl Scene {
             if past == before {
                 continue;
             }
-            self.overflow_fades[index].1 = past;
-            let (bounds, _, clip) = self.world(id);
+            self.overflow_fades.insert(id, past);
+            self.fade_revision = self.fade_revision.wrapping_add(1);
             if let Some(shown) = clip.map_or(Some(bounds), |clip| clip.intersection(bounds)) {
                 self.add_damage(shown);
             }
         }
+        self.moved_fades = pending;
     }
     /// A `fade_overflow` node's overflow at each edge (`measure_overflow_fades`).
     fn overflow_of(&self, id: NodeId, node: &Node) -> Option<[f32; 4]> {
         if !node.style.fade_overflow {
             return None;
         }
-        let found = self.overflow_fades.iter().find(|(entry, _)| *entry == id);
-        Some(found.map_or([0.; 4], |(_, past)| *past))
+        self.overflow_fades.get(&id).copied()
     }
     /// Turn this frame's scroll translations into moves: damage what a copy
     /// cannot supply, or everything the content painted where a copy is
@@ -8108,17 +8294,76 @@ impl Scene {
         }
         bounds
     }
-    /// Paints a single compositor layer, replacing nested isolation boundaries with
-    /// one item. A layer root excludes its own opacity/filter from its cached pixels.
-    /// Changes whenever nodes are added, removed or change kind. Renderers can
-    /// prune per-node caches only when it moves.
+    /// Changes whenever nodes are added, removed or change kind.
     pub fn content_revision(&self) -> u64 {
         self.content_revision
     }
-    /// True when any node applies a backdrop blur, whose output depends on
-    /// pixels outside its own subtree.
+    /// Last content revision that could leave stale cache entries.
+    pub fn prune_revision(&self) -> u64 {
+        self.prune_revision
+    }
+    /// Images used by mounted nodes and their backgrounds, one per user.
+    pub fn image_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.image_nodes.values().copied()
+    }
+    /// Changes when a texture may no longer be needed.
+    pub fn image_revision(&self) -> u64 {
+        self.image_revision
+    }
+    /// Revisions the native plane walk reads, in this scene.
+    pub fn plane_revisions(&self) -> [u64; 4] {
+        [
+            self.identity(),
+            self.geometry_revision,
+            self.content_revision,
+            self.plane_revision,
+        ]
+    }
+    /// Changes when a measured overflow band changes its descendants' ink.
+    pub fn fade_revision(&self) -> u64 {
+        self.fade_revision
+    }
+    /// A hidden or fully transparent subtree samples no backdrop.
     pub fn has_backdrop_blur(&self) -> bool {
-        !self.blur_nodes.is_empty()
+        self.blur_nodes
+            .iter()
+            .any(|&id| self.paints_backdrop(id, None))
+    }
+    fn paints_backdrop(&self, id: NodeId, root: Option<NodeId>) -> bool {
+        for at in std::iter::once(id).chain(self.ancestors(id)) {
+            if Some(at) == root {
+                return at != id;
+            }
+            let node = self.node(at);
+            if !own_visible(&node.style) || node.effects.opacity <= 0. {
+                return false;
+            }
+        }
+        root.is_none()
+    }
+    /// A popup draws without its root's or its ancestors' opacity.
+    #[doc(hidden)]
+    pub fn popup_has_backdrop_blur(&self, root: NodeId) -> bool {
+        self.blur_nodes
+            .iter()
+            .any(|&id| self.paints_backdrop(id, Some(root)))
+    }
+    /// The damage walk can discover flat backdrops from their ink.
+    /// Transformed/isolated effects and a glyph or fitted image's ink
+    /// need not cover the filter's whole output in window coordinates.
+    #[doc(hidden)]
+    pub fn can_cull_backdrops(&self) -> bool {
+        self.blur_nodes.iter().all(|&id| {
+            !self.paints_backdrop(id, None)
+                || (matches!(
+                    self.kind(id),
+                    NodeKind::Container(_)
+                        | NodeKind::Panel { .. }
+                        | NodeKind::Rect(_)
+                        | NodeKind::Quad(_)
+                ) && !self.is_layer(id)
+                    && !self.ancestors(id).any(|id| self.is_layer(id)))
+        })
     }
     /// The paint items in paint order: the window's with `None` (popups left
     /// out), or popup `root`'s alone.
@@ -8833,6 +9078,138 @@ mod tests {
             font_size: 16.0,
         }
     }
+    use crate::layout::LayoutOptions;
+    #[test]
+    fn retained_frame_hidden_mutations_wait_for_reveal() {
+        let mut scene = Scene::new(240., 160.);
+        let root = scene.root();
+        scene.set_isolated(root, true);
+        let panel = scene.append(root, NodeKind::Container(Layout::Column), Style::default());
+        let body = scene.append(panel, NodeKind::Container(Layout::Column), Style::default());
+        let old = scene.append(body, text("old"), Style::default());
+        scene.flush();
+        let hidden = Style {
+            layout_options: Some(Arc::new(LayoutOptions {
+                display: Some(crate::layout::Display::None),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        scene.set_style(panel, hidden);
+        scene.flush();
+        assert_eq!(scene.bounds(body).height, 0.);
+        let before = (scene.layout_revision(), scene.layer_revision(root));
+        scene.remove(old);
+        let child = scene.append(
+            body,
+            text("new"),
+            Style {
+                width: Some(50.),
+                height: Some(20.),
+                ..Default::default()
+            },
+        );
+        scene.set_effects(
+            child,
+            Effects {
+                blur_radius: 4.,
+                ..Default::default()
+            },
+        );
+        scene.flush();
+        assert_eq!(
+            (scene.layout_revision(), scene.layer_revision(root)),
+            before
+        );
+        assert!(!scene.has_backdrop_blur());
+        scene.set_style(panel, Style::default());
+        scene.flush();
+        assert_eq!(scene.bounds(child).height, 20.);
+        assert!(scene.has_backdrop_blur());
+        scene.set_effects(
+            body,
+            Effects {
+                opacity: 0.,
+                ..Default::default()
+            },
+        );
+        assert!(!scene.has_backdrop_blur());
+        // Visibility alone leaves the layout contribution live.
+        scene.set_style(
+            panel,
+            Style {
+                layout_options: Some(Arc::new(LayoutOptions {
+                    visible: Some(false),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        );
+        scene.flush();
+        scene.set_style(
+            child,
+            Style {
+                height: Some(30.),
+                ..Default::default()
+            },
+        );
+        scene.flush();
+        assert_eq!(scene.bounds(panel).height, 30.);
+    }
+
+    #[test]
+    fn retained_frame_clipped_flex_and_resource_changes() {
+        let mut scene = Scene::new(100., 80.);
+        let root = scene.root();
+        scene.set_kind(root, NodeKind::Container(Layout::Row));
+        let pane = scene.append(
+            root,
+            NodeKind::Container(Layout::Column),
+            Style {
+                width: Some(200.),
+                height_percent: Some(1.),
+                flex_grow: 1.,
+                min_width: Some(0.),
+                fade_edges: [8., 8.],
+                fade_overflow: true,
+                layout_options: Some(Arc::new(LayoutOptions {
+                    clip_x: Some(true),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        );
+        let child = scene.append(
+            pane,
+            text("a"),
+            Style {
+                height: Some(80.),
+                ..Default::default()
+            },
+        );
+        scene.flush();
+        assert_eq!(scene.bounds(pane).width, 100.);
+        let revision = scene.image_revision();
+        let fade = scene.fade_revision();
+        scene.set_text(child, "another");
+        assert_eq!(scene.node(root).dirty & LAYOUT, 0);
+        scene.flush();
+        assert_eq!(scene.fade_revision(), fade);
+        scene.set_transform(child, Transform { x: 0., y: -5. });
+        scene.flush();
+        assert_ne!(scene.fade_revision(), fade);
+        scene.remove(child);
+        assert_eq!(scene.image_revision(), revision);
+        let image = Arc::new(crate::image::ImageData::new(1, 1, vec![255; 4]).unwrap());
+        let id = scene.append(pane, NodeKind::Image(image.clone()), Style::default());
+        let duplicate = scene.append(pane, NodeKind::Image(image.clone()), Style::default());
+        scene.remove(id);
+        assert_eq!(scene.image_ids().collect::<Vec<_>>(), vec![image.id()]);
+        scene.kill(duplicate);
+        assert_eq!(scene.image_ids().count(), 0);
+        assert_ne!(scene.image_revision(), revision);
+    }
+
     /// A text's proof that it holds no right-to-left script goes with its
     /// text: changed to Hebrew, its ink is its whole box again.
     #[test]
@@ -11177,6 +11554,13 @@ fn longest_increasing(values: &[usize]) -> Vec<usize> {
         index = previous[index];
     }
     run
+}
+/// Unlike visibility:hidden, display:none removes the entire allocation.
+fn display_none(style: &Style) -> bool {
+    style
+        .layout_options
+        .as_deref()
+        .is_some_and(|options| options.display == Some(crate::layout::Display::None))
 }
 fn own_visible(style: &Style) -> bool {
     style.layout_options.as_deref().is_none_or(|options| {

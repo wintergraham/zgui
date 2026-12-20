@@ -1190,6 +1190,8 @@ struct Kept {
     /// What it was drawn for: the scene's nodes and identity, the atlas
     /// its glyphs lie in, and the target.
     revision: u64,
+    fade_revision: u64,
+    plane: Option<planes::PlaneState>,
     identity: u64,
     atlas_epoch: u64,
     viewport: Rect,
@@ -2767,6 +2769,7 @@ pub struct GpuRenderer {
     scene_identity: Option<u64>,
     /// Scene content revision the per-node caches were last pruned at.
     pruned_revision: Option<u64>,
+    pruned_images: Option<u64>,
     /// The last render's still-open encoder. Present records its blit into it,
     /// so a frame is one command buffer and one submission. Flushed before
     /// anything that rewrites buffers or textures the commands read.
@@ -3373,6 +3376,7 @@ impl GpuRenderer {
             composition: None,
             scene_identity: None,
             pruned_revision: None,
+            pruned_images: None,
             pending: RefCell::new(None),
             viewports: FxHashMap::default(),
             no_regions: device.create_buffer(&wgpu::BufferDescriptor {
@@ -3842,10 +3846,11 @@ impl GpuRenderer {
             self.shaped_bytes = 0;
             self.fresh = true;
             self.pruned_revision = None;
+            self.pruned_images = None;
         }
-        // Caches only go stale when nodes are added, removed or change kind.
-        if self.pruned_revision != Some(scene.content_revision()) {
-            self.pruned_revision = Some(scene.content_revision());
+        // Appending rows cannot leave stale per-node caches.
+        if self.pruned_revision != Some(scene.prune_revision()) {
+            self.pruned_revision = Some(scene.prune_revision());
             self.prune(scene);
         }
         let frame = self.layer_frame;
@@ -3892,18 +3897,25 @@ impl GpuRenderer {
             return Ok(GpuStats::default());
         }
         // Visit only subtrees that paint inside the damage the frame will
-        // actually repaint. Backdrop blur samples beyond its own subtree, so
-        // scenes using it keep the full walk.
+        // actually repaint. Flat backdrop dependencies are widened below.
         let viewport = Rect::new(
             0.,
             0.,
             self.width as f32 / self.scale,
             self.height as f32 / self.scale,
         );
-        let merged = (!self.fresh && !scene.has_backdrop_blur())
-            .then(|| merge_damage(damage, viewport, self.scale));
         // A popup window's renderer walks its root's subtree alone.
         let start = self.plane_popup();
+        let blur = match start {
+            Some(root) => scene.popup_has_backdrop_blur(root),
+            None => scene.has_backdrop_blur(),
+        };
+        let cull = !blur
+            || (start.is_none() && self.plane_offset().is_none() && scene.can_cull_backdrops());
+        let merged = (!self.fresh && cull).then(|| merge_damage(damage, viewport, self.scale));
+        if blur || self.fresh {
+            self.kept = None;
+        }
         if start.is_some_and(|root| !scene.contains(root)) {
             return Ok(GpuStats::default());
         }
@@ -3954,11 +3966,10 @@ impl GpuRenderer {
         // patching goes on after a change it can't patch, or one after
         // frames it would have patched.
         let keep = !maintained
-            && self.plane.is_none()
+            && start.is_none()
             && !self.in_layer
             && !self.atlas_filling()
-            && !scene.has_backdrop_blur()
-            && !scene.has_overflow_fades()
+            && !blur
             && (self.fresh
                 || was_patched
                 || patchable >= KEEP_AGAIN
@@ -3985,7 +3996,31 @@ impl GpuRenderer {
             None => (scene.layer_items(start), merged),
         };
         // Around native views, only this plane's paint (planes.rs).
-        let items = self.plane_items(items);
+        if keep && self.divided() {
+            self.filter_inherited(&items, &mut inherited);
+        }
+        let mut items = self.plane_items(items);
+        let mut merged = merged;
+        if blur && let Some(regions) = &mut merged {
+            // Expanding to a filter's device-pixel bounds can reach more
+            // subtrees, including other filters. Walk the enlarged damage
+            // until stable. Long chains use the original full walk.
+            for attempt in 0..3 {
+                let Some(expanded) = backdrop_damage(&items, damage, viewport, self.scale) else {
+                    break;
+                };
+                if expanded == *regions {
+                    break;
+                }
+                if attempt == 2 {
+                    items = self.plane_items(scene.layer_items(start));
+                    merged = None;
+                    break;
+                }
+                *regions = expanded;
+                items = self.plane_items(scene.layer_items_within(start, Some(regions)));
+            }
+        }
         let mut layer_stats = GpuStats::default();
         self.layer_frame += 1;
         for item in &items {
@@ -4043,25 +4078,14 @@ impl GpuRenderer {
         self.shaped_bytes = self.shapes.values().map(Shaped::bytes).sum();
         self.canvases.retain(scene);
         self.svgs.retain(scene);
+        // Mounting ordinary rows never retires a texture. Keep pruning
+        // the per-node caches above independently of the image walk.
+        if self.pruned_images == Some(scene.image_revision()) {
+            return;
+        }
+        self.pruned_images = Some(scene.image_revision());
         if !self.images.is_empty() {
-            let mut live_images: std::collections::HashSet<u64> = scene
-                .paint_items()
-                .filter_map(|item| match item.kind {
-                    NodeKind::Image(image) => Some(image.id()),
-                    #[cfg(target_os = "macos")]
-                    NodeKind::NativeSurface(frame) => Some(frame.id()),
-                    NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => {
-                        match quad.decoration.as_deref()?.background.as_ref()? {
-                            zgx::decoration::Background::Image { image, .. }
-                            | zgx::decoration::Background::ShadedImage { image, .. } => {
-                                Some(image.id())
-                            }
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                })
-                .collect();
+            let mut live_images: std::collections::HashSet<u64> = scene.image_ids().collect();
             live_images.extend(self.canvases.image_ids());
             live_images.extend(self.ramps.values().map(|ramp| ramp.id()));
             live_images.extend(self.svgs.image_ids());
@@ -4656,6 +4680,8 @@ impl GpuRenderer {
             by_node,
             flushes: *scene.repaints().0.end(),
             revision: scene.content_revision(),
+            fade_revision: scene.fade_revision(),
+            plane: self.plane.clone(),
             identity: scene.identity(),
             atlas_epoch: self.atlas_epoch,
             viewport,
@@ -4697,11 +4723,10 @@ impl GpuRenderer {
             || kept.scale != self.scale
             || kept.background != self.background
             || self.fresh
-            || self.plane.is_some()
+            || kept.plane != self.plane
             || self.in_layer
             || !self.effect_jobs.is_empty()
-            || scene.has_backdrop_blur()
-            || scene.has_overflow_fades()
+            || kept.fade_revision != scene.fade_revision()
             || self.atlas_filling()
         {
             return Ok(self.recycle_kept(*kept));
@@ -4739,6 +4764,7 @@ impl GpuRenderer {
             };
             if flags & (zgx::scene::repaint::COMPOSITE | zgx::scene::repaint::CHILDREN) != 0
                 || !scene.children(id).is_empty()
+                || changes_unmarked(scene.kind(id))
             {
                 splices.push((first, kept.items[first].end as usize, id));
                 continue;
@@ -4746,7 +4772,8 @@ impl GpuRenderer {
             // A kept box layout alone moved or resized (`BOX_ONLY`): the same
             // paint and compositing at its new box, without working its item
             // out.
-            if flags & zgx::scene::repaint::BOX_ONLY != 0
+            if self.plane_offset().is_none()
+                && flags & zgx::scene::repaint::BOX_ONLY != 0
                 && let Some(boxed) = kept.items[first].boxed
                 && kept.items.get(first + 1).is_none_or(|next| next.id != id)
             {
@@ -4788,10 +4815,13 @@ impl GpuRenderer {
                 continue;
             }
             for place in first..first + count {
-                let Some(item) = scene.item_in(id, &kept.items[place].inherited) else {
+                let Some(mut item) = scene.item_in(id, &kept.items[place].inherited) else {
                     splices.push((first, kept.items[first].end as usize, id));
                     break;
                 };
+                if let Some((x, y)) = self.plane_offset() {
+                    zgx::scene::translate_items(std::slice::from_mut(&mut item), -x, -y);
+                }
                 let plain = plain_box(&item);
                 kept.items[place].boxed = KeptBox::of(&item, plain);
                 if plain {
@@ -4835,7 +4865,10 @@ impl GpuRenderer {
         if !splices.is_empty() && !splices_pay {
             self.patchable.refused = true;
         }
-        if (!splices.is_empty() && (!from_kept || !splices_pay))
+        // A filtered-out parent breaks the contiguous subtree ranges.
+        // Overlay records also need the plane translation on every item.
+        if (!splices.is_empty()
+            && (!from_kept || !splices_pay || self.divided() || self.plane_offset().is_some()))
             || !leaving.iter().all(|&place| spliced(place))
             || !entering.iter().all(|&id| {
                 splices
@@ -5452,24 +5485,13 @@ impl GpuRenderer {
         // dependency can reach another filter, so expand to a fixed point.
         let damage = if self.fresh {
             vec![viewport]
+        } else if let Some(merged) = merged {
+            merged
         } else if MODE != PATCH && has_blur {
-            // (Patching draws nothing: its damage is the window's.)
-            let dependencies: Vec<_> = items
-                .iter()
-                .filter_map(|item| {
-                    if item.effects.opacity <= 0. || item.effects.blur_radius <= 0. {
-                        return None;
-                    }
-                    let output = item
-                        .bounds
-                        .intersection(item.clip.unwrap_or(viewport))?
-                        .intersection(viewport)?;
-                    Some((output, item.effects.blur_radius))
-                })
-                .collect();
-            blur_damage(damage, &dependencies, viewport, self.scale)
+            backdrop_damage(&items, damage, viewport, self.scale)
+                .unwrap_or_else(|| merge_damage(damage, viewport, self.scale))
         } else {
-            merged.unwrap_or_else(|| merge_damage(damage, viewport, self.scale))
+            merge_damage(damage, viewport, self.scale)
         };
         if damage.is_empty() && copies.is_empty() {
             self.forget_effects(&effect_jobs);
@@ -9153,6 +9175,7 @@ impl GpuRenderer {
         let mut free = idle(present);
         // Slower again: the third surface goes once free.
         if present.buffers.len() > budget
+            && free.len() > 1
             && let Some(&spare) = free.last()
         {
             present.buffers.remove(spare);
@@ -9172,7 +9195,9 @@ impl GpuRenderer {
                 .max_by_key(|&i| present.buffers[i].1)
         };
         let mut index = free.first().copied().or_else(|| pick(present));
-        if index.is_none() && present.buffers.len() < budget {
+        // Input bursts can outpace a double-buffered overlay too. Borrow
+        // the third slot until two surfaces are idle again.
+        if index.is_none() && present.buffers.len() < LAYER_BUFFERS {
             present.buffers.push((
                 layer_present::Buffer::new(&self.device, width, height)?,
                 None,
@@ -9185,34 +9210,29 @@ impl GpuRenderer {
                 )
             });
         }
-        // Still none: the layer moves on by its next refresh.
-        let started = std::time::Instant::now();
-        let mut asked = started;
-        while index.is_none() && started.elapsed() < std::time::Duration::from_millis(20) {
-            std::thread::sleep(std::time::Duration::from_micros(100));
-            index = idle(present).first().copied();
-            if index.is_none() && asked.elapsed() >= std::time::Duration::from_millis(2) {
-                asked = std::time::Instant::now();
-                index = pick(present);
+        // Even the third surface is queued (video playback). As on
+        // resize, let the compositor retain the old surface and start with
+        // an empty one. Never sleep on the event thread or draw into a
+        // busy surface. Keep the shown slot as the catch-up source.
+        let index = match index {
+            Some(index) => index,
+            None => {
+                let oldest = (0..present.buffers.len())
+                    .filter(|&i| Some(i) != present.shown)
+                    .min_by_key(|&i| present.buffers[i].1)
+                    .expect("more than one surface");
+                present.buffers[oldest] = (
+                    layer_present::Buffer::new(&self.device, width, height)?,
+                    None,
+                );
+                // Drop the backed-up video queue at this handoff. The
+                // old displayed id no longer names a slot, so a following
+                // frame could otherwise mistake queued surfaces for idle.
+                present.plain_until = Some(std::time::Instant::now() + VIDEO_LINGER);
+                present_log::log(|| format!("{} replaced busy surface {oldest}", present.plane()));
+                oldest
             }
-        }
-        let waited = started.elapsed();
-        let forced = index.is_none();
-        let index = index.unwrap_or_else(|| {
-            (0..present.buffers.len())
-                .find(|&i| Some(i) != present.shown)
-                .expect("more than one surface")
-        });
-        if forced || waited.as_micros() > 500 {
-            present_log::log(|| {
-                format!(
-                    "{} acquire index={index} waited_us={} forced_busy={forced} buffers={}",
-                    present.plane(),
-                    waited.as_micros(),
-                    present.buffers.len()
-                )
-            });
-        }
+        };
         let held = present.buffers[index].1;
         let latest = present.shown.and_then(|shown| present.buffers[shown].1);
         present.catch_up = present.catch_up_for(index, whole, width, height);
@@ -11459,6 +11479,27 @@ fn scissor(r: Rect, scale: f32, width: u32, height: u32) -> Option<(u32, u32, u3
     let right = ((r.x + r.width) * scale).ceil().min(width as f32) as u32;
     let bottom = ((r.y + r.height) * scale).ceil().min(height as f32) as u32;
     (right > x && bottom > y).then(|| (x, y, right - x, bottom - y))
+}
+fn backdrop_damage(
+    items: &[zgx::scene::PaintItem<'_>],
+    damage: &[Rect],
+    viewport: Rect,
+    scale: f32,
+) -> Option<Vec<Rect>> {
+    let dependencies: Vec<_> = items
+        .iter()
+        .filter_map(|item| {
+            if item.effects.opacity <= 0. || item.effects.blur_radius <= 0. {
+                return None;
+            }
+            let output = item
+                .bounds
+                .intersection(item.clip.unwrap_or(viewport))?
+                .intersection(viewport)?;
+            Some((output, item.effects.blur_radius))
+        })
+        .collect();
+    (!dependencies.is_empty()).then(|| blur_damage(damage, &dependencies, viewport, scale))
 }
 // Each activated filter contributes its complete clipped output and sampling
 // halo. Bounding merges may touch previously unrelated filters; rescan until

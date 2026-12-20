@@ -1050,10 +1050,8 @@ fn input_draw_hold(
 /// release spring or a hover fade that follows input keeps its frames too.
 #[cfg(any(target_os = "macos", windows))]
 const INPUT_FULL_RATE: std::time::Duration = std::time::Duration::from_millis(250);
-/// `ZGX_INPUT_LATCH=1`: frames answering input keep the old pacing — clicks
-/// wait for the next frame tick like scrolls do, and the drawn frame waits
-/// for the refresh grid's handover point — instead of drawing at once and
-/// presenting as soon as ready. Kept to compare the delta.
+/// Opt in to the legacy pacing comparison with `ZGX_INPUT_LATCH=1`.
+/// Input waits for a frame tick and presentation waits for a latch point.
 #[cfg(target_os = "macos")]
 static INPUT_LATCH: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_INPUT_LATCH").is_some_and(|v| v != "0"));
@@ -2216,7 +2214,9 @@ impl Host {
                 let link = self
                     .display_link
                     .as_ref()
-                    .filter(|_| grid.is_none() && self.link_paced && self.refresh_frame)
+                    .filter(|_| {
+                        *INPUT_LATCH && grid.is_none() && self.link_paced && self.refresh_frame
+                    })
                     .filter(|_| {
                         self.resized_at
                             .is_none_or(|at| at.elapsed() >= RESIZE_SETTLE)
@@ -4741,19 +4741,12 @@ impl Host {
     #[cfg(target_os = "macos")]
     fn refresh_grid(&mut self) -> Option<(std::time::Instant, std::time::Duration)> {
         let now = std::time::Instant::now();
-        // Unlimited frames, or the grid switched off (`zgx inspect switch
-        // refresh_grid off`), hand over as soon as they are drawn.
-        if self.context.frame_mode.get() == FrameMode::Unlimited
+        // Only the legacy pacing comparison waits on the UI thread. A
+        // missed handover must never hold the next input for another tick.
+        if !*INPUT_LATCH
+            || self.context.frame_mode.get() == FrameMode::Unlimited
             || !zgx::switches::REFRESH_GRID.on()
         {
-            self.latch.reset();
-            return None;
-        }
-        // So does a frame answering input: holding it for the next handover
-        // point can only show it a refresh later. The point orders a steady
-        // stream's frames, and this is not one of them (`ZGX_INPUT_LATCH=1`
-        // paces them anyway, to compare).
-        if self.input_at.is_some() && !*INPUT_LATCH {
             self.latch.reset();
             return None;
         }
@@ -4792,9 +4785,10 @@ impl Host {
         // Steady frames of the app's own timing present against the refresh
         // grid (`refresh_grid`), which the link reports.
         #[cfg(target_os = "macos")]
-        let steady = self
-            .presented_at
-            .is_some_and(|at| now.duration_since(at) < STEADY_GAP);
+        let steady = *INPUT_LATCH
+            && self
+                .presented_at
+                .is_some_and(|at| now.duration_since(at) < STEADY_GAP);
         #[cfg(target_os = "macos")]
         if (wanted || steady)
             && self.display_link.is_none()
@@ -4820,15 +4814,10 @@ impl Host {
                 .frames
                 .demanded_rate(refresh)
                 .filter(|rate| !scrolling && !inputting && *rate < refresh - 0.5);
-            // Animating at the display's rate, the link paces every frame:
-            // locked to the display, frames reach the window server one a
-            // refresh, where a timer's wake-ups wander by milliseconds and
-            // leave some refreshes without a new frame. Otherwise (slower
-            // updates, scrolling) a timer paces them on the grid the link last
-            // reported, and the link (a thread spinning to each refresh) runs
-            // again only to resync. A window drawing every refresh
-            // (`WindowContext::frame_mode`) keeps the link through scrolls.
-            let animating = wanted && rate.is_none() && (!scrolling || continuous);
+            // Keep sampling consecutive output times through a gesture:
+            // a ProMotion panel can report 60 Hz while delivering 120 Hz.
+            // Only a request for a lower rate hands off to the timer.
+            let animating = wanted && rate.is_none();
             // Unlimited frames replace one another on the plain layer: the
             // video layer would queue them, one a refresh.
             let unlimited = self.context.frame_mode.get() == FrameMode::Unlimited;
@@ -4836,12 +4825,6 @@ impl Host {
             if let Some(renderer) = &mut self.renderer {
                 renderer.set_full_rate(wanted && rate.is_none() && !unlimited);
             }
-            // Once the link has reported the grid, the timer continues it:
-            // a scroll starting after a pause, or the grid going stale, keeps
-            // its frames on the timer while the link reports again (see
-            // `link_reported`). Handing frames to the link meanwhile lost a
-            // refresh each time it started: a gesture's second frame came
-            // ~22 ms after its first, and a scroll lost one a second.
             let synced = !animating && self.vsync_synced.is_some();
             let timed = wanted && synced;
             if timed && !self.vsync_paced {
@@ -4854,6 +4837,9 @@ impl Host {
             let stale = self
                 .vsync_synced
                 .is_none_or(|at| now.duration_since(at) >= crate::frame_source::VSYNC_RESYNC);
+            // Clear a previous cap before starting the link, so even its
+            // first callback can wake a new gesture.
+            link.set_preferred_rate(rate);
             link.set_running((wanted && !synced) || ((wanted || steady) && stale));
             if wanted {
                 if timed {
@@ -4869,7 +4855,6 @@ impl Host {
                         ));
                     }
                 } else {
-                    link.set_preferred_rate(rate);
                     let heartbeat = *self.frame_heartbeat.get_or_insert(now);
                     self.frame_deadline = Some(heartbeat + crate::frame_source::WATCHDOG);
                 }

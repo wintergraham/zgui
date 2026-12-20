@@ -51,11 +51,23 @@ use macos as platform;
 #[cfg(target_os = "macos")]
 const SYNCED: std::time::Duration = std::time::Duration::from_millis(500);
 
+#[cfg(any(target_os = "macos", windows))]
+#[derive(Clone, Copy, PartialEq)]
+struct PlanKey {
+    scene: [u64; 4],
+    registrations: u64,
+    viewport: Rect,
+    scale: f32,
+    zoom: f32,
+}
+
 pub(crate) struct NativeHost {
     pub natives: NativeViews,
     /// Shared with the window's context (`WindowContext::native_diagnostics`).
     pub diagnostics: NativeDiagnosticsHandle,
     split: Rc<PlaneSplit>,
+    #[cfg(any(target_os = "macos", windows))]
+    planned: Option<PlanKey>,
     /// `split` in the zoomed window's points, where the platform places its
     /// views (`PlaneSplit::zoomed`); `split` itself at 100%.
     #[cfg(any(target_os = "macos", all(windows, feature = "webview2")))]
@@ -122,6 +134,8 @@ impl NativeHost {
             natives,
             diagnostics: Default::default(),
             split: Rc::new(PlaneSplit::default()),
+            #[cfg(any(target_os = "macos", windows))]
+            planned: None,
             #[cfg(any(target_os = "macos", all(windows, feature = "webview2")))]
             placed: Rc::new(PlaneSplit::default()),
             #[cfg(any(target_os = "macos", windows))]
@@ -159,6 +173,7 @@ impl NativeHost {
         #[cfg(all(windows, feature = "webview2"))]
         if self.natives.supported() {
             self.surfaces = None;
+            self.planned = None;
             self.composition = None;
             match dcomp::Composition::new(&window) {
                 Ok(composition) => match zgx_gpu::GpuRenderer::for_window_visual(
@@ -245,12 +260,35 @@ impl NativeHost {
             surfaces.pointer_down();
         }
     }
+    /// Only cache the walk. Even an unchanged split must be installed
+    /// on a new renderer, and native surfaces can have pending work.
+    #[cfg(any(target_os = "macos", windows))]
+    fn split_for(
+        &self,
+        scene: &Scene,
+        scale: f32,
+        zoom: f32,
+    ) -> (PlanKey, Rc<PlaneSplit>, Vec<Rect>) {
+        let key = PlanKey {
+            scene: scene.plane_revisions(),
+            registrations: self.natives.revision(),
+            viewport: scene.bounds(scene.root()),
+            scale,
+            zoom,
+        };
+        if self.planned == Some(key) {
+            return (key, self.split.clone(), Vec::new());
+        }
+        let (split, damage) = PlaneSplit::compute(scene, &self.natives.nodes(), &self.split);
+        (key, Rc::new(split), damage)
+    }
     /// The native views went away with the window (suspend/recreate).
     pub fn suspend(&mut self) {
         #[cfg(any(target_os = "macos", windows))]
         {
             self.overlay = None;
             self.surfaces = None;
+            self.planned = None;
             self.overlay_live = false;
             self.overlay_drawn = false;
         }
@@ -318,8 +356,7 @@ impl NativeHost {
                 }
             }
         }
-        let (split, damage) = PlaneSplit::compute(scene, &self.natives.nodes(), &self.split);
-        let split = Rc::new(split);
+        let (key, split, damage) = self.split_for(scene, scale, zoom);
         let surfaces = self.surfaces.as_mut().expect("made above");
         // A new zoom moves every view without the split changing.
         let rezoomed = self.zoom != zoom;
@@ -386,6 +423,7 @@ impl NativeHost {
         } else if moved {
             self.placed = Rc::new(split.zoomed(zoom));
         }
+        self.planned = Some(key);
         self.split = split.clone();
         self.natives.set_split(split);
         Ok(damage)
@@ -525,8 +563,7 @@ impl NativeHost {
                 }
             }
         }
-        let (split, damage) = PlaneSplit::compute(scene, &self.natives.nodes(), &self.split);
-        let split = Rc::new(split);
+        let (key, split, damage) = self.split_for(scene, scale, zoom);
         let surfaces = self.surfaces.as_mut().expect("made above");
         // A new zoom moves every view without the split changing.
         let rezoomed = self.zoom != zoom;
@@ -570,6 +607,7 @@ impl NativeHost {
                 }
             }
         }
+        self.planned = Some(key);
         self.split = split.clone();
         self.natives.set_split(split);
         Ok(damage)

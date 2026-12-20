@@ -470,7 +470,7 @@ impl NativePointer {
 /// One frame's division of paint between the base plane (under native
 /// views) and the overlay plane (above them), with native views' and overlay
 /// backdrops' placements. Empty (no native views) costs nothing.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlaneSplit {
     natives: Vec<NativePlacement>,
     native_nodes: HashSet<NodeId>,

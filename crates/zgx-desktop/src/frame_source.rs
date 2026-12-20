@@ -38,6 +38,11 @@ pub(crate) fn refresh_period(nominal: Duration, spacings: &[u64; PERIOD_SAMPLES]
         false => nominal,
     }
 }
+#[cfg(any(target_os = "macos", test))]
+fn next_refresh_index(last: u64, elapsed_ns: u64, interval: Duration) -> u64 {
+    let ticks = (elapsed_ns as f64 / interval.as_nanos().max(1) as f64).round() as u64;
+    last.saturating_add(ticks.max(1))
+}
 pub(crate) fn interval_for(refresh_hz: Option<f64>) -> Duration {
     refresh_hz
         .filter(|hz| hz.is_finite() && *hz >= 1.)
@@ -240,6 +245,7 @@ mod display_link {
     struct Grid {
         refreshed: AtomicU64,
         period: AtomicU64,
+        index: AtomicU64,
     }
     struct Entry {
         /// Immortal: see the module comment.
@@ -293,24 +299,23 @@ mod display_link {
             .grid
             .refreshed
             .swap(output.host_time, Ordering::AcqRel);
-        if previous != 0 && output.host_time > previous {
+        let elapsed =
+            nanos(output.host_time as i128 - previous as i128).clamp(0, u64::MAX as i128) as u64;
+        if previous != 0 && elapsed != 0 {
             let at = entry.spaced.fetch_add(1, Ordering::Relaxed) as usize % super::PERIOD_SAMPLES;
-            let spacing =
-                nanos(output.host_time as i128 - previous as i128).clamp(0, u64::MAX as i128);
-            entry.spacings[at].store(spacing as u64, Ordering::Relaxed);
+            entry.spacings[at].store(elapsed, Ordering::Relaxed);
         }
         let spacings = std::array::from_fn(|at| entry.spacings[at].load(Ordering::Relaxed));
         let interval = super::refresh_period(nominal, &spacings);
-        // Refreshes counted on the measured grid where the nominal period
-        // is another: video time in nominal periods would repeat an index
-        // (two refreshes to one), and the frame clock resolves each once.
-        let off = (interval.as_secs_f64() / nominal.as_secs_f64() - 1.).abs() > 0.01;
-        let index = match off {
-            true => {
-                (nanos(output.host_time as i128) as f64 / interval.as_nanos() as f64).round() as u64
-            }
-            false => index,
+        // Count elapsed refreshes from the last output timestamp. Dividing
+        // uptime by a newly sampled period can jump many frames for a 1 ns
+        // change, and nominal video time can repeat indices at 120 Hz.
+        let index = if previous == 0 {
+            index
+        } else {
+            super::next_refresh_index(entry.grid.index.load(Ordering::Relaxed), elapsed, interval)
         };
+        entry.grid.index.store(index, Ordering::Relaxed);
         let frame = Frame {
             index,
             time: Instant::now() + Duration::from_nanos(ahead as u64),
@@ -1019,6 +1024,25 @@ mod compositor_clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_frame_indices_follow_measured_refreshes() {
+        let nominal = Duration::from_nanos(16_666_667);
+        let mut spacings = [0; PERIOD_SAMPLES];
+        let mut index = 300_000_000;
+        for (at, ns) in [8_333_334, 8_333_333, 8_333_334, 8_333_332, 16_666_667]
+            .into_iter()
+            .enumerate()
+        {
+            spacings[at] = ns;
+            let period = refresh_period(nominal, &spacings);
+            index = next_refresh_index(index, ns, period);
+            if at >= 2 {
+                assert!(period < Duration::from_millis(9));
+            }
+        }
+        assert_eq!(index, 300_000_006);
+    }
 
     #[test]
     fn the_refresh_period_is_what_the_link_delivers_not_what_the_mode_says() {

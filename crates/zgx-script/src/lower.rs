@@ -650,13 +650,12 @@ type Noted = ContentMap<Rc<str>, (usize, Rc<str>)>;
 struct LastPass {
     items: Vec<Value>,
     keys: Vec<String>,
+    occurrences: HashMap<String, usize>,
     identities: Vec<Rc<str>>,
 }
 impl LastPass {
-    /// The rows' identities if `items` keeps the last pass's keys in their
-    /// order, each changed item passed on (a live row's state set, another
-    /// row's generation bumped): `None` if a key moved, came or went, and
-    /// the full pass decides.
+    /// Fast paths for edits in place, appending rows and removing a
+    /// contiguous run. Other moves go through the full key pass.
     #[allow(clippy::too_many_arguments)]
     fn same_keys(
         &mut self,
@@ -665,12 +664,10 @@ impl LastPass {
         vm: &Vm,
         rows: &mut Rows,
         noted: &mut Noted,
+        cached: &mut ItemKeys,
         live: bool,
         runtime: &zgx::reactive::Runtime,
     ) -> Option<Vec<Rc<str>>> {
-        if items.len() != self.items.len() {
-            return None;
-        }
         let same = |a: &Value, b: &Value| {
             let id = crate::value::identity(a);
             if id != 0 {
@@ -679,6 +676,77 @@ impl LastPass {
                 a == b
             }
         };
+        if items.len() != self.items.len() {
+            let prefix = items
+                .iter()
+                .zip(&self.items)
+                .take_while(|(a, b)| same(a, b))
+                .count();
+            if items.len() > self.items.len() {
+                if prefix != self.items.len() {
+                    return None;
+                }
+                // Name only the tail, including occurrence numbers for
+                // duplicate keys. Finish all script calls before mutating.
+                let tail = items[prefix..]
+                    .iter()
+                    .map(|item| {
+                        vm.call::<Value>(key, item.clone())
+                            .ok()
+                            .map(|k| k.to_string())
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                for (base, item) in tail.into_iter().zip(&items[prefix..]) {
+                    let n = self.occurrences.entry(base.clone()).or_default();
+                    *n += 1;
+                    let name: Rc<str> = format!("{base}#{n}").into();
+                    let mut state = EachRow::new(&name, item.clone(), live);
+                    state.seen = false;
+                    let identity = state.identity.clone();
+                    noted.insert(identity.clone(), (self.items.len(), name.clone()));
+                    rows.insert(name, state);
+                    self.keys.push(base);
+                    self.items.push(item.clone());
+                    self.identities.push(identity);
+                }
+            } else {
+                let end = prefix + self.items.len() - items.len();
+                if !items[prefix..]
+                    .iter()
+                    .zip(&self.items[end..])
+                    .all(|(a, b)| same(a, b))
+                {
+                    return None;
+                }
+                // Removing an earlier occurrence renumbers surviving
+                // duplicates. Let the general pass reassign those rows.
+                if end < self.items.len()
+                    && self.keys[prefix..end]
+                        .iter()
+                        .any(|base| self.occurrences[base] > 1)
+                {
+                    return None;
+                }
+                for id in self.identities.drain(prefix..end) {
+                    let (_, row) = noted.remove(&id).expect("recorded row");
+                    rows.remove(&row);
+                }
+                for base in self.keys.drain(prefix..end) {
+                    let n = self.occurrences.get_mut(&base).expect("recorded key");
+                    *n -= 1;
+                    if *n == 0 {
+                        self.occurrences.remove(&base);
+                    }
+                }
+                for item in self.items.drain(prefix..end) {
+                    cached.last.remove(&crate::value::identity(&item));
+                }
+                for (i, id) in self.identities.iter().enumerate().skip(prefix) {
+                    noted.get_mut(id).expect("recorded row").0 = i;
+                }
+            }
+            return Some(self.identities.clone());
+        }
         // The changed items first: one whose key changed sends the list to
         // the full pass before anything is touched.
         let mut changed = Vec::new();
@@ -712,6 +780,7 @@ impl LastPass {
                 noted.insert(next.clone(), (i, row));
                 self.identities[i] = next;
             }
+            cached.last.remove(&crate::value::identity(&self.items[i]));
             self.items[i] = item;
         }
         Some(self.identities.clone())
@@ -1526,6 +1595,7 @@ fn kind_view(
                                 &key_vm,
                                 &mut rows,
                                 &mut noted,
+                                &mut item_keys,
                                 live,
                                 &runtime,
                             )
@@ -1605,6 +1675,7 @@ fn kind_view(
                             last_pass = Some(LastPass {
                                 items: list.list().to_vec(),
                                 keys,
+                                occurrences: seen,
                                 identities: identities.clone(),
                             });
                         }
@@ -1907,11 +1978,16 @@ fn styled(
     // animated values, share one reactive style.
     let mut statics: smallvec::SmallVec<[(Prop, Lit); 8]> = smallvec::SmallVec::new();
     let mut dynamic = Vec::new();
+    let mut loop_target: Option<Rc<OnceCell<NodeHandle>>> = None;
     for (prop, source) in &node.props {
         match source {
             Source::Lit(lit) => statics.push((*prop, lit.clone())),
             Source::Anim(spec) => {
-                let scalar = anim::drive(need(&mut cx), spec);
+                let target = spec
+                    .source
+                    .is_none()
+                    .then(|| loop_target.get_or_insert_with(Rc::default).clone());
+                let scalar = anim::drive(need(&mut cx), spec, *prop, target);
                 dynamic.push((*prop, resolve_owned(source), Some(scalar)));
             }
             _ => dynamic.push((*prop, resolve_owned(source), None)),
@@ -2241,11 +2317,13 @@ fn styled(
     // The node's handle, for local pointer coordinates and elements: made
     // only for what reads it.
     let events = node.events();
-    let handle: Option<Rc<OnceCell<NodeHandle>>> = (element.is_some()
-        || events.any_input()
-        || events.any_drag()
-        || events.drag_preview.is_some())
-    .then(Rc::default);
+    let handle: Option<Rc<OnceCell<NodeHandle>>> = loop_target.or_else(|| {
+        (element.is_some()
+            || events.any_input()
+            || events.any_drag()
+            || events.drag_preview.is_some())
+        .then(Rc::default)
+    });
     let handle_for = || handle.clone().expect("made for what reads it");
     // Drag first: its press arms the gesture before a press handler's
     // capture would leave it unarmed (a pressable row that is also a drag
@@ -2315,7 +2393,7 @@ fn styled(
         });
     }
     // Input and drag handlers read the node's handle (local coordinates).
-    if element.is_some() || node.events().any_input() || node.events().any_drag() {
+    if handle.is_some() {
         let (element, elements, refs) = (element.clone(), low.elements.clone(), node.refs.clone());
         let targetable = node.targetable();
         // Moves are measured against the parent; with a size box, against
