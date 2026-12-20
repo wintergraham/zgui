@@ -4297,10 +4297,11 @@ impl GpuRenderer {
             }
         }
         // Scroll moves this frame can copy; the rest repaint their clip.
+        let mut edges = Vec::new();
         let (copies, repaint) = match self.plane_offset() {
             // An overlay plane's surface repaints what scrolls.
             Some(_) => (Vec::new(), self.plane_scrolled(scene)),
-            None => self.scroll_copies(scene, damage),
+            None => self.scroll_copies(scene, damage, &mut edges),
         };
         self.copies = copies;
         let extended;
@@ -4342,11 +4343,17 @@ impl GpuRenderer {
             }
         }
         let merged = (!self.fresh).then(|| {
-            if has_visible_blur {
+            let mut regions = if has_visible_blur {
                 blur_damage(damage, &visible_blurs, viewport, self.scale)
             } else {
                 merge_damage(damage, viewport, self.scale)
+            };
+            // Merging a one-pixel side with the exposed strip it touches
+            // would turn their L-shaped union back into the entire view.
+            if !edges.is_empty() {
+                repaint_edges(&mut regions, edges, self.scale, self.width, self.height);
             }
+            regions
         });
         // A popup window's renderer walks its root's subtree alone.
         let start = self.plane_popup();
@@ -8042,11 +8049,16 @@ impl GpuRenderer {
     }
     /// Split the last flush's scroll moves into pixel copies this frame can
     /// apply and clips it must repaint instead. A copy is exact only when the
-    /// retained target holds the previous flush, both the clip and the shift
-    /// land on whole pixels, and within the clip nothing but the content
+    /// retained target holds the previous flush, the shift lands on whole
+    /// pixels, and within the clip nothing but the content
     /// changes position: whatever lies under it is hidden by one opaque
     /// rectangle, and anything over it is repainted anyway.
-    fn scroll_copies(&self, scene: &Scene, damage: &[Rect]) -> (Vec<ScrollCopy>, Vec<Rect>) {
+    fn scroll_copies(
+        &self,
+        scene: &Scene,
+        damage: &[Rect],
+        edges: &mut Vec<Scissor>,
+    ) -> (Vec<ScrollCopy>, Vec<Rect>) {
         let serial = scene.flush_serial();
         let mut copies = Vec::new();
         let mut repaint = Vec::new();
@@ -8077,8 +8089,12 @@ impl GpuRenderer {
                     self.width as f32 / self.scale,
                     self.height as f32 / self.scale,
                 ))?;
-                let (x, y) = (whole(clip.x)?, whole(clip.y)?);
-                let (right, bottom) = (whole(clip.x + clip.width)?, whole(clip.y + clip.height)?);
+                // Only pixels fully inside the view are safe at BOTH
+                // positions. The exposed strip is already rounded outwards.
+                let x = (clip.x * self.scale).ceil() as i32;
+                let y = (clip.y * self.scale).ceil() as i32;
+                let right = ((clip.x + clip.width) * self.scale).floor() as i32;
+                let bottom = ((clip.y + clip.height) * self.scale).floor() as i32;
                 let (dx, dy) = (whole(scroll.dx)?, whole(scroll.dy)?);
                 // Destination: the clip minus the exposed strip; source: the
                 // same pixels before the move.
@@ -8088,6 +8104,7 @@ impl GpuRenderer {
                     (
                         (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32),
                         (-dx, -dy),
+                        (x as u32, y as u32, (right - x) as u32, (bottom - y) as u32),
                     )
                 })
             })();
@@ -8097,7 +8114,7 @@ impl GpuRenderer {
                 _ if !zgx::switches::SCROLL_COPY.on() => {
                     Err(|_| "switched off (zgx inspect switch scroll_copy on)".into())
                 }
-                None => Err(|_| "its view or its move falls between device pixels".into()),
+                None => Err(|_| "its move falls between device pixels or no whole pixels overlap".into()),
                 Some(_) if !copyable && cfg!(windows) => Err(|_| {
                     "the shown buffer may not hold the last frame (not presented yet, or the swap \
                      chain didn't flip)"
@@ -8118,13 +8135,18 @@ impl GpuRenderer {
                 Some(copy) => Ok(copy),
             };
             match refused {
-                Ok(copy) => match copy_blocker(scene, scroll, damage, self.scale, &mut over) {
+                Ok((dest, offset, inner)) => match copy_blocker(scene, scroll, damage, self.scale, &mut over) {
                     None => match still_corners(scene, scroll, self.scale) {
                         Some(corners) => {
                             zgx::profile::note(|| {
                                 format!("scroll @{} copied its pixels", scroll.node.number())
                             });
-                            copies.push(copy);
+                            copies.push((dest, offset));
+                            if let Some(outer) = scissor(scroll.clip, self.scale, self.width, self.height)
+                                && outer != inner
+                            {
+                                scissor_minus(outer, inner, edges);
+                            }
                             repaint.extend(corners);
                             repaint.append(&mut over);
                         }
@@ -10830,8 +10852,27 @@ fn band(area: [f32; 4], edges: [f32; 4], near: f32, far: f32) -> Option<[f32; 4]
         ]
     })
 }
-// Used by surfaces of the renderer's own only.
-#[cfg_attr(not(own_surfaces), allow(dead_code))]
+/// Repaint fractional scroll edges except where normal damage already
+/// paints them. Subtract in pixels so a shared edge cannot leave a gap.
+fn repaint_edges(
+    regions: &mut Vec<Rect>,
+    mut edges: Vec<Scissor>,
+    scale: f32,
+    width: u32,
+    height: u32,
+) {
+    let mut rest = Vec::new();
+    for cut in regions.iter().filter_map(|r| scissor(*r, scale, width, height)) {
+        for edge in edges.drain(..) {
+            scissor_minus(edge, cut, &mut rest);
+        }
+        std::mem::swap(&mut edges, &mut rest);
+    }
+    regions.extend(edges.into_iter().map(|(x, y, w, h)| {
+        Rect::new(x as f32 / scale, y as f32 / scale, w as f32 / scale, h as f32 / scale)
+    }));
+}
+
 fn scissor_minus(rect: Scissor, cut: Scissor, out: &mut Vec<Scissor>) {
     let (x, y, right, bottom) = (rect.0, rect.1, rect.0 + rect.2, rect.1 + rect.3);
     let (cx, cy, cr, cb) = (cut.0, cut.1, cut.0 + cut.2, cut.1 + cut.3);
