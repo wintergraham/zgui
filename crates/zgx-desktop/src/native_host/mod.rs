@@ -702,6 +702,10 @@ impl NativeHost {
         }
         self.pending = false;
     }
+    /// Whether native views have work that needs a draw pass.
+    pub fn has_pending(&self) -> bool {
+        self.pending || self.wants_frame()
+    }
     /// Native views wait on another frame to finish (a window to hide).
     pub fn wants_frame(&self) -> bool {
         self.retire_since.is_some()
@@ -815,6 +819,10 @@ impl NativeHost {
             surfaces.apply(&self.natives, &self.split);
         }
         self.pending = false;
+    }
+    /// Whether native views have work that needs a draw pass.
+    pub fn has_pending(&self) -> bool {
+        self.pending || self.wants_frame()
     }
     /// X11 child windows move and hide as they are told: no frame to wait on.
     pub fn wants_frame(&self) -> bool {
