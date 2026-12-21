@@ -824,6 +824,7 @@ impl Clip {
             for track in self.tracks.borrow().iter() {
                 engine.release(&track.target, &track.key, self.id);
             }
+            engine.wake();
         }
     }
     /// Cancels and restores every property to its value before the clip.
@@ -865,6 +866,74 @@ impl Clip {
     }
     pub fn set_speed(&self, speed: f64) {
         self.timing.borrow_mut().speed = speed.max(0.);
+        if let Some(engine) = self.engine() {
+            engine.wake();
+        }
+    }
+
+    /// If this playing clip is a passive timer (no animated tracks, no
+    /// timeline marks/spans, no per-frame update/render callbacks, and playing
+    /// forward), returns the wall-clock milliseconds until its next milestone
+    /// (`Begin`, `Loop`, or `Complete`). `None` means it needs display frames.
+    fn passive_wait_ms(&self, engine_speed: f64) -> Option<f64> {
+        if self.is_timeline.get()
+            || self.builder.borrow().is_some()
+            || !self.tracks.borrow().is_empty()
+            || !self.marks.borrow().is_empty()
+            || !self.spans.borrow().is_empty()
+        {
+            return None;
+        }
+        let cb = self.callbacks.borrow();
+        if cb.before_update.is_some() || cb.update.is_some() || cb.render.is_some() {
+            return None;
+        }
+        let s = self.state.borrow();
+        if s.backwards || s.paused || s.completed {
+            return None;
+        }
+        let t = self.timing.borrow();
+        let speed = engine_speed * t.speed;
+        if !(speed > 0. && speed.is_finite()) {
+            return None;
+        }
+        let total = t.total();
+        let next_clip_ms = if !s.began && cb.begin.is_some() && s.time < t.delay {
+            t.delay - s.time
+        } else if !s.began && cb.begin.is_some() && s.time >= t.delay {
+            0.
+        } else if t.loops == 0. && total.is_finite() {
+            (total - s.time).max(0.)
+        } else if t.iteration > 0. && t.iteration.is_finite() {
+            let period = t.iteration + t.loop_delay.max(0.);
+            let until_loop = if s.time < t.delay {
+                t.delay + t.iteration - s.time
+            } else {
+                let active = s.time - t.delay;
+                let in_cycle = active % period;
+                if in_cycle < t.iteration {
+                    t.iteration - in_cycle
+                } else {
+                    period - in_cycle
+                }
+            };
+            if total.is_finite() {
+                until_loop.min((total - s.time).max(0.))
+            } else {
+                until_loop
+            }
+        } else if total.is_finite() {
+            (total - s.time).max(0.)
+        } else {
+            // Endless trackless timer with no callbacks: park safely.
+            60_000.
+        };
+        let mut wall_ms = next_clip_ms / speed;
+        if let Some(fps) = t.frame_rate.filter(|f| *f > 0.) {
+            let min_step = (1000. / fps - s.banked).max(0.) / speed;
+            wall_ms = wall_ms.max(min_step);
+        }
+        Some(wall_ms)
     }
 
     /// Hands the clip to the engine's playing list.
@@ -1191,6 +1260,61 @@ impl Engine {
         })
         .await
     }
+    /// If every live non-unseen playing clip is a passive timer (e.g.
+    /// `anime.createTimer { duration, onComplete }` / `B.after` / `K.after`)
+    /// and no Rust tickers are running, returns the sleep duration until the
+    /// earliest milestone plus whether any unseen loops are also parked.
+    /// Sleeping on a timer instead of `FrameClock` keeps `CVDisplayLink` /
+    /// Windows compositor clock at 0 Hz while waiting for delayed callbacks.
+    fn passive_timer_wait(&self) -> Option<(std::time::Duration, bool)> {
+        if !self.tickers.borrow().is_empty() {
+            return None;
+        }
+        let engine_speed = self.speed.get();
+        let clips = self.clips.borrow();
+        let mut earliest_ms: Option<f64> = None;
+        let mut has_unseen = false;
+        for clip in clips.iter() {
+            if !clip.is_playing() || clip.owner.strong_count() == 0 {
+                continue;
+            }
+            if clip.unseen_loop() {
+                has_unseen = true;
+                continue;
+            }
+            let wait_ms = clip.passive_wait_ms(engine_speed)?;
+            earliest_ms = Some(earliest_ms.map_or(wait_ms, |m| m.min(wait_ms)));
+        }
+        let ms = earliest_ms?;
+        // Pad slightly past the exact millisecond so a timer wakeup lands at
+        // `time >= total` on the first wake instead of re-sleeping 0.1 ms.
+        let dur = if ms <= 0. {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_secs_f64((ms + 0.5) / 1000.)
+        };
+        Some((dur, has_unseen))
+    }
+    async fn sleep_passive(&self, wait: std::time::Duration, watch_scene: bool) {
+        if wait.is_zero() {
+            return;
+        }
+        let since = zgx::scene::changes();
+        let mut timer = std::pin::pin!(zgx::timer::sleep(wait));
+        let mut woken = std::pin::pin!(self.wake.wait());
+        let mut changed = std::pin::pin!(zgx::scene::changed_since(since));
+        poll_fn(|cx| {
+            if timer.as_mut().poll(cx).is_ready()
+                || woken.as_mut().poll(cx).is_ready()
+                || (watch_scene && changed.as_mut().poll(cx).is_ready())
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
     /// Ticks once per display frame while anything plays.
     pub async fn run(self: Rc<Self>, frames: FrameClock) {
         loop {
@@ -1217,6 +1341,15 @@ impl Engine {
                     }
                     self.unseen.set(false);
                     last = None;
+                    continue;
+                }
+                if let Some((wait, has_unseen)) = self.passive_timer_wait() {
+                    let started = Instant::now();
+                    self.sleep_passive(wait, has_unseen).await;
+                    let dt = started.elapsed().as_secs_f64() * 1000.;
+                    last = None;
+                    stalled = false;
+                    self.tick(dt);
                     continue;
                 }
                 let rate = match (self.fps.get(), self.needed_rate()) {
