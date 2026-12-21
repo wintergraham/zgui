@@ -129,7 +129,12 @@ pub struct UnownedWindow {
     // is presented (`pre_present_notify`).
     sync_counter: Option<u32>,
     sync_pending: Mutex<Option<i64>>,
+    // zgx patch: a child that has the keyboard for the window (`keyboard_window`).
+    keyboard: xproto::Window,
 }
+
+/// zgx patch: where `keyboard_window` is in its window.
+pub(super) const KEYBOARD_WINDOW_AT: (i16, i16) = (-16, -16);
 
 macro_rules! leap {
     ($e:expr) => {
@@ -358,6 +363,7 @@ impl UnownedWindow {
             activation_sender: event_loop.activation_sender.clone(),
             sync_counter: None,
             sync_pending: Mutex::new(None),
+            keyboard: leap!(xconn.xcb_connection().generate_id()),
         };
 
         // Title must be set before mapping. Some tiling window managers (i.e. i3) use the window
@@ -522,6 +528,28 @@ impl UnownedWindow {
             leap!(xconn.select_xinput_events(window.xwindow, super::ALL_MASTER_DEVICES, mask))
                 .ignore_error();
 
+            // zgx patch: the window's keyboard focus goes to a child of no size that the
+            // pointer is never in (`keyboard_window`).
+            leap!(xconn.xcb_connection().create_window(
+                0,
+                window.keyboard,
+                window.xwindow,
+                KEYBOARD_WINDOW_AT.0,
+                KEYBOARD_WINDOW_AT.1,
+                1,
+                1,
+                0,
+                xproto::WindowClass::INPUT_ONLY,
+                x11rb::COPY_FROM_PARENT,
+                &xproto::CreateWindowAux::new()
+                    .event_mask(xproto::EventMask::KEY_PRESS | xproto::EventMask::KEY_RELEASE),
+            ))
+            .ignore_error();
+            let focus = xinput::XIEventMask::FOCUS_IN | xinput::XIEventMask::FOCUS_OUT;
+            leap!(xconn.select_xinput_events(window.keyboard, super::ALL_MASTER_DEVICES, focus))
+                .ignore_error();
+            leap!(xconn.xcb_connection().map_window(window.keyboard)).ignore_error();
+
             // Set visibility (map window)
             if window_attrs.visible {
                 leap!(xconn.xcb_connection().map_window(window.xwindow)).ignore_error();
@@ -599,6 +627,30 @@ impl UnownedWindow {
         .check());
 
         Ok(())
+    }
+
+    /// zgx patch: the child window that has the keyboard while this window does. X11 sends a
+    /// key to the window the pointer is in if that is inside the focused one: with the focus on
+    /// the window itself, what was typed into zgx's own field went to an embedded window (a web
+    /// page) the pointer happened to rest on.
+    pub(super) fn keyboard_window(&self) -> xproto::Window {
+        self.keyboard
+    }
+
+    /// zgx patch: hands `keyboard_window` the focus, if this window itself has it now.
+    pub(super) fn focus_keyboard_window(&self) {
+        let connection = self.xconn.xcb_connection();
+        let focus = connection.get_input_focus().ok().and_then(|cookie| cookie.reply().ok());
+        if focus.is_some_and(|reply| reply.focus == self.xwindow) {
+            if let Ok(cookie) = connection.set_input_focus(
+                xproto::InputFocus::PARENT,
+                self.keyboard,
+                x11rb::CURRENT_TIME,
+            ) {
+                cookie.ignore_error();
+            }
+            let _ = self.xconn.flush_requests();
+        }
     }
 
     pub(super) fn shared_state_lock(&self) -> MutexGuard<'_, SharedState> {

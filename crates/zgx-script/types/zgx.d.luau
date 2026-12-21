@@ -702,6 +702,11 @@ declare extern type Element with
 	-- replaced on each call. Nil if it is not laid out or the host takes
 	-- none; native views in it show as what is under them.
 	function snapshot(self, max_width: number?): string?
+	-- Composite its subtree through a layer shader from now on, or as it is
+	-- again with nil, without restyling or remounting it (an effect only
+	-- while something runs); its `layer_params` and `layerParam` animations
+	-- carry on. For an element whose props set no `layer_shader` of their own.
+	function set_layer_shader(self, shader: LayerShader?): ()
 	-- Clear keyboard focus if it is on the element or inside it.
 	function blur(self): ()
 end
@@ -1014,12 +1019,18 @@ export type Handler = () -> ...unknown
 -- `clicks` (on_press): the press's count, 2 for a double click's second.
 -- `shift`, `ctrl`, `alt`, `meta`: the keys held; `cmd`: the platform's
 -- command key (Command on macOS, Ctrl elsewhere), as `cmd` in keys.
+-- `cancelled` (on_release): the platform took the press away (its release
+-- went to another window); it ends all the same, at the pointer's last place.
+-- `pressed` (on_pointer_move): a press the node heard still holds; without
+-- one the move only hovers.
 export type PointerEvent = {
 	x: number,
 	y: number,
 	local_x: number,
 	local_y: number,
 	clicks: number?,
+	cancelled: boolean?,
+	pressed: boolean?,
 	shift: boolean,
 	ctrl: boolean,
 	alt: boolean,
@@ -1506,8 +1517,9 @@ export type NodeProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: (string | Readable<string?> | (() -> string?))?,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
-	aria_hidden: boolean?,
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
+	aria_hidden: (boolean | Readable<boolean> | (() -> boolean))?,
 	-- One Tab stop for the focusable things inside; the arrows along this
 	-- axis (and Home, End) move among them, as ARIA's composite widgets
 	-- behave. `role = "listbox"` is vertical, "toolbar" and "tablist"
@@ -2138,7 +2150,7 @@ export type Props_expanded = (boolean | Readable<boolean> | (() -> boolean))?
 export type Props_live = ("polite" | "assertive" | "off")?
 export type Props_description = string?
 export type Props_error = (string | Readable<string?> | (() -> string?))?
-export type Props_aria_hidden = boolean?
+export type Props_aria_hidden = (boolean | Readable<boolean> | (() -> boolean))?
 export type Props_focus_group = ("vertical" | "horizontal" | "both")?
 export type Props_pointer_events = (PointerEvents | Readable<PointerEvents> | (() -> PointerEvents))?
 export type Props_inert = Reactive<boolean>?

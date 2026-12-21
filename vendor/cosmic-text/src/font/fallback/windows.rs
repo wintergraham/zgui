@@ -44,18 +44,21 @@ fn forbidden_fallback() -> &'static [&'static str] {
 }
 
 fn han_unification(locale: &str) -> &'static [&'static str] {
-    //TODO!
-    match locale {
+    // zgx patch: by the tag's language and region (`han_region`), not the bare tag alone.
+    match super::han_region(locale) {
         // Japan
-        "ja" => &["Yu Gothic"],
+        "ja" => &["Yu Gothic UI", "Yu Gothic", "Meiryo UI", "Meiryo"],
         // Korea
         "ko" => &["Malgun Gothic"],
-        // Hong Kong"
-        "zh-HK" => &["MingLiU_HKSCS"],
+        // Hong Kong
+        // zgx patch: the system's Traditional Chinese UI face, as Taiwan's;
+        // MingLiU_HKSCS (a Ming face, as serif to it as Songti) only for the
+        // HKSCS characters it lacks.
+        "zh-HK" => &["Microsoft JhengHei UI", "Microsoft JhengHei", "MingLiU_HKSCS"],
         // Taiwan
-        "zh-TW" => &["Microsoft JhengHei UI"],
+        "zh-TW" => &["Microsoft JhengHei UI", "Microsoft JhengHei"],
         // Simplified Chinese is the default (also catches "zh-CN" for China)
-        _ => &["Microsoft YaHei UI"],
+        _ => &["Microsoft YaHei UI", "Microsoft YaHei"],
     }
 }
 
@@ -64,6 +67,12 @@ fn script_fallback(script: Script, locale: &str) -> &'static [&'static str] {
     //TODO: better match https://github.com/chromium/chromium/blob/master/third_party/blink/renderer/platform/fonts/win/font_fallback_win.cc#L99
     match script {
         Script::Adlam => &["Ebrima"],
+        // zgx patch: Arabic and Hebrew come from Segoe UI as the system's UI does; Urdu where the interface is Urdu
+        // in its Nastaliq when installed (Windows' optional Urdu Typesetting), Segoe UI's Naskh otherwise.
+        Script::Arabic if locale.starts_with("ur") => &["Urdu Typesetting", "Segoe UI"],
+        Script::Arabic => &["Segoe UI"],
+        Script::Hebrew => &["Segoe UI"],
+        Script::Greek | Script::Cyrillic => &["Segoe UI"],
         Script::Bengali => &["Nirmala UI"],
         Script::Canadian_Aboriginal => &["Gadugi"],
         Script::Chakma => &["Nirmala UI"],

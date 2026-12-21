@@ -5,6 +5,42 @@ use std::sync::{
 };
 static NEXT_SCENE_ID: AtomicU64 = AtomicU64::new(1);
 
+thread_local! {
+    /// Flushes on this thread that changed what a scene shows (`changes`).
+    static CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CHANGE_WAKERS: std::cell::RefCell<Vec<std::task::Waker>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+/// How many flushes on this thread have changed what any scene shows
+/// (damage or a scroll move): work drawing nothing visible (a loop whose
+/// element sits out of sight) can wait for this to move instead of polling.
+pub fn changes() -> u64 {
+    CHANGES.with(|c| c.get())
+}
+/// Resolves once a flush after `since` (a `changes` count) changed what a
+/// scene on this thread shows.
+pub fn changed_since(since: u64) -> impl std::future::Future<Output = ()> {
+    std::future::poll_fn(move |cx| {
+        if changes() != since {
+            return std::task::Poll::Ready(());
+        }
+        CHANGE_WAKERS.with(|w| {
+            let mut w = w.borrow_mut();
+            if !w.iter().any(|waker| waker.will_wake(cx.waker())) {
+                w.push(cx.waker().clone());
+            }
+        });
+        std::task::Poll::Pending
+    })
+}
+fn changed() {
+    CHANGES.with(|c| c.set(c.get() + 1));
+    let wakers = CHANGE_WAKERS.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    for waker in wakers {
+        waker.wake();
+    }
+}
+
 /// A node in a [`Scene`]. Generational: once its node is removed, an ID
 /// never names the node that reuses its slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1691,6 +1727,18 @@ impl Node {
         }
     }
 }
+/// What `Scene::place_escaped` placed a node by: its containing block, with
+/// its box and border, and its parent's box and insets.
+#[derive(PartialEq)]
+struct EscapedAt {
+    block: NodeId,
+    area: Rect,
+    border: Insets,
+    start: Rect,
+    content: Insets,
+    /// The box it got: another since, it was collapsed under a hidden node.
+    own: Rect,
+}
 #[derive(Default)]
 struct TextSizeCache(std::cell::Cell<[Option<TextSize>; 3]>);
 impl TextSizeCache {
@@ -1913,10 +1961,24 @@ struct Way {
     own: bool,
     parent: bool,
 }
+static MIRROR_PHYSICAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether right to left mirrors a node's physical edges too (`pl`, `pr`,
+/// `left`, `right`, margins), as a mirrored window does (Windows'
+/// `WS_EX_LAYOUTRTL`, an app laid out for left to right shown in Arabic or
+/// Hebrew), rather than keeping them where they were given as CSS does.
+/// An app sets it before it builds its views: views built since follow it.
+pub fn set_mirror_physical(mirror: bool) {
+    MIRROR_PHYSICAL.store(mirror, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn mirror_physical() -> bool {
+    MIRROR_PHYSICAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether `style` lays out as given, or by `laid_out_style`.
 fn laid_out_as_given(style: &Style, way: Way) -> bool {
-    !way.own
-        && !way.parent
+    (mirror_physical() || (!way.own && !way.parent))
         && !style
             .layout_options
             .as_deref()
@@ -1937,7 +1999,9 @@ fn laid_out_style(mut style: Style, way: Way) -> Style {
     let flip_lengths =
         |e: &mut crate::layout::EdgeLengths| std::mem::swap(&mut e.left, &mut e.right);
     // Its margins and insets are its parent's to mirror; its padding, its
-    // own box's.
+    // own box's. A mirrored window (`set_mirror_physical`) mirrors them with
+    // the rest.
+    let way = if mirror_physical() { Way { own: false, parent: false } } else { way };
     if way.parent {
         flip(&mut style.margin);
         if let Some(options) = &mut style.layout_options {
@@ -2474,6 +2538,9 @@ pub struct Scene {
     /// parent: their parents leave them out, and `place_escaped` positions
     /// them once the block is laid out. May hold duplicates and stale ids.
     escaped: Vec<NodeId>,
+    /// Those placed by the last pass, each with its depth and what placed it
+    /// (`None`: hidden, not placed), shallowest first.
+    escaped_placed: Vec<(usize, NodeId, Option<EscapedAt>)>,
     /// `measure` calls, for tests of how much work layout does.
     #[cfg(test)]
     measure_calls: u64,
@@ -2672,6 +2739,7 @@ impl Scene {
             relative_count: 0,
             contents_count: 0,
             escaped: Vec::new(),
+            escaped_placed: Vec::new(),
             #[cfg(test)]
             measure_calls: 0,
             geometry_revision: 0,
@@ -2919,7 +2987,7 @@ impl Scene {
     /// The part of `id`'s box that shows: inside its clips and not fully
     /// transparent; `None` when nothing does.
     pub fn visible_bounds(&self, id: NodeId) -> Option<Rect> {
-        let (bounds, effects, clip) = self.world(id);
+        let (bounds, effects) = self.world_box(id);
         if effects.opacity <= 0. {
             return None;
         }
@@ -2934,7 +3002,7 @@ impl Scene {
                 None => Some(visible),
             };
         }
-        bounds.intersection(clip.unwrap_or(self.viewport))
+        bounds.intersection(self.world_clip(id).unwrap_or(self.viewport))
     }
     /// Where `id`'s box shows: the viewport-aligned box around its corners
     /// after its own and its ancestors' local transforms, unclipped. `bounds`
@@ -3727,9 +3795,28 @@ impl Scene {
     /// The point maps through each transformed ancestor's inverse, so nodes
     /// are hit where they are drawn; a singular transform hits nothing.
     pub fn hit_test_all(&self, x: f32, y: f32) -> Vec<NodeId> {
+        let mut hits = Vec::new();
+        self.hit_test_until(x, y, |id| {
+            hits.push(id);
+            false
+        });
+        hits
+    }
+    /// The first of `hit_test_all`'s nodes, topmost first, `take` accepts:
+    /// what lies under it is never looked at.
+    pub(crate) fn hit_test_until(
+        &self,
+        x: f32,
+        y: f32,
+        mut take: impl FnMut(NodeId) -> bool,
+    ) -> Option<NodeId> {
+        // Inert subtrees paint but are not hit; what is under them is.
+        let mut take = |id: NodeId| {
+            !self.inert.iter().any(|inert| self.is_within(id, *inert)) && take(id)
+        };
         match self.popups.is_empty() {
-            true => self.hit_test_walk::<false>(x, y),
-            false => self.hit_test_walk::<true>(x, y),
+            true => self.hit_test_walk::<false>(x, y, &mut take),
+            false => self.hit_test_walk::<true>(x, y, &mut take),
         }
     }
     // One endpoint suffices to reject a point outside a subtree. Cache
@@ -3864,13 +3951,19 @@ impl Scene {
         extent
     }
     /// `POPUPS`: popup roots exist, whose subtrees are hit past the viewport.
-    fn hit_test_walk<const POPUPS: bool>(&self, x: f32, y: f32) -> Vec<NodeId> {
+    /// Topmost first: children last to first, each before its parent.
+    fn hit_test_walk<const POPUPS: bool>(
+        &self,
+        x: f32,
+        y: f32,
+        take: &mut dyn FnMut(NodeId) -> bool,
+    ) -> Option<NodeId> {
         let inside = |r: Rect, (x, y): (f32, f32)| {
             x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height
         };
-        let mut hits = Vec::new();
         // Keep the active siblings and their inherited context in locals.
-        // Only a descent with siblings left to visit needs a stack entry.
+        // Only a descent with siblings left to visit, or from a node itself
+        // hit (given once what it holds is), needs a stack entry.
         let roots = [self.root];
         let mut siblings = roots.iter();
         let mut parent_transform = Transform::default();
@@ -3879,8 +3972,8 @@ impl Scene {
         let mut parent_point = (x, y);
         let mut stack = Vec::new();
         loop {
-            let Some(&id) = siblings.next() else {
-                let Some((rest, transform, opacity, clip, point)) = stack.pop() else {
+            let Some(&id) = siblings.next_back() else {
+                let Some((rest, transform, opacity, clip, point, held)) = stack.pop() else {
                     break;
                 };
                 siblings = rest;
@@ -3888,6 +3981,11 @@ impl Scene {
                 parent_opacity = opacity;
                 parent_clip = clip;
                 parent_point = point;
+                if let Some(id) = held
+                    && take(id)
+                {
+                    return Some(id);
+                }
                 continue;
             };
             let point = parent_point;
@@ -3940,10 +4038,17 @@ impl Scene {
                 NodeKind::Svg(svg) => painted(svg.paint_transform(bounds)),
                 _ => inside(bounds, point),
             };
-            if hit && inside(clip, point) {
-                hits.push(id);
-            }
+            let within = inside(clip, point);
+            let held = (hit && within).then_some(id);
             if node.children.is_empty() {
+                if held.is_some() && take(id) {
+                    return held;
+                }
+                continue;
+            }
+            // Outside the clip its children inherit, nothing in it is hit (a
+            // transformed child tests that clip too).
+            if !POPUPS && !within {
                 continue;
             }
             // `hit_outside` compares `point` against `bounds` in the space
@@ -3955,13 +4060,14 @@ impl Scene {
             if !hit && !POPUPS && !node.transformed() && self.hit_outside(node, bounds, point) {
                 continue;
             }
-            if !siblings.as_slice().is_empty() {
+            if held.is_some() || !siblings.as_slice().is_empty() {
                 stack.push((
                     siblings,
                     parent_transform,
                     parent_opacity,
                     parent_clip,
                     parent_point,
+                    held,
                 ));
             }
             siblings = node.children.iter();
@@ -3970,17 +4076,12 @@ impl Scene {
             parent_clip = clip;
             parent_point = point;
         }
-        // Inert subtrees paint but are not hit; what is under them is.
-        if !self.inert.is_empty() {
-            hits.retain(|hit| !self.inert.iter().any(|inert| self.is_within(*hit, *inert)));
-        }
-        hits.reverse();
-        hits
+        None
     }
     /// The topmost node at `x`, `y`, containers included; call after
     /// flushing layout.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.hit_test_all(x, y).into_iter().next()
+        self.hit_test_until(x, y, |_| true)
     }
     /// Every laid-out node under `from` in paint order, with its translated
     /// box and the clip it paints within, for diagnostics (the layout
@@ -4796,6 +4897,13 @@ impl Scene {
         self.blur_nodes.retain(live);
         self.popups.retain(live);
         self.popups_promoted.retain(live);
+        if !self.popup_anchors.is_empty() {
+            self.popup_anchors
+                .retain(|(root, anchor)| live(root) && live(anchor));
+        }
+        if !self.platform_nodes.is_empty() {
+            self.platform_nodes.retain(live);
+        }
         self.overflow_fades.retain(|id, _| live(id));
         self.inert.retain(live);
         self.invalidate_layout(parent);
@@ -4853,6 +4961,12 @@ impl Scene {
         if !self.popups.is_empty() {
             self.popups.retain(|entry| *entry != id);
             self.popups_promoted.retain(|entry| *entry != id);
+        }
+        if !self.popup_anchors.is_empty() {
+            self.popup_anchors.retain(|(root, anchor)| *root != id && *anchor != id);
+        }
+        if !self.platform_nodes.is_empty() {
+            self.platform_nodes.retain(|entry| *entry != id);
         }
         if node.style.fade_overflow {
             self.overflow_fades.remove(&id);
@@ -5798,6 +5912,12 @@ impl Scene {
         }
     }
     fn world(&self, id: NodeId) -> (Rect, Effects, Option<Rect>) {
+        let (bounds, effects) = self.world_box(id);
+        (bounds, effects, self.world_clip(id))
+    }
+    /// `world` without the clip, which costs a walk up for each ancestor
+    /// that clips.
+    fn world_box(&self, id: NodeId) -> (Rect, Effects) {
         let node = self.node(id);
         let mut transform = node.transform;
         let mut effects = node.effects;
@@ -5816,8 +5936,7 @@ impl Scene {
             };
             parent = ancestor.parent;
         }
-        let bounds = node.bounds.translated(transform);
-        (bounds, effects, self.world_clip(id))
+        (node.bounds.translated(transform), effects)
     }
     /// `world`'s clip alone (`.2`): what `id` paints within, from its own
     /// and its ancestors' clips, each at its box translated by its own and
@@ -5937,6 +6056,21 @@ impl Scene {
             self.damage_subtree_in::<false>(id, transform, clip, 0);
         }
     }
+    /// Whether what `node`'s subtree paints is known (its ink is cached) to
+    /// miss `clip`, or to be nothing: no damage in it shows, as rendering
+    /// skips it. Only below the node that changed: that one is damaged
+    /// before its own ink is let go, what it holds after.
+    #[inline]
+    fn paints_outside(node: &Node, parent: Transform, clip: Option<Rect>) -> bool {
+        if node.bounds_valid.get() & INK_VALID == 0 {
+            return false;
+        }
+        match (node.ink.get(), clip) {
+            (None, _) => true,
+            (Some(ink), Some(clip)) => !ink.translated(parent).intersects(clip),
+            (Some(_), None) => false,
+        }
+    }
     /// `level`: how deep in the walk (`deep`).
     #[inline(never)]
     fn damage_subtree_in<const CHECK: bool>(
@@ -5953,6 +6087,9 @@ impl Scene {
         if CHECK {
             let unplaced = node.measurement.is_none() && node.bounds == Rect::default();
             if !own_visible(&node.style) || unplaced || self.damage_is_full() {
+                return;
+            }
+            if Self::paints_outside(node, parent, parent_clip) {
                 return;
             }
         }
@@ -5992,6 +6129,9 @@ impl Scene {
         if CHECK {
             let unplaced = node.measurement.is_none() && node.bounds == Rect::default();
             if !own_visible(&node.style) || unplaced || self.damage_is_full() {
+                return;
+            }
+            if Self::paints_outside(node, parent, parent_clip) {
                 return;
             }
         }
@@ -7493,6 +7633,11 @@ impl Scene {
             report.layout_nodes += 1;
         }
         let damage = changed && !covered;
+        // Only moved (a row after one that closed): so does all it holds.
+        let shifted = changed
+            && !arrange_dirty
+            && node.bounds.width == bounds.width
+            && node.bounds.height == bounds.height;
         // A leaf, nothing transformed or filtered: what it painted is damaged
         // with what it will paint, once it is placed (see `leaf_damage`).
         let leaf = damage && childless && self.transformed + self.filtered == 0;
@@ -7574,7 +7719,15 @@ impl Scene {
             crate::deep(level + 1, || {
                 let covered = covered || (changed && !resized);
                 let (x, y) = (x + rect.x, y + rect.y);
-                self.arrange::<CELLS>(child, x, y, report, covered, level + 1, &mut children)
+                match shifted {
+                    true => {
+                        self.shift::<CELLS>(child, x, y, report, level + 1);
+                    }
+                    false => {
+                        let context = &mut children;
+                        self.arrange::<CELLS>(child, x, y, report, covered, level + 1, context)
+                    }
+                }
             });
         }
         if damage && !leaf && !resized {
@@ -7583,6 +7736,82 @@ impl Scene {
         let node = self.tree_node_mut(id);
         node.dirty &= !LAYOUT;
         node.arrange_dirty = false;
+    }
+    /// `arrange` for what an ancestor that only moved holds, its damage the
+    /// ancestor's: each node's box put where `arrange` puts it, its cached
+    /// ink moved along rather than worked out again. What changed besides
+    /// its place is arranged. Whether all it holds moved along: not what a
+    /// farther block places (`place_escaped`), or what was arranged.
+    fn shift<const CELLS: bool>(
+        &mut self,
+        id: NodeId,
+        x: f32,
+        y: f32,
+        report: &mut FrameReport,
+        level: u32,
+    ) -> bool {
+        let node = self.tree_node(id);
+        let size = node.measurement.as_ref().map(|m| m.size);
+        if node.style.snap
+            || node.arrange_dirty
+            || node.dirty & LAYOUT != 0
+            || size != Some((node.bounds.width, node.bounds.height))
+        {
+            self.arrange::<CELLS>(id, x, y, report, true, level, &mut None);
+            return false;
+        }
+        if (node.bounds.x, node.bounds.y) == (x, y) {
+            return false;
+        }
+        self.visit(id);
+        report.layout_nodes += 1;
+        let node = self.tree_node_mut(id);
+        // Its ancestors let theirs go as the one that moved did; below it,
+        // ink stays cached exactly where it was. Hit proofs are dropped.
+        if node.bounds_valid.get() & INK_VALID != 0 {
+            let by = Transform {
+                x: x - node.bounds.x,
+                y: y - node.bounds.y,
+            };
+            node.ink.set(node.ink.get().map(|ink| ink.translated(by)));
+            node.bounds_valid.set(INK_VALID | BOUNDS_VALID);
+        } else {
+            node.bounds_valid.set(0);
+        }
+        (node.bounds.x, node.bounds.y) = (x, y);
+        // As `invalidate(id, PAINTED)`, whose walks up the mover's made.
+        if node.isolated || node.promoted {
+            node.layer_revision = node.layer_revision.wrapping_add(1);
+        }
+        node.dirty |= PAINTED;
+        let (rtl, width) = (node.rtl, node.bounds.width);
+        let count = node.measurement.as_ref().map_or(0, |m| m.children.len());
+        let mut whole = count == node.children.len();
+        if !std::mem::replace(&mut node.queued, true) {
+            self.dirty.push(id);
+        }
+        for at in 0..count {
+            let cache = self.tree_node(id).measurement.as_ref().unwrap();
+            let (child, mut rect, constraints) = cache.children[at];
+            if rtl {
+                rect.x = width - rect.x - rect.width;
+            }
+            let node = self.node(child);
+            let current = node.measurement.as_ref().is_some_and(|m| {
+                m.constraints == constraints
+                    && (node.dirty & LAYOUT == 0 || m.pass == self.layout_pass)
+            });
+            if !current {
+                self.measure_full(child, constraints);
+            }
+            whole &= crate::deep(level + 1, || {
+                self.shift::<CELLS>(child, x + rect.x, y + rect.y, report, level + 1)
+            });
+        }
+        if !whole {
+            self.tree_node(id).bounds_valid.set(0);
+        }
+        whole
     }
     /// A `snap` node placed at `x`, `y`: its edges on whole points, laid
     /// out again at the size between them if that differs.
@@ -7613,20 +7842,30 @@ impl Scene {
     /// here, and only their escaping nodes are visited.
     fn place_escaped(&mut self, report: &mut FrameReport) {
         use crate::layout::Length;
-        let mut placed: Vec<NodeId> = Vec::new();
+        // Those placed before, then those found this pass; an ancestor is
+        // placed before what it holds.
+        let mut batch = std::mem::take(&mut self.escaped_placed);
+        batch.retain(|(_, id, _)| self.contains(*id));
+        let mut placed: Vec<(usize, NodeId, Option<EscapedAt>)> = Vec::new();
         loop {
             // Placing one lays its subtree out, which can find more.
-            let mut batch = std::mem::take(&mut self.escaped);
-            batch.retain(|id| {
-                self.contains(*id) && !placed.contains(id) && self.containing_block(*id).is_some()
-            });
+            let mut found = std::mem::take(&mut self.escaped);
+            found.sort_unstable_by_key(|id| (id.index, id.generation));
+            found.dedup();
+            found.retain(|id| self.contains(*id) && !placed.iter().any(|(_, p, _)| p == id));
+            batch.extend(found.into_iter().map(|id| (self.depth(id), id, None)));
             if batch.is_empty() {
                 break;
             }
-            batch.sort_by_key(|id| (self.depth(*id), id.index, id.generation));
-            batch.dedup();
-            for id in batch {
-                placed.push(id);
+            // Where it was placed before sorts first, and is kept.
+            batch.sort_by_key(|(depth, id, at)| (*depth, id.index, id.generation, at.is_none()));
+            batch.dedup_by_key(|(_, id, _)| *id);
+            for (depth, id, at) in std::mem::take(&mut batch) {
+                // It and what it was placed by are as they were: so is it.
+                if at.as_ref().is_some_and(|at| self.escaped_stays(id, at)) {
+                    placed.push((depth, id, at));
+                    continue;
+                }
                 let Some(block) = self.containing_block(id) else {
                     continue;
                 };
@@ -7645,6 +7884,7 @@ impl Scene {
                         .flatten();
                 }
                 if hidden {
+                    placed.push((depth, id, None));
                     continue;
                 }
                 let area = self.node(block).bounds;
@@ -7735,9 +7975,33 @@ impl Scene {
                     (None, None) => start.y + content.top + m.top,
                 };
                 self.arrange_from(id, x, y, report);
+                placed.push((depth, id, Some(self.escaped_at(id, parent, block))));
             }
         }
-        self.escaped = placed;
+        self.escaped_placed = placed;
+    }
+    /// What placed escaped node `id` under `parent`, in `block`, and where.
+    fn escaped_at(&self, id: NodeId, parent: NodeId, block: NodeId) -> EscapedAt {
+        EscapedAt {
+            block,
+            area: self.node(block).bounds,
+            border: self.layout_border(block),
+            start: self.node(parent).bounds,
+            content: self.content_insets(parent),
+            own: self.node(id).bounds,
+        }
+    }
+    /// Whether escaped node `id`, placed `at`, stays there: nothing in it
+    /// waits for layout (a change of its block, as ancestors become
+    /// `relative` or `absolute` or turn direction, marks it) and what places
+    /// it is as it was.
+    fn escaped_stays(&self, id: NodeId, at: &EscapedAt) -> bool {
+        let node = self.node(id);
+        node.dirty & LAYOUT == 0
+            && !node.arrange_dirty
+            && node
+                .parent
+                .is_some_and(|parent| self.escaped_at(id, parent, at.block) == *at)
     }
     /// `arrange` from `id` at `x`, `y`, a layout walk's start: moved leaves'
     /// damage goes to the grid as cells if it takes them now
@@ -7846,7 +8110,7 @@ impl Scene {
             self.measure_full(self.root, Constraints::default());
             self.arrange_from(self.root, 0.0, 0.0, &mut report);
         }
-        if !self.escaped.is_empty() {
+        if !self.escaped.is_empty() || !self.escaped_placed.is_empty() {
             self.place_escaped(&mut report);
         }
         // Probes this pass answered stay only as the next pass's few.
@@ -7924,7 +8188,7 @@ impl Scene {
                 .blur_nodes
                 .iter()
                 .filter_map(|id| {
-                    let (bounds, effects, _) = self.world(*id);
+                    let (bounds, effects) = self.world_box(*id);
                     // Fully transparent filters cannot change the visible backdrop.
                     // Hide/show still damages both old and new subtree bounds.
                     let bounds = match self.transformed {
@@ -7966,6 +8230,7 @@ impl Scene {
         self.recent_damage = Default::default();
         if !report.damage.is_empty() || !self.moves.is_empty() {
             self.flush_serial += 1;
+            changed();
             for scroll in &mut self.moves {
                 scroll.serial = self.flush_serial;
             }
@@ -8220,7 +8485,7 @@ impl Scene {
             let isolated = layered;
             let filtered = |scene: &Self, clip: Rect| {
                 scene.blur_nodes.iter().any(|blur| {
-                    let (bounds, effects, _) = scene.world(*blur);
+                    let (bounds, effects) = scene.world_box(*blur);
                     effects.opacity > 0. && bounds.intersects(clip)
                 })
             };
@@ -8425,6 +8690,45 @@ impl Scene {
                         | NodeKind::Quad(_)
                 ) && !self.is_layer(id)
                     && !self.ancestors(id).any(|id| self.is_layer(id)))
+        })
+    }
+    /// Visible backdrop-blur regions (world bounds + blur radius) for damage
+    /// expansion and culling; ignores hidden/zero-opacity/empty blur nodes.
+    pub fn visible_blur_bounds(&self) -> Vec<(Rect, f32)> {
+        if self.blur_nodes.is_empty() {
+            return Vec::new();
+        }
+        self.blur_nodes
+            .iter()
+            .filter_map(|id| {
+                let (bounds, effects) = self.world_box(*id);
+                if effects.opacity <= 0.0 {
+                    return None;
+                }
+                let radius = effects.blur_radius;
+                if radius <= 0.0 {
+                    return None;
+                }
+                let bounds = match self.transformed {
+                    0 => bounds,
+                    _ => self.transformed_bounds(*id),
+                };
+                (bounds.width > 0.0 && bounds.height > 0.0).then_some((bounds, radius))
+            })
+            .collect()
+    }
+    /// True when at least one visible node currently applies a backdrop blur.
+    pub fn has_visible_backdrop_blur(&self) -> bool {
+        self.blur_nodes.iter().any(|id| {
+            let (bounds, effects) = self.world_box(*id);
+            if effects.opacity <= 0.0 || effects.blur_radius <= 0.0 {
+                return false;
+            }
+            let bounds = match self.transformed {
+                0 => bounds,
+                _ => self.transformed_bounds(*id),
+            };
+            bounds.width > 0.0 && bounds.height > 0.0
         })
     }
     /// The paint items in paint order: the window's with `None` (popups left
@@ -10633,14 +10937,96 @@ mod absolute_layout_tests {
         (scene, block, pinned, calls)
     }
     #[test]
+    fn rows_a_removal_moves_land_where_a_fresh_layout_puts_them() {
+        fn boxes(scene: &Scene, id: NodeId, out: &mut Vec<(Rect, Option<Rect>)>) {
+            out.push((scene.node(id).bounds, scene.ink(id)));
+            for child in scene.children(id) {
+                boxes(scene, *child, out);
+            }
+        }
+        let build = |rows: usize| {
+            let mut scene = Scene::new(200., 100.);
+            let root = scene.root();
+            let list = scene.append(
+                root,
+                NodeKind::Container(Layout::Column),
+                Style {
+                    width: Some(200.),
+                    relative: true,
+                    ..Style::default()
+                },
+            );
+            let rows: Vec<NodeId> = (0..rows)
+                .map(|_| {
+                    let row = scene.append(
+                        list,
+                        NodeKind::Container(Layout::Row),
+                        Style {
+                            padding: 4.,
+                            ..Style::default()
+                        },
+                    );
+                    let cell = scene.append(
+                        row,
+                        NodeKind::Container(Layout::Column),
+                        Style::default(),
+                    );
+                    let title = NodeKind::Text {
+                        text: "title".into(),
+                        color: Color(255, 255, 255, 255),
+                        font_size: 16.,
+                    };
+                    scene.append(cell, title, Style::default());
+                    scene.append(
+                        cell,
+                        NodeKind::Rect(Color(9, 9, 9, 255)),
+                        Style {
+                            width: Some(10.),
+                            height: Some(6.),
+                            absolute: true,
+                            // Held by the list: it stays as rows move.
+                            layout_options: Some(Arc::new(crate::layout::LayoutOptions {
+                                inset: crate::layout::EdgeLengths {
+                                    top: Some(crate::layout::Length::Px(3.)),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            })),
+                            ..Style::default()
+                        },
+                    );
+                    row
+                })
+                .collect();
+            scene.flush();
+            (scene, rows)
+        };
+        let (mut scene, rows) = build(12);
+        // Their ink cached, as a paint leaves it.
+        scene.layer_items_within(None, Some(&[Rect::new(0., 0., 200., 1000.)]));
+        scene.remove(rows[0]);
+        let report = scene.flush();
+        // Each row, its cell and its title move; its absolute box, which the
+        // list holds, stays.
+        assert!(report.layout_nodes >= 11 * 3, "{}", report.layout_nodes);
+        let (fresh, _) = build(11);
+        let (mut moved, mut laid) = (Vec::new(), Vec::new());
+        boxes(&scene, scene.root(), &mut moved);
+        boxes(&fresh, fresh.root(), &mut laid);
+        assert_eq!(moved, laid);
+    }
+    #[test]
     fn absolute_nodes_escape_to_a_relative_ancestor_only_when_there_is_one() {
+        let placed = |scene: &Scene| -> Vec<NodeId> {
+            scene.escaped_placed.iter().map(|(_, id, _)| *id).collect()
+        };
         let (scene, block, pinned, plain_calls) = escaping(false);
-        assert!(scene.escaped.is_empty(), "no relative node: no search");
+        assert!(placed(&scene).is_empty(), "no relative node: no search");
         // Its parent places it: the padded middle column's top right.
         assert_eq!(scene.bounds(pinned), Rect::new(0., 0., 10., 10.));
         assert_eq!(scene.relative_count, 0);
         let (mut scene, _, pinned, calls) = escaping(true);
-        assert_eq!(scene.escaped, vec![pinned]);
+        assert_eq!(placed(&scene), vec![pinned]);
         assert_eq!(scene.bounds(pinned), Rect::new(240., 90., 10., 10.));
         // Placing it is a measure of its own, not a second pass of the rest.
         assert!(calls <= plain_calls + 1, "{calls} vs {plain_calls}");
@@ -10651,7 +11037,7 @@ mod absolute_layout_tests {
         scene.set_style(block, style);
         scene.flush();
         assert_eq!(scene.bounds(pinned), Rect::new(0., 0., 10., 10.));
-        assert!(scene.escaped.is_empty());
+        assert!(placed(&scene).is_empty());
         assert_eq!(scene.relative_count, 0);
     }
     /// Every node holds a `Style`: the box-model flags (`relative`,

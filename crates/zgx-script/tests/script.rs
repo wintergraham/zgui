@@ -473,6 +473,23 @@ fn tweens_run_in_rust_and_stop_requesting_frames_at_rest() {
 }
 
 #[test]
+fn a_tween_of_no_time_lands_on_its_state_in_a_frame() {
+    let mut h = Harness::inline(
+        r#"local open = ui.state("open", false)
+        return ui.column {
+            ui.button { id = "toggle", w = 80, h = 30, on_click = ui.toggle(open) },
+            ui.div { id = "panel", w = 50, h = 50, opacity = ui.tween(open, { duration = 0, from = 0.2, to = 1 }) },
+        }"#,
+    );
+    assert_eq!(h.error(), None, "Reduce motion's zero duration is allowed");
+    assert!((h.opacity("panel") - 0.2).abs() < 1e-6);
+    h.click("toggle");
+    h.frame();
+    assert_eq!(h.opacity("panel"), 1.);
+    assert!(!h.clock.wants_frame(), "and it's done");
+}
+
+#[test]
 fn springs_settle_on_their_target() {
     let mut h = Harness::inline(
         r#"local x = ui.state("x", 0)
@@ -678,6 +695,34 @@ fn shader_compile_errors_are_script_errors() {
         error.contains("ui.shader") && error.contains("line 2"),
         "{error}"
     );
+}
+
+#[test]
+fn a_loaded_require_keeps_its_resolution_until_reload() {
+    let dir = std::env::temp_dir().join(format!("zgx-resolution-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("theme")).unwrap();
+    std::fs::write(dir.join("theme/init.luau"), r#"return "directory""#).unwrap();
+    std::fs::write(dir.join("theme.luau"), r#"return "file""#).unwrap();
+    std::fs::write(
+        dir.join("app.luau"),
+        r#"local label = ui.state("label", "")
+        local theme = require("./theme")
+        return ui.column {
+            ui.text { "{label}", id = "t" },
+            ui.button { id = "read", w = 120, h = 40, "Read",
+                on_click = function() label:set(require("./theme")) end },
+        }"#,
+    )
+    .unwrap();
+    let mut h = Harness::new(|runtime| ScriptHost::new(runtime, dir.join("app.luau")));
+    std::fs::remove_dir_all(dir.join("theme")).unwrap();
+    h.click("read");
+    assert_eq!(h.text("t"), "directory");
+    h.host.reload().unwrap();
+    h.settle();
+    h.click("read");
+    assert_eq!(h.text("t"), "file");
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]

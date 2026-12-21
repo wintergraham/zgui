@@ -2,7 +2,7 @@
 
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::{declare_class, mutability, ClassType, DeclaredClass};
-use objc2_app_kit::{NSResponder, NSWindow};
+use objc2_app_kit::{NSEvent, NSPanel, NSResponder, NSWindow};
 use objc2_foundation::{MainThreadBound, MainThreadMarker, NSObject};
 
 use super::event_loop::ActiveEventLoop;
@@ -115,6 +115,48 @@ declare_class!(
         fn can_become_key_window(&self) -> bool {
             trace_scope!("canBecomeKeyWindow");
             true
+        }
+    }
+);
+
+// zgx patch: a floating panel (`with_panel`). It takes the keyboard without making its app the active one
+// (`NSWindowStyleMaskNonactivatingPanel`), so the app in front stays there, and it's never the main window.
+declare_class!(
+    #[derive(Debug)]
+    pub struct WinitPanel;
+
+    unsafe impl ClassType for WinitPanel {
+        #[inherits(NSWindow, NSResponder, NSObject)]
+        type Super = NSPanel;
+        type Mutability = mutability::MainThreadOnly;
+        const NAME: &'static str = "WinitPanel";
+    }
+
+    impl DeclaredClass for WinitPanel {}
+
+    unsafe impl WinitPanel {
+        #[method(canBecomeMainWindow)]
+        fn can_become_main_window(&self) -> bool {
+            trace_scope!("canBecomeMainWindow");
+            false
+        }
+
+        #[method(canBecomeKeyWindow)]
+        fn can_become_key_window(&self) -> bool {
+            trace_scope!("canBecomeKeyWindow");
+            true
+        }
+
+        // Keys with Command go to the panel's own view. Passed on, they would run the menu bar's items, which act on
+        // the windows behind it (Close Tab, Quit).
+        #[method(performKeyEquivalent:)]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            trace_scope!("performKeyEquivalent:");
+            let view = self.contentView();
+            if let Some(view) = &view {
+                unsafe { view.keyDown(event) };
+            }
+            view.is_some()
         }
     }
 );

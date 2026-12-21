@@ -39,6 +39,8 @@ mod linux_zenity;
 mod local_time;
 #[cfg(target_os = "macos")]
 mod look_up;
+mod main_thread;
+pub use main_thread::{drawing, frame_due, hold_frames, scrolling, set_draw_disabled, work_due};
 mod native_drag;
 mod native_events;
 mod native_prompt;
@@ -71,6 +73,9 @@ mod window_snapshot;
 #[cfg(windows)]
 #[path = "window_snapshot_windows.rs"]
 mod window_snapshot;
+#[cfg(target_os = "linux")]
+#[path = "window_snapshot_linux.rs"]
+mod window_snapshot;
 mod zoom_store;
 pub use window_place::Tabbing;
 #[cfg(target_os = "linux")]
@@ -84,6 +89,7 @@ mod x11_visual;
 #[cfg(target_os = "linux")]
 mod x11_work_area;
 pub use app_menu::{
+    set_menu_localizer,
     AppMenu, AppMenuEntry, AppMenuError, MenuAccelerator, MenuAction, StandardItem, app_menu_bar,
     has_native_app_menu,
 };
@@ -116,8 +122,8 @@ pub mod accessibility;
 
 pub mod application;
 pub use application::{
-    Application, EarlyGpu, FrameMode, PresentStats, TaskSpawner, WindowContext, WindowFactory,
-    WindowHandle, WindowOptions, panic_is_contained, prepare_early_gpu,
+    Application, EarlyGpu, FrameMode, PresentStats, Recovery, TaskSpawner, WindowContext,
+    WindowFactory, WindowHandle, WindowOptions, on_recovery, panic_is_contained, prepare_early_gpu,
 };
 
 #[cfg(windows)]
@@ -148,6 +154,12 @@ mod window_control_examples {}
 /// The GPU's adapter, presentation and faults this run, for an app's reports.
 pub use zgx_gpu::diagnostics as gpu_diagnostics;
 pub use zgx_gpu::text::FontData;
+/// The interface language that picks fallback faces for text (`zgx_gpu::set_text_locale`).
+pub use zgx_gpu::set_text_locale;
+/// A family's own fallback faces, tried first for what it lacks (`zgx_gpu::set_family_fallbacks`).
+pub use zgx_gpu::set_family_fallbacks;
+/// Windows laid out the way the app's interface language runs, over the system's.
+pub use system_colors::set_layout_direction;
 
 mod file_drop;
 mod gpu_stats;

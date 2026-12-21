@@ -1,6 +1,7 @@
 -- What the host samples, as the views read it: every live process in the
 -- sidebar's order, and the last minute of each process a panel shows.
 local state = require("./state")
+local theme = require("./theme")
 
 export type Proc = { pid: number, ppid: number?, name: string, label: string?, cpu: number, gpu: number, mem: number, smooth: number }
 -- A process with others under it, as the Attach menu offers it.
@@ -18,6 +19,9 @@ local procs = ui.shared("procs", {} :: { Proc })
 local watch = ui.shared("watch", {} :: { number })
 -- What apps count of their own, each sample (the host writes it).
 local counts = ui.shared("counts", {} :: { { owner: number, label: string, count: number } })
+-- What each process that draws several tabs draws, each sample, in order
+-- (the host writes it).
+local tabs = ui.shared("tabs", {} :: { { pid: number, title: string } })
 
 local M = {}
 
@@ -30,7 +34,11 @@ M.summary = ui.shared("summary", {} :: Summary)
 M.rows = {} :: { Proc }
 M.by_pid = {} :: { [number]: Proc }
 M.version = ui.state("version", 0)
-M.count = ui.state("count", 0)
+-- The tabs each row lists under its process, by pid: every tab it draws when
+-- it draws several, or those the filter finds.
+M.tabs = {} :: { [number]: { string } }
+-- Each row's height, in order.
+M.heights = ui.state("heights", {} :: { number })
 M.scope = ui.state("scope", { count = 0, cpu = 0, gpu = 0, mem = 0 } :: Scope)
 -- What the apps in view count of their own, as the footer shows it: "Tabs 12 · Agent tabs 1".
 M.counted = ui.state("counted", "")
@@ -164,6 +172,16 @@ ui.effect(function()
 	last_filter = filter
 	local by_pid: { [number]: Proc } = {}
 	local matches: { Proc } = {}
+	local drawn: { [number]: { string } } = {}
+	local found: { [number]: { string } } = {}
+	for _, t in tabs:get() do
+		drawn[t.pid] = drawn[t.pid] or {}
+		table.insert(drawn[t.pid], t.title)
+		if needle ~= "" and string.find(string.lower(t.title), needle, 1, true) ~= nil then
+			found[t.pid] = found[t.pid] or {}
+			table.insert(found[t.pid], t.title)
+		end
+	end
 	for _, p in list do
 		by_pid[p.pid] = p
 	end
@@ -179,6 +197,7 @@ ui.effect(function()
 		scope.mem += p.mem
 		if
 			needle == ""
+			or found[p.pid] ~= nil
 			or string.find(string.lower(p.name), needle, 1, true) ~= nil
 			or (p.label ~= nil and string.find(string.lower(p.label), needle, 1, true) ~= nil)
 			or string.sub(tostring(p.pid), 1, #needle) == needle
@@ -238,7 +257,16 @@ ui.effect(function()
 		rows = matches
 	end
 	M.rows, M.by_pid = rows, by_pid
-	M.count:set(#rows)
+	M.tabs = {}
+	local heights: { number } = {}
+	for i, p in rows do
+		local list = found[p.pid] or drawn[p.pid]
+		if list then
+			M.tabs[p.pid] = list
+		end
+		heights[i] = theme.row + (if list then #list * theme.tab + theme.tabs_foot else 0)
+	end
+	M.heights:set(heights)
 	M.version:set(M.version:peek() + 1)
 end)
 

@@ -27,6 +27,9 @@ pub struct ShapeRunKey {
     /// in each direction; without it in the key, a word kept from one
     /// direction was served for the other.
     pub rtl: bool,
+    /// zgx patch: the CJK region its CJK text was shaped for (`cjk_region`):
+    /// the same word takes another face in a line of another language.
+    pub cjk: Option<&'static str>,
     /// zgx patch: the cache (`ShapeRunCache::generation`) whose table
     /// `default_attrs_id` is from. A key kept across a cache replaced (a
     /// renderer at rest drops its words) held an id the new table could give
@@ -43,6 +46,7 @@ impl ShapeRunKey {
             default_attrs: Arc::new(default_attrs),
             attrs_spans: Vec::new(),
             rtl: false,
+            cjk: None,
             generation: cache.generation,
         }
     }
@@ -59,6 +63,7 @@ impl PartialEq for ShapeRunKey {
         self.text == other.text
             && self.default_attrs_id == other.default_attrs_id
             && self.rtl == other.rtl
+            && self.cjk == other.cjk
             && self.attrs_spans == other.attrs_spans
     }
 }
@@ -71,6 +76,7 @@ impl core::hash::Hash for ShapeRunKey {
         self.default_attrs_id.hash(state);
         self.attrs_spans.hash(state);
         self.rtl.hash(state);
+        self.cjk.hash(state);
     }
 }
 

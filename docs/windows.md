@@ -241,6 +241,28 @@ python scripts/windows_resize_probe.py target/release/examples/resize_probe.exe 
 python scripts/windows_resize_probe.py --reference --drag
 ```
 
+## Which GPU, and how frames reach it
+
+The interface draws on DXGI's first GPU for low power, which keeps a
+laptop's discrete GPU asleep, unless no display hangs off that GPU and one
+does off the high-performance one: a desktop whose processor's graphics are
+on beside the card its monitors are plugged into, where drawing on the
+processor's two compute units and copying every frame across to the card
+showed wrong and mirrored glyphs, stray blocks and a driver timeout (an
+RX 9070 XT machine, most likely). Vertices are written in place in
+upload-heap buffers (the vertex ring) on NVIDIA alone, where it was
+measured; other GPUs, integrated ones included, take wgpu's copies, as
+every Direct3D 12 GPU does for glyph and image writes.
+`zgx_gpu::system::in_use()` reports the adapter, both choices and any of
+these switches set, which decide instead, for a tester to rule a path in or
+out without a new build:
+
+| Switch | Values |
+| --- | --- |
+| `ZGX_GPU_POWER` | `low` or `high`: the GPU DXGI ranks first for that |
+| `ZGX_VERTEX_RING` | `0` or `1` (`ZGX_DX12_VERTEX_RING`, its older name) |
+| `ZGX_MAPPED_UPLOADS` | `0` or `1`: glyph, image and uniform writes drawn from mapped buffers rather than copied |
+
 ## Title bars
 
 `Titlebar::Inset` and `Titlebar::Hidden` are frameless windows that keep the

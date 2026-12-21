@@ -344,6 +344,26 @@ fn preference_tokens(preferences: SystemPreferences) -> Vec<(TokenId, TokenInput
     tokens
 }
 
+/// The app's interface language's way, over the system's (`set_layout_direction`): 0 the system's, 1 left to right,
+/// 2 right to left.
+static APP_DIRECTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Windows run the way the app's interface language does (`Some(true)`:
+/// right to left, mirrored as a whole, physical edges too), or the system
+/// language's (`None`). Takes effect in views built from then on and the
+/// next time the windows read the system's settings.
+pub fn set_layout_direction(rtl: Option<bool>) {
+    APP_DIRECTION.store(
+        match rtl {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    zgx::scene::set_mirror_physical(rtl == Some(true));
+}
+
 /// The way the user's language runs (`ZGX_DIRECTION=rtl` or `ltr`
 /// overrides it): macOS's first preferred language, Windows' display
 /// locale's reading layout, the Linux environment's `LC_ALL`,
@@ -353,6 +373,11 @@ pub(crate) fn locale_direction() -> zgx::scene::Direction {
     match zgx::env::var("ZGX_DIRECTION").as_deref() {
         Ok("rtl") => return Direction::Rtl,
         Ok("ltr") => return Direction::Ltr,
+        _ => {}
+    }
+    match APP_DIRECTION.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return Direction::Ltr,
+        2 => return Direction::Rtl,
         _ => {}
     }
     #[cfg(target_os = "macos")]

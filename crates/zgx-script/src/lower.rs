@@ -483,7 +483,14 @@ pub(crate) fn shortcut_label(keys: &str) -> String {
     let mut shown: Vec<&str> = Vec::new();
     for index in order {
         let (_, glyph, word) = MODIFIERS[index];
-        let label = if mac { glyph } else { word };
+        // Windows names its Super key after itself.
+        let label = if mac {
+            glyph
+        } else if index == 4 && cfg!(windows) {
+            "Win"
+        } else {
+            word
+        };
         if parts.iter().any(|part| modifier(part) == Some(index)) && !shown.contains(&label) {
             shown.push(label);
         }
@@ -2597,6 +2604,12 @@ fn styled(
         if a11y.hidden {
             view = view.accessible_hidden();
         }
+        if let Some(hidden) = &a11y.hidden_when {
+            let (hidden, vm) = (resolve_owned(hidden), vm.clone());
+            view = view.accessible_hidden_when(move || {
+                resolve(&hidden, Ty::Bool, None, &vm) == Some(Lit::Bool(true))
+            });
+        }
         if let Some(axis) = a11y.focus_group {
             view = view.focus_group(axis);
         }
@@ -3231,6 +3244,11 @@ fn with_events(
     let captures = press.is_some() && (moved.is_some() || release.is_some());
     let composing = events.composing.clone();
     let was_composing = Rc::new(std::cell::Cell::new(false));
+    // A primary press this node heard, until its release or cancel, and the
+    // pointer's last place it saw: a press the platform takes away still
+    // ends here (`PointerCancel` below).
+    let pressed = Rc::new(std::cell::Cell::new(false));
+    let last = Rc::new(std::cell::Cell::new((0f32, 0f32)));
     let (vm, actions) = (vm.clone(), low.actions.clone());
     view.on_event(move |event| {
         let lua = &vm.lua;
@@ -3301,6 +3319,8 @@ fn with_events(
                 y,
                 button: PointerButton::Primary,
             } => {
+                pressed.set(true);
+                last.set((*x, *y));
                 if let (Some(h), Ok(p)) = (&press, point(*x, *y)) {
                     // The press's count: 2 for a double click's second.
                     let _ = p.set("clicks", event.click_count());
@@ -3312,12 +3332,33 @@ fn with_events(
                 y,
                 button: PointerButton::Primary,
             } => {
+                pressed.set(false);
                 if let (Some(h), Ok(p)) = (&release, point(*x, *y)) {
                     run(h, &vm, &actions, p);
                 }
             }
+            // The platform took the press away: its release went to another
+            // window (a web page's child window on Windows, found with no
+            // button down any more), a menu's tracking or a window drag took
+            // it. The press is over all the same: a script following it (a tab
+            // sliding along a strip) hears it end, `cancelled`, where the
+            // pointer was last, or it would follow the pointer with no button
+            // held.
+            InputEvent::PointerCancel => {
+                if pressed.replace(false) {
+                    let (x, y) = last.get();
+                    if let (Some(h), Ok(p)) = (&release, point(x, y)) {
+                        let _ = p.set("cancelled", true);
+                        run(h, &vm, &actions, p);
+                    }
+                }
+            }
             InputEvent::PointerMove { x, y } => {
+                last.set((*x, *y));
                 if let (Some(h), Ok(p)) = (&moved, point(*x, *y)) {
+                    // Whether a press this node heard still holds: a move
+                    // without one only hovers.
+                    let _ = p.set("pressed", pressed.get());
                     run(h, &vm, &actions, p);
                 }
             }
@@ -3390,6 +3431,10 @@ fn with_events(
                     && let Ok(t) = point(*x, *y)
                     && t.set("dx", *delta_x)
                         .and_then(|_| t.set("dy", *delta_y))
+                        .and_then(|_| match zgx::input::Trackpad::buffered_motion_age() {
+                            Some(age) => t.set("age_ms", age.as_secs_f64() * 1000.),
+                            None => Ok(()),
+                        })
                         .is_ok()
                     && run(h, &vm, &actions, t).is_some_and(|v| v.as_boolean() == Some(true))
                 {
@@ -4065,10 +4110,11 @@ fn resolve(source: &Owned, ty: Ty, scalar: Option<&Signal<f32>>, vm: &Vm) -> Opt
             }
         }
         Owned::Computed(f) => vm
-            .call::<Value>(f, ())
+            .call::<mlua::Value>(f, ())
+            .and_then(|v| vm.derived(f, v, None))
             .map_err(|e| vm.report(e))
             .ok()
-            .and_then(|v| lit(&v, ty)),
+            .and_then(|(v, _)| lit(&v, ty)),
         Owned::Anim(from, to) => {
             let t = scalar?.get();
             match (from, to) {
@@ -4090,10 +4136,16 @@ fn resolve_value(source: &Owned, vm: &Vm) -> Value {
         Owned::Lit(Lit::Num(n)) => Value::Num(*n as f64),
         Owned::Lit(Lit::Bool(b)) => Value::Bool(*b),
         Owned::State(s) => s.get(),
-        Owned::Computed(f) => vm.call::<Value>(f, ()).unwrap_or_else(|e| {
-            vm.report(e);
-            Value::Nil
-        }),
+        Owned::Computed(f) => match vm
+            .call::<mlua::Value>(f, ())
+            .and_then(|v| vm.derived(f, v, None))
+        {
+            Ok((value, _)) => value,
+            Err(e) => {
+                vm.report(e);
+                Value::Nil
+            }
+        },
         _ => Value::Nil,
     }
 }

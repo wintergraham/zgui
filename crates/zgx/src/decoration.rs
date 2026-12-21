@@ -87,16 +87,19 @@ pub enum Background {
 /// that first shows it.
 pub mod made_shaders {
     use std::sync::{Arc, Condvar, Mutex};
-    static SOURCES: Mutex<Vec<Arc<str>>> = Mutex::new(Vec::new());
+    /// A shader made: its source, and whether it is a layer shader
+    /// ([`super::FillShader::layer`]) rather than a fill.
+    pub type Made = (Arc<str>, bool);
+    static SOURCES: Mutex<Vec<Made>> = Mutex::new(Vec::new());
     static MORE: Condvar = Condvar::new();
-    pub(super) fn add(source: &Arc<str>) {
+    pub(super) fn add(source: &Arc<str>, layer: bool) {
         let mut sources = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
-        sources.push(source.clone());
+        sources.push((source.clone(), layer));
         MORE.notify_all();
     }
-    /// The sources made after the first `seen`, waiting up to `wait` for one
+    /// The shaders made after the first `seen`, waiting up to `wait` for one
     /// when there are none yet.
-    pub fn after(seen: usize, wait: std::time::Duration) -> Vec<Arc<str>> {
+    pub fn after(seen: usize, wait: std::time::Duration) -> Vec<Made> {
         let sources = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
         let (sources, _) = MORE
             .wait_timeout_while(sources, wait, |s| s.len() <= seen)
@@ -127,9 +130,17 @@ impl FillShader {
     /// `source`, its time advancing at most `fps` times a second (a dither
     /// drifting at 30 fps redraws at 30 fps): `None` for every frame.
     pub fn new(source: impl Into<Arc<str>>, fps: Option<f32>) -> Arc<Self> {
+        Self::made(source.into(), fps, false)
+    }
+    /// A layer shader (`fn filter`, run over a layer's pixels) from
+    /// `source`, as [`FillShader::new`]: told apart only so a renderer
+    /// compiles it ahead as one.
+    pub fn layer(source: impl Into<Arc<str>>, fps: Option<f32>) -> Arc<Self> {
+        Self::made(source.into(), fps, true)
+    }
+    fn made(source: Arc<str>, fps: Option<f32>, layer: bool) -> Arc<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let source = source.into();
-        made_shaders::add(&source);
+        made_shaders::add(&source, layer);
         Arc::new(Self {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             source,

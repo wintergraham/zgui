@@ -41,7 +41,9 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath};
-use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSUInteger};
+use objc2_foundation::{
+    NSAlignmentOptions, NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSUInteger,
+};
 use objc2_quartz_core::{CAGradientLayer, CALayer, CAShapeLayer, CATransaction};
 use std::{
     cell::{Cell, RefCell},
@@ -340,6 +342,12 @@ impl Drop for Transaction {
     }
 }
 
+/// Send what is committed to the window server now, rather than as the run
+/// loop next sleeps.
+pub(crate) fn commit_now() {
+    CATransaction::flush();
+}
+
 /// What cut views ask where input goes (`hitTest:` runs inside AppKit's
 /// event dispatch, possibly re-entrantly while zgx holds its state).
 pub(crate) struct Router {
@@ -380,9 +388,10 @@ impl Router {
                 .iter()
                 .rev()
                 .find(|placement| {
-                    placement.visible().is_some_and(|r| {
-                        x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height
-                    })
+                    placement.seen()
+                        && placement.visible().is_some_and(|r| {
+                            x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height
+                        })
                 })
                 .map_or(PointerRoute::Ui, |placement| {
                     PointerRoute::Native(placement.node)
@@ -708,7 +717,7 @@ fn cg(rect: Rect) -> CGRect {
 /// Places `content` at `placement`: at its laid-out size, drawn scaled about its
 /// centre when an ancestor scales it, so the page inside keeps its size (a
 /// scale-in doesn't re-lay out a web page every frame).
-fn draw_scaled(content: &NSView, placement: &NativePlacement) {
+fn draw_scaled(content: &NSView, cut: &NSView, placement: &NativePlacement) {
     let frame = placement.frame;
     let (w, h) = placement.size;
     let (sx, sy) = if w > 0. && h > 0. { (frame.width / w, frame.height / h) } else { (1., 1.) };
@@ -719,8 +728,17 @@ fn draw_scaled(content: &NSView, placement: &NativePlacement) {
     } else {
         frame
     };
-    // Origin and size together, in the cut's (flipped) space.
-    content.setFrame(ns(rect));
+    // Origin and size together, in the cut's (flipped) space, on whole device
+    // pixels: layout puts a box between them (a sidebar dragged to 263.4
+    // points), and a view there has its layers resampled by the compositor, a
+    // web page's text soft all over. `cut`, the view holding it, fills the
+    // window, so its space's pixels are the window's.
+    let rect = if scaled {
+        ns(rect)
+    } else {
+        cut.backingAlignedRect_options(ns(rect), NSAlignmentOptions::AlignAllEdgesNearest)
+    };
+    content.setFrame(rect);
     let Some(layer) = content.layer() else { return };
     let transform = if scaled {
         // The layer scales about its anchor point; the shift keeps its centre still.
@@ -1520,7 +1538,7 @@ impl Surfaces {
         }
         if clip.placed.as_ref() != Some(&placement) {
             if let Some(content) = &clip.content {
-                draw_scaled(content, &placement);
+                draw_scaled(content, clip.inner(), &placement);
             }
             clip.outer().setAlphaValue(placement.opacity as f64);
         }

@@ -124,6 +124,14 @@ pub struct ShapeBuffer {
     /// zgx patch: a visual line's ranges in display order (`reorder`).
     order: Vec<Range<usize>>,
 
+    /// zgx patch: while `ShapeLine::build` shapes a line, its CJK region
+    /// (`cjk_region`) once a run needed it, by the line's address and
+    /// length: worked out once a line, not for each of its words.
+    line_cjk: Option<(usize, usize, &'static str)>,
+    /// zgx patch: whether a `ShapeLine::build` is under way (`line_cjk` is
+    /// kept only then).
+    in_line: bool,
+
     /// Buffer for sets of layout glyphs.
     glyph_sets: Vec<Vec<LayoutGlyph>>,
 }
@@ -221,6 +229,13 @@ fn shape_fallback(
     let glyph_positions = glyph_buffer.glyph_positions();
 
     let mut missing = Vec::new();
+    // zgx patch: a letter the face lacks that the shaper drew from its parts
+    // (HarfBuzz decomposes "ế" to "ê" and a combining acute it finds in the
+    // face) is missing too, so a face that has the letter draws it. A face's
+    // own marks are placed for one accent: Geist, which has no Vietnamese,
+    // drew the acute of "ế" and the tilde of "ỗ" over the circumflex.
+    #[cfg(feature = "swash")]
+    let decomposed = decomposed_clusters(font, run, glyph_infos);
     glyphs.reserve(glyph_infos.len());
     let glyph_start = glyphs.len();
     // zgx patch: without spans every glyph has the run's attributes, looked
@@ -231,6 +246,10 @@ fn shape_fallback(
         let start_glyph = start_run + info.cluster as usize;
 
         if info.glyph_id == 0 {
+            missing.push(start_glyph);
+        }
+        #[cfg(feature = "swash")]
+        if info.glyph_id != 0 && decomposed.contains(&info.cluster) && missing.last() != Some(&start_glyph) {
             missing.push(start_glyph);
         }
 
@@ -299,6 +318,51 @@ fn shape_fallback(
     missing
 }
 
+/// zgx patch: the clusters (byte offsets in `run`) holding a letter `font`'s
+/// character map lacks although the shaper gave the cluster glyphs: ones it
+/// composed from the letter's canonical parts. Letters only: spaces, joiners,
+/// variation selectors and the like are drawn without a glyph of their own.
+#[cfg(feature = "swash")]
+fn decomposed_clusters(font: &Font, run: &str, infos: &[harfrust::GlyphInfo]) -> Vec<u32> {
+    if run.is_ascii() {
+        return Vec::new();
+    }
+    let charmap = font.as_swash().charmap();
+    let mut out = Vec::new();
+    for info in infos {
+        if info.glyph_id == 0 || out.last() == Some(&info.cluster) {
+            continue;
+        }
+        let start = info.cluster as usize;
+        let Some(c) = run.get(start..).and_then(|rest| rest.chars().next()) else {
+            continue;
+        };
+        if !c.is_ascii() && c.is_alphabetic() && charmap.map(c) == 0 {
+            out.push(info.cluster);
+        }
+    }
+    out
+}
+
+/// zgx patch: the CJK region (`cjk_region`) of the line a run with CJK
+/// text is in, so its CJK text takes one family whichever word it is in.
+fn run_cjk_region(font_system: &mut FontSystem, line: &str, run: &str) -> Option<&'static str> {
+    if run.is_ascii() || !run.chars().any(crate::fallback::is_cjk) {
+        return None;
+    }
+    let at = (line.as_ptr() as usize, line.len());
+    if let Some((ptr, len, region)) = font_system.shape_buffer.line_cjk {
+        if (ptr, len) == at {
+            return Some(region);
+        }
+    }
+    let region = crate::fallback::cjk_region(font_system, line);
+    if font_system.shape_buffer.in_line {
+        font_system.shape_buffer.line_cjk = Some((at.0, at.1, region));
+    }
+    Some(region)
+}
+
 /// zgx patch: out of line, so the word cache's path through `Shaping::run`
 /// keeps its code whatever shaping a new run adds.
 #[inline(never)]
@@ -332,6 +396,7 @@ fn shape_run(
 
     log::trace!("      Run {:?}: '{}'", &scripts, &line[start_run..end_run],);
 
+    let cjk = run_cjk_region(font_system, line, run);
     let attrs = attrs_list.get_span(start_run);
 
     let (fonts, kept) = font_matches(font_system, &attrs);
@@ -346,6 +411,9 @@ fn shape_run(
         attrs.weight,
         attrs.optical,
     );
+    if let Some(region) = cjk {
+        font_iter.set_cjk(region);
+    }
 
     let font = match kept {
         Some(font) => {
@@ -588,6 +656,7 @@ fn shape_run_cached(
         }
     }
     key.rtl = span_rtl;
+    key.cjk = run_cjk_region(font_system, line, &line[run_range.clone()]);
     // As the attribute list's spans overlapping the run, in order, those
     // the defaults cover left out.
     let line_spans = &font_system.shape_buffer.line_spans;
@@ -1577,6 +1646,8 @@ impl ShapeLine {
         {
             font_system.shape_buffer.run_key_line = 0;
         }
+        font_system.shape_buffer.in_line = true;
+        font_system.shape_buffer.line_cjk = None;
 
         let mut spans = mem::take(&mut self.spans);
 
@@ -1695,6 +1766,8 @@ impl ShapeLine {
         {
             font_system.shape_buffer.run_key_line = 0;
         }
+        font_system.shape_buffer.in_line = false;
+        font_system.shape_buffer.line_cjk = None;
     }
 
     /// zgx patch: the ellipsis is shaped when a layout ellipsizes

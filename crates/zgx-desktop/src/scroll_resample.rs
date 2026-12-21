@@ -28,6 +28,55 @@ pub(crate) fn enabled() -> bool {
     *ENABLED.get_or_init(|| zgx::env::var_os("ZGX_SCROLL_RESAMPLE").is_none_or(|v| v != "0"))
 }
 
+/// When the refresh a frame is drawn for fell due: `deadline`, the refresh the
+/// timer aimed at, or the last one on its grid by `now` when the main thread
+/// was held up for whole refreshes. A scroll sampled at `now` instead takes a
+/// late frame's lateness as motion: the content steps too far, then too little,
+/// though the two frames show a refresh apart.
+pub(crate) fn due(deadline: Instant, now: Instant, period: Duration) -> Instant {
+    let late = now.saturating_duration_since(deadline).as_nanos();
+    let refreshes = late / period.as_nanos().max(1);
+    deadline + period * u32::try_from(refreshes).unwrap_or(u32::MAX / 2)
+}
+
+/// Dates continuous events by when the system sent them, not when a busy main
+/// thread got to them: after a hold-up several arrive in one burst, and dated
+/// by arrival they would span no time at all, so a scroll stood still for a
+/// refresh and then jumped. Events sent and heard as promptly as usual keep
+/// their arrival time, so an idle thread scrolls exactly as it did.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct SentTimes {
+    /// How long events take to arrive when nothing holds them up, seconds.
+    usual: Option<f64>,
+    /// The last event's own time.
+    last: f64,
+}
+/// An event said to be older than this was not just delivered.
+#[cfg(any(target_os = "macos", test))]
+const STALE: f64 = 0.5;
+#[cfg(any(target_os = "macos", test))]
+impl SentTimes {
+    /// When an event heard at `now` (`clock`, in the seconds `sent` is in)
+    /// should count as having arrived.
+    pub fn arrival(&mut self, now: Instant, clock: f64, sent: f64) -> Instant {
+        let lag = clock - sent;
+        // Not a new event of the system's (a tape playing back finds the last
+        // real one).
+        if !(0. ..STALE).contains(&lag) || sent <= self.last {
+            return now;
+        }
+        self.last = sent;
+        let usual = match self.usual {
+            Some(usual) if lag > usual => usual + (lag - usual) * 0.02,
+            _ => lag,
+        };
+        self.usual = Some(usual);
+        now.checked_sub(Duration::from_secs_f64(lag - usual))
+            .unwrap_or(now)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ScrollResampler {
     /// Arrival time and cumulative position of each buffered event.
@@ -57,8 +106,33 @@ impl ScrollResampler {
                 .last_input
                 .is_some_and(|at| now.duration_since(at) < LINGER)
     }
+    /// A busy main thread can hear consecutive batches of the same touch
+    /// more than STALL apart without processing a refresh in between. Send
+    /// the previous batch at its own pointer position before push_precise
+    /// resets the interpolation window. Leave discrete wheel easing alone.
+    #[cfg(target_os = "macos")]
+    pub fn drain_stalled_touch(&mut self, now: Instant) -> Option<(Instant, (f32, f32))> {
+        // A wheel event can also have changed the target in the meantime.
+        let last = self.points.back()?.0;
+        if self.applied == self.received
+            || self.last_input != Some(last)
+            || self.wheel_at.is_some()
+            || now.saturating_duration_since(last) < STALL
+        {
+            return None;
+        }
+        let delta = (
+            self.received.0 - self.applied.0,
+            self.received.1 - self.applied.1,
+        );
+        self.applied = self.received;
+        self.points.clear();
+        Some((last, delta))
+    }
     /// Buffer pixel-precise motion that arrived at `now`.
     pub fn push_precise(&mut self, now: Instant, delta: (f32, f32)) {
+        // Never before the event ahead of it (`SentTimes` dates events back).
+        let now = self.last_input.map_or(now, |last| now.max(last));
         let last = self.last_input.replace(now);
         match last {
             Some(last) if now.duration_since(last) < STALL => {
@@ -218,6 +292,57 @@ mod tests {
         }
     }
 
+    /// Frames start up to half a refresh late, each still in time for its own
+    /// refresh: the content moves the same each refresh all the same. One
+    /// held up past a refresh takes the motion of both.
+    #[test]
+    fn late_frames_advance_evenly() {
+        let start = Instant::now();
+        let period = Duration::from_micros(8333);
+        let steps = |on_grid: bool| {
+            let mut resampler = ScrollResampler::default();
+            let mut steps = Vec::new();
+            for i in 0..60u32 {
+                resampler.push_precise(start + period * i, (0., 10.));
+                let deadline = start + period * i + 2 * MS;
+                let now = deadline + Duration::from_micros([0, 4000, 300, 2500][i as usize % 4]);
+                let at = if on_grid { due(deadline, now, period) } else { now };
+                steps.push(resampler.sample(at).unwrap_or_default().1);
+            }
+            steps.split_off(8)
+        };
+        let off = |steps: &[f32]| steps.iter().fold(0f32, |most, dy| most.max((dy - 10.).abs()));
+        assert!(off(&steps(true)) < 0.5, "{:?}", steps(true));
+        assert!(off(&steps(false)) > 2., "{:?}", steps(false));
+        assert_eq!(due(start, start + 20 * MS, period), start + period * 2);
+    }
+
+    /// Events a held-up main thread hears all at once, after 20 ms, still
+    /// spread over the time they were sent in: no refresh stands still and
+    /// none takes the whole burst.
+    #[test]
+    fn a_burst_after_a_hold_up_keeps_its_own_times() {
+        let start = Instant::now();
+        let mut resampler = ScrollResampler::default();
+        let mut sent = SentTimes::default();
+        let mut push = |resampler: &mut ScrollResampler, event: u32, heard: u32| {
+            let now = start + heard * MS;
+            let at = sent.arrival(now, heard as f64 / 1e3 + 100., event as f64 / 1e3 + 100.);
+            resampler.push_precise(at, (0., 10.));
+        };
+        for i in 0..10 {
+            push(&mut resampler, i * 8, i * 8 + 1);
+            resampler.sample(start + (i * 8 + 4) * MS);
+        }
+        for i in 10..13 {
+            push(&mut resampler, i * 8, 98);
+        }
+        let caught_up = resampler.sample(start + 98 * MS).unwrap_or_default().1;
+        let next = resampler.sample(start + 106 * MS).unwrap_or_default().1;
+        assert!((15. ..35.).contains(&caught_up), "{caught_up}");
+        assert!((4. ..15.).contains(&next), "{next}");
+    }
+
     #[test]
     fn a_stalled_stroke_applies_everything() {
         let start = Instant::now();
@@ -228,6 +353,27 @@ mod tests {
         let rest = resampler.sample(start + 200 * MS).unwrap_or_default().1;
         assert!((first + rest - 24.).abs() < 1e-3);
         assert!(!resampler.pending());
+    }
+
+    // A short cancelled swipe received in batches with no refresh before
+    // lift. The last two points alone would not pass the axis threshold.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn touch_batches_across_a_stall_keep_their_motion() {
+        let start = Instant::now();
+        let mut motion = ScrollResampler::default();
+        let mut delivered = Vec::new();
+        for (ms, dx) in [(0, 0.), (1, 4.), (89, 3.), (283, 2.), (284, 0.)] {
+            let at = start + ms * MS;
+            if let Some((last, delta)) = motion.drain_stalled_touch(at) {
+                assert_eq!(last, start + if ms == 89 { MS } else { 89 * MS });
+                delivered.push(delta);
+            }
+            motion.push_precise(at, (dx, 0.));
+        }
+        delivered.extend(motion.flush());
+        assert_eq!(delivered, [(4., 0.), (3., 0.), (2., 0.)]);
+        assert!(!motion.pending());
     }
 
     #[test]

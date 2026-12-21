@@ -4,10 +4,27 @@ use crate::{
     scene::{NodeId, Scene},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
+
+thread_local! {
+    /// How many times `answer_now` was called.
+    static ANSWERS: Cell<u64> = const { Cell::new(0) };
+    static BUFFERED_MOTION: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+/// Draw what changed this turn at once, as the answer to a press or a key
+/// does, rather than at the next refresh: for input that reached the app some
+/// other way than through its windows (a menu's shortcut, a click a native
+/// view or a later task answers). Still at most a frame a refresh.
+pub fn answer_now() {
+    ANSWERS.with(|n| n.set(n.get() + 1));
+}
+/// How many times `answer_now` was called, for a host to see a new one.
+pub fn answers() -> u64 {
+    ANSWERS.with(Cell::get)
+}
 
 /// The modifier keys held during an event.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -129,6 +146,26 @@ pub enum Trackpad {
     Momentum,
 }
 impl Trackpad {
+    /// Dispatch the tail of a stalled batch with the time of its last input.
+    /// A gesture recognizer can then distinguish a pause from a fresh flick.
+    #[doc(hidden)]
+    pub fn with_buffered_motion<R>(at: Instant, dispatch: impl FnOnce() -> R) -> R {
+        struct Reset(Option<Instant>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BUFFERED_MOTION.set(self.0);
+            }
+        }
+        let _reset = Reset(BUFFERED_MOTION.replace(Some(at)));
+        dispatch()
+    }
+
+    /// Age of a buffered scroll batch, only while dispatching it.
+    #[doc(hidden)]
+    pub fn buffered_motion_age() -> Option<Duration> {
+        BUFFERED_MOTION.get().map(|at| at.elapsed())
+    }
+
     /// What the trackpad is doing in `runtime`'s windows now, followed:
     /// read in an effect, it runs again as the phase changes. Its windows
     /// share it (they share one trackpad); a script host, which has the
@@ -781,9 +818,17 @@ struct State {
     options_revision: u64,
     /// Cached primary hit result for
     /// `(x.to_bits(), y.to_bits(), interaction_revision, options_revision)`:
-    /// `(hover_hit, hit_target)`. Shared between `dispatch()` and
-    /// `hover_cursor_at()` so pointer moves do one `hit_test_all`.
-    hit_cache: Option<(u32, u32, u64, u64, Option<NodeId>, Option<NodeId>)>,
+    /// `(hover_hit, hit_target, hover_target)`. Shared between `dispatch()`
+    /// and `hover_cursor_at()` so pointer moves do one hit-test walk.
+    hit_cache: Option<(
+        u32,
+        u32,
+        u64,
+        u64,
+        Option<NodeId>,
+        Option<NodeId>,
+        Option<NodeId>,
+    )>,
 }
 /// Routes input events to the nodes listening for them, and holds focus,
 /// pointer capture, modal scopes and key bindings. Clones share one
@@ -1422,7 +1467,7 @@ impl InputDispatcher {
         match frozen {
             Some(true) => return,
             Some(false) => {
-                let hit = self.hit_target(&scene.borrow(), x, y);
+                let hit = self.hover_target(&scene.borrow(), x, y);
                 if self.state.borrow().hover.first().copied() != hit {
                     self.state.borrow_mut().hover_frozen = Some(true);
                     self.set_hover(scene, None);
@@ -1431,7 +1476,7 @@ impl InputDispatcher {
             }
             None => {}
         }
-        let hit = self.hit_target(&scene.borrow(), x, y);
+        let hit = self.hover_target(&scene.borrow(), x, y);
         self.set_hover(scene, hit);
     }
     /// A trackpad gesture began scrolling (its fingers, or its momentum):
@@ -2322,7 +2367,7 @@ impl InputDispatcher {
             scene.interaction_revision(),
             self.state.borrow().options_revision,
         );
-        let hit = if let Some((cx, cy, cg, co, hover_hit, _)) = self.state.borrow().hit_cache
+        let hit = if let Some((cx, cy, cg, co, hover_hit, _, _)) = self.state.borrow().hit_cache
             && (cx, cy, cg, co) == key
         {
             hover_hit
@@ -2331,8 +2376,15 @@ impl InputDispatcher {
         };
         hit.and_then(|hit| scene.cursor_over(hit))
     }
-    /// Compute `(hover_hit, target)` from a single `hit_test_all(x, y)` walk.
-    fn hit_pair(&self, scene: &Scene, x: f32, y: f32, secondary: bool) -> (Option<NodeId>, Option<NodeId>) {
+    /// Compute `(hover_hit, hit_target, hover_target)` in a single
+    /// `hit_test_until(x, y, ...)` walk, caching primary queries.
+    fn hit_targets(
+        &self,
+        scene: &Scene,
+        x: f32,
+        y: f32,
+        secondary: bool,
+    ) -> (Option<NodeId>, Option<NodeId>, Option<NodeId>) {
         if !secondary {
             let state = self.state.borrow();
             let key = (
@@ -2341,15 +2393,81 @@ impl InputDispatcher {
                 scene.interaction_revision(),
                 state.options_revision,
             );
-            if let Some((cx, cy, cg, co, hover_hit, target)) = state.hit_cache
+            if let Some((cx, cy, cg, co, hover_hit, target, hovered)) = state.hit_cache
                 && (cx, cy, cg, co) == key
             {
-                return (hover_hit, target);
+                return (hover_hit, target, hovered);
             }
         }
-        let hits = scene.hit_test_all(x, y);
-        let hover = self.hover_hit_in(&hits, scene);
-        let target = self.hit_target_in(&hits, scene, secondary);
+        let (hover_hit, target, hovered) = {
+            let state = self.state.borrow();
+            let mut hover_hit = None;
+            let mut fallback = None;
+            let mut found: Option<(Option<NodeId>, Option<NodeId>)> = None;
+            // Topmost first, no further than the node that takes it.
+            scene.hit_test_until(x, y, |hit| {
+                if !receives_pointer(&state.options, scene, hit) {
+                    return false;
+                }
+                if hover_hit.is_none() {
+                    let mut node = Some(hit);
+                    let mut passes = false;
+                    while let Some(id) = node {
+                        if state
+                            .options
+                            .get(&id)
+                            .is_some_and(|options| options.passes(scene, id))
+                        {
+                            passes = true;
+                            break;
+                        }
+                        if state.entries.contains_key(&id) {
+                            break;
+                        }
+                        node = scene.parent(id);
+                    }
+                    if !passes {
+                        hover_hit = Some(hit);
+                    }
+                }
+                if found.is_none() {
+                    let mut node = Some(hit);
+                    while let Some(id) = node {
+                        let options = state.options.get(&id);
+                        if options.is_some_and(|options| {
+                            options.passes(scene, id) || (secondary && options.secondary_passes)
+                        }) {
+                            break;
+                        }
+                        if options.is_some_and(|options| options.disabled) {
+                            found = Some((None, scene.parent(id)));
+                            break;
+                        }
+                        if state.entries.contains_key(&id) {
+                            // A document-level capture listener must not make an empty overlay
+                            // obscure interactive siblings below it.
+                            if id == scene.root() {
+                                fallback = Some(id);
+                                break;
+                            }
+                            let target = self.enabled(scene, id).then_some(id);
+                            found = Some((target, target));
+                            break;
+                        }
+                        node = scene.parent(id);
+                    }
+                }
+                hover_hit.is_some() && found.is_some()
+            });
+            let (target, hovered) = match found {
+                Some(targets) => targets,
+                None => {
+                    let target = fallback.filter(|id| self.enabled(scene, *id));
+                    (target, target)
+                }
+            };
+            (hover_hit, target, hovered)
+        };
         if !secondary {
             let mut state = self.state.borrow_mut();
             let rev = state.options_revision;
@@ -2358,23 +2476,20 @@ impl InputDispatcher {
                 y.to_bits(),
                 scene.interaction_revision(),
                 rev,
-                hover,
+                hover_hit,
                 target,
+                hovered,
             ));
         }
-        (hover, target)
+        (hover_hit, target, hovered)
     }
     /// The node hovering at `x`, `y` takes its cursor from: the topmost hit
     /// that dispatch would reach.
     fn hover_hit(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
-        let hits = scene.hit_test_all(x, y);
-        self.hover_hit_in(&hits, scene)
-    }
-    fn hover_hit_in(&self, hits: &[NodeId], scene: &Scene) -> Option<NodeId> {
         let state = self.state.borrow();
-        'hits: for &hit in hits {
+        scene.hit_test_until(x, y, |hit| {
             if !receives_pointer(&state.options, scene, hit) {
-                continue;
+                return false;
             }
             let mut node = Some(hit);
             while let Some(id) = node {
@@ -2383,66 +2498,80 @@ impl InputDispatcher {
                     .get(&id)
                     .is_some_and(|options| options.passes(scene, id))
                 {
-                    continue 'hits;
+                    return false;
                 }
                 if state.entries.contains_key(&id) {
                     break;
                 }
                 node = scene.parent(id);
             }
-            return Some(hit);
-        }
-        None
+            true
+        })
     }
     fn hit_target(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
-        self.hit_pair(scene, x, y, false).1
+        self.pointer_targets(scene, x, y, false).0
+    }
+    /// What the pointer at `x`, `y` hovers: what a press reaches, or the
+    /// parent of a disabled node under it. A disabled node takes no input,
+    /// hover included, but the pointer is still inside its ancestors, as
+    /// over a disabled button in the DOM: they stay hovered. A
+    /// card that hid when the pointer left it went as the pointer crossed a
+    /// disabled button on it, and came back once the button slid away.
+    fn hover_target(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
+        self.pointer_targets(scene, x, y, false).1
     }
     /// What a press at `x`, `y` reaches; `secondary` for a secondary press,
     /// which passes through `secondary_passes` nodes.
     fn hit_target_for(&self, scene: &Scene, x: f32, y: f32, secondary: bool) -> Option<NodeId> {
-        self.hit_pair(scene, x, y, secondary).1
+        self.pointer_targets(scene, x, y, secondary).0
     }
-    fn hit_target_in(&self, hits: &[NodeId], scene: &Scene, secondary: bool) -> Option<NodeId> {
-        let candidate = {
-            let state = self.state.borrow();
-            let mut fallback = None;
-            let mut found = None;
-            'hits: for &hit in hits {
-                if !receives_pointer(&state.options, scene, hit) {
-                    continue;
-                }
-                let mut node = Some(hit);
-                while let Some(id) = node {
-                    let options = state.options.get(&id);
-                    if options.is_some_and(|options| {
-                        options.passes(scene, id) || (secondary && options.secondary_passes)
-                    }) {
-                        continue 'hits;
-                    }
-                    if options.is_some_and(|options| options.disabled) {
-                        return None;
-                    }
-                    if state.entries.contains_key(&id) {
-                        // A document-level capture listener must not make an empty overlay
-                        // obscure interactive siblings below it.
-                        if id == scene.root() {
-                            fallback = Some(id);
-                            break;
-                        }
-                        found = Some(id);
-                        break 'hits;
-                    }
-                    node = scene.parent(id);
-                }
-            }
-            found.or(fallback)
-        };
-        candidate.filter(|id| self.enabled(scene, *id))
+    /// What a press at `x`, `y` reaches, and what the pointer there hovers
+    /// (`hover_target`): the same, but over a disabled node.
+    fn pointer_targets(
+        &self,
+        scene: &Scene,
+        x: f32,
+        y: f32,
+        secondary: bool,
+    ) -> (Option<NodeId>, Option<NodeId>) {
+        let (_, target, hovered) = self.hit_targets(scene, x, y, secondary);
+        (target, hovered)
     }
     /// Route `event` as the platform delivers it: pointer events to what is
     /// under the pointer or captures it, keys to the focused node.
     pub fn dispatch(&self, scene: &Rc<RefCell<Scene>>, event: InputEvent) -> DispatchResult {
         self.dispatch_impl(scene, event, None, true)
+    }
+    /// `dispatch(Blur)` for a window that only lost the keyboard to one of
+    /// its own native views (a web page focused as its tab is pressed) and
+    /// is still in front: what is focused hears the blur, and a press held
+    /// goes on, its capture with it. A plain `Blur` ends the capture without
+    /// a word to the node that had it, so the rest of the press went to
+    /// whatever lay under the pointer: a tab slid along its strip stopped
+    /// under the next tab, and never heard its release.
+    pub fn blur_keeping_pointer(&self, scene: &Rc<RefCell<Scene>>) -> DispatchResult {
+        let held = {
+            let s = self.state.borrow();
+            (s.captured, s.capture_button, s.pressed, s.capture_on_move)
+        };
+        let result = self.dispatch(scene, InputEvent::Blur);
+        let (captured, button, pressed, on_move) = held;
+        let live = |id: &NodeId| self.enabled(&scene.borrow(), *id);
+        let captured = captured.filter(live);
+        let pressed = pressed.filter(live);
+        let on_move = on_move.filter(live);
+        let mut s = self.state.borrow_mut();
+        if s.captured.is_none() && captured.is_some() {
+            s.captured = captured;
+            s.capture_button = button;
+        }
+        if s.pressed.is_none() {
+            s.pressed = pressed;
+        }
+        if s.capture_on_move.is_none() {
+            s.capture_on_move = on_move;
+        }
+        result
     }
     /// Dispatch native-style pointer modifiers and multi-click recognition.
     /// Clicks cycle 1, 2, 3 within 500 ms and four logical pixels on one target/button.
@@ -2535,16 +2664,20 @@ impl InputDispatcher {
             }
             _ => false,
         };
-        let mut press_resolved: Option<(u64, u64, Option<NodeId>)> = None;
+        let mut press_resolved: Option<(u64, u64, (Option<NodeId>, Option<NodeId>))> = None;
         if let InputEvent::PointerDown { x, y, .. } = &event
             && self.captured().is_none()
         {
             let scene = scene.borrow();
-            let (hit, target) = self.hit_pair(&scene, *x, *y, secondary);
+            let (hit, target, hovered) = self.hit_targets(&scene, *x, *y, secondary);
             let mut state = self.state.borrow_mut();
             state.press_hit = hit;
             state.press_target = target;
-            press_resolved = Some((scene.interaction_revision(), state.options_revision, target));
+            press_resolved = Some((
+                scene.interaction_revision(),
+                state.options_revision,
+                (target, hovered),
+            ));
         }
         let previous = self.state.borrow().clicks.0.map(|click| click.target);
         if previous.is_some_and(|target| !self.enabled(&scene.borrow(), target)) {
@@ -2686,12 +2819,12 @@ impl InputDispatcher {
             InputEvent::PointerDown { x, y, .. } => {
                 let s = scene.borrow();
                 let rev = (s.interaction_revision(), self.state.borrow().options_revision);
-                if let Some((gr, or, target)) = press_resolved
+                if let Some((gr, or, targets)) = press_resolved
                     && (gr, or) == rev
                 {
-                    target
+                    targets
                 } else {
-                    self.hit_target_for(&s, *x, *y, secondary)
+                    self.pointer_targets(&s, *x, *y, secondary)
                 }
             }
             InputEvent::PointerUp { x, y, .. }
@@ -2702,10 +2835,11 @@ impl InputDispatcher {
             | InputEvent::FileDrop { x, y, .. }
             | InputEvent::FilesDrop { x, y, .. }
             | InputEvent::FilesDropRejected { x, y, .. } => {
-                self.hit_target_for(&scene.borrow(), *x, *y, secondary)
+                self.pointer_targets(&scene.borrow(), *x, *y, secondary)
             }
-            _ => None,
+            _ => (None, None),
         };
+        let (hit, hovered) = hit;
         if matches!(event, InputEvent::PointerMove { .. }) {
             let mut state = self.state.borrow_mut();
             if state
@@ -2720,7 +2854,7 @@ impl InputDispatcher {
             event,
             InputEvent::PointerMove { .. } | InputEvent::PointerLeave
         ) {
-            self.set_hover(scene, hit);
+            self.set_hover(scene, hovered);
         }
         let target = match &event {
             InputEvent::PointerDown { .. }

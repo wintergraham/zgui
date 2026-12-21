@@ -71,7 +71,19 @@ pub(crate) fn drive(
         cx.tasks().spawn(async move {
             let start = frames.next().await.time;
             let mut unseen = false;
+            // The scene's change count just before the last write that
+            // changed the value (`zgx::scene::changes`).
+            let mut wrote: Option<u64> = None;
             loop {
+                // That write drew nothing, and nothing else changed on screen
+                // since: whatever reads the value is out of sight (or the
+                // window is). It waits for a scene to change instead of
+                // stepping, then picks up where the time is.
+                if let Some(before) = wrote.take()
+                    && zgx::scene::changes() == before
+                {
+                    zgx::scene::changed_since(before).await;
+                }
                 // As in anime, keep a low-rate visibility probe. The phase
                 // still follows display time when the node reappears.
                 let rate = if unseen {
@@ -119,7 +131,11 @@ pub(crate) fn drive(
                 } else {
                     cycles.fract()
                 };
-                value.set(ease.at(phase as f64, None) as f32);
+                let next = ease.at(phase as f64, None) as f32;
+                if value.with_untracked(|v| *v) != next {
+                    wrote = Some(zgx::scene::changes());
+                    value.set(next);
+                }
             }
         });
         return out;
@@ -158,7 +174,7 @@ pub(crate) fn drive(
                             _ => *start.insert((frame.time, current, target.get())),
                         };
                         let t = (frame.time - t0).as_secs_f32() * 1000. / *ms;
-                        value.set(if t >= 1. {
+                        value.set(if *ms <= 0. || t >= 1. {
                             to
                         } else {
                             from + (to - from) * ease.at(t as f64, None) as f32

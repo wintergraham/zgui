@@ -121,6 +121,8 @@ pub(crate) struct Tape {
     recording: Option<(Option<Instant>, Vec<Entry>)>,
     /// To deliver, each at its time, at a point in the window.
     playing: VecDeque<(Instant, Entry)>,
+    /// When the event `due` last gave was to happen; none between them.
+    pub happened: Option<Instant>,
     pub at: (f32, f32),
 }
 
@@ -174,10 +176,12 @@ impl Tape {
     }
     /// The next event due by `now`, as the platform would report it.
     pub fn due(&mut self, now: Instant, scale: f64) -> Option<(MouseScrollDelta, TouchPhase)> {
+        self.happened = None;
         if self.playing.front().is_none_or(|(at, _)| *at > now) {
             return None;
         }
-        let (_, e) = self.playing.pop_front()?;
+        let (at, e) = self.playing.pop_front()?;
+        self.happened = Some(at);
         let delta = if e.pixels {
             MouseScrollDelta::PixelDelta(
                 winit::dpi::LogicalPosition::new(e.delta.0 as f64, e.delta.1 as f64)

@@ -62,10 +62,7 @@ struct Shaping {
 #[derive(Default)]
 pub(crate) struct LineCache {
     shaping: RefCell<Option<Shaping>>,
-    shaped: RefCell<HashMap<Box<str>, Shaped>>,
-    /// A wrapped line's height once shaped, by its text: kept when its
-    /// layout is evicted, so the lines above what shows keep their places.
-    heights: RefCell<HashMap<Box<str>, f32>>,
+    lines: Rc<ShapedLines>,
     clock: Cell<u64>,
     last: RefCell<Option<Rc<LinesLayout>>>,
     /// The editor's text revision `last` is of, if it is its committed text.
@@ -79,6 +76,18 @@ pub(crate) struct LineCache {
     tail: RefCell<Option<Tail>>,
     /// Highlighted lines, by their text and what the line before left.
     colored: RefCell<HashMap<(Box<str>, u32), Colored>>,
+}
+/// The lines an editor shaped, shared with its layouts. They hold these and
+/// not the whole cache, which holds its last layout: a cache its own layout
+/// kept alive would never be freed, nor the highlighter in it and the
+/// script that gave it.
+#[derive(Default)]
+struct ShapedLines {
+    shaped: RefCell<HashMap<Box<str>, Shaped>>,
+    /// A wrapped line's height once shaped, by its text: kept when its
+    /// layout is evicted, so the lines above what shows keep their places.
+    heights: RefCell<HashMap<Box<str>, f32>>,
+    clock: Cell<u64>,
 }
 /// What the lines below an edit left before it (`LineCache::edited`).
 struct Tail {
@@ -104,7 +113,7 @@ impl LineCache {
     /// editor's shared text).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn layout(
-        self: &Rc<Self>,
+        &self,
         text: impl FnOnce() -> Text,
         text_revision: Option<u64>,
         size: f32,
@@ -120,8 +129,8 @@ impl LineCache {
             revision,
         };
         if self.shaping.borrow().as_ref() != Some(&shaping) {
-            self.shaped.borrow_mut().clear();
-            self.heights.borrow_mut().clear();
+            self.lines.shaped.borrow_mut().clear();
+            self.lines.heights.borrow_mut().clear();
             *self.last.borrow_mut() = None;
             self.last_revision.set(None);
             *self.shaping.borrow_mut() = Some(shaping);
@@ -149,7 +158,7 @@ impl LineCache {
                 layout
             }
             None => {
-                let layout = LinesLayout::new(text, wrap, shape(), self.clone());
+                let layout = LinesLayout::new(text, wrap, shape(), self.lines.clone());
                 self.edited(None, &layout);
                 layout
             }
@@ -295,6 +304,8 @@ impl LineCache {
         );
         (colors, leaves)
     }
+}
+impl ShapedLines {
     /// Line `text`, shaped (from the cache if it is there).
     fn line(&self, text: &str, shape: &LineShaper, wrap: Option<f32>) -> Rc<dyn TextLayout> {
         let tick = self.clock.get() + 1;
@@ -387,10 +398,10 @@ pub(crate) struct LinesLayout {
     widest: Cell<f32>,
     heights: Option<RefCell<Heights>>,
     shape: LineShaper,
-    cache: Rc<LineCache>,
+    lines: Rc<ShapedLines>,
 }
 impl LinesLayout {
-    fn new(text: Text, wrap: Option<f32>, shape: LineShaper, cache: Rc<LineCache>) -> Self {
+    fn new(text: Text, wrap: Option<f32>, shape: LineShaper, lines: Rc<ShapedLines>) -> Self {
         let longest = text.longest_line();
         let sample = shape("0", None);
         let (advance, row) = sample.size();
@@ -403,10 +414,10 @@ impl LinesLayout {
             widest: Cell::new(0.),
             heights: None,
             shape,
-            cache,
+            lines,
         };
         if let Some(width) = wrap {
-            let known = layout.cache.heights.borrow();
+            let known = layout.lines.heights.borrow();
             let each = (0..layout.line_count())
                 .map(|i| {
                     let line = layout.line_text(i);
@@ -439,7 +450,7 @@ impl LinesLayout {
             widest: Cell::new(old.widest.get()),
             heights: None,
             shape: old.shape.clone(),
-            cache: old.cache.clone(),
+            lines: old.lines.clone(),
         };
         // The edited lines' lengths count for the longest.
         for i in kept - 1..first_moved.min(layout.line_count()) {
@@ -447,7 +458,7 @@ impl LinesLayout {
         }
         if let (Some(width), Some(heights)) = (old.wrap, &old.heights) {
             let old_each = &heights.borrow().each;
-            let known = layout.cache.heights.borrow();
+            let known = layout.lines.heights.borrow();
             let mut each = Vec::with_capacity(layout.line_count());
             each.extend_from_slice(&old_each[..kept - 1]);
             for i in kept - 1..first_moved {
@@ -527,7 +538,7 @@ impl LinesLayout {
     /// Line `i`, shaped.
     pub(crate) fn line(&self, i: usize) -> Rc<dyn TextLayout> {
         let text = self.line_text(i);
-        let layout = self.cache.line(&text, &self.shape, self.wrap);
+        let layout = self.lines.line(&text, &self.shape, self.wrap);
         let (width, height) = layout.size();
         if width > self.widest.get() {
             self.widest.set(width);
@@ -536,7 +547,7 @@ impl LinesLayout {
             let height = height.max(self.row);
             if heights.borrow().each[i] != height {
                 heights.borrow_mut().set(i, height);
-                self.cache
+                self.lines
                     .heights
                     .borrow_mut()
                     .insert((*text).into(), height);
@@ -665,6 +676,26 @@ mod tests {
             0,
             shaper,
         )
+    }
+
+    /// An editor gone, its highlighter goes with it, though its cache holds
+    /// a layout: a script's keeps the whole script alive.
+    #[test]
+    fn a_cache_dropped_lets_its_highlighter_go() {
+        let held = Rc::new(());
+        let cache = Rc::new(LineCache::default());
+        let keep = held.clone();
+        cache.set_highlighter(Some(Rc::new(move |_, _| {
+            let _ = &keep;
+            (Vec::new(), 0)
+        })));
+        for text in ["one", "one\ntwo"] {
+            let font = FontStyle::default();
+            let layout = cache.layout(|| Text::new(text), None, 14., None, &font, 0, shaper);
+            cache.colors(&layout, 0);
+        }
+        drop(cache);
+        assert_eq!(Rc::strong_count(&held), 1);
     }
 
     /// Laid out by its lines, a text has the carets, hits and selections it

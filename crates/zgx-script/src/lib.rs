@@ -24,6 +24,7 @@
 //!
 //! The `ui` and `anime` libraries are documented in `docs/scripting.md`.
 #![warn(missing_docs)]
+mod ahead;
 mod anim;
 mod anime;
 mod bundle;
@@ -69,6 +70,7 @@ mod value;
 mod variants;
 mod windows;
 
+pub use ahead::precompile;
 pub use bundle::{Bundle, BundleFile, build};
 pub use calls::{Body, Request, Response};
 pub use command::Command;
@@ -523,6 +525,39 @@ impl Vm {
         args: impl mlua::IntoLuaMulti,
     ) -> mlua::Result<R> {
         self.guard(self.budget, || f.call(args))
+    }
+    /// What `f` (a computed, a function a prop follows) returned, as a
+    /// state value against `old`, with the script value it was made from. A
+    /// function in it, which a state can't hold, is left out with a warning
+    /// (once) naming where `f` is defined, rather than failing the value:
+    /// the conversion runs after `f` has returned, so its error had no
+    /// script line to find it by, and the value stayed stale.
+    pub(crate) fn derived(
+        &self,
+        f: &mlua::Function,
+        returned: mlua::Value,
+        old: Option<&value::Value>,
+    ) -> mlua::Result<(value::Value, mlua::Value)> {
+        let error = match value::convert(returned.clone(), old) {
+            Ok(value) => return Ok((value, returned)),
+            Err(error) => error,
+        };
+        let Some(kept) = value::without_functions(&self.lua, &returned)? else {
+            return Err(error);
+        };
+        let info = f.info();
+        let site = match (info.short_src, info.line_defined) {
+            (Some(src), Some(line)) => format!("{src}:{line}: "),
+            _ => String::new(),
+        };
+        warning(
+            Some(&self.warnings),
+            format!(
+                "{site}the function defined here returned functions in its value; a state holds \
+                 none, so they are left out (keep them beside the value, keyed by its id)"
+            ),
+        );
+        Ok((value::convert(kept.clone(), old)?, kept))
     }
     pub(crate) fn report(&self, error: mlua::Error) {
         let message = describe(&self.name, &error);
@@ -993,6 +1028,13 @@ fn eval_chunk(
     name: String,
     code: Vec<u8>,
 ) -> mlua::Result<mlua::Value> {
+    // Compiled ahead from this very source (`precompile`).
+    if let Files::Disk = files
+        && let Some(bytecode) = ahead::take(&code)
+        && let Ok(function) = lua.load(bytecode).set_name(name.clone()).into_function()
+    {
+        return function.call(());
+    }
     if let (Files::Disk, Some(dir)) = (files, cache)
         && let Some(function) = bytecode_cached(lua, dir, &name, &code)
     {
@@ -1066,6 +1108,8 @@ struct Inner {
     async_actions: calls::AsyncActions,
     /// The transport `ui.fetch` and remote images use (`fetcher`).
     fetcher: calls::SharedFetcher,
+    /// Told of each `image` the app sets (`on_image`), for a host that relays them to another process.
+    image_observer: RefCell<Option<ImageObserver>>,
     /// What each plugin may do beyond its sandbox (`grant`), by name.
     grants: RefCell<HashMap<String, Vec<Capability>>>,
     /// The plugins the app manages (`set_plugins`).
@@ -1091,7 +1135,7 @@ struct Inner {
     /// Where scripts read from the disk keep their compiled bytecode
     /// ([`ScriptHost::bytecode_cache`]).
     bytecode_cache: Option<PathBuf>,
-    limits: Limits,
+    limits: Cell<Limits>,
     stores: RefCell<HashMap<String, Rc<Store>>>,
     shared: Rc<Store>,
     /// Keeps `ui.window.titlebar_area` and `controls` as the window's
@@ -1183,6 +1227,8 @@ fn diagnostics_requested() -> bool {
         .any(|name| zgx::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
+type ImageObserver = Rc<dyn Fn(&str, Option<&std::sync::Arc<zgx::image::ImageData>>)>;
+
 /// Loads an application script and its plugins and mounts what they describe.
 #[derive(Clone)]
 pub struct ScriptHost(Rc<Inner>);
@@ -1233,6 +1279,7 @@ impl ScriptHost {
             files: Files::Disk,
             async_actions: Rc::default(),
             fetcher: Rc::default(),
+            image_observer: RefCell::default(),
             grants: RefCell::default(),
             managed: RefCell::default(),
             exposed_actions: Rc::default(),
@@ -1247,7 +1294,7 @@ impl ScriptHost {
             plugin_dir: None,
             plugins: Vec::new(),
             bytecode_cache: None,
-            limits: Limits::default(),
+            limits: Cell::new(Limits::default()),
             stores: RefCell::default(),
             elements: elements.clone(),
             engine: {
@@ -1379,7 +1426,16 @@ impl ScriptHost {
     }
     /// Run scripts within `limits`: heap, and time to load and per call.
     pub fn limits(self, limits: Limits) -> Self {
-        self.configure(|inner| inner.limits = limits)
+        self.configure(|inner| inner.limits.set(limits))
+    }
+    /// The limits scripts run within.
+    pub fn current_limits(&self) -> Limits {
+        self.0.limits.get()
+    }
+    /// Change the limits for scripts loaded from now on (the next `reload`'s):
+    /// an app whose load ran out of time on a slow machine gives a retry more.
+    pub fn set_limits(&self, limits: Limits) {
+        self.0.limits.set(limits);
     }
     /// Cache in `dir` the bytecode each script read from the disk compiles
     /// to, so the next load calls it instead of compiling again. `dir` must
@@ -1418,6 +1474,51 @@ impl ScriptHost {
             .borrow_mut()
             .insert(name.into(), Rc::new(action));
     }
+    /// The names of the actions registered with [`ScriptHost::action`], for a
+    /// host that relays them from another process.
+    pub fn action_names(&self) -> Vec<String> {
+        self.0.actions.borrow().keys().cloned().collect()
+    }
+    /// The names of the functions registered with [`ScriptHost::function`].
+    pub fn function_names(&self) -> Vec<String> {
+        self.0.functions.borrow().keys().cloned().collect()
+    }
+    /// Runs the action registered as `name`, as a script's `ui.invoke` would;
+    /// whether there was one.
+    pub fn run_action(&self, name: &str, arg: Value) -> bool {
+        let action = self.0.actions.borrow().get(name).cloned();
+        match action {
+            Some(action) => {
+                action(arg);
+                true
+            }
+            None => false,
+        }
+    }
+    /// Runs the function registered as `name` with [`ScriptHost::function`],
+    /// as a script's `ui.call_sync` would: its value, or `None` if there's
+    /// no such function. For a host that answers another process's calls.
+    pub fn run_function(&self, name: &str, arg: Value) -> Option<Value> {
+        let function = self.0.functions.borrow().get(name).cloned();
+        function.map(|function| function(arg))
+    }
+    /// Every `ui.shared` value now, by key, in key order.
+    /// Every shared value's signal, by key: a relay reads `version()` to
+    /// skip the values that haven't changed without copying them.
+    pub fn shared_signals(&self) -> Vec<(String, Signal<Value>)> {
+        self.0.shared.entries()
+    }
+    pub fn shared_values(&self) -> Vec<(String, Value)> {
+        self.0
+            .shared
+            .entries()
+            .into_iter()
+            .map(|(key, signal)| {
+                let value = signal.with_untracked(Clone::clone);
+                (key, value)
+            })
+            .collect()
+    }
     /// Registers a Rust function scripts call for its value now, with
     /// `ui.call_sync(name, arg)`: a read of data the host keeps (the rows a
     /// virtualized list shows of a large diff), so the data never has to
@@ -1451,7 +1552,15 @@ impl ScriptHost {
     /// "host:<name>"`: what shows it follows each replacement; `None`
     /// clears it.
     pub fn image(&self, name: &str, image: Option<std::sync::Arc<zgx::image::ImageData>>) {
+        let observer = self.0.image_observer.borrow().clone();
+        if let Some(observer) = observer {
+            observer(name, image.as_ref());
+        }
         self.0.assets.set_hosted(name, image, &self.0.runtime);
+    }
+    /// `observer` hears of every `image` set from here on (a host relaying a window's scripts to another process).
+    pub fn on_image(&self, observer: impl Fn(&str, Option<&std::sync::Arc<zgx::image::ImageData>>) + 'static) {
+        *self.0.image_observer.borrow_mut() = Some(Rc::new(observer));
     }
     /// The transport for `ui.fetch` (and remote images): the app owns the
     /// HTTP stack, headers and credentials (a token minted per request), and
@@ -2168,6 +2277,17 @@ impl ScriptHost {
 
     /// The mounted interface, with an error banner above it.
     pub fn view(&self) -> View {
+        self.view_mounting(true)
+    }
+
+    /// The scripts running without their interface mounted: their modules, state, timers, persistence and mount hooks,
+    /// but none of the view they return. For a process whose windows never draw (`zgx_desktop::set_draw_disabled`),
+    /// where the interface's nodes, layout and styles were most of what it held.
+    pub fn view_unmounted(&self) -> View {
+        self.view_mounting(false)
+    }
+
+    fn view_mounting(&self, mount: bool) -> View {
         let host = self.0.clone();
         let generation = self.0.generation.clone();
         let app = switch(
@@ -2176,7 +2296,11 @@ impl ScriptHost {
                 let current = host.current.borrow().clone();
                 // Its root's `on_key` hears what nothing focused takes.
                 current.map_or_else(div, |loaded| {
-                    let view = lower::lower(&loaded.root, &loaded.lowering).takes_unfocused_keys();
+                    let view = if mount {
+                        lower::lower(&loaded.root, &loaded.lowering).takes_unfocused_keys()
+                    } else {
+                        div()
+                    };
                     if loaded.mounted.is_empty() {
                         return view;
                     }
@@ -2453,7 +2577,9 @@ impl ScriptHost {
         let host = Rc::downgrade(&self.0);
         let cache = self.0.bytecode_cache.clone();
         let modules: Rc<RefCell<HashMap<PathBuf, Option<mlua::Value>>>> = Rc::default();
-        let resolved: Rc<RefCell<HashMap<PathBuf, PathBuf>>> = Rc::default();
+        // The same request can run on every render. Remember successful results before
+        // is_dir and within (both can block on disk). A reload creates a fresh VM and cache.
+        let requests = RefCell::new(HashMap::<PathBuf, mlua::Value>::new());
         let root = dir.map(|d| match files {
             Files::Disk => canon.borrow_mut().canonical_dir(&d),
             Files::Bundle(_) => normalize(&d),
@@ -2504,13 +2630,15 @@ impl ScriptHost {
             } else {
                 root.join(&name)
             };
-            let normalized = normalize(&joined);
-            if let Some(path) = resolved.borrow().get(&normalized)
-                && let Some(Some(value)) = modules.borrow().get(path)
-            {
+            let request = normalize(&joined);
+            if let Some(value) = requests.borrow().get(&request) {
                 return Ok(value.clone());
             }
-            let mut path = normalized.clone();
+            let mut path = request.clone();
+            let remember = |value: mlua::Value| {
+                requests.borrow_mut().insert(request, value.clone());
+                Ok(value)
+            };
             if files.is_dir(&path) {
                 path = path.join("init.luau");
             } else if path.extension().is_none() {
@@ -2522,10 +2650,7 @@ impl ScriptHost {
                 ));
             }
             match modules.borrow().get(&path) {
-                Some(Some(value)) => {
-                    resolved.borrow_mut().insert(normalized, path);
-                    return Ok(value.clone());
-                }
+                Some(Some(value)) => return remember(value.clone()),
                 Some(None) => return Err(fail("a require cycle".into())),
                 None => {}
             }
@@ -2560,11 +2685,10 @@ impl ScriptHost {
                 }
             };
             modules.borrow_mut().insert(path.clone(), Some(value.clone()));
-            resolved.borrow_mut().insert(normalized, path);
             if let Some(took) = loading.map(|at| at.elapsed()).filter(|t| t.as_millis() >= 5) {
                 eprintln!("profile require {chunk}: {:.1} ms (its own requires included)", took.as_secs_f64() * 1e3);
             }
-            Ok(value)
+            remember(value)
         })?;
         lua.globals().set("require", require)
     }
@@ -2619,7 +2743,7 @@ impl ScriptHost {
         // a full pass over everything the script just built; a clone does
         // not, and the VM frees all it holds when the last one goes.
         let lua = Lua::new().clone();
-        let limits = self.0.limits;
+        let limits = self.0.limits.get();
         let memory = if plugin {
             limits.plugin_memory
         } else {

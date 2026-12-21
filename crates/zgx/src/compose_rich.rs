@@ -444,9 +444,15 @@ pub(crate) fn mount_links(
         /// Shown as chosen: filled, pointer or not.
         active: Rc<Cell<bool>>,
     }
-    let bounds = ui.observe_bounds(paragraph);
-    let owner_bounds = ui.observe_bounds(owner);
-    let engine = ui.observe_text_geometry_revision();
+    // The paragraph's and owner's bounds, watched only once it has links:
+    // every watched node is republished as anything above it moves, so a
+    // transcript of plain paragraphs paid for two watchers each on every
+    // scroll frame.
+    let mut watch: Option<(
+        crate::reactive::Signal<Rect>,
+        crate::reactive::Signal<Rect>,
+        crate::reactive::Signal<u64>,
+    )> = None;
     let theme = ui.theme_scope();
     let weak = ui.downgrade();
     // What opens and copies `href`s: the host's platform, if any.
@@ -464,15 +470,27 @@ pub(crate) fn mount_links(
     ui.retain(owner, guard);
     ui.bind(owner, move || {
         let data = content.get();
-        let bounds = bounds.get();
-        let owner_bounds = owner_bounds.get();
-        let engine = engine.get();
+        if watch.is_none() && data.links.is_empty() && mounted.is_empty() && targets.is_empty() {
+            return;
+        }
         let Some(mut ui) = weak.upgrade() else {
             return;
         };
         if !ui.scene.borrow().contains(owner) {
             return;
         }
+        let (bounds, owner_bounds, engine) = watch
+            .get_or_insert_with(|| {
+                (
+                    ui.observe_bounds(paragraph),
+                    ui.observe_bounds(owner),
+                    ui.observe_text_geometry_revision(),
+                )
+            })
+            .clone();
+        let bounds = bounds.get();
+        let owner_bounds = owner_bounds.get();
+        let engine = engine.get();
         let now: Vec<_> = data
             .links
             .iter()
@@ -780,9 +798,12 @@ pub(crate) fn mount_icons(
     content: crate::reactive::Signal<Content>,
 ) {
     use crate::scene::{NodeId, NodeKind, Style};
-    let bounds = ui.observe_bounds(paragraph);
-    let owner_bounds = ui.observe_bounds(owner);
-    let engine = ui.observe_text_geometry_revision();
+    // Watched only once it has icons (see `mount_links`).
+    let mut watch: Option<(
+        crate::reactive::Signal<crate::scene::Rect>,
+        crate::reactive::Signal<crate::scene::Rect>,
+        crate::reactive::Signal<u64>,
+    )> = None;
     let weak = ui.downgrade();
     let mut mounted: Vec<NodeId> = Vec::new();
     // The icons' rects, kept while the text and its width are the same:
@@ -791,15 +812,27 @@ pub(crate) fn mount_icons(
     let mut rects: Vec<Option<crate::scene::Rect>> = Vec::new();
     ui.bind(owner, move || {
         let data = content.get();
-        let bounds = bounds.get();
-        let owner_bounds = owner_bounds.get();
-        let engine = engine.get();
+        if watch.is_none() && data.icons.is_empty() && mounted.is_empty() {
+            return;
+        }
         let Some(mut ui) = weak.upgrade() else {
             return;
         };
         if !ui.scene.borrow().contains(owner) {
             return;
         }
+        let (bounds, owner_bounds, engine) = watch
+            .get_or_insert_with(|| {
+                (
+                    ui.observe_bounds(paragraph),
+                    ui.observe_bounds(owner),
+                    ui.observe_text_geometry_revision(),
+                )
+            })
+            .clone();
+        let bounds = bounds.get();
+        let owner_bounds = owner_bounds.get();
+        let engine = engine.get();
         while mounted.len() > data.icons.len() {
             ui.remove(mounted.pop().unwrap());
         }

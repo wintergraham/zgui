@@ -2002,6 +2002,8 @@ pub(crate) struct A11y {
     pub live: Option<zgx::semantics::Live>,
     pub description: Option<Rc<str>>,
     pub hidden: bool,
+    /// `aria_hidden` given as a state or function.
+    pub hidden_when: Option<Source>,
     pub focus_group: Option<zgx::input::FocusGroup>,
     /// A `label` given as a state or function.
     pub label: Option<Source>,
@@ -2323,9 +2325,9 @@ fn set_handler(
             events.context_menu = Some(f);
             return Ok(None);
         }
-        "on_drag" | "drag_when" | "drag_preview" | "on_drag_end" | "drag_export" | "on_drag_outside"
-        | "drag_moves_window" | "on_drop" | "drop_when" | "on_drag_over" | "on_drag_leave"
-        | "on_drag_spring" | "on_files_hover" | "on_files_drop" => {
+        "on_drag" | "drag_when" | "drag_preview" | "on_drag_end" | "drag_export"
+        | "on_drag_outside" | "drag_moves_window" | "on_drop" | "drop_when" | "on_drag_over"
+        | "on_drag_leave" | "on_drag_spring" | "on_files_hover" | "on_files_drop" => {
             let mlua::Value::Function(f) = value else {
                 return Err(mlua::Error::runtime(format!("{key} takes a function")));
             };
@@ -2901,9 +2903,15 @@ fn fill_from(
                 node.a11y.get_or_insert_default().description =
                     Some(lua.unpack::<String>(value)?.into());
             }
-            "aria_hidden" => {
-                node.a11y.get_or_insert_default().hidden = lua.unpack(value)?;
-            }
+            "aria_hidden" => match source(lua, Ty::Bool, "aria_hidden", value)? {
+                Source::Lit(Lit::Bool(hidden)) => node.a11y.get_or_insert_default().hidden = hidden,
+                Source::Lit(_) => {
+                    return Err(mlua::Error::runtime(
+                        "`aria_hidden` is a boolean, or a state or function giving one",
+                    ));
+                }
+                followed => node.a11y.get_or_insert_default().hidden_when = Some(followed),
+            },
             "focus_group" => {
                 let axis: String = lua.unpack(value)?;
                 node.a11y.get_or_insert_default().focus_group = Some(focus_group(&axis)?);
@@ -3095,16 +3103,8 @@ pub(crate) fn label(table: &Table) -> mlua::Result<String> {
 /// `ui.span { "text", bold = true, color = "#f80", on_click = fn }`;
 /// `href = "https://…"` makes it a link that opens it.
 fn span(lua: &Lua, arg: mlua::Value, literal: bool) -> mlua::Result<Span> {
-    let (content, table) = match arg {
-        mlua::Value::Table(t) => (t.get::<mlua::Value>(1)?, Some(t)),
-        other => (other, None),
-    };
-    let literal = match &table {
-        Some(t) => t.get::<Option<bool>>("literal")?.unwrap_or(literal),
-        None => literal,
-    };
     let mut span = Span {
-        text: text_of(lua, content, "ui.span", literal)?,
+        text: Text::Literal(String::new()),
         color: None,
         background: None,
         size: None,
@@ -3124,66 +3124,103 @@ fn span(lua: &Lua, arg: mlua::Value, literal: bool) -> mlua::Result<Span> {
         hover: None,
         icon: None,
     };
-    if let Some(t) = table {
-        let value = |k: &str| t.get::<Value>(k);
-        span.color = themed_color(&value("color")?);
-        span.background = themed_color(&value("bg")?);
-        span.size = value("text_size")?.as_f64().map(|v| v as f32);
-        span.weight = value("weight")?
-            .as_f64()
-            .map(|v| v as u16)
-            .or(value("bold")?.truthy().then_some(700));
-        span.italic = value("italic")?.truthy();
-        // `underline = "dashed"`: underlined, in dashes.
-        let underline = value("underline")?;
-        span.dashed = matches!(&underline, Value::Str(s) if &**s == "dashed");
-        span.underline = underline.truthy();
-        span.strike = value("strike")?.truthy();
-        span.active = value("active")?.truthy();
-        span.mono = matches!(&value("font")?, Value::Str(f) if &**f == "mono");
-        // `padding = 4` (across) or `{ 4, 0.5 }` (across, down).
-        span.padding = match value("padding")? {
-            Value::Num(x) => [x as f32, 0.],
-            Value::List(l) => [
-                l.first().and_then(Value::as_f64).unwrap_or(0.) as f32,
-                l.get(1).and_then(Value::as_f64).unwrap_or(0.) as f32,
-            ],
-            _ => [0.; 2],
+    let table = match arg {
+        mlua::Value::Table(t) => t,
+        other => {
+            span.text = text_of(lua, other, "ui.span", literal)?;
+            return Ok(span);
+        }
+    };
+    // One walk over the table, its keys matched where they lie: a markdown
+    // view or a code block makes thousands of spans, and asking a table for
+    // each of twenty keys made a Lua string for every one.
+    let mut content = mlua::Value::Nil;
+    let mut literal = literal;
+    let mut bold = false;
+    let mut hover = None;
+    let mut icon = None;
+    table.for_each_borrowed(|key, value| {
+        let Some(key) = key.as_bytes() else {
+            if matches!(key.to_value()?, mlua::Value::Integer(1)) {
+                content = value.to_value()?;
+            }
+            return Ok(());
         };
-        span.radius = value("radius")?.as_f64().unwrap_or(0.) as f32;
-        span.underline_offset = value("underline_offset")?.as_f64().map(|v| v as f32);
-        span.underline_color = themed_color(&value("underline_color")?);
-        // `hover = { underline = true, color = … }`: a link's look under
-        // the pointer (CSS's `a:hover`).
-        if let Some(hover) = t.get::<Option<Table>>("hover")? {
-            span.hover = Some((
-                hover.get::<Value>("underline")?.truthy(),
-                themed_color(&hover.get::<Value>("color")?),
-            ));
-        }
-        if let Some(icon) = t.get::<Option<Table>>("icon")? {
-            let src = match (
-                icon.get::<Option<String>>("src")?,
-                icon.get::<Option<String>>("code")?,
-            ) {
-                (Some(src), _) => src,
-                (None, Some(code)) => format!("code:{code}"),
-                (None, None) => {
-                    return Err(mlua::Error::runtime("a span's icon takes `src` or `code`"));
+        match key {
+            b"literal" => literal = value.get::<Option<bool>>()?.unwrap_or(literal),
+            b"color" => span.color = themed_color(&value.get::<Value>()?),
+            b"bg" => span.background = themed_color(&value.get::<Value>()?),
+            b"text_size" => span.size = value.get::<Value>()?.as_f64().map(|v| v as f32),
+            b"weight" => span.weight = value.get::<Value>()?.as_f64().map(|v| v as u16),
+            b"bold" => bold = value.get::<Value>()?.truthy(),
+            b"italic" => span.italic = value.get::<Value>()?.truthy(),
+            // `underline = "dashed"`: underlined, in dashes.
+            b"underline" => {
+                let underline = value.get::<Value>()?;
+                span.dashed = matches!(&underline, Value::Str(s) if &**s == "dashed");
+                span.underline = underline.truthy();
+            }
+            b"strike" => span.strike = value.get::<Value>()?.truthy(),
+            b"active" => span.active = value.get::<Value>()?.truthy(),
+            b"font" => span.mono = value.as_bytes() == Some(b"mono"),
+            // `padding = 4` (across) or `{ 4, 0.5 }` (across, down).
+            b"padding" => {
+                span.padding = match value.get::<Value>()? {
+                    Value::Num(x) => [x as f32, 0.],
+                    Value::List(l) => [
+                        l.first().and_then(Value::as_f64).unwrap_or(0.) as f32,
+                        l.get(1).and_then(Value::as_f64).unwrap_or(0.) as f32,
+                    ],
+                    _ => [0.; 2],
                 }
-            };
-            let tint = icon.get::<Value>("tint")?;
-            span.icon = Some(SpanIcon {
-                src,
-                size: icon.get::<Option<f32>>("size")?.unwrap_or(12.),
-                gap: icon.get::<Option<f32>>("gap")?.unwrap_or(4.),
-                tint: (!matches!(tint, Value::Nil)).then_some(tint),
-            });
+            }
+            b"radius" => span.radius = value.get::<Value>()?.as_f64().unwrap_or(0.) as f32,
+            b"underline_offset" => {
+                span.underline_offset = value.get::<Value>()?.as_f64().map(|v| v as f32)
+            }
+            b"underline_color" => span.underline_color = themed_color(&value.get::<Value>()?),
+            b"hover" => hover = value.get::<Option<Table>>()?,
+            b"icon" => icon = value.get::<Option<Table>>()?,
+            b"on_click" => {
+                if let Some(h) = value.get::<Option<mlua::Value>>()? {
+                    span.click = Some(handler(h)?);
+                }
+            }
+            b"href" => span.href = value.get::<Option<String>>()?.map(Into::into),
+            _ => {}
         }
-        if let Some(h) = t.get::<Option<mlua::Value>>("on_click")? {
-            span.click = Some(handler(h)?);
-        }
-        span.href = t.get::<Option<String>>("href")?.map(Into::into);
+        Ok(())
+    })?;
+    span.text = text_of(lua, content, "ui.span", literal)?;
+    if span.weight.is_none() && bold {
+        span.weight = Some(700);
+    }
+    // `hover = { underline = true, color = … }`: a link's look under the
+    // pointer (CSS's `a:hover`).
+    if let Some(hover) = hover {
+        span.hover = Some((
+            hover.get::<Value>("underline")?.truthy(),
+            themed_color(&hover.get::<Value>("color")?),
+        ));
+    }
+    if let Some(icon) = icon {
+        let src = match (
+            icon.get::<Option<String>>("src")?,
+            icon.get::<Option<String>>("code")?,
+        ) {
+            (Some(src), _) => src,
+            (None, Some(code)) => format!("code:{code}"),
+            (None, None) => {
+                return Err(mlua::Error::runtime("a span's icon takes `src` or `code`"));
+            }
+        };
+        let tint = icon.get::<Value>("tint")?;
+        span.icon = Some(SpanIcon {
+            src,
+            size: icon.get::<Option<f32>>("size")?.unwrap_or(12.),
+            gap: icon.get::<Option<f32>>("gap")?.unwrap_or(4.),
+            tint: (!matches!(tint, Value::Nil)).then_some(tint),
+        });
     }
     Ok(span)
 }
@@ -4397,7 +4434,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                 shaders
                     .borrow_mut()
                     .entry(key.clone())
-                    .or_insert_with(|| zgx::decoration::FillShader::new(key.0.clone(), fps))
+                    .or_insert_with(|| zgx::decoration::FillShader::layer(key.0.clone(), fps))
                     .clone()
             });
             Ok(LayerShaderUd(shader))
@@ -4561,10 +4598,16 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                 fps: opts.get::<Option<f64>>("fps")?.or(fps),
             },
         };
-        if let Curve::Tween { ms, .. } | Curve::Loop { ms, .. } = curve
-            && !(ms.is_finite() && ms > 0.)
-        {
-            return Err(mlua::Error::runtime("duration must be positive"));
+        // A tween of no time (Reduce motion's `duration = 0`) follows its
+        // state at once; a loop needs a length to repeat.
+        match curve {
+            Curve::Tween { ms, .. } if !(ms.is_finite() && ms >= 0.) => {
+                return Err(mlua::Error::runtime("duration must be zero or more"));
+            }
+            Curve::Loop { ms, .. } if !(ms.is_finite() && ms > 0.) => {
+                return Err(mlua::Error::runtime("duration must be positive"));
+            }
+            _ => {}
         }
         let from: Option<Value> = opts.get("from")?;
         let to: Option<Value> = opts.get("to")?;
@@ -4782,8 +4825,8 @@ pub(crate) fn computed_state(_: &Lua, env: &Env, f: Function) -> crate::value::S
             // Against what it was: unchanged parts keep their values.
             let old = out.with_untracked(Clone::clone);
             let result = vm.call::<mlua::Value>(&f, ()).and_then(|returned| {
+                let (value, returned) = vm.derived(&f, returned, Some(&old))?;
                 let table = returned.as_table().cloned();
-                let value = crate::value::convert(returned, Some(&old))?;
                 if let Some(meter) = &meter {
                     meter.hold(&out, value.weight())?;
                 }

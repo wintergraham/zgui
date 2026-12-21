@@ -295,6 +295,13 @@ impl NativePlacement {
             None => (self.frame.width > 0. && self.frame.height > 0.).then_some(self.frame),
         }
     }
+    /// Whether it shows at all: under half a step of an 8-bit channel, it is
+    /// only kept in the window (a page that goes on drawing behind other
+    /// content). What paints over one like that stays on the base plane,
+    /// where a frame is one surface and not two.
+    pub fn seen(&self) -> bool {
+        self.opacity >= 0.5 / 255. || !crate::switches::FAINT_NATIVES.on()
+    }
 }
 /// An overlay node with a backdrop blur: the platform blurs what lies under
 /// it (native views included) inside its rounded box, and the overlay plane
@@ -584,7 +591,7 @@ pub fn corner_radii(kind: &NodeKind, bounds: Rect) -> [f32; 4] {
     })
 }
 /// Whether an item draws anything of its own.
-fn paints(item: &PaintItem<'_>) -> bool {
+pub fn paints(item: &PaintItem<'_>) -> bool {
     if item.effects.blur_radius > 0. {
         return true;
     }
@@ -604,7 +611,7 @@ fn paints(item: &PaintItem<'_>) -> bool {
     }
 }
 /// Where an item's own paint can land, in its space.
-fn paint_bounds(item: &PaintItem<'_>) -> Rect {
+pub fn paint_bounds(item: &PaintItem<'_>) -> Rect {
     match item.kind {
         NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => quad.paint_bounds(item.bounds),
         NodeKind::Svg(svg) => svg.paint_bounds(item.bounds),
@@ -731,7 +738,7 @@ impl Walk<'_> {
                     opacity,
                     order: self.split.natives.len(),
                 };
-                if let Some(visible) = placement.visible() {
+                if let Some(visible) = placement.visible().filter(|_| placement.seen()) {
                     self.native_rects.push(visible);
                 }
                 self.split.native_nodes.insert(item.id);
@@ -1140,7 +1147,8 @@ impl PlaneSplit {
     /// The native view shown at window point `(x, y)`: the front-most hit
     /// in a native node, unless overlay paint is drawn there first. Unlike
     /// `route`, content that paints nothing there (a scrim taking presses)
-    /// does not hide it: a drag over the window drops on what shows.
+    /// does not hide it: a drag over the window drops on what shows. One too
+    /// faint to see (`NativePlacement::seen`) never is.
     pub fn native_at(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
         if self.natives.is_empty() {
             return None;
@@ -1152,7 +1160,7 @@ impl PlaneSplit {
             let mut node = Some(hit);
             while let Some(id) = node {
                 if self.native_nodes.contains(&id) {
-                    return Some(id);
+                    return self.native(id).filter(|native| native.seen()).map(|_| id);
                 }
                 node = scene.parent(id);
             }

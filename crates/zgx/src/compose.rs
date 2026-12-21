@@ -1116,6 +1116,14 @@ impl View {
         self.accessibility_mut().hidden = true;
         self
     }
+    /// `accessible_hidden` while `hidden` says so, followed: what may only
+    /// be read at some times (a locked window's content under its cover).
+    /// Followed whether or not assistive technology listens, so a client
+    /// that starts asking never finds it shown.
+    pub fn accessible_hidden_when(mut self, hidden: impl FnMut() -> bool + 'static) -> Self {
+        self.accessibility_mut().hidden_when = Some(Box::new(hidden));
+        self
+    }
     /// One Tab stop for the focusable views inside, the arrows along
     /// `axis` (and Home, End) moving among them, as ARIA's composite
     /// widgets behave: Tab lands on the one last focused, or the selected
@@ -5527,6 +5535,7 @@ pub(crate) struct Accessibility {
     description: Option<String>,
     error: Option<Box<dyn FnMut() -> Option<String>>>,
     hidden: bool,
+    hidden_when: Option<Box<dyn FnMut() -> bool>>,
     focus_group: Option<crate::input::FocusGroup>,
     label: Option<Box<dyn FnMut() -> String>>,
 }
@@ -5545,6 +5554,7 @@ fn apply_accessibility(ui: &mut Ui, root: NodeId, accessibility: Accessibility, 
         description,
         error,
         hidden,
+        hidden_when,
         focus_group,
         label,
     } = accessibility;
@@ -5604,6 +5614,13 @@ fn apply_accessibility(ui: &mut Ui, root: NodeId, accessibility: Accessibility, 
     // A name or value worked out from state is read by assistive technology
     // alone: worked out while one listens, its effect following nothing but
     // that while none does (`Ui::set_assistive_technology`).
+    if let Some(mut hidden_when) = hidden_when {
+        let tree = ui.semantics.clone();
+        ui.bind(root, move || {
+            let now = hidden || hidden_when();
+            tree.borrow_mut().update(root, |node| node.hidden = now);
+        });
+    }
     let assistive = ui.assistive();
     if let Some(mut label) = label {
         let tree = ui.semantics.clone();
@@ -5708,12 +5725,50 @@ fn update_button_labels(ui: &Ui, node: NodeId) {
         }
         #[cfg(test)]
         LABEL_STEPS.with(|steps| steps.set(steps.get() + 1));
-        if named_by_content(&semantics, id) {
+        // One holding more than a row or so (a clickable panel around a
+        // list) would be read whole for every change in it: later, once.
+        if named_by_content(&semantics, id) && !semantics.name_due(id) {
             drop(semantics);
-            name_content(ui, &scene, id);
+            if id != node && holds_more_than(&scene, id, NAMED_AT_ONCE) {
+                ui.semantics.borrow_mut().defer_name(id);
+            } else {
+                name_content(ui, &scene, id);
+            }
             semantics = ui.semantics.borrow();
         }
         current = scene.parent(id);
+    }
+}
+/// The most nodes an element holds for its name to follow each change in it
+/// at once (`update_button_labels`).
+const NAMED_AT_ONCE: usize = 32;
+/// Whether `id`'s subtree has more than `most` nodes, looking at no more.
+fn holds_more_than(scene: &crate::scene::Scene, id: NodeId, most: usize) -> bool {
+    let mut pending = vec![id];
+    let mut held = 0;
+    while let Some(id) = pending.pop() {
+        let children = scene.children(id);
+        held += children.len();
+        if held > most {
+            return true;
+        }
+        pending.extend_from_slice(children);
+    }
+    false
+}
+/// Name what `update_button_labels` left for later: each frame while
+/// assistive technology (or devtools) reads the names, otherwise as
+/// something is about to read one (`Ui::refresh_names`).
+pub(crate) fn name_deferred(ui: &Ui) {
+    if !ui.semantics.borrow().names_wait() {
+        return;
+    }
+    let due = ui.semantics.borrow_mut().take_names_due();
+    let scene = ui.scene.borrow();
+    for id in due {
+        if scene.contains(id) {
+            name_from_content(ui, &scene, id);
+        }
     }
 }
 /// Whether `id`'s content names it, as ARIA names a button, heading, tab or
@@ -5837,7 +5892,7 @@ impl NodeHandle {
     /// at most (a text shimmer's bright band). The scene moves the mask
     /// itself on the window's frame clock: no style pass, layout or script
     /// runs, and only the masked node composites again. While none of the
-    /// node shows it steps 4 times a second; it ends when the node goes.
+    /// node shows it waits for the scene to change; it ends when the node goes.
     /// Spawn it from the component's tasks.
     pub fn sweep_mask(
         &self,
@@ -5851,19 +5906,21 @@ impl NodeHandle {
             let period = period.as_secs_f64().max(1e-3);
             let start = frames.next().max_rate(max_rate).await.time;
             let mut from = None;
-            let mut shown = true;
             loop {
-                let frame = frames
-                    .next()
-                    // Unseen, it only looks for showing again.
-                    .max_rate(if shown { max_rate } else { 4. })
-                    .await;
+                let frame = frames.next().max_rate(max_rate).await;
                 let Some(ui) = ui.upgrade() else { return };
                 let mut scene = ui.scene.borrow_mut();
                 if !scene.contains(node) {
                     return;
                 }
-                shown = scene.visible_bounds(node).is_some();
+                // Unseen, it waits for a scene to change what it shows (it
+                // could show again, or go) instead of stepping.
+                if scene.visible_bounds(node).is_none() {
+                    drop(scene);
+                    drop(ui);
+                    crate::scene::changed_since(crate::scene::changes()).await;
+                    continue;
+                }
                 let Some(mut mask) = scene.mask(node).cloned() else {
                     continue;
                 };
@@ -5915,6 +5972,19 @@ impl NodeHandle {
     /// Select an editor's whole text; whether the node is an editor.
     pub fn select_all(&self) -> bool {
         self.editor().map(|editor| editor.select_all()).is_some()
+    }
+    /// Composite the node's subtree through `shader` from now on, or with
+    /// `None` as it is again (see `Scene::set_layer_shader`): an effect that
+    /// comes and goes, without restyling or remounting the subtree, which
+    /// paints as a cached layer only while it has one. Its uniforms stay.
+    pub fn set_layer_shader(&self, shader: Option<std::sync::Arc<crate::decoration::FillShader>>) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let mut scene = ui.scene.borrow_mut();
+        if scene.contains(self.node) {
+            scene.set_layer_shader(self.node, shader);
+        }
     }
     /// A picture of the node as the window last showed it, at most
     /// `max_width` pixels wide (see `Ui::snapshot`).
@@ -6184,6 +6254,34 @@ mod button_label_tests {
             ui.semantics.borrow().get(button).unwrap().label,
             "Save deep"
         );
+    }
+    #[test]
+    fn a_button_around_a_long_list_is_named_once_a_frame_and_only_while_read() {
+        let mut ui = Ui::new(400., 300.);
+        let name = ui.signal("first".to_owned());
+        let shown = name.clone();
+        let mut list = column().child(text_signal(move || shown.get()));
+        for _ in 0..100 {
+            list = list.child(column());
+        }
+        let handle = ui.mount(button().id("b").child(list));
+        let button = handle.find("b").unwrap();
+        let label = |ui: &Ui| ui.semantics.borrow().get(button).unwrap().label.clone();
+        // (The text's signal gives it its text once it has mounted: a change.)
+        ui.prepare_frame();
+        assert_eq!(label(&ui), "first");
+        name.set("second".to_owned());
+        ui.prepare_frame();
+        assert_eq!(label(&ui), "second");
+        ui.set_assistive_technology(false);
+        name.set("third".to_owned());
+        ui.prepare_frame();
+        assert_eq!(label(&ui), "second");
+        ui.refresh_names();
+        assert_eq!(label(&ui), "third");
+        name.set("fourth".to_owned());
+        ui.set_assistive_technology(true);
+        assert_eq!(label(&ui), "fourth");
     }
 }
 #[cfg(test)]

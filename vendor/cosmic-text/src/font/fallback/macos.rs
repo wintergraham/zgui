@@ -43,17 +43,22 @@ fn forbidden_fallback() -> &'static [&'static str] {
 }
 
 fn han_unification(locale: &str) -> &'static [&'static str] {
-    match locale {
+    // zgx patch: by the tag's language and region (`han_region`), not the bare tag alone.
+    match super::han_region(locale) {
         // Japan
         "ja" => &["Hiragino Sans"],
         // Korea
         "ko" => &["Apple SD Gothic Neo"],
         // Hong Kong
-        "zh-HK" => &["PingFang HK"],
+        // zgx patch: macOS 11 and later keep PingFang among FontServices'
+        // reserved fonts, in outlines (`hvgl`) a font database neither
+        // lists nor can draw; the Hiragino and Heiti faces after it ship
+        // with the system as ordinary fonts.
+        "zh-HK" => &["PingFang HK", "Heiti TC"],
         // Taiwan
-        "zh-TW" => &["PingFang TC"],
+        "zh-TW" => &["PingFang TC", "Heiti TC"],
         // Simplified Chinese is the default (also catches "zh-CN" for China)
-        _ => &["PingFang SC"],
+        _ => &["PingFang SC", "Hiragino Sans GB", "Heiti SC"],
     }
 }
 
@@ -63,13 +68,15 @@ fn script_fallback(script: Script, locale: &str) -> &'static [&'static str] {
     //TODO: pull more data from about:config font.name-list.sans-serif in Firefox
     match script {
         Script::Adlam => &["Noto Sans Adlam"],
-        Script::Arabic => &["Geeza Pro"],
+        // zgx patch: Urdu in its Nastaliq where the interface is Urdu; the system's Arabic UI face otherwise.
+        Script::Arabic if locale.starts_with("ur") => &["Noto Nastaliq Urdu", "Geeza Pro"],
+        Script::Arabic => &["SF Arabic", "Geeza Pro"],
         Script::Armenian => &["Noto Sans Armenian"],
-        Script::Bengali => &["Bangla Sangam MN"],
+        Script::Bengali => &["Bangla MN", "Bangla Sangam MN"],
         Script::Buhid => &["Noto Sans Buhid"],
         Script::Canadian_Aboriginal => &["Euphemia UCAS"],
         Script::Chakma => &["Noto Sans Chakma"],
-        Script::Devanagari => &["Devanagari Sangam MN"],
+        Script::Devanagari => &["Kohinoor Devanagari", "Devanagari Sangam MN"],
         Script::Ethiopic => &["Kefa"],
         Script::Gothic => &["Noto Sans Gothic"],
         Script::Grantha => &["Grantha Sangam MN"],
@@ -78,7 +85,7 @@ fn script_fallback(script: Script, locale: &str) -> &'static [&'static str] {
         Script::Han => han_unification(locale),
         Script::Hangul => han_unification("ko"),
         Script::Hanunoo => &["Noto Sans Hanunoo"],
-        Script::Hebrew => &["Arial"],
+        Script::Hebrew => &["SF Hebrew", "Arial Hebrew", "Arial"],
         Script::Hiragana => han_unification("ja"),
         Script::Javanese => &["Noto Sans Javanese"],
         Script::Kannada => &["Noto Sans Kannada"],
@@ -99,7 +106,7 @@ fn script_fallback(script: Script, locale: &str) -> &'static [&'static str] {
         Script::Tamil => &["InaiMathi"],
         Script::Telugu => &["Telugu Sangam MN"],
         Script::Thaana => &["Noto Sans Thaana"],
-        Script::Thai => &["Ayuthaya"],
+        Script::Thai => &["Thonburi", "Ayuthaya"],
         Script::Tibetan => &["Kailasa"],
         Script::Tifinagh => &["Noto Sans Tifinagh"],
         Script::Vai => &["Noto Sans Vai"],

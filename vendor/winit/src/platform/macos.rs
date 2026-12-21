@@ -301,6 +301,8 @@ pub trait WindowAttributesExtMacOS {
     fn with_fullsize_content_view(self, fullsize_content_view: bool) -> Self;
     fn with_disallow_hidpi(self, disallow_hidpi: bool) -> Self;
     fn with_has_shadow(self, has_shadow: bool) -> Self;
+    /// zgx patch: a floating panel (`NSPanel`) that takes the keyboard without making its app the active one.
+    fn with_panel(self, panel: bool) -> Self;
     /// Window accepts click-through mouse events.
     fn with_accepts_first_mouse(self, accepts_first_mouse: bool) -> Self;
     /// Defines the window tabbing identifier.
@@ -361,6 +363,12 @@ impl WindowAttributesExtMacOS for WindowAttributes {
     #[inline]
     fn with_has_shadow(mut self, has_shadow: bool) -> Self {
         self.platform_specific.has_shadow = has_shadow;
+        self
+    }
+
+    #[inline]
+    fn with_panel(mut self, panel: bool) -> Self {
+        self.platform_specific.panel = panel;
         self
     }
 

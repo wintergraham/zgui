@@ -27,6 +27,13 @@ pub struct InUse {
     pub mapped_uploads: bool,
     /// Per-frame vertices written in place in a ring of buffers the GPU reads.
     pub vertex_ring: bool,
+    /// The power preference the adapter was chosen for: "low" or "high"
+    /// (Windows takes the high-performance GPU when the low-power one
+    /// drives no display).
+    pub power: &'static str,
+    /// The environment switches set that decide the above, as `NAME=value`
+    /// (`ZGX_GPU_POWER`, `ZGX_MAPPED_UPLOADS`, `ZGX_VERTEX_RING`).
+    pub switches: Vec<String>,
     /// Windows: whether the last window made presents through a swap chain of
     /// zgx's own (dxgi_present.rs) rather than wgpu's. None elsewhere.
     pub own_swap_chain: Option<bool>,
@@ -45,7 +52,13 @@ fn kind(device_type: wgpu::DeviceType) -> &'static str {
 }
 
 /// zgx made its device on `info`'s adapter.
-pub(crate) fn chose(info: &wgpu::AdapterInfo, mapped_uploads: bool, vertex_ring: bool) {
+pub(crate) fn chose(
+    info: &wgpu::AdapterInfo,
+    mapped_uploads: bool,
+    vertex_ring: bool,
+    power: wgpu::PowerPreference,
+    switches: Vec<String>,
+) {
     let adapter = Adapter {
         name: info.name.clone(),
         vendor: info.vendor,
@@ -64,6 +77,11 @@ pub(crate) fn chose(info: &wgpu::AdapterInfo, mapped_uploads: bool, vertex_ring:
         backend: format!("{:?}", info.backend),
         mapped_uploads,
         vertex_ring,
+        power: match power {
+            wgpu::PowerPreference::HighPerformance => "high",
+            _ => "low",
+        },
+        switches,
         own_swap_chain,
     });
 }
@@ -79,6 +97,57 @@ pub(crate) fn presenting(own_swap_chain: bool) {
 /// The adapter zgx draws with, once it made a device.
 pub fn in_use() -> Option<InUse> {
     IN_USE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Windows: whether DXGI's first GPU for low power has no display attached
+/// while its first for high performance has one: a desktop whose
+/// processor's graphics are on beside the card its monitors are plugged
+/// into. (A laptop's integrated GPU drives its panel; a GPU alone is first
+/// for both.) Opens no device.
+#[cfg(windows)]
+pub(crate) fn low_power_gpu_drives_no_display() -> bool {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
+        DXGI_GPU_PREFERENCE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+        DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1, IDXGIFactory6,
+    };
+    // SAFETY: Plain DXGI calls on objects made here; only read.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return false;
+        };
+        // The first GPU for `preference` (software never), with its LUID.
+        let first = |preference: DXGI_GPU_PREFERENCE| {
+            (0..)
+                .map_while(|i| {
+                    let adapter: IDXGIAdapter1 =
+                        factory.EnumAdapterByGpuPreference(i, preference).ok()?;
+                    Some(adapter)
+                })
+                .find_map(|adapter| {
+                    let desc = adapter.GetDesc1().ok()?;
+                    let len = desc
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.Description.len());
+                    let name = String::from_utf16_lossy(&desc.Description[..len]);
+                    // Without a GPU, DXGI lists WARP twice, once claiming to be
+                    // hardware.
+                    let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+                        || (desc.VendorId == 0x1414 && name.contains("Basic Render Driver"));
+                    (!software).then_some((adapter, desc.AdapterLuid))
+                })
+        };
+        let (Some((low, low_luid)), Some((high, high_luid))) = (
+            first(DXGI_GPU_PREFERENCE_MINIMUM_POWER),
+            first(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE),
+        ) else {
+            return false;
+        };
+        let same = (low_luid.LowPart, low_luid.HighPart) == (high_luid.LowPart, high_luid.HighPart);
+        !same && low.EnumOutputs(0).is_err() && high.EnumOutputs(0).is_ok()
+    }
 }
 
 /// Every GPU adapter of the system, without opening a device on any (a

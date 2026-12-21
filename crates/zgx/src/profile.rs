@@ -185,6 +185,12 @@ pub fn nested(phase: Phase) -> Span {
     }
 }
 
+/// Whether the in-progress frame has recorded any non-zero phase work.
+#[inline]
+pub fn has_frame_work() -> bool {
+    enabled() && PROFILE.with(|p| p.borrow().frame.iter().any(|t| !t.time.is_zero()))
+}
+
 /// One frame is done: counts toward the next report.
 #[inline]
 pub fn frame() {

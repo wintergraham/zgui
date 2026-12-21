@@ -146,6 +146,52 @@ impl FontCachedCodepointSupportInfo {
     }
 }
 
+/// zgx patch: the locale fallback fonts are chosen for, when the app sets one (its interface language) over the
+/// system's: Japanese text on an English Windows otherwise takes its Han characters from the Chinese font. Read when a
+/// font system is made, and by [`FontSystem::sync_locale`] as text is shaped, so a change of language applies at once.
+static LOCALE_OVERRIDE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+static LOCALE_GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// zgx patch: choose fallback fonts for `locale` (a BCP 47 tag such as "ja" or "zh-Hant"); `None` goes back to the
+/// system's.
+pub fn set_locale_override(locale: Option<String>) {
+    let mut slot = LOCALE_OVERRIDE.write().unwrap_or_else(|e| e.into_inner());
+    if *slot != locale {
+        *slot = locale;
+        LOCALE_GENERATION.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// zgx patch: faces a family's text falls back to before the script's and
+/// the system's, as a CSS font-family list names them: a face drawing the
+/// characters the family lacks in its own style (`set_family_fallbacks`).
+static FAMILY_FALLBACKS: std::sync::RwLock<Vec<(String, Vec<&'static str>)>> = std::sync::RwLock::new(Vec::new());
+
+/// zgx patch: text in `family` falls back to `fallbacks`, in order, before
+/// the script's and the system's fallback faces. Set it before text is
+/// shaped: shaped words are cached.
+pub fn set_family_fallbacks(family: &str, fallbacks: &[&str]) {
+    let leaked: Vec<&'static str> = fallbacks.iter().map(|name| &*Box::leak(name.to_string().into_boxed_str())).collect();
+    let mut slot = FAMILY_FALLBACKS.write().unwrap_or_else(|e| e.into_inner());
+    slot.retain(|(name, _)| name != family);
+    if !leaked.is_empty() {
+        slot.push((family.to_string(), leaked));
+    }
+}
+
+/// zgx patch: `family`'s own fallbacks (`set_family_fallbacks`).
+pub(crate) fn family_fallbacks(family: &str) -> Vec<&'static str> {
+    FAMILY_FALLBACKS
+        .read()
+        .ok()
+        .and_then(|slot| slot.iter().find(|(name, _)| name == family).map(|(_, list)| list.clone()))
+        .unwrap_or_default()
+}
+
+fn locale_override() -> Option<String> {
+    LOCALE_OVERRIDE.read().ok().and_then(|slot| slot.clone())
+}
+
 /// Access to the system fonts.
 pub struct FontSystem {
     /// The locale of the system.
@@ -204,6 +250,9 @@ pub struct FontSystem {
 
     /// List of fallbacks
     pub(crate) fallbacks: Fallbacks,
+
+    /// zgx patch: the `LOCALE_GENERATION` `locale` was chosen at.
+    locale_generation: u64,
 }
 
 impl fmt::Debug for FontSystem {
@@ -349,6 +398,28 @@ impl FontSystem {
             shape_buffer: ShapeBuffer::default(),
             dyn_fallback: Box::new(impl_fallback),
             fallbacks,
+            locale_generation: LOCALE_GENERATION.load(core::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// zgx patch: follow the app's locale (`set_locale_override`) if it changed since this font system chose its
+    /// fallbacks, choosing them again.
+    pub fn sync_locale(&mut self) {
+        let generation = LOCALE_GENERATION.load(core::sync::atomic::Ordering::Relaxed);
+        if generation == self.locale_generation {
+            return;
+        }
+        self.locale_generation = generation;
+        let wanted = locale_override().unwrap_or_else(Self::get_locale);
+        if wanted != self.locale {
+            self.locale = wanted;
+            self.fallbacks = Fallbacks::new(self.dyn_fallback.as_ref(), &[], &self.locale);
+            self.font_matches_cache.clear();
+            self.first_font.clear();
+            #[cfg(feature = "shape-run-cache")]
+            {
+                self.shape_run_cache = crate::ShapeRunCache::default();
+            }
         }
     }
 
@@ -594,6 +665,9 @@ impl FontSystem {
 
     #[cfg(feature = "std")]
     fn get_locale() -> String {
+        if let Some(locale) = locale_override() {
+            return locale;
+        }
         sys_locale::get_locale().unwrap_or_else(|| {
             log::warn!("failed to get system locale, falling back to en-US");
             String::from("en-US")

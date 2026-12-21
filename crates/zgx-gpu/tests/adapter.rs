@@ -1,13 +1,17 @@
 //! Windows: the shared device is on the adapter DXGI ranks first for low
 //! power, the one wgpu would rank first, found without opening a device on
-//! the others; a GPU always before software (WARP). With the repository's
-//! wgpu-hal, which exposes it (`zgx_wgpu_hal_patched`, see build.rs).
+//! the others; a GPU always before software (WARP). Unless no display hangs
+//! off that GPU and one does off DXGI's first for high performance (a
+//! desktop's processor graphics beside the card its monitors are on): then
+//! that one. With the repository's wgpu-hal, which exposes it
+//! (`zgx_wgpu_hal_patched`, see build.rs).
 #![cfg(all(windows, zgx_wgpu_hal_patched))]
 use windows::Win32::Graphics::Dxgi::*;
 
 /// DXGI's first adapter for `preference`, a GPU before software: its name,
-/// vendor and device ids, and whether it is software.
-fn first(preference: DXGI_GPU_PREFERENCE) -> (String, u32, u32, bool) {
+/// vendor and device ids, whether it is software, and whether a display
+/// hangs off it.
+fn first(preference: DXGI_GPU_PREFERENCE) -> (String, u32, u32, bool, bool) {
     // SAFETY: DXGI calls on objects made here, writing locals (as below).
     let factory: IDXGIFactory6 =
         unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
@@ -25,14 +29,16 @@ fn first(preference: DXGI_GPU_PREFERENCE) -> (String, u32, u32, bool) {
             let software = DXGI_ADAPTER_FLAG(desc.Flags as i32)
                 .contains(DXGI_ADAPTER_FLAG_SOFTWARE)
                 || (desc.VendorId == 0x1414 && name.contains("Basic Render Driver"));
-            Some((name, desc.VendorId, desc.DeviceId, software))
+            // SAFETY: as above.
+            let displays = unsafe { adapter.EnumOutputs(0) }.is_ok();
+            Some((name, desc.VendorId, desc.DeviceId, software, displays))
         })
         .collect();
     adapters.sort_by_key(|adapter| adapter.3);
     adapters.remove(0)
 }
 
-fn assert_on(info: &wgpu::AdapterInfo, expected: (String, u32, u32, bool)) {
+fn assert_on(info: &wgpu::AdapterInfo, expected: (String, u32, u32, bool, bool)) {
     // Software only where there is no GPU.
     assert_eq!(info.device_type == wgpu::DeviceType::Cpu, expected.3);
     if !expected.3 {
@@ -44,12 +50,23 @@ fn assert_on(info: &wgpu::AdapterInfo, expected: (String, u32, u32, bool)) {
 }
 
 #[test]
-fn the_device_is_on_dxgis_first_gpu_for_low_power() {
+fn the_device_is_on_dxgis_first_gpu_for_low_power_that_drives_a_display() {
+    if std::env::var_os("ZGX_GPU_POWER").is_some() {
+        return;
+    }
     let info = zgx_gpu::GpuRenderer::new(8, 8).unwrap().adapter_info();
     if info.backend != wgpu::Backend::Dx12 {
         return;
     }
-    assert_on(&info, first(DXGI_GPU_PREFERENCE_MINIMUM_POWER));
+    let low = first(DXGI_GPU_PREFERENCE_MINIMUM_POWER);
+    let high = first(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE);
+    let other = (low.1, low.2) != (high.1, high.2) || low.0 != high.0;
+    let expected = if other && !low.3 && !low.4 && high.4 {
+        high
+    } else {
+        low
+    };
+    assert_on(&info, expected);
 }
 
 #[test]

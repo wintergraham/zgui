@@ -2,6 +2,8 @@
 //! The core has no platform dependencies and can be targeted by template compilers.
 #![warn(missing_docs)]
 pub mod collections;
+/// The words zgx's own controls show (an editor's context menu), in the app's interface language.
+pub mod i18n;
 pub mod reactive;
 pub mod scene;
 pub mod task;

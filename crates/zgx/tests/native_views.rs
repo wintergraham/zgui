@@ -82,6 +82,29 @@ fn browser(web: &WebView, popover: bool) -> View {
     root
 }
 
+/// A page kept drawing under the app's own page, too faint to see, leaves the
+/// window in one piece: nothing over it needs the overlay plane.
+#[test]
+fn paint_over_a_native_view_too_faint_to_see_stays_on_the_base_plane() {
+    let at = |opacity: f32| {
+        let mut ui = Ui::new(400., 300.);
+        let natives = supported();
+        let web = WebView::new(&ui.runtime, WebViewOptions::default());
+        let page = web_view(&web).id("page").w(400.).h(300.).opacity(opacity);
+        let own = div().id("own").absolute().left(0.).top(0.);
+        let own = own.w(400.).h(300.).bg(rgb(0x202020));
+        let root = overlay().w(400.).h(300.).child(page).child(own);
+        let view = ui.mount(provide(natives.clone(), root));
+        ui.prepare_frame();
+        let (split, _) = split(&ui, &natives, &PlaneSplit::default());
+        assert!(split.is_native(view.find("page").unwrap()));
+        assert_eq!(split.native_at(&ui.scene.borrow(), 50., 50.), None);
+        split.in_overlay(view.find("own").unwrap())
+    };
+    assert!(!at(0.001));
+    assert!(at(1.));
+}
+
 #[test]
 fn a_native_node_is_placed_where_layout_puts_it_clipped_and_rounded() {
     let mut ui = Ui::new(1000., 600.);

@@ -81,7 +81,8 @@ libc = "0.2"
 # and wakes twice a second (smol-rs/blocking#75); 1.6's ends after 500 ms.
 blocking = "=1.6.2"
 # A new window's work area on X11 (x11_work_area.rs); winit's version.
-x11rb = "0.13"
+# `shape`: native views' clips and cut-outs (native_host/x11.rs).
+x11rb = { version = "0.13", features = ["shape"] }
 # An X11 input method's spot sent at once (x11_nudge.rs); winit's version.
 x11-dl = "2.21"
 
@@ -100,7 +101,7 @@ muda = { version = "=0.18.0", default-features = false }
 # Turns use `exception::catch`: an Objective-C exception raised under one is
 # contained as a panic is, not an abort (`WindowManager::contain`).
 objc2 = { version = "=0.6.4", features = ["exception"] }
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder", "NSView", "NSWindow", "NSTextInputContext", "NSColor", "NSGraphics", "NSEvent", "objc2-core-foundation", "objc2-quartz-core", "block2", "NSTextInputClient", "NSTrackingArea", "NSCursor", "NSPasteboard", "NSGraphicsContext", "NSScreen", "NSVisualEffectView", "NSColorSpace", "NSControl", "NSScroller", "NSWorkspace", "NSAccessibility", "NSSpellChecker", "NSPanel", "NSBezierPath", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSFont", "NSAttributedString"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder", "NSView", "NSWindow", "NSTextInputContext", "NSColor", "NSGraphics", "NSEvent", "objc2-core-foundation", "objc2-quartz-core", "block2", "NSTextInputClient", "NSTrackingArea", "NSCursor", "NSPasteboard", "NSGraphicsContext", "NSScreen", "NSVisualEffectView", "NSColorSpace", "NSControl", "NSScroller", "NSWorkspace", "NSAccessibility", "NSSpellChecker", "NSPanel", "NSBezierPath", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSFont", "NSAttributedString", "NSRunningApplication"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSObject", "NSString", "NSURL", "NSAppleEventManager", "NSAppleEventDescriptor", "objc2-core-services", "NSDictionary", "NSError", "NSURLRequest", "NSUUID", "NSKeyValueObserving", "NSValue", "NSData", "NSJSONSerialization", "NSGeometry", "objc2-core-foundation", "NSAttributedString", "NSRange", "NSURLResponse", "NSNotification", "NSOperation", "block2", "NSOrthography", "NSTextCheckingResult", "NSLocale"] }
 zgx-ghostty-sys = { path = "../zgx-ghostty-sys", version = "0.1.3", optional = true }
 libc = { version = "0.2", optional = true }

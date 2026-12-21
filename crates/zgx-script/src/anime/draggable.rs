@@ -14,7 +14,7 @@ use crate::{
     element::Element,
     node::{Lit, Prop},
 };
-use mlua::{Function, Lua, MetaMethod, Table, UserData, UserDataMethods};
+use mlua::{Function, Lua, MetaMethod, Table, UserData, UserDataMethods, WeakLua};
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -75,7 +75,8 @@ struct DragState {
 pub(crate) struct Draggable {
     engine: Rc<Engine>,
     owner: Weak<Vm>,
-    lua: Lua,
+    /// Weak: the script holds the draggable.
+    lua: WeakLua,
     x: Axis,
     y: Axis,
     container: Container,
@@ -132,11 +133,11 @@ impl Draggable {
             Container::None => unbounded,
             Container::Bounds(b) => *b,
             Container::Target(v) => {
-                let Some(vm) = self.owner.upgrade() else {
+                let (Some(vm), Some(lua)) = (self.owner.upgrade(), self.lua.try_upgrade()) else {
                     return unbounded;
                 };
                 let ctx = super::build::Ctx {
-                    lua: self.lua.clone(),
+                    lua,
                     vm,
                     engine: self.engine.clone(),
                 };
@@ -305,7 +306,9 @@ impl Draggable {
         }
         let settle = self.callbacks[SETTLE].clone().map(|f| {
             let this = Rc::downgrade(self);
-            let lua = self.lua.clone();
+            let Some(lua) = self.lua.try_upgrade() else {
+                return f;
+            };
             // The settle callback receives the draggable, not the clip.
             lua.create_function(move |_, _: mlua::MultiValue| {
                 if let Some(this) = this.upgrade() {
@@ -518,7 +521,7 @@ pub(crate) fn create(
     let draggable = Rc::new(Draggable {
         engine: engine.clone(),
         owner,
-        lua: lua.clone(),
+        lua: lua.weak(),
         x,
         y,
         container,
@@ -551,16 +554,16 @@ pub(crate) fn create(
     *draggable.this.borrow_mut() = Rc::downgrade(&draggable);
     // The target may not be mounted yet: attach once it is. Until then the
     // pending attachment keeps the draggable.
-    let (this, lua2, attached) = (draggable.clone(), lua.clone(), Rc::new(Cell::new(false)));
+    let (this, attached) = (draggable.clone(), Rc::new(Cell::new(false)));
     engine.defer(Rc::new(move || {
         if attached.get() {
             return true;
         }
-        let Some(vm) = this.owner.upgrade() else {
+        let (Some(vm), Some(lua)) = (this.owner.upgrade(), this.lua.try_upgrade()) else {
             return true;
         };
         let ctx = super::build::Ctx {
-            lua: lua2.clone(),
+            lua,
             vm,
             engine: this.engine.clone(),
         };

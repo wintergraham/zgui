@@ -1,4 +1,5 @@
--- A sidebar row: a process's name, pid and memory, its CPU with a meter.
+-- A sidebar row: a process's name, pid and memory, its CPU with a meter, and
+-- under them the tabs it draws when it draws several.
 -- A click shows it in the active panel, + opens it in a panel beside, and
 -- it drags onto the panels. Rows are by position (the list is virtual): a
 -- row shows whichever process is at its index, following each sample.
@@ -20,6 +21,14 @@ return function(index: number): Node
 	end
 	local function now(): data.Proc?
 		return data.rows[index]
+	end
+	-- The tabs listed under it.
+	local tabs = ui.computed(function(): { string }
+		local p = proc()
+		return if p then data.tabs[p.pid] or {} else {}
+	end)
+	local function height(): number
+		return (data.heights:get())[index] or theme.row
 	end
 	local hovered = ui.use_state(false)
 	-- The active panel's process.
@@ -57,7 +66,7 @@ return function(index: number): Node
 	end)
 	return ui.div {
 		w_full = true,
-		h = theme.row,
+		h = height,
 		px = 8,
 		py = 1,
 		ui.row {
@@ -66,6 +75,10 @@ return function(index: number): Node
 			h_full = true,
 			pl = 10,
 			pr = 6,
+			-- The process's own line stays at the top, over its tabs.
+			pb = function()
+				return height() - theme.row
+			end,
 			gap = 9,
 			items = "center",
 			rounded = 9,
@@ -217,6 +230,28 @@ return function(index: number): Node
 						actions.split("row", p.pid)
 					end
 				end, 22, 13),
+			},
+			-- The tabs it draws, the one in front first.
+			ui.div {
+				absolute = true,
+				left = 24,
+				right = 10,
+				top = theme.row - 2,
+				ui.each(tabs, function(_title: string, _index: number, title: State<string>): Node
+					return ui.row {
+						w_full = true,
+						h = theme.tab,
+						items = "center",
+						ui.text {
+							function()
+								return title:get()
+							end,
+							truncate = true,
+							text_size = 11.5,
+							color = theme.secondary,
+						},
+					}
+				end, { w_full = true }),
 			},
 		},
 	}

@@ -13,6 +13,11 @@ static DEVICES_LOST: AtomicU64 = AtomicU64::new(0);
 static SURFACES_LOST: AtomicU64 = AtomicU64::new(0);
 static SURFACES_OUTDATED: AtomicU64 = AtomicU64::new(0);
 static ACQUIRE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static OCCLUDED: AtomicU64 = AtomicU64::new(0);
+static UNOCCLUDED: AtomicU64 = AtomicU64::new(0);
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static HELD: Mutex<Option<&'static str>> = Mutex::new(None);
 /// The last scale a window renderer drew at, as `f32` bits (0: none yet).
 static SCALE: AtomicU32 = AtomicU32::new(0);
 
@@ -27,6 +32,14 @@ pub struct Counts {
     pub surfaces_outdated: u64,
     /// Frames whose surface gave no buffer in time.
     pub acquire_timeouts: u64,
+    /// Frames presented and seen.
+    pub presents: u64,
+    /// Presents the window couldn't be seen for (minimized, covered, its
+    /// display asleep or locked): drawing stops until it can be again.
+    pub occluded: u64,
+    /// Windows that stopped drawing as occluded and were found visible again
+    /// by asking (no resize or repaint from the system said so).
+    pub unoccluded: u64,
 }
 
 /// What went wrong so far.
@@ -36,7 +49,39 @@ pub fn counts() -> Counts {
         surfaces_lost: SURFACES_LOST.load(Ordering::Relaxed),
         surfaces_outdated: SURFACES_OUTDATED.load(Ordering::Relaxed),
         acquire_timeouts: ACQUIRE_TIMEOUTS.load(Ordering::Relaxed),
+        presents: PRESENTS.load(Ordering::Relaxed),
+        occluded: OCCLUDED.load(Ordering::Relaxed),
+        unoccluded: UNOCCLUDED.load(Ordering::Relaxed),
     }
+}
+
+/// The last error presenting or drawing a window's frame, if there was one.
+pub fn last_error() -> Option<String> {
+    LAST_ERROR.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Why a window last skipped drawing a frame (zero size, hidden, minimized,
+/// occluded), or None once it drew one.
+pub fn held() -> Option<&'static str> {
+    *HELD.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// For the window host: that a frame was skipped for `reason`, or drawn (None).
+pub fn set_held(reason: Option<&'static str>) {
+    let mut slot = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    if *slot != reason {
+        *slot = reason;
+    }
+}
+
+/// For the window host: a present or frame that failed.
+pub fn failed(error: &str) {
+    *LAST_ERROR.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.chars().take(300).collect());
+}
+
+/// For the window host: an occluded window found visible again by asking.
+pub fn unoccluded() {
+    UNOCCLUDED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The adapter the last context opened: name, kind, backend and driver.
@@ -64,15 +109,24 @@ pub fn scale() -> Option<f32> {
 pub fn summary() -> String {
     let c = counts();
     format!(
-        "adapter: {}; presents: {} at scale {}; devices lost {}, surfaces lost {}, out of date {}, acquire timeouts {}",
+        "adapter: {}; presents: {} at scale {}; frames presented {}, occluded {}, found visible {}; devices lost {}, surfaces lost {}, out of date {}, acquire timeouts {}; held: {}; last error: {}",
         adapter().as_deref().unwrap_or("none yet"),
         presentation().as_deref().unwrap_or("none yet"),
         scale().map_or("none yet".into(), |s| s.to_string()),
+        c.presents,
+        c.occluded,
+        c.unoccluded,
         c.devices_lost,
         c.surfaces_lost,
         c.surfaces_outdated,
         c.acquire_timeouts,
+        held().unwrap_or("no"),
+        last_error().as_deref().unwrap_or("none"),
     )
+}
+
+pub(crate) fn presented(seen: bool) {
+    if seen { &PRESENTS } else { &OCCLUDED }.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn opened(info: &wgpu::AdapterInfo) {

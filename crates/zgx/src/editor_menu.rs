@@ -44,7 +44,7 @@ pub(crate) fn context_menu(
             items.push(separator());
         }
         items.extend([
-            menu_item("Cut")
+            menu_item(crate::i18n::tr("Cut"))
                 .id("editor-cut")
                 .disabled(!(copyable && editable && platform.is_some()))
                 .on_click(move || {
@@ -55,7 +55,7 @@ pub(crate) fn context_menu(
                         editor.cut();
                     }
                 }),
-            menu_item("Copy")
+            menu_item(crate::i18n::tr("Copy"))
                 .id("editor-copy")
                 .disabled(!(copyable && platform.is_some()))
                 .on_click(move || {
@@ -64,7 +64,7 @@ pub(crate) fn context_menu(
                         platform.0.set_clipboard_text(editor.copy());
                     }
                 }),
-            menu_item("Paste")
+            menu_item(crate::i18n::tr("Paste"))
                 .id("editor-paste")
                 .disabled(!editable || clipboard.is_none())
                 .on_click(move || {
@@ -72,7 +72,7 @@ pub(crate) fn context_menu(
                         paste.paste(text);
                     }
                 }),
-            menu_item("Select All")
+            menu_item(crate::i18n::tr("Select All"))
                 .id("editor-select-all")
                 .on_click(move || all.select_all()),
         ]);

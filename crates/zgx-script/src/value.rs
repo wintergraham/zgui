@@ -662,6 +662,54 @@ fn convert_in(value: mlua::Value, old: Option<&Value>, depth: u32) -> mlua::Resu
         }
     })
 }
+/// `value` without the functions in it (a key holding one or keyed by one),
+/// or None when it has none: a table holding none is itself, one that does
+/// is copied without them, its metatable kept. For a derived value
+/// (`Vm::derived`), which a state holds once its functions are gone.
+pub(crate) fn without_functions(
+    lua: &Lua,
+    value: &mlua::Value,
+) -> mlua::Result<Option<mlua::Value>> {
+    fn table(lua: &Lua, t: &Table, depth: u32) -> mlua::Result<Option<Table>> {
+        if depth > DEPTH {
+            return Ok(None);
+        }
+        let mut kept = Vec::new();
+        let mut changed = false;
+        t.for_each(|k: mlua::Value, v: mlua::Value| {
+            if matches!(k, mlua::Value::Function(_)) || matches!(v, mlua::Value::Function(_)) {
+                changed = true;
+                return Ok(());
+            }
+            let v = match &v {
+                mlua::Value::Table(inner) => match table(lua, inner, depth + 1)? {
+                    Some(copy) => {
+                        changed = true;
+                        mlua::Value::Table(copy)
+                    }
+                    None => v,
+                },
+                _ => v,
+            };
+            kept.push((k, v));
+            Ok(())
+        })?;
+        if !changed {
+            return Ok(None);
+        }
+        let copy = lua.create_table_with_capacity(0, kept.len())?;
+        for (k, v) in kept {
+            copy.raw_set(k, v)?;
+        }
+        copy.set_metatable(t.metatable())?;
+        Ok(Some(copy))
+    }
+    Ok(match value {
+        mlua::Value::Function(_) => Some(mlua::Value::Nil),
+        mlua::Value::Table(t) => table(lua, t, 0)?.map(mlua::Value::Table),
+        _ => None,
+    })
+}
 /// What `raw_table` leaves to the general walk, or the error it found.
 enum Unread {
     /// A state handle, an element, `ui.raw`, a metatable, an odd key or
@@ -681,16 +729,15 @@ fn raw_table(t: &Table, old: Option<&Value>, depth: u32) -> Option<mlua::Result<
     use mlua::ffi;
     use std::ffi::c_int;
     struct Cx<'a> {
-        held: Option<std::cell::Ref<'a, WordMap<usize, (Value, usize)>>>,
+        held: Option<std::cell::Ref<'a, Held>>,
         strings: WordMap<usize, Rc<str>>,
     }
     const TABLE: c_int = 1;
-    const IDS: c_int = 2;
     /// # Safety
     ///
     /// (For both.) `state` is inside a C call (`exec_raw`'s) whose stack
-    /// holds the value at absolute index `idx` (a table, for `read_table`),
-    /// the cache's `ids` (or nil) at 2, and room for three slots a level
+    /// holds the value at absolute index `idx` (a table, for `read_table`)
+    /// and has room for three slots a level
     /// below `depth` (`RAW_DEPTH`). Only raw reads and type checks are made:
     /// no metamethod or script runs, nothing allocates (so the collector
     /// does not run, and every string read stays where it is, held by the
@@ -755,16 +802,21 @@ fn raw_table(t: &Table, old: Option<&Value>, depth: u32) -> Option<mlua::Result<
         // number would convert it in place).
         unsafe {
             // A table a script was given (read-only, filed): its value.
-            if ffi::lua_getreadonly(state, idx) != 0 && ffi::lua_type(state, IDS) == ffi::LUA_TTABLE
+            if ffi::lua_getreadonly(state, idx) != 0
+                && let Some(held) = cx.held.as_ref()
+                && let Some(&id) = held.by_table.get(&(ffi::lua_topointer(state, idx) as usize))
             {
-                ffi::lua_pushvalue(state, idx);
-                let found = ffi::lua_rawget(state, IDS) == ffi::LUA_TLIGHTUSERDATA;
-                let id = ffi::lua_touserdata(state, -1) as usize;
-                ffi::lua_pop(state, 1);
-                if found && let Some((value, _)) = cx.held.as_ref().and_then(|held| held.get(&id)) {
+                // Most rows of a list a script copied to change one are the
+                // old list's: known by the address alone.
+                if let Some(old) = old
+                    && identity(old) == id
+                {
+                    return Ok(old.clone());
+                }
+                if let Some(part) = held.parts.get(&id) {
                     return Ok(match old {
-                        Some(old) if old == value => old.clone(),
-                        _ => value.clone(),
+                        Some(old) if *old == part.value => old.clone(),
+                        _ => part.value.clone(),
                     });
                 }
             }
@@ -778,7 +830,11 @@ fn raw_table(t: &Table, old: Option<&Value>, depth: u32) -> Option<mlua::Result<
                 Some(Value::Map(f)) => f,
                 _ => &[],
             };
-            let mut items: Vec<(usize, Value)> = Vec::with_capacity(len);
+            // The items as they come, in order from the first; any met out
+            // of order (a list in the table's hash part, or past a hole)
+            // are put in their places after.
+            let mut list: Vec<Value> = Vec::with_capacity(len);
+            let mut astray: Vec<(usize, Value)> = Vec::new();
             // Each keyed entry carries its place in `was_fields` (its index,
             // or where it would insert): sorting by it orders the map by key
             // with integer compares, a key the table shares with `old` found
@@ -799,8 +855,13 @@ fn raw_table(t: &Table, old: Option<&Value>, depth: u32) -> Option<mlua::Result<
                         let n = ffi::lua_tonumberx(state, top - 1, std::ptr::null_mut());
                         if n.fract() == 0. && n >= 1. && n as usize <= len {
                             let i = n as usize;
-                            read(state, top, was.get(i - 1), depth + 1, cx)
-                                .map(|v| items.push((i, v)))
+                            read(state, top, was.get(i - 1), depth + 1, cx).map(|v| {
+                                if i == list.len() + 1 {
+                                    list.push(v);
+                                } else {
+                                    astray.push((i, v));
+                                }
+                            })
                         } else {
                             Err(Unread::General)
                         }
@@ -846,17 +907,14 @@ fn raw_table(t: &Table, old: Option<&Value>, depth: u32) -> Option<mlua::Result<
                     _ => fresh,
                 });
             }
-            // The array part comes in order; items run up to the first
-            // hole, as a sequence does.
-            if !items.is_sorted_by_key(|(i, _)| *i) {
-                items.sort_unstable_by_key(|(i, _)| *i);
-            }
-            let mut list = Vec::with_capacity(items.len());
-            for (at, (i, item)) in items.into_iter().enumerate() {
-                if i != at + 1 {
-                    break;
+            // Items run up to the first hole, as a sequence does.
+            astray.sort_unstable_by_key(|(i, _)| *i);
+            for (i, item) in astray {
+                match i.cmp(&(list.len() + 1)) {
+                    std::cmp::Ordering::Equal => list.push(item),
+                    std::cmp::Ordering::Greater => break,
+                    std::cmp::Ordering::Less => {}
                 }
-                list.push(item);
             }
             Ok(match old {
                 Some(old @ Value::List(o)) if o[..] == list[..] => old.clone(),
@@ -866,19 +924,18 @@ fn raw_table(t: &Table, old: Option<&Value>, depth: u32) -> Option<mlua::Result<
     }
     let lua = t.weak_lua().try_upgrade()?;
     let cache = lua.app_data_ref::<Converted>();
-    let ids = cache.as_ref().map(|c| c.ids.clone());
     let mut cx = Cx {
         held: cache.as_ref().map(|c| c.held.borrow()),
         strings: WordMap::default(),
     };
     let mut out = Err(Unread::General);
     // SAFETY: `exec_raw` runs the closure as a C function inside a protected
-    // call, the table and `ids` (or nil) its arguments at 1 and 2, with
-    // space checked under that protection before the non-allocating
-    // walk starts. The walk uses at most three slots per level and
-    // cannot reenter script while borrowing `cx.held`.
+    // call, the table its argument at 1, with space checked under that
+    // protection before the non-allocating walk starts. The walk uses at
+    // most three slots per level and `cx.held` is borrowed throughout;
+    // nothing in the walk runs code that could write it.
     unsafe {
-        lua.exec_raw::<()>((t, ids), |state| {
+        lua.exec_raw::<()>(t, |state| {
             let levels = RAW_DEPTH.min(DEPTH - depth);
             if ffi::lua_checkstack(state, (3 * levels) as c_int) != 0 {
                 out = read_table(state, TABLE, old, RAW_DEPTH - levels, &mut cx);
@@ -1013,6 +1070,18 @@ pub(crate) fn to_lua(value: &Value, lua: &Lua, frozen: bool) -> mlua::Result<mlu
                 table.set_readonly(frozen);
                 return Ok(mlua::Value::Table(table));
             }
+            if items.len() >= 16 && items.iter().all(is_plain_record) {
+                let mut field_items = 0usize;
+                for item in items.iter() {
+                    if let Value::Map(fields) = item {
+                        field_items += fields.len();
+                    }
+                }
+                CONVERTED.set(CONVERTED.get() + items.len() as u64);
+                count_items(field_items);
+                let table = plain_records_table(lua, items, frozen)?;
+                return Ok(mlua::Value::Table(table));
+            }
             let table = lua.create_table_with_capacity(items.len(), 0)?;
             for (i, item) in items.iter().enumerate() {
                 table.raw_set(i + 1, to_lua(item, lua, frozen)?)?;
@@ -1020,7 +1089,7 @@ pub(crate) fn to_lua(value: &Value, lua: &Lua, frozen: bool) -> mlua::Result<mlu
             table.set_readonly(frozen);
             Ok(mlua::Value::Table(table))
         }
-        Value::Map(fields) if !fields.is_empty() && fields.iter().all(|(_, v)| is_plain(v)) => {
+        Value::Map(fields) if !fields.is_empty() && fields.iter().all(|(_, v)| is_plain_or_nil(v)) => {
             count_items(fields.len());
             let table = plain_map(lua, fields)?;
             table.set_readonly(frozen);
@@ -1105,6 +1174,18 @@ fn same_text(text: &zgx::text::Text, bytes: &[u8]) -> bool {
 fn is_plain(value: &Value) -> bool {
     matches!(value, Value::Num(_) | Value::Bool(_) | Value::Str(_))
 }
+fn is_plain_or_nil(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Nil | Value::Num(_) | Value::Bool(_) | Value::Str(_) | Value::Text(_)
+    )
+}
+fn is_plain_record(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Map(fields) if !fields.is_empty() && fields.iter().all(|(_, v)| is_plain_or_nil(v))
+    )
+}
 /// A list of numbers, booleans and strings as a table, made through Luau's
 /// C API (`plain_list`'s inverse): through mlua each item costs more than
 /// the table (6 ms for 100,000 numbers, 0.5 here).
@@ -1151,6 +1232,9 @@ fn plain_map(lua: &Lua, fields: &[(Rc<str>, Value)]) -> mlua::Result<Table> {
         lua.exec_raw::<Table>((), |state| {
             ffi::lua_createtable(state, 0, n);
             for (key, value) in fields {
+                if matches!(value, Value::Nil) {
+                    continue;
+                }
                 ffi::lua_pushlstring(state, key.as_ptr().cast(), key.len());
                 match value {
                     Value::Num(n) => ffi::lua_pushnumber(state, *n),
@@ -1158,9 +1242,61 @@ fn plain_map(lua: &Lua, fields: &[(Rc<str>, Value)]) -> mlua::Result<Table> {
                     Value::Str(s) => {
                         ffi::lua_pushlstring(state, s.as_ptr().cast(), s.len());
                     }
+                    Value::Text(t) => push_text(state, t),
                     _ => ffi::lua_pushnil(state),
                 }
                 ffi::lua_rawset(state, -3);
+            }
+        })
+    }
+}
+/// A list of flat plain records (e.g. history, bookmarks, chats, tabs) converted
+/// in a single Luau C API protected call instead of one `exec_raw` + `Table`
+/// registry allocation per row.
+fn plain_records_table(lua: &Lua, items: &[Value], frozen: bool) -> mlua::Result<Table> {
+    use mlua::ffi;
+    let n = std::ffi::c_int::try_from(items.len())
+        .map_err(|_| mlua::Error::runtime("a list too long for a table"))?;
+    let ro = std::ffi::c_int::from(frozen);
+    // SAFETY: outer list table stays at stack top while each row table is made,
+    // filled with primitive fields, optionally marked readonly, and stored via
+    // `lua_rawseti_`. An allocation error unwinds through `exec_raw`'s protected
+    // call with nothing Rust-owned to drop (`items` is borrowed).
+    unsafe {
+        lua.exec_raw::<Table>((), |state| {
+            ffi::lua_createtable(state, n, 0);
+            for (i, item) in items.iter().enumerate() {
+                if let Value::Map(fields) = item {
+                    let nf = fields.len().min(std::ffi::c_int::MAX as usize) as std::ffi::c_int;
+                    ffi::lua_createtable(state, 0, nf);
+                    for (key, value) in fields.iter() {
+                        if matches!(value, Value::Nil) {
+                            continue;
+                        }
+                        ffi::lua_pushlstring(state, key.as_ptr().cast(), key.len());
+                        match value {
+                            Value::Num(num) => ffi::lua_pushnumber(state, *num),
+                            Value::Bool(b) => {
+                                ffi::lua_pushboolean(state, std::ffi::c_int::from(*b))
+                            }
+                            Value::Str(s) => {
+                                ffi::lua_pushlstring(state, s.as_ptr().cast(), s.len());
+                            }
+                            Value::Text(t) => push_text(state, t),
+                            _ => ffi::lua_pushnil(state),
+                        }
+                        ffi::lua_rawset(state, -3);
+                    }
+                    if ro != 0 {
+                        ffi::lua_setreadonly(state, -1, ro);
+                    }
+                } else {
+                    ffi::lua_pushnil(state);
+                }
+                ffi::lua_rawseti_(state, -2, i as std::ffi::c_int + 1);
+            }
+            if ro != 0 {
+                ffi::lua_setreadonly(state, -1, ro);
             }
         })
     }
@@ -1218,23 +1354,15 @@ fn large(value: &Value) -> bool {
 }
 /// Give a new VM its cache of converted values.
 pub(crate) fn install_cache(lua: &Lua) {
-    let weak = |mode: &str| -> mlua::Result<Table> {
-        let t = lua.create_table()?;
-        let meta = lua.create_table()?;
-        meta.raw_set("__mode", mode)?;
-        t.set_metatable(Some(meta))?;
-        Ok(t)
-    };
     let tables = lua.create_table();
     let clone = lua
         .globals()
         .get::<Table>("table")
         .and_then(|t| t.get::<mlua::Function>("clone"));
-    if let (Ok(tables), Ok(ids), Ok(clone)) = (tables, weak("k"), clone) {
+    if let (Ok(tables), Ok(clone)) = (tables, clone) {
         lua.set_app_data(Converted {
             held: Default::default(),
             tables,
-            ids,
             clone,
             bases: Default::default(),
             weight: std::cell::Cell::new(0),
@@ -1252,14 +1380,11 @@ pub(crate) fn install_cache(lua: &Lua) {
 /// not as the collector happened to have run, and what a delta costs would
 /// vary from run to run.
 struct Converted {
-    /// id → the value and its `weight`.
-    held: std::cell::RefCell<WordMap<usize, (Value, usize)>>,
+    /// The values, and which table is whose.
+    held: std::cell::RefCell<Held>,
     /// id → table, while `held` holds its value. (Handles, not registry
     /// keys: looked up for every row converted.)
     tables: Table,
-    /// table → id, weak keys: a read-only table given back (a computed
-    /// returning a row it read) is its value again, without a walk.
-    ids: Table,
     /// Luau's `table.clone`: a table copied in C (see `derive`).
     clone: mlua::Function,
     /// id → the value a list was written from (`derives_from`), whose
@@ -1274,6 +1399,54 @@ struct Converted {
     recent: std::cell::RefCell<Vec<(usize, Value, Table)>>,
     /// Where the next one goes once `recent` is full.
     next_recent: std::cell::Cell<usize>,
+}
+/// The values a VM's cache holds (`Converted::held`).
+#[derive(Default)]
+struct Held {
+    /// id → the value.
+    parts: WordMap<usize, Part>,
+    /// The address of a value's table → its id: a read-only table given
+    /// back (a computed returning a row it read) is its value again,
+    /// without a walk. Only tables `Converted::tables` holds are here, so
+    /// an address is never another table's: an entry is added once the
+    /// table is filed there and goes before it does.
+    by_table: WordMap<usize, usize>,
+}
+struct Part {
+    value: Value,
+    /// Its `weight`.
+    weight: usize,
+    /// Its table's address, 0 until the table is filed.
+    table: usize,
+}
+impl Held {
+    /// Hold `value`, its table not filed yet.
+    fn hold(&mut self, value: &Value, weight: usize) {
+        let part = Part { value: value.clone(), weight, table: 0 };
+        if let Some(was) = self.parts.insert(identity(value), part)
+            && was.table != 0
+        {
+            self.by_table.remove(&was.table);
+        }
+    }
+    /// The held value `id` has its table filed, at address `table`.
+    fn filed(&mut self, id: usize, table: usize) {
+        if let Some(part) = self.parts.get_mut(&id) {
+            part.table = table;
+            self.by_table.insert(table, id);
+        }
+    }
+    /// Let go of the value `id`, and say what it weighed.
+    fn release(&mut self, id: usize) -> Option<usize> {
+        let part = self.parts.remove(&id)?;
+        if part.table != 0 {
+            self.by_table.remove(&part.table);
+        }
+        Some(part.weight)
+    }
+    fn holds(&self, value: &Value) -> bool {
+        self.parts.contains_key(&identity(value))
+    }
 }
 /// Sweeps wait until the cache holds this much (`weight`) at least.
 const SWEPT_FROM: usize = 1 << 12;
@@ -1375,7 +1548,10 @@ fn shared_part(value: &Value, lua: &Lua) -> mlua::Result<mlua::Value> {
             return Ok(mlua::Value::Table(t));
         }
     }
-    if !has_element(value) {
+    let plain = lua
+        .app_data_ref::<Converted>()
+        .is_some_and(|cache| !has_element(value, &cache.held.borrow()));
+    if plain {
         return raw_shared(lua, value).map(mlua::Value::Table);
     }
     CONVERTED.set(CONVERTED.get() + 1);
@@ -1406,13 +1582,20 @@ fn shared_part(value: &Value, lua: &Lua) -> mlua::Result<mlua::Value> {
     file(lua, value, &table)?;
     Ok(mlua::Value::Table(table))
 }
-/// Whether `value` holds an element or an image: userdata, which only
-/// mlua makes (`raw_shared` pushes neither).
-fn has_element(value: &Value) -> bool {
+/// Whether `value` holds an element or an image that has no table yet:
+/// userdata, which only mlua makes (`raw_shared` pushes neither). A part
+/// in the cache (`held`) is its table, whatever it holds, so it is not
+/// walked: a long list published whole with one row changed looks inside
+/// that row alone.
+fn has_element(value: &Value, held: &Held) -> bool {
     match value {
         Value::Element(_) | Value::Image(_) => true,
-        Value::List(items) => items.iter().any(has_element),
-        Value::Map(fields) => fields.iter().any(|(_, v)| has_element(v)),
+        Value::List(items) => {
+            !held.holds(value) && items.iter().any(|v| has_element(v, held))
+        }
+        Value::Map(fields) => {
+            !held.holds(value) && fields.iter().any(|(_, v)| has_element(v, held))
+        }
         _ => false,
     }
 }
@@ -1426,19 +1609,31 @@ fn raw_shared(lua: &Lua, value: &Value) -> mlua::Result<Table> {
     let Some(cache) = lua.app_data_ref::<Converted>() else {
         return Err(mlua::Error::runtime("no conversion cache"));
     };
-    let (tables, ids) = (cache.tables.clone(), cache.ids.clone());
+    let tables = cache.tables.clone();
     drop(cache);
+    // Fast path for large homogeneous arrays of flat records (history, bookmarks,
+    // chats, tabs): intern up to 24 unique field keys once on the Lua stack and
+    // file only the outer list table in `tables`/`ids`/`held` (skipping 40,000+
+    // per-row weak-table + HashMap inserts on a 20k-row open). `derive()` clones
+    // the outer list table directly and only replaces changed entries.
+    if let Value::List(items) = value
+        && items.len() >= 128
+        && items.iter().all(is_plain_record)
+    {
+        return raw_shared_plain_records(lua, value, items);
+    }
     struct Made<'a> {
-        filed: Vec<&'a Value>,
+        /// Each value made, with its table's address once filed.
+        filed: Vec<(&'a Value, usize)>,
         items: usize,
     }
-    /// Push `value`'s script value (`tables` and `ids`, the cache's, at
-    /// stack indices 1 and 2).
+    /// Push `value`'s script value (`tables`, the cache's, at stack
+    /// index 1).
     ///
     /// # Safety
     ///
-    /// `state` is inside a C call (`exec_raw`'s) with the two cache tables
-    /// at 1 and 2. Each level asks for the 4 slots it uses
+    /// `state` is inside a C call (`exec_raw`'s) with the cache's tables
+    /// at 1. Each level asks for the 4 slots it uses
     /// (`luaL_checkstack`). An allocation failing (the memory limit) raises
     /// a Luau error, which unwinds these frames (holding nothing to drop:
     /// `made` is the caller's) to the protected call. The collector may run
@@ -1446,7 +1641,6 @@ fn raw_shared(lua: &Lua, value: &Value) -> mlua::Result<Table> {
     /// filed or set into its parent. Raw sets only, so no script runs.
     unsafe fn push<'a>(state: *mut ffi::lua_State, value: &'a Value, made: &mut Made<'a>) {
         const TABLES: c_int = 1;
-        const IDS: c_int = 2;
         // SAFETY: as this function's.
         unsafe {
             match value {
@@ -1492,14 +1686,14 @@ fn raw_shared(lua: &Lua, value: &Value) -> mlua::Result<Table> {
                     // value at that address would be given this table. A
                     // filing that fails part way (an allocation over the
                     // limit) leaves it held, which a sweep lets go of.
-                    made.filed.push(value);
-                    // Filed: tables[id] = it, ids[it] = id.
+                    made.filed.push((value, 0));
+                    // Filed: tables[id] = it.
                     ffi::lua_pushlightuserdata(state, id);
                     ffi::lua_pushvalue(state, -2);
                     ffi::lua_rawset(state, TABLES);
-                    ffi::lua_pushvalue(state, -1);
-                    ffi::lua_pushlightuserdata(state, id);
-                    ffi::lua_rawset(state, IDS);
+                    if let Some(filed) = made.filed.last_mut() {
+                        filed.1 = ffi::lua_topointer(state, -1) as usize;
+                    }
                 }
             }
         }
@@ -1508,13 +1702,12 @@ fn raw_shared(lua: &Lua, value: &Value) -> mlua::Result<Table> {
         filed: Vec::new(),
         items: 0,
     };
-    // SAFETY: `exec_raw` pushes the two cache tables at 1 and 2, as `push`
+    // SAFETY: `exec_raw` pushes the cache's tables at 1, as `push`
     // needs, and takes the table it leaves as its result.
     let table = unsafe {
-        lua.exec_raw::<Table>((&tables, &ids), |state| {
+        lua.exec_raw::<Table>(&tables, |state| {
             push(state, value, &mut made);
             // Only the result stays.
-            ffi::lua_remove(state, 1);
             ffi::lua_remove(state, 1);
         })
     };
@@ -1522,9 +1715,12 @@ fn raw_shared(lua: &Lua, value: &Value) -> mlua::Result<Table> {
     // tables are in the cache.
     if let Some(cache) = lua.app_data_ref::<Converted>() {
         let mut held = cache.held.borrow_mut();
-        for part in &made.filed {
+        for (part, table) in &made.filed {
             let added = weight(part);
-            held.insert(identity(part), ((*part).clone(), added));
+            held.hold(part, added);
+            if *table != 0 {
+                held.filed(identity(part), *table);
+            }
             cache.weight.set(cache.weight.get() + added);
         }
     }
@@ -1532,6 +1728,107 @@ fn raw_shared(lua: &Lua, value: &Value) -> mlua::Result<Table> {
     count_items(made.items);
     let table = table?;
     sweep(lua)?;
+    Ok(table)
+}
+/// Fast `raw_shared` for large arrays of flat plain records (e.g. 20k history,
+/// 10k bookmarks, 20k chats, 1k tabs): interns up to 24 field keys once on the
+/// Lua stack and files only the outer list in `tables`/`ids`/`held`.
+fn raw_shared_plain_records(
+    lua: &Lua,
+    value: &Value,
+    items: &[Value],
+) -> mlua::Result<Table> {
+    use mlua::ffi;
+    use std::ffi::c_int;
+    let n = c_int::try_from(items.len())
+        .map_err(|_| mlua::Error::runtime("a list too long for a table"))?;
+    // Pre-collect up to 24 unique field keys from the first few rows (and last
+    // row) so we intern each key once onto the Lua stack instead of hashing
+    // 120,000+ strings across 20,000 rows.
+    const MAX_KEYS: usize = 24;
+    let mut key_names: [&str; MAX_KEYS] = [""; MAX_KEYS];
+    let mut nkeys: usize = 0;
+    for item in items.iter().take(16).chain(items.last()) {
+        if let Value::Map(fields) = item {
+            for (k, _) in fields.iter() {
+                let ks: &str = k;
+                if nkeys < MAX_KEYS && !key_names[..nkeys].contains(&ks) {
+                    key_names[nkeys] = ks;
+                    nkeys += 1;
+                }
+            }
+        }
+    }
+    let mut total_items = items.len();
+    for item in items.iter() {
+        if let Value::Map(fields) = item {
+            total_items += fields.len();
+        }
+    }
+    // SAFETY: `exec_raw` starts with an empty stack. We push `nkeys` interned
+    // key strings at slots `1..1+nkeys`, then create the outer list table and
+    // each row table, move the outer table into slot 1, and
+    // `lua_settop(state, 1)` so only the result remains. All borrowed `&Value` data has no Rust Drop guards.
+    let table = unsafe {
+        lua.exec_raw::<Table>((), |state| {
+            const KEY_BASE: c_int = 1;
+            ffi::luaL_checkstack(state, (nkeys + 8) as c_int, c"stack overflow".as_ptr());
+            for j in 0..nkeys {
+                let k = key_names[j];
+                ffi::lua_pushlstring(state, k.as_ptr().cast(), k.len());
+            }
+            ffi::lua_createtable(state, n, 0);
+            for (i, item) in items.iter().enumerate() {
+                if let Value::Map(fields) = item {
+                    let nf = fields.len().min(c_int::MAX as usize) as c_int;
+                    ffi::lua_createtable(state, 0, nf);
+                    for (key, val) in fields.iter() {
+                        if matches!(val, Value::Nil) {
+                            continue;
+                        }
+                        let ks: &str = key;
+                        let mut slot: c_int = 0;
+                        for j in 0..nkeys {
+                            if key_names[j] == ks {
+                                slot = KEY_BASE + j as c_int;
+                                break;
+                            }
+                        }
+                        if slot != 0 {
+                            ffi::lua_pushvalue(state, slot);
+                        } else {
+                            ffi::lua_pushlstring(state, ks.as_ptr().cast(), ks.len());
+                        }
+                        match val {
+                            Value::Num(num) => ffi::lua_pushnumber(state, *num),
+                            Value::Bool(b) => ffi::lua_pushboolean(state, c_int::from(*b)),
+                            Value::Str(s) => {
+                                ffi::lua_pushlstring(state, s.as_ptr().cast(), s.len());
+                            }
+                            Value::Text(t) => push_text(state, t),
+                            _ => ffi::lua_pushnil(state),
+                        }
+                        ffi::lua_rawset(state, -3);
+                    }
+                    ffi::lua_setreadonly(state, -1, 1);
+                } else {
+                    ffi::lua_pushnil(state);
+                }
+                ffi::lua_rawseti_(state, -2, i as c_int + 1);
+            }
+            ffi::lua_setreadonly(state, -1, 1);
+            // Leave only the outer list table on the stack.
+            if nkeys > 0 {
+                ffi::lua_replace(state, 1);
+            }
+            ffi::lua_settop(state, 1);
+        })
+    };
+    CONVERTED.set(CONVERTED.get() + 1 + items.len() as u64);
+    count_items(total_items);
+    let table = table?;
+    // Only the outer list: its rows are found through it.
+    file(lua, value, &table)?;
     Ok(table)
 }
 /// Cache `table` (read-only) as `value`'s, for `shared_part` to find, and
@@ -1548,12 +1845,14 @@ fn file_weighed(lua: &Lua, value: &Value, table: &Table, added: usize) -> mlua::
     // Held before it is filed, as in `raw_shared`: a filing that fails
     // part way (an allocation over the limit) must not leave `tables[id]`
     // without the value that keeps `id`'s address from being reused.
-    cache.held.borrow_mut().insert(id, (value.clone(), added));
+    cache.held.borrow_mut().hold(value, added);
     cache.weight.set(cache.weight.get() + added);
-    let (tables, ids) = (cache.tables.clone(), cache.ids.clone());
+    let tables = cache.tables.clone();
     drop(cache);
     tables.raw_set(id_key(id), table)?;
-    ids.raw_set(table, id_key(id))?;
+    if let Some(cache) = lua.app_data_ref::<Converted>() {
+        cache.held.borrow_mut().filed(id, table.to_pointer() as usize);
+    }
     sweep(lua)
 }
 /// Sweep as the cache doubles in weight: amortized, each conversion pays a
@@ -1563,7 +1862,7 @@ fn sweep(lua: &Lua) -> mlua::Result<()> {
     let Some(cache) = lua.app_data_ref::<Converted>() else {
         return Ok(());
     };
-    let (tables, ids) = (cache.tables.clone(), cache.ids.clone());
+    let tables = cache.tables.clone();
     if cache.weight.get() >= (cache.swept.get() * 2).max(SWEPT_FROM) {
         let mut gone: Vec<usize> = Vec::new();
         {
@@ -1573,15 +1872,16 @@ fn sweep(lua: &Lua) -> mlua::Result<()> {
             loop {
                 let before = gone.len();
                 gone.extend(
-                    held.iter()
-                        .filter(|(_, (v, _))| only_cached(v))
+                    held.parts
+                        .iter()
+                        .filter(|(_, part)| only_cached(&part.value))
                         .map(|(id, _)| *id),
                 );
                 if gone.len() == before {
                     break;
                 }
                 for id in &gone[before..] {
-                    if let Some((_, w)) = held.remove(id) {
+                    if let Some(w) = held.release(*id) {
                         cache.weight.set(cache.weight.get() - w);
                     }
                 }
@@ -1590,9 +1890,6 @@ fn sweep(lua: &Lua) -> mlua::Result<()> {
         }
         for id in gone {
             // Its address may be reused now: nothing may find it by it.
-            if let mlua::Value::Table(t) = tables.raw_get::<mlua::Value>(id_key(id))? {
-                ids.raw_set(t, mlua::Value::Nil)?;
-            }
             tables.raw_set(id_key(id), mlua::Value::Nil)?;
         }
     }
@@ -1684,7 +1981,7 @@ pub(crate) fn derive(lua: &Lua, old: &Value, new: &Value) -> mlua::Result<()> {
     // Its weight from the old one's: only what changed is weighed.
     let old_weight = lua
         .app_data_ref::<Converted>()
-        .and_then(|cache| cache.held.borrow().get(&identity(old)).map(|(_, w)| *w));
+        .and_then(|cache| cache.held.borrow().parts.get(&identity(old)).map(|part| part.weight));
     let added = match old_weight {
         Some(w) => {
             let changed = before
@@ -1721,14 +2018,21 @@ pub(crate) fn remember(lua: &Lua, table: &Table, value: &Value) -> mlua::Result<
         return Ok(());
     }
     let mut frozen = true;
-    table.for_each(|_: mlua::Value, v: mlua::Value| {
-        if let mlua::Value::Table(t) = v
-            && !t.is_readonly()
-        {
-            frozen = false;
-        }
-        Ok(())
-    })?;
+    // SAFETY: a C call (`exec_raw`'s) with the table at 1; each step pushes
+    // a key and a value, popped before the next, and only looks at them.
+    unsafe {
+        use mlua::ffi;
+        lua.exec_raw::<()>(table, |state| {
+            let mut iter = ffi::lua_rawiter(state, 1, 0);
+            while iter >= 0 && frozen {
+                frozen = ffi::lua_type(state, 3) != ffi::LUA_TTABLE
+                    || ffi::lua_getreadonly(state, 3) != 0;
+                ffi::lua_settop(state, 1);
+                iter = ffi::lua_rawiter(state, 1, iter);
+            }
+            ffi::lua_settop(state, 0);
+        })?;
+    }
     if !frozen {
         return Ok(());
     }
@@ -1743,7 +2047,7 @@ pub(crate) fn remember(lua: &Lua, table: &Table, value: &Value) -> mlua::Result<
 /// How many values a VM's conversion cache holds.
 pub(crate) fn converted_len(lua: &Lua) -> usize {
     lua.app_data_ref::<Converted>()
-        .map_or(0, |cache| cache.held.borrow().len())
+        .map_or(0, |cache| cache.held.borrow().parts.len())
 }
 /// The value a read-only table converted from a cached value came from.
 fn converted_from(t: &Table, lua: &Lua) -> Option<Value> {
@@ -1751,15 +2055,9 @@ fn converted_from(t: &Table, lua: &Lua) -> Option<Value> {
         return None;
     }
     let cache = lua.app_data_ref::<Converted>()?;
-    let ids = &cache.ids;
-    let mlua::Value::LightUserData(id) = ids.raw_get::<mlua::Value>(t).ok()? else {
-        return None;
-    };
-    cache
-        .held
-        .borrow()
-        .get(&(id.0 as usize))
-        .map(|(v, _)| v.clone())
+    let held = cache.held.borrow();
+    let id = held.by_table.get(&(t.to_pointer() as usize))?;
+    held.parts.get(id).map(|part| part.value.clone())
 }
 /// Whether the cache holds the only reference to `value`'s contents.
 fn only_cached(value: &Value) -> bool {

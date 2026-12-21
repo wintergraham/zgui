@@ -113,7 +113,7 @@ pub(crate) fn menu_items(
         .collect();
     if items.is_empty() {
         items.push(
-            menu_item("No Guesses Found")
+            menu_item(crate::i18n::tr("No Guesses Found"))
                 .id("spelling-none")
                 .disabled(true),
         );
@@ -132,7 +132,7 @@ pub(crate) fn menu_items(
         (editor.clone(), platform.clone(), word),
     );
     items.push(
-        menu_item("Learn Spelling")
+        menu_item(crate::i18n::tr("Learn Spelling"))
             .id("spelling-learn")
             .on_click(move || {
                 let (editor, platform, word) = &learn;
@@ -141,7 +141,7 @@ pub(crate) fn menu_items(
             }),
     );
     items.push(
-        menu_item("Ignore Spelling")
+        menu_item(crate::i18n::tr("Ignore Spelling"))
             .id("spelling-ignore")
             .on_click(move || {
                 let (editor, platform, word) = &ignore;

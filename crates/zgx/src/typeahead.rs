@@ -92,6 +92,7 @@ pub(crate) fn mount_list_box(ui: &mut crate::widgets::Ui, root: crate::scene::No
         };
         let target = match key {
             Key::Character(text) => {
+                ui.refresh_names();
                 let semantics = ui.semantics.borrow();
                 typed
                     .borrow_mut()

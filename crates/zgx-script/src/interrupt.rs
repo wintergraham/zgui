@@ -108,12 +108,21 @@ pub(crate) struct Watch {
     #[cfg(test)]
     steps: Cell<u64>,
 }
+/// Maximum heap growth before triggering an incremental collection cycle, even
+/// when the hard memory limit is large (e.g. 1 GiB for app scripts). Keeps
+/// long-session dead closures/tables and pinned Rust userdata swept promptly.
+const MAX_GC_GROWTH: usize = 32 << 20;
+
+fn next_collect_at(live: usize, limit: usize) -> usize {
+    live.saturating_add((limit.saturating_sub(live) / 2).min(MAX_GC_GROWTH))
+}
+
 impl Watch {
-    /// The VM may hold `limit` from now: it collects halfway there.
+    /// The VM may hold `limit` from now: it collects halfway there (capped at `MAX_GC_GROWTH`).
     pub(crate) fn set_limit(&self, limit: usize) {
         let live = self.live.get();
         self.limit.set(limit);
-        self.collect_at.set(live + limit.saturating_sub(live) / 2);
+        self.collect_at.set(next_collect_at(live, limit));
         self.set_memory_alarm();
     }
     /// The allocator's alarm at `collect_at`, if there is a limit.
@@ -449,7 +458,7 @@ fn install_on(
         alarm: alarm.clone(),
         limit: Cell::new(limit),
         live: Cell::new(0),
-        collect_at: Cell::new(limit / 2),
+        collect_at: Cell::new(next_collect_at(0, limit)),
         collect: Cell::new(false),
         next_collect: Cell::new(Instant::now()),
         #[cfg(test)]
@@ -606,7 +615,7 @@ unsafe fn check(state: *mut ffi::lua_State) -> Verdict {
                 watch.collect.set(false);
                 let live = used(state);
                 watch.live.set(live);
-                watch.collect_at.set(live + limit.saturating_sub(live) / 2);
+                watch.collect_at.set(next_collect_at(live, limit));
                 watch.set_memory_alarm();
             }
         }

@@ -151,6 +151,20 @@ pub(crate) fn set_background_blur(window: &winit::window::Window, radius: u32) {
     let _ = (window, radius);
 }
 
+/// Makes `window` opaque with `background` behind its content, or
+/// transparent with `None` (`WindowHandle::set_opaque`). macOS: the window
+/// server composites an opaque window far more cheaply than a see-through
+/// one, and AppKit shows `background` wherever the content hasn't drawn yet
+/// (a resize). Elsewhere the renderer's clear colour is all there is.
+pub(crate) fn set_opaque(window: &winit::window::Window, background: Option<zgx::scene::Color>) {
+    #[cfg(target_os = "macos")]
+    if let Some(window) = mac::ns_window(window) {
+        mac::set_opaque(&window, background);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, background);
+}
+
 /// Shows or hides the window's own buttons, moved `dx`, `dy` points (right,
 /// down) from where the title bar laid them out (`WindowHandle::set_window_buttons`).
 pub(crate) fn set_window_buttons(window: &winit::window::Window, visible: bool, dx: f64, dy: f64) {
@@ -194,7 +208,9 @@ pub(crate) fn titlebar_area(
 }
 
 #[cfg(windows)]
-pub(crate) use win::{CaptionHost, any_button_down, fit_work_area, in_front, in_size_move, menu_theme};
+pub(crate) use win::{
+    CaptionHost, any_button_down, fit_work_area, in_front, in_size_move, input_waiting, menu_theme,
+};
 
 #[cfg(windows)]
 mod win {
@@ -252,6 +268,9 @@ mod win {
     /// Resize bands inside a frameless window's edges, in logical pixels:
     /// it has no frame outside them to take the pointer.
     const RESIZE_BAND: f64 = 5.;
+    /// How far along an edge from a corner resizes both ways, as a framed
+    /// window's corners do: the band's own square is too small to find.
+    const RESIZE_CORNER: f64 = 16.;
     /// Windows 11's window corner radius, in logical pixels.
     const CORNER_RADIUS: f64 = 8.;
 
@@ -757,6 +776,19 @@ mod win {
         SIZE_MOVE.with(|count| count.get() > 0)
     }
 
+    /// Whether the thread's queue holds pointer or keyboard input now (the
+    /// system's move loop reads it after every posted message, `in_size_move`).
+    pub(crate) fn input_waiting() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetQueueStatus, QS_KEY, QS_MOUSEBUTTON, QS_MOUSEMOVE,
+        };
+        // SAFETY: reads this thread's queue; the high word is what is in it
+        // now (the low word, what came since the last ask, isn't used: winit
+        // waits with `MWMO_INPUTAVAILABLE`).
+        let status = unsafe { GetQueueStatus(QS_KEY | QS_MOUSEMOVE | QS_MOUSEBUTTON) };
+        status >> 16 != 0
+    }
+
     /// Whether `window` is the foreground window: as it "loses focus",
     /// still in front means its keyboard focus went to a window of its own
     /// (a child window, a web page's), not to another app or window.
@@ -847,16 +879,21 @@ mod win {
                 });
             }
         }
-        Some(match (top, bottom, left, right) {
+        if !(top || bottom || left || right) {
+            return None;
+        }
+        let reach = (RESIZE_CORNER * scale).round() as i32;
+        let (by_left, by_right) = (x < reach, x >= width - reach);
+        let (by_top, by_bottom) = (y < reach, y >= height - reach);
+        Some(match (by_top, by_bottom, by_left, by_right) {
             (true, _, true, _) => HTTOPLEFT,
             (true, _, _, true) => HTTOPRIGHT,
             (_, true, true, _) => HTBOTTOMLEFT,
             (_, true, _, true) => HTBOTTOMRIGHT,
-            (true, ..) => HTTOP,
-            (_, true, ..) => HTBOTTOM,
-            (.., true, _) => HTLEFT,
-            (.., true) => HTRIGHT,
-            _ => return None,
+            _ if top => HTTOP,
+            _ if bottom => HTBOTTOM,
+            _ if left => HTLEFT,
+            _ => HTRIGHT,
         })
     }
 
@@ -1234,14 +1271,22 @@ mod win {
             // The buttons, 46 wide from the right, 32 tall; the outermost
             // pixel stays the resize band.
             assert_eq!(at(790, 10), Some(HTCLOSE));
-            assert_eq!(at(799, 10), Some(HTRIGHT));
+            assert_eq!(at(799, 10), Some(HTTOPRIGHT));
+            assert_eq!(at(799, 20), Some(HTRIGHT));
             assert_eq!(at(799, 2), Some(HTTOPRIGHT));
             assert_eq!(at(740, 10), Some(HTMAXBUTTON));
             assert_eq!(at(700, 10), Some(HTMINBUTTON));
             assert_eq!(at(640, 10), None, "left of the buttons");
             assert_eq!(at(790, 40), None, "below the buttons");
             // Without buttons (`Titlebar::Hidden`) the corner resizes.
-            assert_eq!(hit((790, 2), size, 1., false, false, false), Some(HTTOP));
+            let bare = |x, y| hit((x, y), size, 1., false, false, false);
+            assert_eq!(bare(770, 2), Some(HTTOP));
+            // A corner reaches 16 along both its edges, and no further in.
+            assert_eq!(bare(790, 2), Some(HTTOPRIGHT));
+            assert_eq!(bare(799, 15), Some(HTTOPRIGHT));
+            assert_eq!(bare(799, 16), Some(HTRIGHT));
+            assert_eq!(bare(15, 599), Some(HTBOTTOMLEFT));
+            assert_eq!(bare(10, 590), None);
         }
 
         #[test]
@@ -1632,11 +1677,11 @@ mod linux {
                 .token_mix(Field::Background, tok::BACKGROUND, tok::TEXT_PRIMARY, 0.1)
                 .hover(fill(0.15))
                 .active(fill(0.3))
-                .accessible_label(match kind {
+                .accessible_label(crate::app_menu::localized(match kind {
                     WindowButton::Minimize => "Minimize",
                     WindowButton::Maximize => "Maximize",
                     WindowButton::Close => "Close",
-                })
+                }))
                 .on_click(move || {
                     let Some(window) = window.upgrade() else {
                         return;
@@ -2031,6 +2076,24 @@ mod mac {
             // the window when the blur started.
             let radius: f64 = msg_send![window, _cornerRadius];
             let _: () = msg_send![window, _setCornerRadius: radius];
+        }
+    }
+
+    pub(super) fn set_opaque(window: &NSWindow, background: Option<zgx::scene::Color>) {
+        use objc2_app_kit::NSColor;
+        let color = match background {
+            Some(zgx::scene::Color(r, g, b, _)) => NSColor::colorWithSRGBRed_green_blue_alpha(
+                f64::from(r) / 255.,
+                f64::from(g) / 255.,
+                f64::from(b) / 255.,
+                1.,
+            ),
+            None => NSColor::clearColor(),
+        };
+        window.setBackgroundColor(Some(&color));
+        if window.isOpaque() != background.is_some() {
+            window.setOpaque(background.is_some());
+            window.invalidateShadow();
         }
     }
 

@@ -25,45 +25,79 @@ struct Out { @builtin(position) position:vec4<f32>, @location(0) @interpolate(fl
  o.rect=job.rect;o.color=job.color;o.fade=job.fade;o.options=job.options;o.shape=job.shape;o.border=job.border;return o;
 }
 fn inside(v:Out)->bool{return all(v.position.xy>=v.fade.xy)&&all(v.position.xy<v.fade.zw);}
-// Across: per tap, the mean of the factor-wide square of source texels it
-// stands for (bilinear samples on texel corners average four at a time),
-// taps a factor apart weighted by the Gaussian. Past the layer's content its
-// texture is transparent, as are the clamped edges.
-@fragment fn fs_across(v:Out)->@location(0) vec4<f32>{
+// Reduce (when factor > 1): downsample each factor-wide square of source texels
+// once into the job's slot in the effect atlas (bilinear samples on texel
+// corners average four at a time). Past the layer's content its texture is
+// transparent, as are the clamped edges.
+@fragment fn fs_reduce(v:Out)->@location(0) vec4<f32>{
  if !inside(v){return vec4(0.);}
- // Factors are at most 16 and sigma 8 slot texels (effects.rs): held
- // there, so no job can make a loop run long enough to hang the GPU.
- let f=v.color.z;let s=max(v.color.w,.05);let r=clamp(i32(ceil(3.*s)),0,32);
+ let f=v.color.z;
  let size=vec2<f32>(textureDimensions(source));
  let center=v.color.xy+(v.position.xy-v.rect.xy)*f;
- let n=clamp(i32(f)/2,1,8);let first=center-vec2(f*.5)+select(vec2(.5),vec2(1.),f>1.5);
- var sum=vec4(0.);var total=0.;
- for(var k=-r;k<=r;k++){
-  let w=exp(-.5*f32(k*k)/(s*s));
-  var block=vec4(0.);
-  for(var y=0;y<n;y++){for(var x=0;x<n;x++){
-   block+=textureSampleLevel(source,linear,(first+vec2(f32(k)*f+f32(2*x),f32(2*y)))/size,0.);
-  }}
-  sum+=block*(w/f32(n*n));total+=w;
- }
- return sum/total;
+ let n=clamp(i32(f)/2,1,8);
+ let first=center-vec2(f*.5)+vec2(1.);
+ var block=vec4(0.);
+ for(var y=0;y<n;y++){for(var x=0;x<n;x++){
+  block+=textureSampleLevel(source,linear,(first+vec2(f32(2*x),f32(2*y)))/size,0.);
+ }}
+ return block/f32(n*n);
 }
-// Down: the Gaussian down the column, then the mask.
-@fragment fn fs_down(v:Out)->@location(0) vec4<f32>{
- if !inside(v){return vec4(0.);}
+fn in_range(p:vec2<i32>, range:vec4<i32>)->bool{
+ return p.x>=range.x&&p.x<range.z&&p.y>=range.y&&p.y<range.w;
+}
+// Separable 1D Gaussian along `step` (1,0 or 0,1): weights by recurrence
+// (q^(i*i), no per-tap exp), adjacent in-range taps merged into one bilinear
+// sample, out-of-range texels treated as transparent.
+fn blur_1d(v:Out, step:vec2<i32>)->vec4<f32>{
  let s=v.color.w;let r=select(0,clamp(i32(ceil(3.*s)),0,32),s>0.);
  let at=vec2<i32>(floor(v.position.xy-v.rect.xy+v.color.xy));
  let range=vec4<i32>(v.options);
- var sum=vec4(0.);var total=0.;
- if at.x>=range.x&&at.x<range.z{
-  for(var k=-r;k<=r;k++){
-   let w=select(1.,exp(-.5*f32(k*k)/(s*s)),r>0);
-   let y=at.y+k;
-   if y>=range.y&&y<range.w{sum+=textureLoad(source,vec2(at.x,y),0)*w;}
-   total+=w;
+ // Fast out if the fixed axis is completely outside `range`.
+ if (step.x!=0&&(at.y<range.y||at.y>=range.w))||(step.y!=0&&(at.x<range.x||at.x>=range.z)){
+  return vec4(0.);
+ }
+ var sum=select(vec4(0.),textureLoad(source,at,0),in_range(at,range));
+ var total=1.;
+ if r>0{
+  let q=exp(-.5/(s*s));let q2=q*q;
+  let size=vec2<f32>(textureDimensions(source));
+  let center=vec2<f32>(at)+.5;
+  let axis=vec2<f32>(step);
+  var ratio=q;var w=1.;
+  for(var i=1;i<=r;i+=2){
+   w*=ratio;ratio*=q2;let wa=w;
+   w*=ratio;ratio*=q2;let wb=select(0.,w,i<r);
+   let wt=wa+wb;
+   let has_b=i<r;
+   let off=axis*(f32(i)+wb/wt);
+   let p0=at-step*i;let p1=at-step*(i+1);
+   if has_b&&in_range(p0,range)&&in_range(p1,range){
+    sum+=textureSampleLevel(source,linear,(center-off)/size,0.)*wt;
+   }else{
+    if in_range(p0,range){sum+=textureLoad(source,p0,0)*wa;}
+    if has_b&&in_range(p1,range){sum+=textureLoad(source,p1,0)*wb;}
+   }
+   let q0=at+step*i;let q1=at+step*(i+1);
+   if has_b&&in_range(q0,range)&&in_range(q1,range){
+    sum+=textureSampleLevel(source,linear,(center+off)/size,0.)*wt;
+   }else{
+    if in_range(q0,range){sum+=textureLoad(source,q0,0)*wa;}
+    if has_b&&in_range(q1,range){sum+=textureLoad(source,q1,0)*wb;}
+   }
+   total+=2.*wt;
   }
- }else{total=1.;}
- var color=sum/total;
+ }
+ return sum/total;
+}
+// Across: separable horizontal Gaussian into the scratch atlas.
+@fragment fn fs_across(v:Out)->@location(0) vec4<f32>{
+ if !inside(v){return vec4(0.);}
+ return blur_1d(v,vec2(1,0));
+}
+// Down: separable vertical Gaussian into the effect atlas, then the mask.
+@fragment fn fs_down(v:Out)->@location(0) vec4<f32>{
+ if !inside(v){return vec4(0.);}
+ var color=blur_1d(v,vec2(0,1));
  if v.border.x>.5{
   let m=floor(v.shape.xy+(v.position.xy-v.rect.xy)*v.shape.zw);
   let dims=vec2<f32>(textureDimensions(mask));
