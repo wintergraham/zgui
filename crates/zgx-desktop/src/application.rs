@@ -754,6 +754,30 @@ impl WindowContext {
         self.closed = Some(Box::new(handler));
     }
 }
+/// A GPU context being prepared on a background thread before
+/// [`Application::run`] starts, so other startup work can overlap with GPU
+/// device, pipeline, and font setup. Pass it to [`Application::with_early_gpu`].
+///
+/// On platforms that choose an adapter from the first window's surface
+/// (Linux), this is a no-op.
+pub struct EarlyGpu {
+    #[cfg(any(target_os = "macos", windows))]
+    pending: Option<zgx_gpu::PendingGpuContext>,
+}
+
+/// Start preparing the first GPU context on a background thread ahead of
+/// [`Application::run`]. Pass the returned handle to
+/// [`Application::with_early_gpu`] so the first window reuses it instead of
+/// starting GPU setup inside `run`.
+///
+/// On platforms other than macOS and Windows this is a no-op.
+pub fn prepare_early_gpu() -> EarlyGpu {
+    EarlyGpu {
+        #[cfg(any(target_os = "macos", windows))]
+        pending: Some(zgx_gpu::GpuContext::prepare_in_background()),
+    }
+}
+
 /// A desktop application: its fonts, first window, menus and native
 /// events. [`Application::run`] starts the event loop.
 pub struct Application {
@@ -766,6 +790,8 @@ pub struct Application {
     desktop_id: Option<String>,
     application_event: Option<ApplicationEventHandler>,
     quit_on_last_window_close: bool,
+    #[cfg(any(target_os = "macos", windows))]
+    early_gpu: Option<zgx_gpu::PendingGpuContext>,
 }
 type ApplicationEventHandler = Box<dyn FnMut(crate::ApplicationEvent, &WindowFactory)>;
 impl Application {
@@ -782,7 +808,20 @@ impl Application {
             desktop_id: None,
             application_event: None,
             quit_on_last_window_close: true,
+            #[cfg(any(target_os = "macos", windows))]
+            early_gpu: None,
         }
+    }
+    /// Reuse a GPU context already started with [`prepare_early_gpu`] instead
+    /// of spawning GPU setup inside [`Application::run`].
+    pub fn with_early_gpu(mut self, gpu: EarlyGpu) -> Self {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            self.early_gpu = gpu.pending;
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let _ = gpu;
+        self
     }
     /// Register a bundled font for every window before native text is shaped.
     pub fn font(mut self, font: zgx_gpu::text::FontData) -> Self {
@@ -859,7 +898,9 @@ impl Application {
         // sooner. Linux makes it with the first window, as it chooses an
         // adapter by its surface (and GL needs its display).
         #[cfg(any(target_os = "macos", windows))]
-        let early_gpu = zgx_gpu::GpuContext::prepare_in_background();
+        let early_gpu = self
+            .early_gpu
+            .unwrap_or_else(zgx_gpu::GpuContext::prepare_in_background);
         let mut event_loop = EventLoop::<Event>::with_user_event();
         // zgx installs a menu bar of its own (`app_menu`) as it resumes:
         // winit's would be made at launch only to be replaced, and would

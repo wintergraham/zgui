@@ -183,6 +183,67 @@ pub(crate) fn within(root: &std::path::Path, path: &std::path::Path) -> bool {
             .canonicalize()
             .map_or(true, |real| real.starts_with(root))
 }
+/// Per-load-pass cache of `canonicalize()` results for script roots, module
+/// parent directories, and checked module files so `require()` does not repeat
+/// full path canonicalization across hundreds of modules.
+#[derive(Default)]
+struct CanonicalCache {
+    dirs: HashMap<PathBuf, Option<PathBuf>>,
+    within_files: HashMap<(PathBuf, PathBuf), bool>,
+}
+impl CanonicalCache {
+    fn canonical_dir(&mut self, dir: &std::path::Path) -> PathBuf {
+        if let Some(cached) = self.dirs.get(dir) {
+            return cached.clone().unwrap_or_else(|| dir.to_path_buf());
+        }
+        let real = dir.canonicalize().ok();
+        let resolved = real.clone().unwrap_or_else(|| dir.to_path_buf());
+        self.dirs.insert(dir.to_path_buf(), real.clone());
+        if let Some(real) = real {
+            self.dirs.entry(real.clone()).or_insert(Some(real));
+        }
+        resolved
+    }
+    fn within(&mut self, root: &std::path::Path, path: &std::path::Path, files: Files) -> bool {
+        if !path.starts_with(root) {
+            return false;
+        }
+        if matches!(files, Files::Bundle(_)) {
+            return true;
+        }
+        let key = (root.to_path_buf(), path.to_path_buf());
+        if let Some(&allowed) = self.within_files.get(&key) {
+            return allowed;
+        }
+        let Some(parent) = path.parent() else {
+            return within(root, path);
+        };
+        let real_parent = if let Some(cached) = self.dirs.get(parent) {
+            cached.clone()
+        } else {
+            let real = parent.canonicalize().ok();
+            self.dirs.insert(parent.to_path_buf(), real.clone());
+            real
+        };
+        let Some(real_parent) = real_parent else {
+            return true;
+        };
+        if !real_parent.starts_with(root) {
+            self.within_files.insert(key, false);
+            return false;
+        }
+        let allowed = match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_symlink() => true,
+            Ok(_) => path.canonicalize().map_or(true, |real| real.starts_with(root)),
+            Err(_) => return true,
+        };
+        self.within_files.insert(key, allowed);
+        allowed
+    }
+}
+/// Timestamps captured from `File::metadata()` while reading scripts during a
+/// load pass (`None` once the load pass finishes).
+type StampCache = Rc<RefCell<Option<HashMap<PathBuf, Option<SystemTime>>>>>;
 /// `path` with `.` and `..` resolved in place, without touching the disk.
 pub(crate) fn normalize(path: &std::path::Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -835,6 +896,24 @@ impl Files {
             }),
         }
     }
+    /// Read `path` and, for disk files, capture its modification time from the
+    /// same open file descriptor (`fstat`) so the load pass needs no extra
+    /// `fs::metadata` pass over every loaded file.
+    fn read_stamped(self, path: &std::path::Path) -> std::io::Result<(Vec<u8>, Option<SystemTime>)> {
+        match self {
+            Files::Disk => {
+                use std::io::Read as _;
+                let mut file = std::fs::File::open(path)?;
+                let meta = file.metadata().ok();
+                let modified = meta.as_ref().and_then(|m| m.modified().ok());
+                let size = meta.map_or(0, |m| usize::try_from(m.len()).unwrap_or(0));
+                let mut bytes = Vec::with_capacity(size.saturating_add(1));
+                file.read_to_end(&mut bytes)?;
+                Ok((bytes, modified))
+            }
+            Files::Bundle(_) => self.read(path).map(|bytes| (bytes, None)),
+        }
+    }
     fn read_to_string(self, path: &std::path::Path) -> std::io::Result<String> {
         String::from_utf8(self.read(path)?).map_err(std::io::Error::other)
     }
@@ -883,13 +962,21 @@ impl Script {
             Script::Plugin { name, .. } => format!("plugin:{name}"),
         }
     }
-    /// Its source, or (from a bundle) its bytecode.
-    fn code(&self, files: Files) -> Result<Vec<u8>, String> {
+    /// Its path on disk, if loaded from a file.
+    fn path(&self) -> Option<&std::path::Path> {
+        match self {
+            Script::File(path) | Script::Plugin { path, .. } => Some(path),
+            Script::Inline { .. } => None,
+        }
+    }
+    /// Its source (or bytecode from a bundle), and its disk modification time
+    /// when read from disk.
+    fn code_stamped(&self, files: Files) -> Result<(Vec<u8>, Option<SystemTime>), String> {
         match self {
             Script::File(path) | Script::Plugin { path, .. } => files
-                .read(path)
+                .read_stamped(path)
                 .map_err(|e| format!("{}: {e}", path.display())),
-            Script::Inline { code, .. } => Ok(code.clone().into_bytes()),
+            Script::Inline { code, .. } => Ok((code.clone().into_bytes(), None)),
         }
     }
 }
@@ -932,24 +1019,25 @@ fn bytecode_cached(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     code.hash(&mut hasher);
     let path = dir.join(format!("{:016x}.luauc", hasher.finish()));
-    let stored = std::fs::read(&path).ok().and_then(|stored| {
-        let (len, rest) = stored.split_at_checked(8)?;
-        let len = usize::try_from(u64::from_le_bytes(len.try_into().ok()?)).ok()?;
-        let (source, bytecode) = rest.split_at_checked(len)?;
-        (source == code).then(|| bytecode.to_vec())
-    });
-    let cached = stored.and_then(|bytecode| lua.load(bytecode).set_name(name).into_function().ok());
-    if cached.is_some() {
-        return cached;
+    if let Ok(stored) = std::fs::read(&path)
+        && let Some((len, rest)) = stored.split_at_checked(8)
+        && let Ok(len_bytes) = len.try_into()
+        && let Ok(len) = usize::try_from(u64::from_le_bytes(len_bytes))
+        && let Some((source, bytecode)) = rest.split_at_checked(len)
+        && source == code
+        && let Ok(function) = lua.load(bytecode).set_name(name).into_function()
+    {
+        return Some(function);
     }
     let bytecode = build::compile(code).ok()?;
     let function = lua
-        .load(bytecode.clone())
+        .load(bytecode.as_slice())
         .set_name(name)
         .into_function()
         .ok()?;
     if std::fs::create_dir_all(dir).is_ok() {
-        let mut entry = (code.len() as u64).to_le_bytes().to_vec();
+        let mut entry = Vec::with_capacity(8 + code.len() + bytecode.len());
+        entry.extend_from_slice(&(code.len() as u64).to_le_bytes());
         entry.extend_from_slice(code);
         entry.extend_from_slice(&bytecode);
         let tmp = path.with_extension("tmp");
@@ -1903,9 +1991,11 @@ impl ScriptHost {
     pub fn reload(&self) -> Result<(), String> {
         self.0.commands.begin();
         self.0.windows.begin();
-        let loaded = self.load();
-        // After loading: the files it required are watched too.
-        *self.0.stamps.borrow_mut() = self.stamps();
+        let (loaded, stamps) = self.load();
+        // After loading: the files it required are watched too (stamped from
+        // the `fstat`s already taken while reading them, with no extra
+        // `fs::metadata` pass).
+        *self.0.stamps.borrow_mut() = stamps;
         match loaded {
             Ok(loaded) => {
                 let broken = (!loaded.broken.is_empty()).then(|| loaded.broken.join("\n"));
@@ -2061,7 +2151,7 @@ impl ScriptHost {
         allow(dead_code)
     )]
     fn watched_files(&self) -> Vec<PathBuf> {
-        let mut files: Vec<PathBuf> = self.stamps().into_iter().map(|(path, _)| path).collect();
+        let mut files = self.disk_paths(None);
         files.extend(self.0.assets.files());
         files.extend(zgx::theme::Themes::of(&self.0.runtime).files());
         files
@@ -2200,25 +2290,57 @@ impl ScriptHost {
         files.sort();
         files.into_iter().map(Script::File).collect()
     }
-    fn stamps(&self) -> Vec<(PathBuf, Option<SystemTime>)> {
-        let mut paths: Vec<_> = self
-            .scripts()
-            .into_iter()
-            .filter_map(|s| match s {
-                Script::File(path) | Script::Plugin { path, .. } => Some(path),
-                Script::Inline { .. } => None,
-            })
-            .collect();
-        if let Script::File(path) = &self.0.app {
-            paths.push(path.clone());
+    /// Every disk script and required module path that can change on disk.
+    /// Bundled scripts are excluded since they never change on disk.
+    fn disk_paths(&self, plugin_scripts: Option<&[Script]>) -> Vec<PathBuf> {
+        let bundle_root = match self.0.files {
+            Files::Bundle(bundle) => Some(bundle.root),
+            Files::Disk => None,
+        };
+        let is_disk = |path: &std::path::Path| bundle_root.is_none_or(|r| !path.starts_with(r));
+        let mut paths = Vec::new();
+        if bundle_root.is_none() {
+            let owned;
+            let scripts = match plugin_scripts {
+                Some(scripts) => scripts,
+                None => {
+                    owned = self.scripts();
+                    &owned
+                }
+            };
+            paths.extend(scripts.iter().filter_map(|s| s.path().map(PathBuf::from)));
+            if let Script::File(path) = &self.0.app {
+                paths.push(path.clone());
+            }
         }
         for script in self.0.managed.borrow().iter() {
-            if let Script::Plugin { path, .. } = script {
+            if let Script::Plugin { path, .. } = script
+                && is_disk(path)
+            {
                 paths.push(path.clone());
             }
         }
         paths.extend(self.0.required.borrow().iter().cloned());
         paths
+    }
+    fn stamps_from(
+        &self,
+        plugin_scripts: &[Script],
+        seen: &HashMap<PathBuf, Option<SystemTime>>,
+    ) -> Vec<(PathBuf, Option<SystemTime>)> {
+        self.disk_paths(Some(plugin_scripts))
+            .into_iter()
+            .map(|path| {
+                let modified = match seen.get(&path) {
+                    Some(&modified) => modified,
+                    None => std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+                };
+                (path, modified)
+            })
+            .collect()
+    }
+    fn stamps(&self) -> Vec<(PathBuf, Option<SystemTime>)> {
+        self.disk_paths(None)
             .into_iter()
             .map(|path| {
                 let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -2227,17 +2349,31 @@ impl ScriptHost {
             .collect()
     }
 
-    fn load(&self) -> Result<Loaded, String> {
+    fn load(&self) -> (Result<Loaded, String>, Vec<(PathBuf, Option<SystemTime>)>) {
         self.0.required.borrow_mut().clear();
+        let canon = Rc::new(RefCell::new(CanonicalCache::default()));
+        let seen: StampCache = Rc::new(RefCell::new(Some(HashMap::new())));
+        let files = self.scripts();
+        let result = self.load_with(&files, &canon, &seen);
+        let seen = seen.borrow_mut().take().unwrap_or_default();
+        let stamps = self.stamps_from(&files, &seen);
+        (result, stamps)
+    }
+
+    fn load_with(
+        &self,
+        files: &[Script],
+        canon: &Rc<RefCell<CanonicalCache>>,
+        seen: &StampCache,
+    ) -> Result<Loaded, String> {
         let mut vms = Vec::new();
         let mut slots = node::Slots::new();
-        let files = self.scripts();
         let mut broken = Vec::new();
         let managed = self.0.managed.borrow().clone();
-        for script in self.0.plugins.iter().chain(&files).chain(&managed) {
+        for script in self.0.plugins.iter().chain(files).chain(&managed) {
             // A plugin that fails is left out, not the app: the error is
             // reported, and the app and the other plugins load.
-            let (vm, root, contributions) = match self.run(script, true) {
+            let (vm, root, contributions) = match self.run(script, true, canon, seen) {
                 Ok(ran) => ran,
                 Err(error) => {
                     broken.push(error);
@@ -2256,7 +2392,7 @@ impl ScriptHost {
             }
             vms.push(vm);
         }
-        let (vm, root, contributions) = self.run(&self.0.app, false)?;
+        let (vm, root, contributions) = self.run(&self.0.app, false, canon, seen)?;
         for (slot, owner, node) in contributions {
             slots.entry(slot).or_default().push((owner, node));
         }
@@ -2306,10 +2442,22 @@ impl ScriptHost {
     /// directory, a directory as its `init.luau`; a bare `"card"` from the
     /// script's directory. Modules stay inside the script's directory, run
     /// once and return what they return; a change to one reloads the scripts.
-    fn install_require(&self, lua: &Lua, dir: Option<PathBuf>, files: Files) -> mlua::Result<()> {
+    fn install_require(
+        &self,
+        lua: &Lua,
+        dir: Option<PathBuf>,
+        files: Files,
+        canon: Rc<RefCell<CanonicalCache>>,
+        seen: StampCache,
+    ) -> mlua::Result<()> {
         let host = Rc::downgrade(&self.0);
+        let cache = self.0.bytecode_cache.clone();
         let modules: Rc<RefCell<HashMap<PathBuf, Option<mlua::Value>>>> = Rc::default();
-        let root = dir.map(|d| d.canonicalize().unwrap_or(d));
+        let resolved: Rc<RefCell<HashMap<PathBuf, PathBuf>>> = Rc::default();
+        let root = dir.map(|d| match files {
+            Files::Disk => canon.borrow_mut().canonical_dir(&d),
+            Files::Bundle(_) => normalize(&d),
+        });
         let aliases = root
             .as_deref()
             .map(|root| read_aliases(root, files))
@@ -2356,30 +2504,44 @@ impl ScriptHost {
             } else {
                 root.join(&name)
             };
-            let mut path = normalize(&joined);
+            let normalized = normalize(&joined);
+            if let Some(path) = resolved.borrow().get(&normalized)
+                && let Some(Some(value)) = modules.borrow().get(path)
+            {
+                return Ok(value.clone());
+            }
+            let mut path = normalized.clone();
             if files.is_dir(&path) {
                 path = path.join("init.luau");
             } else if path.extension().is_none() {
                 path.set_extension("luau");
             }
-            if !within(root, &path) {
+            if !canon.borrow_mut().within(root, &path, files) {
                 return Err(fail(
                     "modules come from the script's directory or below".into(),
                 ));
             }
             match modules.borrow().get(&path) {
-                Some(Some(value)) => return Ok(value.clone()),
+                Some(Some(value)) => {
+                    resolved.borrow_mut().insert(normalized, path);
+                    return Ok(value.clone());
+                }
                 Some(None) => return Err(fail("a require cycle".into())),
                 None => {}
             }
             // A module loaded after startup is read, compiled and run in the
             // middle of whatever needed it: with ZGX_PROFILE, slow ones say so.
             let loading = zgx::profile::enabled().then(std::time::Instant::now);
-            let code = files
-                .read(&path)
+            let (code, modified) = files
+                .read_stamped(&path)
                 .map_err(|e| fail(format!("{}: {e}", path.display())))?;
-            if let Some(host) = host.upgrade() {
-                host.required.borrow_mut().push(path.clone());
+            if matches!(files, Files::Disk) {
+                if let Some(host) = host.upgrade() {
+                    host.required.borrow_mut().push(path.clone());
+                }
+                if let Some(map) = seen.borrow_mut().as_mut() {
+                    map.insert(path.clone(), modified);
+                }
             }
             modules.borrow_mut().insert(path.clone(), None);
             // Named by its path in the root: errors show it, and its own
@@ -2389,7 +2551,6 @@ impl ScriptHost {
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .into_owned();
-            let cache = host.upgrade().and_then(|h| h.bytecode_cache.clone());
             let value = match eval_chunk(lua, files, cache.as_deref(), format!("@{chunk}"), code) {
                 Ok(mlua::Value::Nil) => mlua::Value::Boolean(true),
                 Ok(value) => value,
@@ -2398,7 +2559,8 @@ impl ScriptHost {
                     return Err(e);
                 }
             };
-            modules.borrow_mut().insert(path, Some(value.clone()));
+            modules.borrow_mut().insert(path.clone(), Some(value.clone()));
+            resolved.borrow_mut().insert(normalized, path);
             if let Some(took) = loading.map(|at| at.elapsed()).filter(|t| t.as_millis() >= 5) {
                 eprintln!("profile require {chunk}: {:.1} ms (its own requires included)", took.as_secs_f64() * 1e3);
             }
@@ -2409,7 +2571,13 @@ impl ScriptHost {
 
     /// Run `script`: the application's, or a `plugin` (sandboxed further:
     /// only what the host grants it).
-    fn run(&self, script: &Script, plugin: bool) -> Result<Ran, String> {
+    fn run(
+        &self,
+        script: &Script,
+        plugin: bool,
+        canon: &Rc<RefCell<CanonicalCache>>,
+        seen: &StampCache,
+    ) -> Result<Ran, String> {
         let name = script.name();
         let fail = |error: mlua::Error| describe(&name, &error);
         // A plugin outside the app's bundle reads from the disk.
@@ -2433,7 +2601,13 @@ impl ScriptHost {
         } else {
             Grants::All
         });
-        let code = script.code(files)?;
+        let (code, modified) = script.code_stamped(files)?;
+        if matches!(files, Files::Disk)
+            && let Some(path) = script.path()
+            && let Some(map) = seen.borrow_mut().as_mut()
+        {
+            map.insert(path.to_path_buf(), modified);
+        }
         #[cfg(all(luau_asserts, not(debug_assertions)))]
         warning(
             Some(&self.0.warnings),
@@ -2528,7 +2702,7 @@ impl ScriptHost {
         opens::install(&lua, &ui, self.0.opens.clone(), plugin).map_err(fail)?;
         ui.set_readonly(true);
         anime::api::install(&lua).map_err(fail)?;
-        self.install_require(&lua, script.dir(), files)
+        self.install_require(&lua, script.dir(), files, canon.clone(), seen.clone())
             .map_err(fail)?;
         lua.sandbox(true).map_err(fail)?;
         // Building runs untracked: reading state while describing the tree
