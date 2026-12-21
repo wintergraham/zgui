@@ -8320,10 +8320,15 @@ impl Scene {
         self.repaints_read.set(true);
         (self.repaints_from..=self.repaint_flushes, &self.repaints)
     }
-    /// Whether any container fades edges its content overflows (those
-    /// fades follow scrolling without repainting the container).
+    /// Whether any visible container fades edges its content overflows (those
+    /// fades follow scrolling without repainting the container). Hidden or
+    /// clipped-out chrome containers are ignored.
     pub fn has_overflow_fades(&self) -> bool {
-        !self.overflow_fades.is_empty()
+        self.overflow_fades.keys().any(|&id| {
+            self.layout_visible(id)
+                && self.world(id).1.opacity > 0.
+                && self.visible_bounds(id).is_some()
+        })
     }
     /// Whether `id` is `ancestor` or inside it.
     pub fn is_within(&self, mut id: NodeId, ancestor: NodeId) -> bool {
@@ -8366,8 +8371,15 @@ impl Scene {
             let Some(&before) = self.overflow_fades.get(&id) else {
                 continue;
             };
+            if !self.layout_visible(id) {
+                continue;
+            }
             let (bounds, effects, clip) = self.world(id);
-            if effects.opacity <= 0. {
+            if effects.opacity <= 0.
+                || bounds.width <= 0.
+                || bounds.height <= 0.
+                || clip.is_some_and(|clip| clip.intersection(bounds).is_none())
+            {
                 continue;
             }
             let node = self.node(id);

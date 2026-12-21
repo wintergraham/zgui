@@ -550,6 +550,11 @@ impl Panel {
         self.screen = None;
         self.revision = None;
         if let Some(renderer) = &mut self.renderer {
+            // Clear plane rect so reusing this pooled panel at the same bounds
+            // re-triggers resize, then shrink swap chain & retained target to
+            // 1x1 so hidden pooled popups don't pin full-size VRAM.
+            renderer.clear_plane();
+            renderer.resize(1, 1);
             renderer.trim();
         }
     }

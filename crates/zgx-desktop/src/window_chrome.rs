@@ -161,7 +161,9 @@ pub(crate) fn set_opaque(window: &winit::window::Window, background: Option<zgx:
     if let Some(window) = mac::ns_window(window) {
         mac::set_opaque(&window, background);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    win::set_opaque(window, background.is_some());
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (window, background);
 }
 
@@ -303,6 +305,9 @@ mod win {
         /// The window runs right to left (the user's language,
         /// `ZGX_DIRECTION`): its buttons are at its top left.
         rtl: bool,
+        /// The glass backdrop configured for the window, if any, so
+        /// `set_opaque(false)` can re-apply margins and backdrop.
+        glass: Option<Glass>,
         /// The buttons show: not in fullscreen, where a window has none.
         shown: Cell<bool>,
         /// The system's settings or colours changed (high contrast, the
@@ -386,6 +391,52 @@ mod win {
                 &kind as *const _ as *const _,
                 size_of_val(&kind) as u32,
             );
+        }
+    }
+
+    /// Toggle Windows DWM backdrop and extended client-area margins: when
+    /// `opaque` is true, disable the system backdrop (`DWMSBT_NONE` = 1) and
+    /// reset margins to 0 so DWM stops running Acrylic/Mica blur and can
+    /// promote the window to DirectFlip/MPO; when `opaque` is false, re-apply
+    /// `frost()` if the window was created with `glass`.
+    pub(super) fn set_opaque(window: &Window, opaque: bool) {
+        let Some(hwnd) = hwnd(window) else {
+            return;
+        };
+        if opaque {
+            let margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            };
+            // DWMSBT_NONE = 1
+            let none = DWM_SYSTEMBACKDROP_TYPE(1);
+            // SAFETY: our own window; each attribute is given its own size.
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &none as *const _ as *const _,
+                    size_of_val(&none) as u32,
+                );
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            }
+        } else {
+            let glass = CAPTIONS.with(|captions| {
+                captions
+                    .borrow()
+                    .iter()
+                    .find(|(w, _)| *w == hwnd.0 as usize)
+                    .and_then(|(_, caption)| caption.glass)
+            });
+            if let Some(glass) = glass {
+                frost(
+                    hwnd,
+                    glass,
+                    window.theme() != Some(winit::window::Theme::Light),
+                );
+            }
         }
     }
 
@@ -729,6 +780,7 @@ mod win {
             frameless,
             buttons: titlebar == Titlebar::Inset,
             rtl: rtl(),
+            glass,
             shown: Cell::new(true),
             settings_changed: Cell::new(false),
             hovered: Cell::new(None),
@@ -2165,10 +2217,11 @@ mod mac {
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
-        // Behind-window blending, always active.
+        // Behind-window blending, active while the window is active so
+        // backgrounded windows don't force WindowServer Gaussian blur.
         effect.setMaterial(NSVisualEffectMaterial(glass.material.appkit_value()));
         effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-        effect.setState(NSVisualEffectState::Active);
+        effect.setState(NSVisualEffectState::FollowsWindowActiveState);
         effect.setWantsLayer(true);
         if let Some(layer) = effect.layer() {
             layer.setCornerRadius(radius(window));

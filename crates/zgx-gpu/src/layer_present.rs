@@ -33,7 +33,16 @@ use objc2_metal::{
     MTLTextureUsage,
 };
 use objc2_quartz_core::{CAAutoresizingMask, CALayer, CATransaction};
-use std::{cell::Cell, ffi::c_void, ptr::null, rc::Rc};
+use std::{
+    cell::Cell,
+    ffi::c_void,
+    ptr::null,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 /// A surface the renderer draws into and a layer shows.
 pub(crate) struct Buffer {
@@ -399,6 +408,8 @@ pub(crate) struct Layer {
     video: Option<Video>,
     /// What the layers were last given, so a frame sets only what changed.
     opaque: Cell<bool>,
+    /// Cancellation flag for `ZGX_PRESENT_LOG`'s 4 ms GCD `Sampler` timer.
+    sampler_alive: Option<Arc<AtomicBool>>,
 }
 /// Hides the plain layer's tiles once the video layer above it shows a
 /// frame: until then they show the frame before; after, under a window's
@@ -472,6 +483,7 @@ impl Uncover {
 struct Sampler {
     host: Retained<CALayer>,
     last: String,
+    alive: Arc<AtomicBool>,
 }
 impl Sampler {
     fn schedule(self: Box<Self>) {
@@ -490,6 +502,9 @@ impl Sampler {
     extern "C" fn run(context: *mut c_void) {
         // SAFETY: `schedule` passed a boxed `Sampler`, for this call alone.
         let mut this = unsafe { Box::from_raw(context.cast::<Sampler>()) };
+        if !this.alive.load(Ordering::Acquire) {
+            return;
+        }
         let state = describe(&this.host);
         if state != this.last {
             crate::present_log::log(|| format!("layers {state}"));
@@ -723,13 +738,18 @@ impl Layer {
         let plain = CALayer::new();
         fill(&plain, host, false);
         transaction(|| host.addSublayer(&plain));
-        if crate::present_log::enabled() {
+        let sampler_alive = if crate::present_log::enabled() {
+            let alive = Arc::new(AtomicBool::new(true));
             Box::new(Sampler {
                 host: host.retain(),
                 last: String::new(),
+                alive: alive.clone(),
             })
             .schedule();
-        }
+            Some(alive)
+        } else {
+            None
+        };
         Self {
             host: host.retain(),
             plain,
@@ -739,6 +759,7 @@ impl Layer {
             video: None,
             tiles: Vec::new(),
             opaque: Cell::new(false),
+            sampler_alive,
         }
     }
     /// Shows `buffer`'s tile on the plain layer, made (its contents set) the
@@ -912,6 +933,9 @@ impl Layer {
 }
 impl Drop for Layer {
     fn drop(&mut self) {
+        if let Some(alive) = &self.sampler_alive {
+            alive.store(false, Ordering::Release);
+        }
         self.generation.set(self.generation.get() + 1);
         transaction(|| {
             if let Some(video) = &self.video {

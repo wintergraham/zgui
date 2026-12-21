@@ -74,6 +74,37 @@ pub(crate) fn drive(
             // The scene's change count just before the last write that
             // changed the value (`zgx::scene::changes`).
             let mut wrote: Option<u64> = None;
+            let is_unseen = || {
+                let Some(handle) = target.as_ref().and_then(|cell| cell.get()) else {
+                    return Some(false);
+                };
+                let scene = handle.scene()?;
+                let scene = scene.borrow();
+                let id = handle.node();
+                if !scene.contains(id) {
+                    return None;
+                }
+                // A translation or size can bring itself on screen,
+                // opacity can lift itself from zero, and a parent's
+                // children can paint outside its own box.
+                let paint_only = matches!(
+                    prop,
+                    Prop::Brightness
+                        | Prop::Contrast
+                        | Prop::Saturate
+                        | Prop::Tint
+                        | Prop::Bg
+                        | Prop::TextColor
+                );
+                Some(
+                    !scene.layout_visible(id)
+                        || scene.ancestors(id).any(|a| scene.effects(a).opacity <= 0.)
+                        || (paint_only
+                            && scene.children(id).is_empty()
+                            && scene.popups().is_empty()
+                            && scene.visible_bounds(id).is_none()),
+                )
+            };
             loop {
                 // That write drew nothing, and nothing else changed on screen
                 // since: whatever reads the value is out of sight (or the
@@ -84,45 +115,28 @@ pub(crate) fn drive(
                 {
                     zgx::scene::changed_since(before).await;
                 }
-                // As in anime, keep a low-rate visibility probe. The phase
-                // still follows display time when the node reappears.
-                let rate = if unseen {
-                    Some(fps.unwrap_or(4.).min(4.))
-                } else {
-                    fps
-                };
-                let frame = match rate {
+                // Park at 0 Hz while the target is hidden/unseen so hidden
+                // loops do not keep FrameClock / CVDisplayLink / compositor
+                // clock awake; resume immediately once a scene change makes
+                // the target visible again.
+                while unseen {
+                    zgx::scene::changed_since(zgx::scene::changes()).await;
+                    match is_unseen() {
+                        Some(still_unseen) => unseen = still_unseen,
+                        None => return,
+                    }
+                }
+                let frame = match fps {
                     Some(hz) => frames.next().max_rate(hz).await,
                     None => frames.next().await,
                 };
-                if let Some(handle) = target.as_ref().and_then(|cell| cell.get()) {
-                    let Some(scene) = handle.scene() else { return };
-                    let scene = scene.borrow();
-                    let id = handle.node();
-                    if !scene.contains(id) {
-                        return;
-                    }
-                    // A translation or size can bring itself on screen,
-                    // opacity can lift itself from zero, and a parent's
-                    // children can paint outside its own box.
-                    let paint_only = matches!(
-                        prop,
-                        Prop::Brightness
-                            | Prop::Contrast
-                            | Prop::Saturate
-                            | Prop::Tint
-                            | Prop::Bg
-                            | Prop::TextColor
-                    );
-                    unseen = !scene.layout_visible(id)
-                        || scene.ancestors(id).any(|a| scene.effects(a).opacity <= 0.)
-                        || (paint_only
-                            && scene.children(id).is_empty()
-                            && scene.popups().is_empty()
-                            && scene.visible_bounds(id).is_none());
-                    if unseen {
+                match is_unseen() {
+                    Some(true) => {
+                        unseen = true;
                         continue;
                     }
+                    Some(false) => {}
+                    None => return,
                 }
                 let cycles = frame.time.saturating_duration_since(start).as_secs_f32() * 1000. / ms;
                 let phase = if yoyo {

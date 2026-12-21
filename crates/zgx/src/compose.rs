@@ -4332,6 +4332,7 @@ fn open_element(
             value,
             environment.typography.clone(),
             environment.services.get::<TaskRunner>(),
+            environment.services.get::<crate::frame::FrameClock>(),
         );
     }
     if let Some((value, range, step)) = slider_state {
@@ -5187,6 +5188,7 @@ fn mount_progress(
     value: Signal<f32>,
     typography: Signal<Typography>,
     runner: Option<Rc<TaskRunner>>,
+    frames: Option<Rc<crate::frame::FrameClock>>,
 ) {
     use crate::scene::{Style, Transform};
     let size = ui.observe_content_size(root);
@@ -5205,6 +5207,8 @@ fn mount_progress(
     );
     let theme = ui.theme_scope();
     let scene = ui.scene.clone();
+    let scene_for_task = ui.scene.clone();
+    let presented = ui.observe_presentation();
     let semantics = ui.semantics.clone();
     let sweeping: Rc<RefCell<Option<TaskToken>>> = Rc::default();
     // Where the sweep is, 0 to 1 across: a task moves it a frame at a time.
@@ -5216,6 +5220,7 @@ fn mount_progress(
         if !indeterminate && raw != normalized {
             value.set(normalized);
         }
+        let is_presented = presented.get();
         let (width, height) = size.get();
         let mut scene = scene.borrow_mut();
         let geometry = Style {
@@ -5255,14 +5260,53 @@ fn mount_progress(
                     y: 0.,
                 },
             );
-            if sweeping.borrow().is_none()
+            if !is_presented {
+                sweeping.borrow_mut().take();
+            } else if sweeping.borrow().is_none()
                 && let Some(runner) = &runner
             {
                 let (phase, start) = (phase.clone(), std::time::Instant::now());
+                let (scene_task, frames_task, presented_task) = (
+                    scene_for_task.clone(),
+                    frames.clone(),
+                    presented.clone(),
+                );
                 *sweeping.borrow_mut() = Some(runner.spawn(Box::pin(async move {
                     loop {
-                        crate::timer::sleep(std::time::Duration::from_millis(16)).await;
-                        let t = (start.elapsed().as_secs_f32() / SWEEP.as_secs_f32()).fract();
+                        loop {
+                            let state = {
+                                let scene = scene_task.borrow();
+                                if !scene.contains(root) {
+                                    None
+                                } else {
+                                    Some(
+                                        !presented_task.with_untracked(|p| *p)
+                                            || !scene.layout_visible(root)
+                                            || scene.visible_bounds(root).is_none(),
+                                    )
+                                }
+                            };
+                            match state {
+                                None => return,
+                                Some(false) => break,
+                                Some(true) => {
+                                    let since = crate::scene::changes();
+                                    crate::scene::changed_since(since).await;
+                                }
+                            }
+                        }
+                        let t = match &frames_task {
+                            Some(frames) => {
+                                let frame = frames.next().max_rate(30.).await;
+                                (frame.time.saturating_duration_since(start).as_secs_f32()
+                                    / SWEEP.as_secs_f32())
+                                .fract()
+                            }
+                            None => {
+                                crate::timer::sleep(std::time::Duration::from_millis(33)).await;
+                                (start.elapsed().as_secs_f32() / SWEEP.as_secs_f32()).fract()
+                            }
+                        };
                         phase.set(t);
                     }
                 })));

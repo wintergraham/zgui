@@ -54,9 +54,13 @@ struct Clip {
 /// and the visual the overlay renderer presents into.
 struct Composition {
     device: IDCompositionDevice,
-    _target: IDCompositionTarget,
+    target: IDCompositionTarget,
     root: IDCompositionVisual,
     overlay: IDCompositionVisual,
+    /// Whether `root` is currently attached to the topmost `target`.
+    /// Detached (`SetRoot(None)`) whenever no overlay is shown so DWM can
+    /// promote child HWNDs (CEF) to DirectFlip/MPO.
+    attached: bool,
     /// The overlay visual is in the tree, at this device-pixel offset.
     shown: Option<(f32, f32)>,
 }
@@ -209,17 +213,19 @@ impl Surfaces {
     fn composition(parent: HWND) -> windows::core::Result<Composition> {
         unsafe {
             let device: IDCompositionDevice = DCompositionCreateDevice2(None)?;
-            // Topmost: above the window's child windows.
+            // Topmost: above the window's child windows. Leave its root
+            // detached until an overlay actually needs to paint so DWM can
+            // promote child HWNDs to DirectFlip/MPO.
             let target = device.CreateTargetForHwnd(parent, true)?;
             let root = device.CreateVisual()?;
-            target.SetRoot(&root)?;
             let overlay = device.CreateVisual()?;
             device.Commit()?;
             Ok(Composition {
                 device,
-                _target: target,
+                target,
                 root,
                 overlay,
+                attached: false,
                 shown: None,
             })
         }
@@ -295,20 +301,27 @@ impl Surfaces {
         self.holes = holes;
         changed
     }
-    /// Show the overlay visual at `rect` (window points), or take it out.
+    /// Show the overlay visual at `rect` (window points), or take it out and
+    /// detach the topmost target root so DWM can promote child HWNDs to MPO.
     pub fn show_overlay(&mut self, rect: Option<Rect>) {
         let scale = self.scale();
         let Some(composition) = &mut self.composition else {
             return;
         };
         let wanted = rect.map(|rect| ((rect.x * scale).floor(), (rect.y * scale).floor()));
-        if wanted == composition.shown {
+        if wanted == composition.shown && wanted.is_some() == composition.attached {
             return;
         }
         unsafe {
             match (wanted, composition.shown) {
-                (None, Some(_)) => {
-                    let _ = composition.root.RemoveVisual(&composition.overlay);
+                (None, shown) => {
+                    if shown.is_some() {
+                        let _ = composition.root.RemoveVisual(&composition.overlay);
+                    }
+                    if composition.attached {
+                        let _ = composition.target.SetRoot(None);
+                        composition.attached = false;
+                    }
                 }
                 (Some((x, y)), shown) => {
                     let _ = composition.overlay.SetOffsetX2(x);
@@ -316,8 +329,11 @@ impl Surfaces {
                     if shown.is_none() {
                         let _ = composition.root.AddVisual(&composition.overlay, true, None);
                     }
+                    if !composition.attached {
+                        let _ = composition.target.SetRoot(&composition.root);
+                        composition.attached = true;
+                    }
                 }
-                (None, None) => {}
             }
         }
         composition.shown = wanted;

@@ -561,6 +561,12 @@ impl NativeHost {
             overlay.trim();
         }
     }
+    /// Release additional GPU memory while the window is hidden/occluded.
+    pub fn trim_hidden(&mut self) {
+        if let Some(overlay) = &mut self.overlay {
+            overlay.trim_hidden();
+        }
+    }
 }
 
 /// Windows without the `webview2` feature: native views are child windows of
@@ -704,6 +710,19 @@ impl NativeHost {
     /// hide a window whose replacement has had a refresh to reach the screen.
     pub fn flush(&mut self) {
         const REFRESH: std::time::Duration = std::time::Duration::from_millis(17);
+        // If overlay nodes disappeared without producing base-plane damage,
+        // still detach the topmost overlay target immediately so DWM can
+        // promote child HWNDs back to DirectFlip/MPO.
+        if self.overlay_live && !self.split.has_overlay() {
+            if let Some(surfaces) = &mut self.surfaces {
+                surfaces.show_overlay(None);
+                surfaces.commit();
+            }
+            if let Some(overlay) = &mut self.overlay {
+                overlay.trim();
+            }
+            self.overlay_live = false;
+        }
         if self.pending
             || self
                 .retire_since
@@ -724,6 +743,12 @@ impl NativeHost {
             && let Some(overlay) = &mut self.overlay
         {
             overlay.trim();
+        }
+    }
+    /// Release additional GPU memory while the window is hidden/occluded.
+    pub fn trim_hidden(&mut self) {
+        if let Some(overlay) = &mut self.overlay {
+            overlay.trim_hidden();
         }
     }
 }
@@ -810,6 +835,7 @@ impl NativeHost {
         self.surfaces.as_ref().is_some_and(x11::Surfaces::has_keyboard)
     }
     pub fn trim(&mut self) {}
+    pub fn trim_hidden(&mut self) {}
 }
 
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
@@ -843,6 +869,7 @@ impl NativeHost {
     pub fn flush(&mut self) {}
     pub fn sync_focus(&mut self, _: &Ui) {}
     pub fn trim(&mut self) {}
+    pub fn trim_hidden(&mut self) {}
 }
 
 /// The overlay surface's box for overlay paint covering `needed`: the

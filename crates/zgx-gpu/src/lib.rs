@@ -2533,6 +2533,11 @@ impl FillCache {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(source, pipeline);
     }
 }
+impl Drop for FillCache {
+    fn drop(&mut self) {
+        zgx::decoration::made_shaders::wake();
+    }
+}
 /// A shader fill's pipeline from its source, if it compiles.
 fn compile_fill(device: &wgpu::Device, layout: &wgpu::PipelineLayout, user: &str) -> Option<wgpu::RenderPipeline> {
     let source = fill_source(user);
@@ -2637,8 +2642,9 @@ fn compile_made_fills(
             let mut seen = 0;
             let mut sent = std::collections::HashSet::new();
             loop {
-                let made =
-                    zgx::decoration::made_shaders::after(seen, std::time::Duration::from_secs(5));
+                let made = zgx::decoration::made_shaders::wait_after(seen, || {
+                    alive.strong_count() == 0
+                });
                 seen += made.len();
                 for (source, layer) in made {
                     if sent.insert((source.clone(), layer)) {
@@ -3373,6 +3379,11 @@ pub struct GpuRenderer {
     /// Image textures: each bound for the quads, its size in bytes, and,
     /// where the CPU wrote its texels, the texture (see `render_direct`).
     images: FxHashMap<u64, (wgpu::BindGroup, usize, Option<wgpu::Texture>)>,
+    /// Last `image_frame` each image ID was used in, for LRU eviction when
+    /// approaching `IMAGE_BUDGET` or `MAX_IMAGES`.
+    image_used: FxHashMap<u64, u64>,
+    /// Monotonic counter incremented once per `render_once` to stamp image use.
+    image_frame: u64,
     /// Images uploaded smaller than their pixels (`fit_texture`), and images
     /// left out of a frame (`ensure_image`), counted for tests and reports.
     images_fitted: usize,
@@ -3947,6 +3958,8 @@ impl GpuRenderer {
             visible_glyphs: Vec::new(),
             background: Color(0, 0, 0, 0),
             images: FxHashMap::default(),
+            image_used: FxHashMap::default(),
+            image_frame: 0,
             images_fitted: 0,
             images_dropped: 0,
             image_dropped_logged: None,
@@ -4014,35 +4027,64 @@ impl GpuRenderer {
             images_dropped: self.images_dropped,
         }
     }
-    /// At the first frame, a swap chain made opaque under a background that
-    /// lets what is behind show is made again with alpha. (One with alpha
-    /// under an opaque background is right as it is, if dearer to compose.)
+    /// Match the swap chain's alpha mode to `self.background.3` (opaque when
+    /// 255, translucent otherwise), switching both ways (`Opaque <-> PreMultiplied`)
+    /// whenever opacity changes: DXGI keeps a swap chain's alpha mode for its
+    /// life, so changing it remakes the swap chain.
     #[cfg(windows)]
     fn match_background(&mut self) -> Result<(), GpuError> {
         if std::mem::replace(&mut self.background_matched, true) {
             return Ok(());
         }
-        let opaque = self
-            .config
-            .as_ref()
-            .is_some_and(|c| c.alpha_mode == wgpu::CompositeAlphaMode::Opaque);
-        if !opaque || self.background.3 == 255 {
+        let Some(config) = &self.config else {
+            return Ok(());
+        };
+        let want_opaque = self.background.3 == 255;
+        let is_opaque = config.alpha_mode == wgpu::CompositeAlphaMode::Opaque;
+        if want_opaque == is_opaque {
             return Ok(());
         }
+        let target_mode = if want_opaque {
+            let supports_opaque = self.layer_present.is_some()
+                || self.surface.as_ref().is_some_and(|s| {
+                    s.get_capabilities(&self.context.inner.adapter)
+                        .alpha_modes
+                        .contains(&wgpu::CompositeAlphaMode::Opaque)
+                });
+            if !supports_opaque {
+                return Ok(());
+            }
+            wgpu::CompositeAlphaMode::Opaque
+        } else {
+            self.translucent_alpha
+        };
         if let Some(config) = &mut self.config {
-            config.alpha_mode = self.translucent_alpha;
+            if config.alpha_mode == target_mode {
+                return Ok(());
+            }
+            config.alpha_mode = target_mode;
+            self.present_unpremultiplies = unpremultiplies(config);
             diagnostics::presenting(presentation(self.layer_present.is_some(), config));
         }
-        // Its own swap chain is made again with alpha, before a buffer of it
-        // becomes the target (`begin_layer_frame`).
+        // Flush any open commands referencing old swap-chain buffers before
+        // releasing or recreating the swap chain.
+        self.flush_pending();
+        // Its own swap chain is made again with the new alpha mode, before a
+        // buffer of it becomes the target (`begin_layer_frame`).
         if let Some(present) = &mut self.layer_present
             && let Some(chain) = present.chain.take()
         {
+            self.target = texture(&self.device, 1, 1, 1, "retained output placeholder");
+            self.view = self.target.create_view(&Default::default());
+            self.target_copy_bind = None;
+            present.current = None;
+            present.changed.clear();
+            present.catch_up.clear();
             chain.release(present.buffers.drain(..).map(|(buffer, _)| buffer));
             present.shown = None;
             present.history.clear();
-            // Only before the first frame, which draws it whole.
-            present.chain = Some(chain.remade(true)?);
+            present.chain = Some(chain.remade(!want_opaque)?);
+            self.fresh = true;
             return Ok(());
         }
         // The old swap chain, and the window's composition target with it,
@@ -4050,6 +4092,7 @@ impl GpuRenderer {
         self.surface = None;
         surface::SurfaceSource::recreate(self)?;
         surface::SurfaceSource::configure(self);
+        self.fresh = true;
         Ok(())
     }
     /// Whether its window's swap chain presents opaque (the compositor
@@ -4062,6 +4105,10 @@ impl GpuRenderer {
         if self.background != color {
             self.background = color;
             self.fresh = true;
+            #[cfg(windows)]
+            {
+                self.background_matched = false;
+            }
         }
     }
     /// The GPU adapter it renders with.
@@ -4136,6 +4183,7 @@ impl GpuRenderer {
         self.height = height;
         self.spare = None;
         self.target_copy_bind = None;
+        self.backdrops.clear();
         // A surface of the renderer's own becomes the target
         // (`begin_layer_frame`), resized there on Windows.
         #[cfg(own_surfaces)]
@@ -4374,6 +4422,7 @@ impl GpuRenderer {
         if damage.is_empty() && !self.fresh && self.copies.is_empty() {
             return Ok(GpuStats::default());
         }
+        self.image_frame = self.image_frame.wrapping_add(1);
         // Visit only subtrees that paint inside the damage the frame will
         // actually repaint. When visible backdrop blurs exist, expand the
         // cull regions by any intersecting blur rects (`blur_damage`) so
@@ -4416,7 +4465,13 @@ impl GpuRenderer {
             }
             regions
         });
-        if blur || self.fresh {
+        let blur_touched = blur
+            && merged.as_ref().is_none_or(|regions| {
+                regions
+                    .iter()
+                    .any(|region| visible_blurs.iter().any(|(b, _)| region.intersects(*b)))
+            });
+        if blur_touched || self.fresh {
             self.kept = None;
         }
         if start.is_some_and(|root| !scene.contains(root)) {
@@ -4425,7 +4480,8 @@ impl GpuRenderer {
         // Only leaves repainted since the window was drawn whole: their
         // instances patched in place, the rest drawn as they were.
         let unpatched = self.kept.as_ref().is_some_and(|kept| !kept.patched);
-        if let Some(regions) = &merged
+        if !blur_touched
+            && let Some(regions) = &merged
             && let Some(stats) = self.render_kept(scene, damage, regions, viewport)?
         {
             self.unpatched_keeps = 0;
@@ -4472,7 +4528,7 @@ impl GpuRenderer {
             && start.is_none()
             && !self.in_layer
             && !self.atlas_filling()
-            && !blur
+            && (!blur_touched || self.fresh)
             && (self.fresh
                 || was_patched
                 || patchable >= KEEP_AGAIN
@@ -4588,6 +4644,7 @@ impl GpuRenderer {
                 cache.retain(&live_images);
             }
             self.images.retain(|id, _| live_images.contains(id));
+            self.image_used.retain(|id, _| live_images.contains(id));
             if let Some(effects) = &mut self.effects {
                 effects.retain_masks(&live_images);
             }
@@ -5231,10 +5288,16 @@ impl GpuRenderer {
             || self.in_layer
             || !self.effect_jobs.is_empty()
             || kept.fade_revision != scene.fade_revision()
-            || scene.has_visible_backdrop_blur()
             || self.atlas_filling()
         {
             return Ok(self.recycle_kept(*kept));
+        }
+        // Keep images referenced by the kept frame stamped for this frame so
+        // LRU eviction during subtree splices cannot evict them.
+        for draw in &kept.draws {
+            if let Some(id) = draw.image {
+                self.image_used.insert(id, self.image_frame);
+            }
         }
         // (What this frame's patches write counts as one version of it.)
         kept.upload.patch();
@@ -6675,12 +6738,13 @@ impl GpuRenderer {
                     // (Never kept, so never patched: `changes_unmarked`.)
                     // One that can't be shown (past the budget or the texture
                     // size, a frame CoreVideo won't give) is left out.
-                    if MODE != PATCH
-                        && !self.images.contains_key(&frame.id())
-                        && let Err(error) = self.import_surface(frame, &mut stats)
-                    {
-                        self.image_dropped(&error, &mut stats);
-                        continue;
+                    if MODE != PATCH {
+                        if self.images.contains_key(&frame.id()) {
+                            self.image_used.insert(frame.id(), self.image_frame);
+                        } else if let Err(error) = self.import_surface(frame, &mut stats) {
+                            self.image_dropped(&error, &mut stats);
+                            continue;
+                        }
                     }
                     canvas_image = Some(frame.id());
                     quads.push(Quad {
@@ -9215,6 +9279,7 @@ impl GpuRenderer {
             && old != id
         {
             self.images.remove(&old);
+            self.image_used.remove(&old);
         }
     }
     /// The texture of `node`'s canvas raster, uploaded if it is new; the
@@ -9242,7 +9307,9 @@ impl GpuRenderer {
             return Ok(None);
         };
         self.retire_node_image(node, found.id);
-        if !self.images.contains_key(&found.id) {
+        if self.images.contains_key(&found.id) {
+            self.image_used.insert(found.id, self.image_frame);
+        } else {
             if found.pixels.is_none() {
                 self.canvases.forget(node);
                 let Some(fresh) = rasterize(self) else {
@@ -9261,6 +9328,42 @@ impl GpuRenderer {
         self.canvases.uploaded(node);
         Ok(Some(found.id))
     }
+    /// Evict least-recently-used images not used in the current frame until
+    /// `needed_bytes` and `needed_slots` fit within `IMAGE_BUDGET` and
+    /// `MAX_IMAGES` (or no evictable images remain).
+    fn evict_images_for(&mut self, needed_bytes: usize, needed_slots: usize) {
+        let mut total_bytes: usize = self.images.values().map(|e| e.1).sum();
+        if total_bytes + needed_bytes <= IMAGE_BUDGET
+            && self.images.len() + needed_slots <= MAX_IMAGES
+        {
+            return;
+        }
+        let current = self.image_frame;
+        let mut candidates: Vec<(u64, u64, usize)> = self
+            .images
+            .iter()
+            .filter_map(|(&id, entry)| {
+                if id == effects::EFFECT_ATLAS {
+                    return None;
+                }
+                let last = self.image_used.get(&id).copied().unwrap_or(0);
+                // Never evict an image already referenced by the current frame.
+                (last != current).then_some((last, id, entry.1))
+            })
+            .collect();
+        // Oldest last-used first; break ties by larger texture first.
+        candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(&a.2)));
+        for (_, id, bytes) in candidates {
+            if total_bytes + needed_bytes <= IMAGE_BUDGET
+                && self.images.len() + needed_slots <= MAX_IMAGES
+            {
+                break;
+            }
+            self.images.remove(&id);
+            self.image_used.remove(&id);
+            total_bytes = total_bytes.saturating_sub(bytes);
+        }
+    }
     /// Whether `image` can be drawn, its texture made now if it had none.
     /// One that can't be made (the frame's images past their budget) is left
     /// out of this frame, which draws the rest, and the next frame repaints
@@ -9268,10 +9371,12 @@ impl GpuRenderer {
     /// a frame. Said at most every few seconds.
     fn ensure_image(&mut self, image: &zgx::image::ImageData, stats: &mut GpuStats) -> bool {
         if self.images.contains_key(&image.id()) {
+            self.image_used.insert(image.id(), self.image_frame);
             return true;
         }
         match self.upload_image(image) {
             Ok(()) => {
+                self.image_used.insert(image.id(), self.image_frame);
                 stats.image_uploads += 1;
                 true
             }
@@ -9310,6 +9415,7 @@ impl GpuRenderer {
             } else {
                 6
             };
+        self.evict_images_for(bytes, 1);
         if bytes + self.images.values().map(|e| e.1).sum::<usize>() > IMAGE_BUDGET {
             return Err(GpuError::over_texture_budget(
                 "visible image and native surface textures exceed 160 MiB",
@@ -9333,6 +9439,7 @@ impl GpuRenderer {
         let bytes = cache.bytes(frame.id());
         let bind = self.texture_bind(&view, "native CoreVideo frame");
         self.images.insert(frame.id(), (bind, bytes, None));
+        self.image_used.insert(frame.id(), self.image_frame);
         Ok(())
     }
     fn upload_image(&mut self, image: &zgx::image::ImageData) -> Result<(), GpuError> {
@@ -9342,6 +9449,7 @@ impl GpuRenderer {
         let (fit_w, fit_h) = fitted_size(image.width(), image.height(), limit, MAX_IMAGE_TEXELS);
         let texels = fit_w as usize * fit_h as usize * 4;
         let estimate = if fit_w.max(fit_h) <= MIP_IMAGE_MAX { texels + texels / 3 } else { texels };
+        self.evict_images_for(estimate, 1);
         if estimate + self.images.values().map(|entry| entry.1).sum::<usize>() > IMAGE_BUDGET {
             return Err(GpuError::over_texture_budget(
                 "visible image textures exceed the 160 MiB budget",
@@ -10160,24 +10268,15 @@ impl GpuRenderer {
         // (`resize`), or couldn't be made again. A new renderer makes one.
         let gone = || GpuError::device_lost("the window's swap chain is gone");
         let (width, height) = (self.width, self.height);
+        if !self.background_matched {
+            self.match_background()?;
+        }
         let Some(present) = self.layer_present.as_ref() else {
             return Ok(());
         };
         if present.current.is_some() {
             return Ok(());
         }
-        if !self.background_matched {
-            // The first frame, drawn whole: an opaque window whose background
-            // lets what is behind show presents with alpha from it. Its
-            // buffers may be the target: let go of them first.
-            self.target = texture(&self.device, 1, 1, 1, "retained output placeholder");
-            self.view = self.target.create_view(&Default::default());
-            self.target_copy_bind = None;
-            self.match_background()?;
-        }
-        let Some(present) = self.layer_present.as_ref() else {
-            return Ok(());
-        };
         if present
             .buffers
             .first()
@@ -10229,6 +10328,14 @@ impl GpuRenderer {
         self.view = buffer.view.clone();
         present.current = Some(index);
         Ok(())
+    }
+    /// Whether this renderer presents through its own retained DXGI flip
+    /// swap chain on Windows and has already presented at least one frame.
+    #[cfg(windows)]
+    pub fn has_retained_swap_chain(&self) -> bool {
+        self.layer_present
+            .as_ref()
+            .is_some_and(|present| present.chain.is_some() && present.shown.is_some())
     }
     /// Whether the window still can't be seen, asked of its swap chain
     /// without presenting. None when it can't be asked (no swap chain of its
@@ -10550,6 +10657,7 @@ impl GpuRenderer {
         self.finish_all_direct();
         self.flush_pending();
         self.blur_scratch = None;
+        self.backdrops.clear();
         // A frame's quads and draws: the next frame makes them again.
         self.frame_quads = Vec::new();
         self.frame_points = Vec::new();
@@ -10561,6 +10669,25 @@ impl GpuRenderer {
         self.images.remove(&effects::EFFECT_ATLAS);
         self.spare = None;
         self.layers.retain(|_, cache| !cache.parked);
+        // Shrink peak vertex buffer and reset staging belt so Intel/AMD/NVIDIA
+        // GPUs do not permanently pin peak staging/vertex VRAM.
+        if self.vertices.size() > 64 * 1024 {
+            self.vertices = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("retained frame vertices"),
+                size: 4096,
+                usage: wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            if self.mapped.is_none() {
+                self.vertex_capacity = 4096;
+            }
+        }
+        self.belt = RefCell::new(wgpu::util::StagingBelt::new(
+            self.device.clone(),
+            256 * 1024,
+        ));
         // Idle: only the shown surface is needed; the next frame makes another.
         #[cfg(target_os = "macos")]
         if let Some(present) = &mut self.layer_present
@@ -10575,9 +10702,16 @@ impl GpuRenderer {
                 layer.keep(std::iter::once(present.buffers[0].0.surface.id()));
             }
         }
+        // Poll before `mapped.trim()` so completed GPU callbacks mark the last
+        // `MappedRing` slot droppable, and poll again after dropping transient
+        // resources so wgpu-core releases D3D12/Vulkan/Metal heaps at idle.
+        let _ = self.device.poll(wgpu::PollType::Poll);
         if let Some(mapped) = &mut self.mapped {
-            mapped.get_mut().trim();
+            let mapped = mapped.get_mut();
+            mapped.trim();
+            self.vertex_capacity = mapped.bytes();
         }
+        let _ = self.device.poll(wgpu::PollType::Poll);
         // Word shapes kept for the next frame, and the table they peaked in
         // (streaming fills it): the next frame shapes what it needs again.
         self.fonts.borrow_mut().shape_run_cache = Default::default();
@@ -10587,6 +10721,18 @@ impl GpuRenderer {
             self.release_drawables();
             self.idle = true;
         }
+    }
+    /// Release additional GPU memory when a window has been hidden, minimized,
+    /// or occluded for a grace period: trims transient buffers plus drops the
+    /// kept-frame cache, all isolated layer textures, and backdrop copies.
+    pub fn trim_hidden(&mut self) {
+        self.trim();
+        self.kept = None;
+        self.kept_upload = None;
+        self.kept_ordered = 0;
+        self.layers.clear();
+        self.backdrops.clear();
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
     /// Input arrived: if the window idled (`trim`) and has drawn nothing
     /// since, wake the GPU now with a trivial pass, committed without

@@ -1069,6 +1069,12 @@ impl Default for Application {
 /// A window that has presented nothing for this long releases animation-only
 /// renderer memory.
 const TRIM_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
+/// A window hidden, minimized, or occluded for this long drops retained layer
+/// caches and kept-frame state (`GpuRenderer::trim_hidden`).
+const HIDDEN_TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+/// Damage area (logical px²) at or below which a non-forced frame counts as a
+/// tiny caret blink and does not push back an already-armed `trim_at` timer.
+const TINY_DAMAGE_AREA: f32 = 2000.;
 /// A window's frame is saved this long after it last moved or resized
 /// (`frame_autosave`, Linux): once for a drag, not for each of its steps.
 #[cfg(target_os = "linux")]
@@ -1111,9 +1117,9 @@ fn align_wait(
 const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 /// How long after a scroll the display's refreshes are still followed: a link
 /// resumed can be half a refresh off for its first dozen, so the next flick of
-/// several finds it settled.
+/// several finds it settled, while dropping back out of 120 Hz quickly at rest.
 #[cfg(target_os = "macos")]
-const EXACT_LINGER: std::time::Duration = std::time::Duration::from_secs(1);
+const EXACT_LINGER: std::time::Duration = std::time::Duration::from_millis(250);
 /// Whether input armed to draw at once (`Host::input_arrived`) must wait:
 /// `None` draws now (no present yet, or the last is a refresh old),
 /// `Some(at)` holds until the last present plus a refresh — so input
@@ -1617,6 +1623,17 @@ struct Host {
     /// When to release animation-only renderer memory if nothing presents
     /// before then (see `GpuRenderer::trim`).
     trim_at: Option<std::time::Instant>,
+    /// Whether the most recently rendered frame had non-trivial damage (above
+    /// caret-blink size or forced), so presenting it resets `trim_at`.
+    last_frame_heavy: bool,
+    /// When to call `GpuRenderer::trim_hidden()` after the window became
+    /// occluded, minimized, or hidden.
+    hidden_trim_at: Option<std::time::Instant>,
+    /// Last popup roots, their layer revisions, and bounds synced to
+    /// `self.popups`, plus the scale they were synced at, so idle popups do
+    /// not force `draw_frame()` on unrelated wakeups.
+    last_popups: Vec<(NodeId, u64, Option<Rect>)>,
+    last_popups_scale: f64,
     /// When to save the window's frame (`frame_autosave`, Linux): once its
     /// moves and resizes settle.
     frame_save_at: Option<std::time::Instant>,
@@ -1970,6 +1987,10 @@ impl Host {
             #[cfg(target_os = "macos")]
             refresh_frame: false,
             trim_at: None,
+            last_frame_heavy: false,
+            hidden_trim_at: None,
+            last_popups: Vec::new(),
+            last_popups_scale: 0.,
             frame_save_at: None,
             startup_trim: StartupTrim::Pending,
             frame_timer: crate::frame_source::FrameTimer::new(std::time::Instant::now()),
@@ -2455,6 +2476,11 @@ impl Host {
                     zgx_gpu::present_log::log(|| {
                         format!("render forced={forced} rects={}", damage.len())
                     });
+                    let damage_area: f32 = damage
+                        .iter()
+                        .map(|r| r.width.max(0.) * r.height.max(0.))
+                        .sum();
+                    self.last_frame_heavy |= forced || damage_area > TINY_DAMAGE_AREA;
                     let stats = renderer.render(&scene, damage)?;
                     first_mark(&FIRST_RENDER, "first frame rendered");
                     self.native.render(&scene, damage)?;
@@ -2623,7 +2649,12 @@ impl Host {
                     self.present_ready = false;
                     let now = std::time::Instant::now();
                     self.context.presents.presented(now);
-                    self.trim_at = Some(now + TRIM_DELAY);
+                    // Don't let tiny caret-blink frames push back an already
+                    // armed trim timer forever while a text field is focused.
+                    if self.last_frame_heavy || self.trim_at.is_none() {
+                        self.trim_at = Some(now + TRIM_DELAY);
+                    }
+                    self.last_frame_heavy = false;
                     // Startup's garbage (shader compilation, first layout)
                     // is freed once, even if the window never goes idle.
                     if self.startup_trim == StartupTrim::Pending {
@@ -2656,6 +2687,16 @@ impl Host {
                 self.context.ui.input.drag_state().as_ref(),
                 self.context.ui.input.take_drag_ended(),
             )?;
+            self.last_popups.clear();
+            self.last_popups.extend(
+                scene
+                    .popups()
+                    .iter()
+                    .map(|&root| (root, scene.layer_revision(root), scene.popup_bounds(root))),
+            );
+            self.last_popups_scale = self.scale_factor;
+        } else if !self.popups.showing() && scene.popups().is_empty() {
+            self.last_popups.clear();
         }
         drop(scene);
         // Native geometry that changed without zgx pixels to show with it.
@@ -3568,25 +3609,49 @@ impl Host {
             WindowCommand::Minimized(value) => {
                 if value {
                     self.context.ui.cancel_interactions();
+                    self.hidden_trim_at
+                        .get_or_insert_with(|| std::time::Instant::now() + HIDDEN_TRIM_DELAY);
+                    #[cfg(windows)]
+                    {
+                        self.shown_check = None;
+                    }
                 }
                 window.set_minimized(value);
                 self.context
                     .ui
                     .set_presented(self.state.visible && !value && !self.native_occluded);
+                if !value && self.frames_presented() {
+                    self.hidden_trim_at = None;
+                    #[cfg(windows)]
+                    self.maybe_arm_shown_check();
+                }
             }
             WindowCommand::Maximized(value) => window.set_maximized(value),
             WindowCommand::Visible(value) => {
                 if !value {
                     self.context.ui.cancel_interactions();
+                    self.hidden_trim_at
+                        .get_or_insert_with(|| std::time::Instant::now() + HIDDEN_TRIM_DELAY);
+                    #[cfg(windows)]
+                    {
+                        self.shown_check = None;
+                    }
                 }
                 window.set_visible(value);
+                if value {
+                    window.request_redraw();
+                }
                 self.context
                     .ui
                     .set_presented(value && !self.state.minimized && !self.native_occluded);
                 if value {
+                    if self.frames_presented() {
+                        self.hidden_trim_at = None;
+                        #[cfg(windows)]
+                        self.maybe_arm_shown_check();
+                    }
                     self.presentation.expose();
                     self.force = true;
-                    window.request_redraw();
                 }
             }
             WindowCommand::Focus => {
@@ -3812,6 +3877,8 @@ impl Host {
         self.frame_deadline = None;
         self.frame_heartbeat = None;
         self.frame_redraw_requested = false;
+        self.hidden_trim_at = None;
+        self.last_popups.clear();
         self.native.suspend();
         // It redraws the window it was made with: the next one makes its own.
         self._background_effect = None;
@@ -3905,9 +3972,20 @@ impl Host {
                 self.native_occluded = true;
                 self.context.ui.set_presented(false);
                 self.presentation.occlude();
+                self.hidden_trim_at
+                    .get_or_insert_with(|| std::time::Instant::now() + HIDDEN_TRIM_DELAY);
+                #[cfg(windows)]
+                {
+                    self.shown_check = None;
+                }
             }
             WindowEvent::Occluded(false) => {
                 self.native_occluded = false;
+                if self.frames_presented() {
+                    self.hidden_trim_at = None;
+                    #[cfg(windows)]
+                    self.maybe_arm_shown_check();
+                }
                 // Shown again on its Space: the blur too.
                 if self.options.background_blur > 0
                     && let Some(window) = &self.window
@@ -3926,9 +4004,16 @@ impl Host {
                 self.present_ready = true;
                 self.presentation.expose();
                 // Other platforms may have lost the window's contents; on
-                // macOS a redraw AppKit asks for (as the window first shows)
-                // repaints only what changed.
-                self.force |= !cfg!(target_os = "macos");
+                // macOS and Windows with a retained DXGI flip swap chain that
+                // has already presented, a redraw repaints only what changed.
+                #[cfg(windows)]
+                let retained = self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|renderer| renderer.has_retained_swap_chain());
+                #[cfg(not(windows))]
+                let retained = cfg!(target_os = "macos");
+                self.force |= !retained;
                 if std::mem::take(&mut self.frame_redraw_requested) {
                     // Wayland: the compositor granted this frame. Let animations
                     // step before painting it.
@@ -5017,6 +5102,20 @@ impl Host {
             self.native.trim();
             release_freed_heap();
         }
+        if self
+            .hidden_trim_at
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            self.hidden_trim_at = None;
+            if !self.frames_presented() {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.trim_hidden();
+                }
+                self.native.trim_hidden();
+                self.trim_at = None;
+                release_freed_heap();
+            }
+        }
         loop {
             let task = self.pending.borrow_mut().pop_front();
             let Some(task) = task else {
@@ -5078,8 +5177,7 @@ impl Host {
             || self.context.inspector.active()
             || self.presentation.ready(now)
             || self.native.has_pending()
-            || self.popups.showing()
-            || !self.context.ui.scene.borrow().popups().is_empty()
+            || self.popups_dirty()
             || self.renderer_retry.is_some_and(|at| at <= now)
             || a11y_dirty;
         #[cfg(target_os = "macos")]
@@ -5126,8 +5224,9 @@ impl Host {
         // past DXGI dirty-rect tracking (`UNSEEN_KEPT`).
         #[cfg(windows)]
         let paced = {
+            let unlimited = self.context.frame_mode.get() == FrameMode::Unlimited;
             let now = std::time::Instant::now();
-            let hold = if self.input_arrived {
+            let hold = if !unlimited && !self.force && !self.frame_arrived && self.input_arrived {
                 input_draw_hold(self.presented_at, self.frame_interval, now)
             } else {
                 None
@@ -5142,7 +5241,7 @@ impl Host {
                     .display_link
                     .as_ref()
                     .is_some_and(|link| link.running());
-            let held = if paced || self.frame_arrived {
+            let held = if unlimited || self.force || paced || self.frame_arrived || !needs_draw {
                 None
             } else {
                 input_draw_hold(self.presented_at, self.frame_interval, now)
@@ -5166,10 +5265,7 @@ impl Host {
                 .renderer
                 .as_ref()
                 .and_then(|renderer| renderer.presentation_occluded());
-            // A window with the keyboard focus said to be occluded may not
-            // be (a cloak DXGI took for one): a frame finds out, as rarely.
-            let focused = self.window.as_ref().is_some_and(|window| window.has_focus());
-            if occluded == Some(true) && !focused {
+            if occluded == Some(true) {
                 self.presentation.probe_again(now);
             } else {
                 if occluded == Some(false) {
@@ -5218,6 +5314,51 @@ impl Host {
         self.sync_frames();
         Ok(self.tasks.has_ready() || !self.pending.borrow().is_empty())
     }
+    /// Whether popup state changed since the last `self.popups.update()`
+    /// (new/removed popup roots, changed popup layer revisions or bounds,
+    /// changed scale, or an active drag preview).
+    fn popups_dirty(&self) -> bool {
+        let scene = self.context.ui.scene.borrow();
+        let popups = scene.popups();
+        if !self.popups.showing() && popups.is_empty() {
+            return !self.last_popups.is_empty();
+        }
+        if self.popups.showing() && popups.is_empty() {
+            return true;
+        }
+        if self
+            .context
+            .ui
+            .input
+            .drag_state()
+            .is_some_and(|d| d.preview.is_some())
+        {
+            return true;
+        }
+        if popups.len() != self.last_popups.len() || self.last_popups_scale != self.scale_factor {
+            return true;
+        }
+        popups.iter().zip(&self.last_popups).any(
+            |(&root, &(old_root, old_rev, old_bounds))| {
+                root != old_root
+                    || scene.layer_revision(root) != old_rev
+                    || scene.popup_bounds(root) != old_bounds
+            },
+        )
+    }
+    /// Windows: re-arm `shown_check` when a window becomes visible again if
+    /// its own swap chain has not yet had a present confirmed shown.
+    #[cfg(windows)]
+    fn maybe_arm_shown_check(&mut self) {
+        if self.shown_check.is_none()
+            && self
+                .renderer
+                .as_mut()
+                .is_some_and(|renderer| renderer.presents_never_shown().is_some())
+        {
+            self.shown_check = Some(std::time::Instant::now() + SHOWN_CHECK_EVERY);
+        }
+    }
     /// Windows: a window presenting through a swap chain of its own whose
     /// presents the compositor never showed (its DirectComposition visual not
     /// reaching the screen: a tester's window stayed its background colour,
@@ -5225,13 +5366,14 @@ impl Host {
     /// windows made after it.
     #[cfg(windows)]
     fn check_shown(&mut self, now: std::time::Instant) {
+        if self.native_occluded || !self.state.visible || self.state.minimized {
+            self.shown_check = None;
+            return;
+        }
         if self.shown_check.is_none_or(|at| now < at) {
             return;
         }
         self.shown_check = Some(now + SHOWN_CHECK_EVERY);
-        if self.native_occluded || !self.state.visible || self.state.minimized {
-            return;
-        }
         let Some(renderer) = &mut self.renderer else {
             return;
         };
@@ -6898,6 +7040,7 @@ impl WindowManager {
                     host.shown_check,
                     host.touch.hold_deadline(),
                     host.trim_at,
+                    host.hidden_trim_at,
                     host.frame_save_at,
                     host.accessibility_pacer.deadline(),
                     host.wheel_tape.borrow().deadline(),

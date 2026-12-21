@@ -1158,6 +1158,24 @@ impl Engine {
             .borrow_mut()
             .retain(|_, site| Rc::strong_count(site) > 1);
     }
+    /// Whether every live playing clip is currently an unseen endless loop
+    /// and no Rust tickers are running.
+    fn all_unseen(&self) -> bool {
+        if !self.tickers.borrow().is_empty() {
+            return false;
+        }
+        let clips = self.clips.borrow();
+        let mut any = false;
+        for clip in clips.iter() {
+            if clip.is_playing() && clip.owner.strong_count() > 0 {
+                any = true;
+                if !clip.unseen_loop() {
+                    return false;
+                }
+            }
+        }
+        any
+    }
     /// Until a scene on this thread changes what it shows, or the engine is
     /// woken (a clip starting).
     async fn wait_unseen(&self) {
@@ -1187,8 +1205,16 @@ impl Engine {
             while self.is_active() {
                 // Every loop playing sits out of sight: nothing to draw until
                 // the scene changes (one could show again) or a clip starts.
+                // Recheck visibility before requesting a display frame so
+                // unrelated scene changes do not wake FrameClock.
                 if self.unseen.get() && self.tickers.borrow().is_empty() {
                     self.wait_unseen().await;
+                    if self.elements.mounted_since_watch() {
+                        self.attach_pending();
+                    }
+                    if self.all_unseen() {
+                        continue;
+                    }
                     self.unseen.set(false);
                     last = None;
                     continue;

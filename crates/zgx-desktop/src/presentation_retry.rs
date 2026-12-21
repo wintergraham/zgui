@@ -5,7 +5,7 @@ use zgx_gpu::PresentationStatus;
 /// The first ask whether an occluded window can be seen again, and the
 /// longest between asks.
 const PROBE_FIRST: Duration = Duration::from_millis(250);
-const PROBE_MOST: Duration = Duration::from_secs(2);
+const PROBE_MOST: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(crate) struct Presentation {
@@ -124,7 +124,7 @@ mod probe_tests {
         p.completed(PresentationStatus::Occluded, now);
         assert!(!p.ready(now) && !p.probe_due(now));
         let mut waits = vec![];
-        for _ in 0..5 {
+        for _ in 0..6 {
             let at = p.deadline().expect("a probe is scheduled");
             waits.push(at - now);
             now = at;

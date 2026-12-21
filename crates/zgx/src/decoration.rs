@@ -106,6 +106,21 @@ pub mod made_shaders {
             .unwrap_or_else(|e| e.into_inner());
         sources.get(seen..).map(<[_]>::to_vec).unwrap_or_default()
     }
+    /// Wake any threads parked in [`wait_after`], for example when a renderer
+    /// context is dropped.
+    pub fn wake() {
+        let _sources = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+        MORE.notify_all();
+    }
+    /// Park on the condition variable until shaders are added after `seen` or
+    /// `stop` returns true (woken by [`wake`]).
+    pub fn wait_after(seen: usize, mut stop: impl FnMut() -> bool) -> Vec<Made> {
+        let mut sources = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+        while sources.len() <= seen && !stop() {
+            sources = MORE.wait(sources).unwrap_or_else(|e| e.into_inner());
+        }
+        sources.get(seen..).map(<[_]>::to_vec).unwrap_or_default()
+    }
 }
 /// A fill written as a WGSL function the GPU runs for every pixel of a box:
 ///

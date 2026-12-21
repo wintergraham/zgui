@@ -804,15 +804,16 @@ mod compositor_clock {
         atomic::{AtomicBool, AtomicU64, Ordering},
     };
     use windows::Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND},
+        Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
         Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo},
         System::{
             LibraryLoader::{GetProcAddress, LoadLibraryW},
             Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
             Threading::{
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread,
-                INFINITE, SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_HIGHEST,
-                TIMER_ALL_ACCESS, WaitForSingleObject,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW,
+                GetCurrentThread, INFINITE, ResetEvent, SetEvent, SetThreadPriority,
+                SetWaitableTimer, THREAD_PRIORITY_HIGHEST, TIMER_ALL_ACCESS,
+                WaitForMultipleObjects, WaitForSingleObject,
             },
         },
     };
@@ -852,6 +853,29 @@ mod compositor_clock {
                 }
             }
         }
+        /// Sleep for `duration` on the high-resolution waitable timer, waking
+        /// early if `wake` is signalled (`replan()`). Returns `true` when
+        /// interrupted by `wake`.
+        fn sleep_interruptible(&self, duration: Duration, wake: HANDLE) -> bool {
+            let Some(timer) = self.0 else {
+                std::thread::sleep(duration);
+                return false;
+            };
+            // Relative due times are negative, in 100 ns units.
+            let due = -((duration.as_nanos() / 100).min(i64::MAX as u128) as i64).max(1);
+            // SAFETY: arms the timer this value owns, then waits on it and the
+            // process-lifetime wake event.
+            unsafe {
+                if SetWaitableTimer(timer, &due, 0, None, None, false).is_ok() {
+                    let handles = [timer, wake];
+                    let woke = WaitForMultipleObjects(&handles, false, INFINITE);
+                    woke.0 == WAIT_OBJECT_0.0 + 1
+                } else {
+                    std::thread::sleep(duration);
+                    false
+                }
+            }
+        }
     }
     impl Drop for Timer {
         fn drop(&mut self) {
@@ -881,6 +905,9 @@ mod compositor_clock {
         /// Moves whenever a subscriber starts or its cap changes: a sleep
         /// through capped refreshes (`until_due`) ends early on it.
         changes: u64,
+        /// Auto-reset event handle (`HANDLE.0 as usize`) used to wake the
+        /// clock thread out of a high-resolution waitable timer sleep early.
+        wake_event: Option<usize>,
     }
     static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
     /// Wakes the parked thread when a subscriber starts, or what the
@@ -906,15 +933,22 @@ mod compositor_clock {
         let mut guard = clock();
         if let Some(clock) = guard.as_mut() {
             clock.changes += 1;
+            if let Some(event) = clock.wake_event {
+                // SAFETY: an auto-reset event created by the clock thread and
+                // kept alive for the process.
+                let _ = unsafe { SetEvent(HANDLE(event as *mut _)) };
+            }
         }
         WAKE.notify_all();
     }
     /// How far ahead of the refresh a subscriber next takes a sleep through
-    /// the ones before it ends: the condition variable's timeout can come
-    /// late by the system's timer tick (15.6 ms at its coarsest), and a
-    /// wake past that refresh would drop the frame. The refreshes left
-    /// over are waited out one by one, as before.
+    /// the ones before it ends: with a high-resolution waitable timer, 1 ms
+    /// before the target tick so `DCompositionWaitForCompositorClock` wakes
+    /// once on that tick instead of spinning through 3-5 intermediate ticks;
+    /// without one, the condition variable's timeout can come late by the
+    /// system's timer tick (15.6 ms at its coarsest).
     const DUE_MARGIN: Duration = Duration::from_millis(16);
+    const DUE_MARGIN_HIGH_RES: Duration = Duration::from_millis(1);
     /// The first refresh index at or after `from` a subscriber paced to
     /// every `every`th refresh takes (`zgx::frame::divisor`).
     fn next_due(from: u64, every: u64) -> u64 {
@@ -922,12 +956,12 @@ mod compositor_clock {
         from.div_ceil(every) * every
     }
     /// How long the thread may sleep before it next waits for a tick:
-    /// while every active subscriber is capped (a 12 fps dither, the few
-    /// times a second an unseen loop looks again), up to a refresh and
-    /// `DUE_MARGIN` before the first refresh one of them takes, rather than
-    /// waking at every refresh none of them takes. None when one takes
-    /// every refresh, or the next due is too near to sleep towards.
-    fn until_due(clock: &Option<Clock>) -> Option<Duration> {
+    /// while every active subscriber is capped (a 12 fps dither, a 30 fps
+    /// spinner), up to `DUE_MARGIN_HIGH_RES` before the target tick (or a
+    /// refresh plus `DUE_MARGIN` on the coarse condvar fallback), rather than
+    /// waking at every refresh none of them takes. None when one takes every
+    /// refresh, or the next due is too near to sleep towards.
+    fn until_due(clock: &Option<Clock>, high_res: bool) -> Option<Duration> {
         let clock = clock.as_ref()?;
         let (vblank, period) = timing()?;
         let (now, frequency) = qpc();
@@ -952,8 +986,14 @@ mod compositor_clock {
             let tick = next_due((next_tick + 1).max(0) as u64, every) as i64 - 1;
             due = Some(due.map_or(tick, |due| due.min(tick)));
         }
-        let margin = (DUE_MARGIN.as_nanos() * frequency as u128 / 1_000_000_000) as i64;
-        let wake = phase + due? * period - period - margin;
+        let wake = if high_res {
+            let margin =
+                (DUE_MARGIN_HIGH_RES.as_nanos() * frequency as u128 / 1_000_000_000) as i64;
+            phase + due? * period - margin
+        } else {
+            let margin = (DUE_MARGIN.as_nanos() * frequency as u128 / 1_000_000_000) as i64;
+            phase + due? * period - period - margin
+        };
         (wake > now).then(|| Duration::from_nanos(nanos(wake - now)))
     }
 
@@ -1038,10 +1078,20 @@ mod compositor_clock {
         // SAFETY: changes this thread's own priority.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         let timer = Timer::new();
+        // Auto-reset event signalled by `replan()` to wake a high-resolution
+        // capped sleep immediately when a faster rate or subscriber arrives.
+        // SAFETY: creates an unnamed auto-reset event kept for the process.
+        let wake_event = unsafe { CreateEventW(None, false, false, None) }.ok();
+        let high_res = timer.0.is_some() && wake_event.is_some();
+        if let Some(event) = wake_event
+            && let Some(clock) = clock().as_mut()
+        {
+            clock.wake_event = Some(event.0 as usize);
+        }
         // Refilled each refresh, so delivery allocates nothing.
         let mut subscribers = Vec::new();
         loop {
-            {
+            let interrupted = {
                 let mut guard = clock();
                 while !wants_frames(&guard) {
                     guard = WAKE.wait(guard).unwrap_or_else(PoisonError::into_inner);
@@ -1049,12 +1099,27 @@ mod compositor_clock {
                 // Every subscriber capped: sleep through the refreshes none
                 // of them takes. A subscriber starting, or a cap changing,
                 // ends it at once.
-                if let Some(wait) = until_due(&guard) {
-                    let seen = changes(&guard);
-                    let _ = WAKE
-                        .wait_timeout_while(guard, wait, |clock| changes(clock) == seen)
-                        .unwrap_or_else(PoisonError::into_inner);
+                if let Some(wait) = until_due(&guard, high_res) {
+                    if let Some(wake) = wake_event.filter(|_| timer.0.is_some()) {
+                        // Reset while holding the lock so any `replan()` after
+                        // dropping `guard` signals `wake` and wakes the wait.
+                        // SAFETY: `wake` is our event handle.
+                        let _ = unsafe { ResetEvent(wake) };
+                        drop(guard);
+                        timer.sleep_interruptible(wait, wake)
+                    } else {
+                        let seen = changes(&guard);
+                        let (guard, _) = WAKE
+                            .wait_timeout_while(guard, wait, |clock| changes(clock) == seen)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        changes(&guard) != seen
+                    }
+                } else {
+                    false
                 }
+            };
+            if interrupted {
+                continue;
             }
             wait_for_tick(&timer);
             let Some((vblank, period)) = timing() else {
@@ -1157,10 +1222,8 @@ mod compositor_clock {
         pub(crate) fn set_running(&mut self, running: bool) {
             if self.subscriber.active.swap(running, Ordering::AcqRel) != running {
                 self.subscriber.pending.store(false, Ordering::Release);
-                if running {
-                    // Parked, or asleep until a capped subscriber's refresh.
-                    replan();
-                }
+                // Parked, or asleep until a capped subscriber's refresh.
+                replan();
             }
         }
         /// The UI thread took the last delivered refresh; deliver the next.
