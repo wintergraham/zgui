@@ -49,8 +49,38 @@ pub(crate) struct Buffer {
     pub metal: crate::metal_frame::Texture,
     /// Reading it to bring another surface up to date (copy_offset.wgsl).
     pub copy_source: std::cell::OnceCell<wgpu::BindGroup>,
+    /// Direct Metal command buffer last submitted to write this surface, if
+    /// not yet known completed: waited on before CPU readback (`ShownFrame`)
+    /// or buffer reuse.
+    pub(crate) inflight: std::cell::RefCell<Option<crate::metal_frame::CommandBuffer>>,
 }
 impl Buffer {
+    /// Whether the last direct Metal command buffer writing this surface is
+    /// still running on the GPU. Clears it once completed.
+    pub(crate) fn gpu_busy(&self) -> bool {
+        use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
+        let mut inflight = self.inflight.borrow_mut();
+        let Some(cmd) = inflight.as_ref() else {
+            return false;
+        };
+        if matches!(
+            cmd.status(),
+            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+        ) {
+            *inflight = None;
+            false
+        } else {
+            true
+        }
+    }
+    /// Wait for the last direct Metal command buffer writing this surface to
+    /// complete, if still in flight.
+    pub(crate) fn wait_gpu(&self) {
+        use objc2_metal::MTLCommandBuffer;
+        if let Some(cmd) = self.inflight.borrow_mut().take() {
+            cmd.waitUntilCompleted();
+        }
+    }
     /// The surface as a sample buffer, made on first use.
     fn sample(&self) -> Option<&Sample> {
         self.sample
@@ -161,6 +191,7 @@ impl Buffer {
             view,
             metal,
             copy_source: Default::default(),
+            inflight: Default::default(),
         })
     }
 }

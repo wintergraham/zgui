@@ -775,6 +775,15 @@ struct State {
     /// The last interaction was the pointer (a press), not the keyboard:
     /// what it focuses shows no focus ring (`focus_visible_now`).
     pointer_modality: bool,
+    /// Monotonic counter bumped whenever listener registrations, node input
+    /// options, modal scopes, or non-modal layers change, to validate
+    /// `hit_cache`.
+    options_revision: u64,
+    /// Cached primary hit result for
+    /// `(x.to_bits(), y.to_bits(), interaction_revision, options_revision)`:
+    /// `(hover_hit, hit_target)`. Shared between `dispatch()` and
+    /// `hover_cursor_at()` so pointer moves do one `hit_test_all`.
+    hit_cache: Option<(u32, u32, u64, u64, Option<NodeId>, Option<NodeId>)>,
 }
 /// Routes input events to the nodes listening for them, and holds focus,
 /// pointer capture, modal scopes and key bindings. Clones share one
@@ -807,6 +816,10 @@ impl Drop for InputBinding {
                 s.drag_orphans.push(entry.callback.clone());
             }
             let mut disabled_observer = None;
+            if removed.is_some() {
+                s.options_revision = s.options_revision.wrapping_add(1);
+                s.hit_cache = None;
+            }
             if s.entries.get(&self.node).is_some_and(Vec::is_empty) {
                 s.entries.remove(&self.node);
                 s.options.remove(&self.node);
@@ -1058,6 +1071,8 @@ impl InputDispatcher {
         s.next = s.next.checked_add(1).expect("input binding IDs exhausted");
         let token = s.next;
         s.options.insert(node, options);
+        s.options_revision = s.options_revision.wrapping_add(1);
+        s.hit_cache = None;
         if options.disabled {
             s.clicks.0 = None;
         }
@@ -1112,6 +1127,8 @@ impl InputDispatcher {
             .expect("input binding IDs exhausted");
         let token = state.next;
         state.options.entry(node).or_default();
+        state.options_revision = state.options_revision.wrapping_add(1);
+        state.hit_cache = None;
         let entry = Entry {
             token,
             callback: Rc::new(RefCell::new(callback)),
@@ -1156,6 +1173,8 @@ impl InputDispatcher {
         let observer = {
             let mut state = self.state.borrow_mut();
             state.options.insert(node, options);
+            state.options_revision = state.options_revision.wrapping_add(1);
+            state.hit_cache = None;
             if options.disabled {
                 state.clicks.0 = None;
             }
@@ -1179,6 +1198,8 @@ impl InputDispatcher {
             };
             let mut state = self.state.borrow_mut();
             state.options.entry(node).or_default().disabled = disabled;
+            state.options_revision = state.options_revision.wrapping_add(1);
+            state.hit_cache = None;
             if disabled {
                 if state.clicks.0.is_some_and(|click| inside(click.target)) {
                     state.clicks.0 = None;
@@ -1264,6 +1285,8 @@ impl InputDispatcher {
         let observer = s.disabled_observers.remove(&node);
         s.options.remove(&node);
         s.groups.remove(&node);
+        s.options_revision = s.options_revision.wrapping_add(1);
+        s.hit_cache = None;
         if removed.is_some() {
             crate::shrink_sparse(&mut s.entries);
             crate::shrink_sparse(&mut s.options);
@@ -1295,34 +1318,69 @@ impl InputDispatcher {
     /// later: nothing routes to a node the scene no longer has, but through
     /// these).
     pub(crate) fn forget_removed(&self, scene: &Scene) {
-        let named: Vec<NodeId> = {
+        let mut named: Vec<NodeId> = Vec::new();
+        {
             let s = self.state.borrow();
-            s.focused
-                .into_iter()
-                .chain(s.captured)
-                .chain(s.pressed)
-                .chain(s.key_pressed.as_ref().map(|(id, _)| *id))
-                .chain(s.clicks.0.map(|click| click.target))
-                .chain(s.hover.iter().copied())
-                .chain(s.file_hovered)
-                .chain(s.scroll_latch.map(|(id, ..)| id))
-                .chain(s.drag.iter().flat_map(drag::DragSession::nodes))
-                .chain(s.drag_ending)
-                .chain(s.visit.as_ref().and_then(drag::Visit::node))
-                .chain(
-                    s.scopes
-                        .iter()
-                        .flat_map(|scope| [Some(scope.root), scope.previous])
-                        .flatten(),
-                )
-                .chain(s.layers.iter().copied())
-                .chain(s.unfocused_keys.iter().copied())
-                .filter(|id| !scene.contains(*id))
-                .collect()
-        };
+            let mut check = |id: NodeId| {
+                if !scene.contains(id) {
+                    named.push(id);
+                }
+            };
+            if let Some(id) = s.focused {
+                check(id);
+            }
+            if let Some(id) = s.captured {
+                check(id);
+            }
+            if let Some(id) = s.pressed {
+                check(id);
+            }
+            if let Some((id, _)) = &s.key_pressed {
+                check(*id);
+            }
+            if let Some(click) = s.clicks.0 {
+                check(click.target);
+            }
+            for &id in &s.hover {
+                check(id);
+            }
+            if let Some(id) = s.file_hovered {
+                check(id);
+            }
+            if let Some((id, ..)) = s.scroll_latch {
+                check(id);
+            }
+            if let Some(drag) = &s.drag {
+                for id in drag.nodes() {
+                    check(id);
+                }
+            }
+            if let Some(id) = s.drag_ending {
+                check(id);
+            }
+            if let Some(id) = s.visit.as_ref().and_then(drag::Visit::node) {
+                check(id);
+            }
+            for scope in &s.scopes {
+                check(scope.root);
+                if let Some(prev) = scope.previous {
+                    check(prev);
+                }
+            }
+            for &id in &s.layers {
+                check(id);
+            }
+            for &id in &s.unfocused_keys {
+                check(id);
+            }
+        }
         for id in named {
             self.unregister(id);
         }
+    }
+    /// Where the pointer last was over the window, if inside.
+    pub(crate) fn pointer(&self) -> Option<(f32, f32)> {
+        self.state.borrow().pointer
     }
     /// The node with keyboard focus, if any.
     pub fn focused(&self) -> Option<NodeId> {
@@ -1508,6 +1566,8 @@ impl InputDispatcher {
         if layer {
             s.layers.push(root);
         }
+        s.options_revision = s.options_revision.wrapping_add(1);
+        s.hit_cache = None;
     }
     /// The active modal root, if any. Focus and pointer routing stay inside
     /// it.
@@ -1541,11 +1601,16 @@ impl InputDispatcher {
             return false;
         }
         let previous = self.focused();
-        self.state.borrow_mut().scopes.push(FocusScope {
-            root,
-            previous,
-            porous,
-        });
+        {
+            let mut state = self.state.borrow_mut();
+            state.scopes.push(FocusScope {
+                root,
+                previous,
+                porous,
+            });
+            state.options_revision = state.options_revision.wrapping_add(1);
+            state.hit_cache = None;
+        }
         let next = self.next_focus(&scene.borrow(), false);
         self.focus(scene, next);
         scene.borrow().contains(root)
@@ -1558,7 +1623,15 @@ impl InputDispatcher {
     }
     /// Close the innermost scope and restore the previous mounted, enabled focus.
     pub fn pop_focus_scope(&self, scene: &Rc<RefCell<Scene>>) -> bool {
-        let scope = self.state.borrow_mut().scopes.pop();
+        let scope = {
+            let mut state = self.state.borrow_mut();
+            let scope = state.scopes.pop();
+            if scope.is_some() {
+                state.options_revision = state.options_revision.wrapping_add(1);
+                state.hit_cache = None;
+            }
+            scope
+        };
         let Some(scope) = scope else {
             return false;
         };
@@ -1598,7 +1671,13 @@ impl InputDispatcher {
                 self.pop_focus_scope(scene);
                 continue;
             }
-            let scope = self.state.borrow_mut().scopes.remove(index);
+            let scope = {
+                let mut state = self.state.borrow_mut();
+                let scope = state.scopes.remove(index);
+                state.options_revision = state.options_revision.wrapping_add(1);
+                state.hit_cache = None;
+                scope
+            };
             {
                 let scene = scene.borrow();
                 let mut state = self.state.borrow_mut();
@@ -1790,12 +1869,14 @@ impl InputDispatcher {
             stale_target(target, &ctx.event);
             return ctx;
         }
-        let mut path = vec![target];
+        let mut path = smallvec::SmallVec::<[NodeId; 16]>::new();
+        path.push(target);
         if !alone {
+            let scope = self.focus_scope();
             let scene = scene.borrow();
             let mut id = target;
             while let Some(parent) = scene.parent(id) {
-                if Some(id) == self.focus_scope() {
+                if Some(id) == scope {
                     break;
                 }
                 path.push(parent);
@@ -1811,20 +1892,24 @@ impl InputDispatcher {
             .chain(path.iter().skip(1).map(|id| (*id, EventPhase::Bubble)));
         // Snapshot the entire route before invoking user code: newly attached listeners
         // participate only in later events; detached listeners are skipped immediately.
+        // Skip nodes with no listeners so unsubscribed ancestors allocate nothing.
         let routes: Vec<_> = {
             let state = self.state.borrow();
-            phases
-                .map(|(id, phase)| {
-                    let callbacks: Vec<_> = state
-                        .entries
-                        .get(&id)
-                        .into_iter()
-                        .flatten()
-                        .map(|e| (e.token, e.callback.clone()))
-                        .collect();
-                    (id, phase, callbacks)
-                })
-                .collect()
+            let mut routes = Vec::new();
+            for (id, phase) in phases {
+                let Some(entries) = state.entries.get(&id) else {
+                    continue;
+                };
+                if entries.is_empty() {
+                    continue;
+                }
+                let callbacks: smallvec::SmallVec<[(u64, Callback); 2]> = entries
+                    .iter()
+                    .map(|e| (e.token, e.callback.clone()))
+                    .collect();
+                routes.push((id, phase, callbacks));
+            }
+            routes
         };
         for (id, phase, callbacks) in routes {
             if !scene.borrow().contains(id) {
@@ -2178,6 +2263,8 @@ impl InputDispatcher {
         let mut state = self.state.borrow_mut();
         let options = state.options.entry(node).or_default();
         options.inert = inert;
+        state.options_revision = state.options_revision.wrapping_add(1);
+        state.hit_cache = None;
     }
     /// Whether the pointer can target `node`: neither it nor an ancestor is
     /// inert.
@@ -2229,25 +2316,76 @@ impl InputDispatcher {
         if !scene.shows_cursors() {
             return None;
         }
-        self.hover_hit(scene, x, y)
-            .and_then(|hit| scene.cursor_over(hit))
+        let key = (
+            x.to_bits(),
+            y.to_bits(),
+            scene.interaction_revision(),
+            self.state.borrow().options_revision,
+        );
+        let hit = if let Some((cx, cy, cg, co, hover_hit, _)) = self.state.borrow().hit_cache
+            && (cx, cy, cg, co) == key
+        {
+            hover_hit
+        } else {
+            self.hover_hit(scene, x, y)
+        };
+        hit.and_then(|hit| scene.cursor_over(hit))
+    }
+    /// Compute `(hover_hit, target)` from a single `hit_test_all(x, y)` walk.
+    fn hit_pair(&self, scene: &Scene, x: f32, y: f32, secondary: bool) -> (Option<NodeId>, Option<NodeId>) {
+        if !secondary {
+            let state = self.state.borrow();
+            let key = (
+                x.to_bits(),
+                y.to_bits(),
+                scene.interaction_revision(),
+                state.options_revision,
+            );
+            if let Some((cx, cy, cg, co, hover_hit, target)) = state.hit_cache
+                && (cx, cy, cg, co) == key
+            {
+                return (hover_hit, target);
+            }
+        }
+        let hits = scene.hit_test_all(x, y);
+        let hover = self.hover_hit_in(&hits, scene);
+        let target = self.hit_target_in(&hits, scene, secondary);
+        if !secondary {
+            let mut state = self.state.borrow_mut();
+            let rev = state.options_revision;
+            state.hit_cache = Some((
+                x.to_bits(),
+                y.to_bits(),
+                scene.interaction_revision(),
+                rev,
+                hover,
+                target,
+            ));
+        }
+        (hover, target)
     }
     /// The node hovering at `x`, `y` takes its cursor from: the topmost hit
     /// that dispatch would reach.
     fn hover_hit(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
-        'hits: for hit in scene.hit_test_all(x, y) {
-            if !self.receives_pointer(scene, hit) {
+        let hits = scene.hit_test_all(x, y);
+        self.hover_hit_in(&hits, scene)
+    }
+    fn hover_hit_in(&self, hits: &[NodeId], scene: &Scene) -> Option<NodeId> {
+        let state = self.state.borrow();
+        'hits: for &hit in hits {
+            if !receives_pointer(&state.options, scene, hit) {
                 continue;
             }
             let mut node = Some(hit);
             while let Some(id) = node {
-                if self
-                    .options(id)
+                if state
+                    .options
+                    .get(&id)
                     .is_some_and(|options| options.passes(scene, id))
                 {
                     continue 'hits;
                 }
-                if self.has_listeners(id) {
+                if state.entries.contains_key(&id) {
                     break;
                 }
                 node = scene.parent(id);
@@ -2257,38 +2395,49 @@ impl InputDispatcher {
         None
     }
     fn hit_target(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
-        self.hit_target_for(scene, x, y, false)
+        self.hit_pair(scene, x, y, false).1
     }
     /// What a press at `x`, `y` reaches; `secondary` for a secondary press,
     /// which passes through `secondary_passes` nodes.
     fn hit_target_for(&self, scene: &Scene, x: f32, y: f32, secondary: bool) -> Option<NodeId> {
-        let mut fallback = None;
-        'hits: for hit in scene.hit_test_all(x, y) {
-            if !self.receives_pointer(scene, hit) {
-                continue;
-            }
-            let mut node = Some(hit);
-            while let Some(id) = node {
-                let options = self.options(id);
-                if options.is_some_and(|options| options.passes(scene, id) || (secondary && options.secondary_passes)) {
-                    continue 'hits;
+        self.hit_pair(scene, x, y, secondary).1
+    }
+    fn hit_target_in(&self, hits: &[NodeId], scene: &Scene, secondary: bool) -> Option<NodeId> {
+        let candidate = {
+            let state = self.state.borrow();
+            let mut fallback = None;
+            let mut found = None;
+            'hits: for &hit in hits {
+                if !receives_pointer(&state.options, scene, hit) {
+                    continue;
                 }
-                if options.is_some_and(|options| options.disabled) {
-                    return None;
-                }
-                if self.has_listeners(id) {
-                    // A document-level capture listener must not make an empty overlay
-                    // obscure interactive siblings below it.
-                    if id == scene.root() {
-                        fallback = Some(id);
-                        break;
+                let mut node = Some(hit);
+                while let Some(id) = node {
+                    let options = state.options.get(&id);
+                    if options.is_some_and(|options| {
+                        options.passes(scene, id) || (secondary && options.secondary_passes)
+                    }) {
+                        continue 'hits;
                     }
-                    return self.enabled(scene, id).then_some(id);
+                    if options.is_some_and(|options| options.disabled) {
+                        return None;
+                    }
+                    if state.entries.contains_key(&id) {
+                        // A document-level capture listener must not make an empty overlay
+                        // obscure interactive siblings below it.
+                        if id == scene.root() {
+                            fallback = Some(id);
+                            break;
+                        }
+                        found = Some(id);
+                        break 'hits;
+                    }
+                    node = scene.parent(id);
                 }
-                node = scene.parent(id);
             }
-        }
-        fallback.filter(|id| self.enabled(scene, *id))
+            found.or(fallback)
+        };
+        candidate.filter(|id| self.enabled(scene, *id))
     }
     /// Route `event` as the platform delivers it: pointer events to what is
     /// under the pointer or captures it, keys to the focused node.
@@ -2386,15 +2535,16 @@ impl InputDispatcher {
             }
             _ => false,
         };
+        let mut press_resolved: Option<(u64, u64, Option<NodeId>)> = None;
         if let InputEvent::PointerDown { x, y, .. } = &event
             && self.captured().is_none()
         {
             let scene = scene.borrow();
-            let hit = self.hover_hit(&scene, *x, *y);
-            let target = self.hit_target_for(&scene, *x, *y, secondary);
+            let (hit, target) = self.hit_pair(&scene, *x, *y, secondary);
             let mut state = self.state.borrow_mut();
             state.press_hit = hit;
             state.press_target = target;
+            press_resolved = Some((scene.interaction_revision(), state.options_revision, target));
         }
         let previous = self.state.borrow().clicks.0.map(|click| click.target);
         if previous.is_some_and(|target| !self.enabled(&scene.borrow(), target)) {
@@ -2533,8 +2683,18 @@ impl InputDispatcher {
             }
         }
         let hit = match &event {
-            InputEvent::PointerDown { x, y, .. }
-            | InputEvent::PointerUp { x, y, .. }
+            InputEvent::PointerDown { x, y, .. } => {
+                let s = scene.borrow();
+                let rev = (s.interaction_revision(), self.state.borrow().options_revision);
+                if let Some((gr, or, target)) = press_resolved
+                    && (gr, or) == rev
+                {
+                    target
+                } else {
+                    self.hit_target_for(&s, *x, *y, secondary)
+                }
+            }
+            InputEvent::PointerUp { x, y, .. }
             | InputEvent::PointerMove { x, y }
             | InputEvent::Scroll { x, y, .. }
             | InputEvent::Pinch { x, y, .. }

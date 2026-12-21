@@ -2577,6 +2577,24 @@ impl Ui {
         self.storage.bounds_geometry_revision.set(None);
         signal
     }
+    /// Whether anything in this UI (reclaiming removals, dirty scene nodes,
+    /// or deferred layout callbacks) needs a frame pass.
+    pub fn has_pending_frame_work(&self) -> bool {
+        self.reclaiming()
+            || self.scene.borrow().has_pending_changes()
+            || !self.storage.after_layout.borrow().is_empty()
+            || !self.storage.after_settled.borrow().is_empty()
+    }
+    /// Whether `PointerMove` can skip `try_prepare_frame()` because layout and
+    /// geometry are already settled.
+    fn layout_clean_for_pointer_move(&self) -> bool {
+        let scene = self.scene.borrow();
+        !scene.needs_layout()
+            && self.storage.editor_layout_revision.get() == Some(scene.layout_revision())
+            && self.storage.bounds_geometry_revision.get() == Some(scene.geometry_revision())
+            && self.storage.after_layout.borrow().is_empty()
+            && self.storage.after_settled.borrow().is_empty()
+    }
     /// Prepare allocated control geometry before rendering a frame or dispatching input.
     /// Native hosts call this automatically. Headless hosts should call it before `Scene::flush`.
     pub fn prepare_frame(&self) {
@@ -2647,7 +2665,23 @@ impl Ui {
             if hidden_focus {
                 self.input.focus(&self.scene, None);
             }
-            self.input.refresh_hover(&self.scene);
+            let hovered_gone = self
+                .input
+                .hovered()
+                .is_some_and(|id| !self.scene.borrow().contains(id));
+            let refresh = match self.input.pointer() {
+                Some((x, y)) => {
+                    let touched = self.scene.borrow_mut().hover_touched(x, y);
+                    hovered_gone || touched
+                }
+                None => {
+                    self.scene.borrow_mut().clear_hover_touched();
+                    hovered_gone
+                }
+            };
+            if refresh {
+                self.input.refresh_hover(&self.scene);
+            }
             self.storage
                 .editor_layout_revision
                 .set(Some(layout_revision));
@@ -2879,7 +2913,10 @@ impl Ui {
         &mut self,
         event: InputEvent,
     ) -> Result<crate::input::DispatchResult, LayoutFeedbackError> {
-        self.try_prepare_frame()?;
+        if !matches!(event, InputEvent::PointerMove { .. }) || !self.layout_clean_for_pointer_move()
+        {
+            self.try_prepare_frame()?;
+        }
         let _span = crate::profile::span(crate::profile::Phase::Input);
         if let Some(immediate) = input_stamp_of(&event) {
             self.storage
@@ -2927,7 +2964,10 @@ impl Ui {
         event: InputEvent,
         modifiers: crate::input::Modifiers,
     ) -> Result<crate::input::DispatchResult, LayoutFeedbackError> {
-        self.try_prepare_frame()?;
+        if !matches!(event, InputEvent::PointerMove { .. }) || !self.layout_clean_for_pointer_move()
+        {
+            self.try_prepare_frame()?;
+        }
         let _span = crate::profile::span(crate::profile::Phase::Input);
         if let Some(immediate) = input_stamp_of(&event) {
             self.storage

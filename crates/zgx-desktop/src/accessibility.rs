@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
 use zgx::{
     scene::{NodeId, Scene},
-    semantics::{Live, Role, ScrollAxis, SemanticNode, SemanticRevision, Semantics},
+    semantics::{Live, Role, ScrollAxis, SemanticRevision, Semantics},
 };
 
 /// How often assistive technology hears of geometry alone changing (things
@@ -24,8 +24,10 @@ pub(crate) fn urgent(focused: bool, semantics: bool, screen_reader: impl FnOnce(
     focused || (semantics && screen_reader())
 }
 
-/// Whether a screen reader runs (Narrator, NVDA, JAWS set the system's flag,
-/// `SPI_GETSCREENREADER`): what it speaks goes out at once. Elsewhere,
+/// Whether a screen reader runs (Narrator, NVDA, JAWS set Windows'
+/// `SPI_GETSCREENREADER`; macOS exposes `NSWorkspace.isVoiceOverEnabled`,
+/// cached briefly so assistive utilities like Raycast/1Password/Magnet don't
+/// disable `GeometryPacer` and force per-frame tree rebuilds). Elsewhere,
 /// where no such flag is read, as if one always ran.
 pub(crate) fn screen_reader() -> bool {
     #[cfg(windows)]
@@ -48,7 +50,25 @@ pub(crate) fn screen_reader() -> bool {
         };
         read.is_err() || on.as_bool()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+        const TTL: Duration = Duration::from_secs(1);
+        thread_local! {
+            static CACHED: Cell<Option<(Instant, bool)>> = const { Cell::new(None) };
+        }
+        let now = Instant::now();
+        if let Some((at, enabled)) = CACHED.with(Cell::get)
+            && now.saturating_duration_since(at) < TTL
+        {
+            return enabled;
+        }
+        let enabled = objc2_app_kit::NSWorkspace::sharedWorkspace().isVoiceOverEnabled();
+        CACHED.with(|cell| cell.set(Some((now, enabled))));
+        enabled
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         true
     }
@@ -88,6 +108,19 @@ impl GeometryPacer {
     }
 }
 
+/// Scratch collections reused across `AccessibilityTree::update` calls to
+/// avoid reallocating temporary maps/sets/vecs every update.
+#[derive(Default)]
+struct UpdateScratch {
+    ordered: Vec<NodeId>,
+    hidden: Vec<NodeId>,
+    visible: HashSet<NodeId>,
+    parents: HashMap<NodeId, NodeId>,
+    children: HashMap<NodeId, Vec<AccessibleId>>,
+    documents: Vec<(usize, ((NodeId, usize), (NodeId, usize)))>,
+    live: HashSet<AccessibleId>,
+}
+
 /// Projects a scene's semantics into AccessKit tree updates, keeping each
 /// node's accessible ID for as long as the node lives.
 #[derive(Default)]
@@ -106,6 +139,8 @@ pub struct AccessibilityTree {
     /// Where the text node showing a node's runs was when they were placed
     /// (`Scene::text_lines`): moved (scrolled in its field), they are again.
     run_boxes: HashMap<NodeId, zgx::scene::Rect>,
+    /// Reusable scratch buffers for `update()`.
+    scratch: UpdateScratch,
 }
 /// A line of a long field, as text runs: kept while its text is, so an edit
 /// sends the runs of the lines it changed, and a scroll those it shows.
@@ -271,83 +306,102 @@ impl AccessibilityTree {
         scale: f64,
     ) -> TreeUpdate {
         let root = self.id(scene.root());
-        let mut children: HashMap<NodeId, Vec<AccessibleId>> = HashMap::new();
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.ordered.clear();
+        scratch.hidden.clear();
+        scratch.visible.clear();
+        scratch.parents.clear();
+        scratch.documents.clear();
+        scratch.live.clear();
+        for list in scratch.children.values_mut() {
+            list.clear();
+        }
         // Scene order, not hash-map iteration order, determines accessible traversal.
-        let mut ordered: Vec<_> = scene
-            .paint_items()
-            .filter(|p| p.effects.opacity > 0.0)
-            .filter_map(|p| semantics.get(p.id).map(|s| (p.id, s)))
+        for p in scene.paint_items() {
+            if p.effects.opacity <= 0.0 {
+                continue;
+            }
+            let Some(s) = semantics.get(p.id) else {
+                continue;
+            };
             // Text with nothing in it (a count at zero) says nothing: it
             // joins the tree when it has something to say.
-            .filter(|(_, s)| {
-                s.role != Role::Label || !s.value.as_deref().unwrap_or(&s.label).is_empty()
-            })
-            .collect();
+            if s.role == Role::Label && s.value.as_deref().unwrap_or(&s.label).is_empty() {
+                continue;
+            }
+            if s.hidden {
+                scratch.hidden.push(p.id);
+            }
+            scratch.ordered.push(p.id);
+        }
         // What is hidden from assistive technology (`aria-hidden`) goes with
         // its subtree; only a tree that hides something looks.
-        let hidden: Vec<_> = ordered
-            .iter()
-            .filter(|(_, s)| s.hidden)
-            .map(|(id, _)| *id)
-            .collect();
-        if !hidden.is_empty() {
-            ordered.retain(|(id, _)| !hidden.iter().any(|h| scene.is_within(*id, *h)));
+        if !scratch.hidden.is_empty() {
+            let hidden = &scratch.hidden;
+            scratch
+                .ordered
+                .retain(|id| !hidden.iter().any(|h| scene.is_within(*id, *h)));
         }
-        let visible: HashSet<_> = ordered
-            .iter()
-            .map(|(id, _)| *id)
-            .chain(std::iter::once(scene.root()))
-            .collect();
+        scratch.visible.extend(scratch.ordered.iter().copied());
+        scratch.visible.insert(scene.root());
+        let visible = &scratch.visible;
         self.ids.retain(|id, _| visible.contains(id));
         self.projection_revisions
             .retain(|id, _| visible.contains(id));
-        let mut parents = HashMap::new();
-        for (id, _) in &ordered {
-            if *id == scene.root() {
+        if scratch.children.len() > visible.len().saturating_mul(2).max(64) {
+            scratch.children.retain(|id, _| visible.contains(id));
+        }
+        for &id in &scratch.ordered {
+            if id == scene.root() {
                 continue;
             }
-            let mut parent = scene.parent(*id);
+            let mut parent = scene.parent(id);
             while let Some(p) = parent {
                 if visible.contains(&p) {
                     break;
                 }
                 parent = scene.parent(p);
             }
-            parents.insert(*id, parent.unwrap_or(scene.root()));
+            scratch.parents.insert(id, parent.unwrap_or(scene.root()));
         }
         // Apply logical ownership without changing physical clipping or bounds.
         // Each accepted edge keeps the graph acyclic; invalid overrides retain
         // their physical parent and never introduce duplicate native children.
-        for (id, semantic) in &ordered {
-            if *id == scene.root() {
+        for &id in &scratch.ordered {
+            if id == scene.root() {
                 continue;
             }
+            let semantic = semantics.get(id).expect("ordered node has semantics");
             let Some(parent) = semantic.logical_parent.filter(|p| visible.contains(p)) else {
                 continue;
             };
             let mut ancestor = parent;
             let valid = loop {
-                if ancestor == *id {
+                if ancestor == id {
                     break false;
                 }
                 if ancestor == scene.root() {
                     break true;
                 }
-                let Some(next) = parents.get(&ancestor) else {
+                let Some(next) = scratch.parents.get(&ancestor) else {
                     break false;
                 };
                 ancestor = *next;
             };
             if valid {
-                parents.insert(*id, parent);
+                scratch.parents.insert(id, parent);
             }
         }
-        for (id, _) in &ordered {
-            if *id == scene.root() {
+        for &id in &scratch.ordered {
+            if id == scene.root() {
                 continue;
             }
-            let child = self.id(*id);
-            children.entry(parents[id]).or_default().push(child);
+            let child = self.id(id);
+            scratch
+                .children
+                .entry(scratch.parents[&id])
+                .or_default()
+                .push(child);
         }
         self.text_runs.retain(|owner, _| visible.contains(owner));
         self.blocks.retain(|owner| visible.contains(owner));
@@ -356,17 +410,20 @@ impl AccessibilityTree {
         // (most trees have none: no node is looked up for one).
         let any_errors = semantics.has_errors();
         let error_shown = if any_errors {
-            error_texts(scene, semantics, &ordered)
+            error_texts(scene, semantics, &scratch.ordered)
         } else {
             HashMap::new()
         };
-        let mut nodes = Vec::with_capacity(ordered.len() + 1);
-        // Selectable regions projected now, and their selections: set once
-        // their labels' runs are.
-        let mut documents = Vec::new();
+        let mut nodes = Vec::with_capacity(scratch.ordered.len() + 1);
         let mut window = Node::new(accesskit::Role::Window);
         window.set_label(title);
-        window.set_children(children.remove(&scene.root()).unwrap_or_default());
+        window.set_children(
+            scratch
+                .children
+                .get(&scene.root())
+                .cloned()
+                .unwrap_or_default(),
+        );
         let bounds = scene.bounds(scene.root());
         window.set_bounds(accesskit::Rect::new(
             0.,
@@ -375,10 +432,11 @@ impl AccessibilityTree {
             bounds.height as f64 * scale,
         ));
         nodes.push((root, window));
-        for (id, semantic) in ordered {
+        for &id in &scratch.ordered {
             if id == scene.root() {
                 continue;
             }
+            let semantic = semantics.get(id).expect("ordered node has semantics");
             let native = self.id(id);
             let disabled = semantic.disabled
                 || scene
@@ -395,7 +453,10 @@ impl AccessibilityTree {
                 (r.x + r.width) as f64 * scale,
                 (r.y + r.height) as f64 * scale,
             );
-            let mut native_children = children.remove(&id).unwrap_or_default();
+            let child_slice = scratch
+                .children
+                .get(&id)
+                .map_or(&[][..], Vec::as_slice);
             let runs = self.text_runs.get(&id).map_or(&[][..], Vec::as_slice);
             // Text read as text: a label, or a text node that is a heading
             // (a label with a level). A heading holding text is named by
@@ -426,7 +487,7 @@ impl AccessibilityTree {
                         && cached
                             .children()
                             .iter()
-                            .eq(native_children.iter().chain(runs))
+                            .eq(child_slice.iter().chain(runs))
                 })
                 && runs.iter().all(|run| {
                     self.cache.contains_key(run) && self.text_positions.contains_key(run)
@@ -434,6 +495,7 @@ impl AccessibilityTree {
             {
                 continue;
             }
+            let mut native_children = child_slice.to_vec();
             let mut n = Node::new(semantic_role(semantic));
             // AccessKit Label content belongs in value; AT-SPI derives its
             // accessible name from value, rather than the control-label field.
@@ -815,13 +877,13 @@ impl AccessibilityTree {
                 self.blocks.remove(&id);
             }
             if let Some(selection) = semantic.document_selection {
-                documents.push((nodes.len(), selection));
+                scratch.documents.push((nodes.len(), selection));
             }
             n.set_children(native_children);
             nodes.push((native, n));
             self.projection_revisions.insert(id, revision);
         }
-        for (index, (anchor, focus)) in documents {
+        for &(index, (anchor, focus)) in &scratch.documents {
             if let (Some(anchor), Some(focus)) = (
                 self.text_position(anchor.0, anchor.1),
                 self.text_position(focus.0, focus.1),
@@ -831,12 +893,13 @@ impl AccessibilityTree {
                 node.add_action(Action::SetTextSelection);
             }
         }
-        let live: HashSet<_> = self
-            .ids
-            .values()
-            .copied()
-            .chain(self.text_runs.values().flatten().copied())
-            .collect();
+        scratch.live.extend(
+            self.ids
+                .values()
+                .copied()
+                .chain(self.text_runs.values().flatten().copied()),
+        );
+        let live = &scratch.live;
         self.text_positions.retain(|run, _| live.contains(run));
         self.cache.retain(|id, _| live.contains(id));
         nodes.retain(|(id, node)| {
@@ -847,6 +910,7 @@ impl AccessibilityTree {
                 true
             }
         });
+        self.scratch = scratch;
         let mut tree = Tree::new(root);
         tree.toolkit_name = Some("zgx".into());
         tree.toolkit_version = Some(env!("CARGO_PKG_VERSION").into());
@@ -1196,16 +1260,17 @@ pub(crate) fn scroll_action(ui: &zgx::widgets::Ui, node: NodeId, action: Action)
 fn error_texts(
     scene: &Scene,
     semantics: &Semantics,
-    ordered: &[(NodeId, &SemanticNode)],
+    ordered: &[NodeId],
 ) -> HashMap<NodeId, NodeId> {
     let mut out = HashMap::new();
-    for (i, (field, _)) in ordered.iter().enumerate() {
+    for (i, field) in ordered.iter().enumerate() {
         let Some(error) = semantics.error(*field) else {
             continue;
         };
         let after = &ordered[i + 1..];
         let found = scene.ancestors(*field).take(3).find_map(|holder| {
-            after.iter().find_map(|(id, s)| {
+            after.iter().find_map(|id| {
+                let s = semantics.get(*id)?;
                 (s.role == Role::Label
                     && s.value.as_deref().unwrap_or(&s.label) == error
                     && scene.is_within(*id, holder))

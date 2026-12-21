@@ -452,8 +452,28 @@ impl NativeHost {
             .filter(|_| self.active() || self.pending)
             .map(|composition| dcomp::Transaction::begin(composition.clone()));
     }
-    /// Within `begin`'s transaction: show the overlay plane's frame (before
-    /// the base plane's, which waits for its refresh point).
+    /// Submit any pending overlay GPU work ahead of pacing/synchronization so
+    /// base and overlay execute concurrently on the GPU.
+    #[cfg(target_os = "macos")]
+    pub fn submit_overlay(&mut self) {
+        if let Some(overlay) = &mut self.overlay
+            && self.split.has_overlay()
+            && self.overlay_drawn
+        {
+            overlay.submit_layer_frame();
+        }
+    }
+    /// Whether native host geometry or registrations have pending work that
+    /// requires a draw pass even if the scene has no dirty paint nodes.
+    pub fn has_pending(&self) -> bool {
+        self.pending
+            || self.wants_frame()
+            || (self.active()
+                && self
+                    .planned
+                    .is_none_or(|key| key.registrations != self.natives.revision()))
+    }
+    /// Within `begin`'s transaction: show the overlay plane's frame.
     pub fn present_overlay(&mut self) -> Result<(), zgx_gpu::GpuError> {
         let Some(surfaces) = &mut self.surfaces else {
             return Ok(());
@@ -722,6 +742,9 @@ impl NativeHost {
     }
     pub fn apply(&mut self) {}
     pub fn wants_frame(&self) -> bool {
+        false
+    }
+    pub fn has_pending(&self) -> bool {
         false
     }
     pub fn flush(&mut self) {}

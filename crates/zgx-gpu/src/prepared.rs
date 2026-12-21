@@ -302,7 +302,7 @@ impl Compact {
         if filled.is_none() {
             // As if made and dropped at once: no gap, no text counted.
             if let Some(index) = index {
-                slab.unmake(index, start);
+                slab.unmake(index, start, None);
             }
             return None;
         }
@@ -428,6 +428,9 @@ struct Slab {
 }
 struct Chunk {
     data: Vec<u32>,
+    /// Cache keys (`TextCache::entries`) placed in this chunk: compaction
+    /// inspects only these rather than scanning the entire cache.
+    keys: Vec<u64>,
     /// Texts in it, and the length dropped ones held.
     texts: usize,
     dropped: usize,
@@ -466,6 +469,7 @@ impl Slab {
                 let large = length > CHUNK;
                 let chunk = Chunk {
                     data: Vec::with_capacity(length.max(CHUNK)),
+                    keys: Vec::new(),
                     texts: 0,
                     dropped: 0,
                 };
@@ -489,11 +493,26 @@ impl Slab {
         self.chunks[index].as_mut().expect("live chunk").texts += 1;
         index
     }
+    /// Record `key` as living in `compact`'s chunk so compaction only visits
+    /// entries in that chunk.
+    fn register_key(&mut self, compact: &Compact, key: u64) {
+        if compact.chunk == NO_CHUNK || self.broken {
+            return;
+        }
+        if let Some(Some(chunk)) = self.chunks.get_mut(compact.chunk as usize) {
+            chunk.keys.push(key);
+        }
+    }
     /// Uncount a text from chunk `index`, which ends at `start` again; a
     /// chunk left with no texts is freed.
-    fn unmake(&mut self, index: usize, start: usize) {
+    fn unmake(&mut self, index: usize, start: usize, key: Option<u64>) {
         let chunk = self.chunks[index].as_mut().expect("live chunk");
         chunk.data.truncate(start);
+        if let Some(key) = key
+            && chunk.keys.last() == Some(&key)
+        {
+            chunk.keys.pop();
+        }
         chunk.texts -= 1;
         if chunk.texts == 0 {
             self.chunks[index] = None;
@@ -506,7 +525,7 @@ impl Slab {
     /// end: a stream's previous state, dropped just after it was made); a
     /// chunk left with no texts is freed, and one mostly gaps has its
     /// texts, found among `entries`, moved to the newest chunk.
-    fn drop(&mut self, compact: &Compact, entries: &mut FxHashMap<u64, Entry>) {
+    fn drop(&mut self, compact: &Compact, key: u64, entries: &mut FxHashMap<u64, Entry>) {
         if compact.chunk == NO_CHUNK || self.broken {
             return;
         }
@@ -521,7 +540,7 @@ impl Slab {
             return;
         }
         if compact.end as usize == chunk.data.len() {
-            self.unmake(index, compact.start as usize);
+            self.unmake(index, compact.start as usize, Some(key));
             return;
         }
         chunk.dropped += (compact.end - compact.start) as usize;
@@ -536,31 +555,45 @@ impl Slab {
         if self.newest == Some(index) || 2 * chunk.dropped <= chunk.data.len() {
             return;
         }
-        // Mostly gaps: its texts to the newest chunk, and it goes. Each is
-        // checked first: one not where it says would leave the rest half
-        // moved, pointing at a chunk that is gone.
-        if entries
-            .values()
-            .filter_map(|entry| entry.compact.as_ref())
-            .any(|compact| compact.chunk as usize == index && self.chunk_data(compact).is_none())
-        {
+        // Mostly gaps: its live texts move to the newest chunk, and it goes.
+        // Check each live key in this chunk first: one not where it says would
+        // leave the rest half moved, pointing at a chunk that is gone.
+        let chunk_len = chunk.data.len();
+        if chunk.keys.iter().any(|k| {
+            entries
+                .get(k)
+                .and_then(|entry| entry.compact.as_ref())
+                .is_some_and(|c| {
+                    c.chunk as usize == index
+                        && (c.start > c.end || c.end as usize > chunk_len)
+                })
+        }) {
             self.broken = true;
             return;
         }
-        let old = self.chunks[index].take().expect("live chunk");
-        for compact in entries
-            .values_mut()
-            .filter_map(|entry| entry.compact.as_mut())
-            .filter(|compact| compact.chunk as usize == index)
-        {
-            let data = &old.data[compact.start as usize..compact.end as usize];
+        // Keep `self.chunks[index]` occupied until every live text has moved
+        // out, so `self.room` never allocates back into `index` mid-compaction.
+        let chunk = self.chunks[index].as_mut().expect("live chunk");
+        let old_data = std::mem::take(&mut chunk.data);
+        let old_keys = std::mem::take(&mut chunk.keys);
+        for k in old_keys {
+            let Some(compact) = entries
+                .get_mut(&k)
+                .and_then(|entry| entry.compact.as_mut())
+                .filter(|compact| compact.chunk as usize == index)
+            else {
+                continue;
+            };
+            let data = &old_data[compact.start as usize..compact.end as usize];
             let to = self.room(data.len());
-            let chunk = self.chunks[to].as_mut().expect("live chunk");
+            let dest = self.chunks[to].as_mut().expect("live chunk");
             compact.chunk = to as u32;
-            compact.start = chunk.data.len() as u32;
+            compact.start = dest.data.len() as u32;
             compact.end = compact.start + data.len() as u32;
-            chunk.data.extend_from_slice(data);
+            dest.data.extend_from_slice(data);
+            dest.keys.push(k);
         }
+        self.chunks[index] = None;
     }
 }
 
@@ -1205,7 +1238,7 @@ impl TextCache {
             kept += entry.shaped_bytes();
             if kept > UNDRAWN_BUDGET {
                 let entry = self.remove(hash);
-                self.retire(entry);
+                self.retire(hash, entry);
             }
         }
         // The table keeps the room its most entries took (an interface's
@@ -1300,7 +1333,10 @@ impl TextCache {
                 // A hash collision: the newer text wins.
                 self.shaped_bytes -= old.shaped_bytes();
                 self.compact_bytes -= old.compact_bytes();
-                self.retire(old);
+                self.retire(hash, old);
+            }
+            if let Some(compact) = self.entries.get(&hash).and_then(|e| e.compact.as_ref()) {
+                self.slab.register_key(compact, hash);
             }
             if detached {
                 return hash;
@@ -1403,7 +1439,7 @@ impl TextCache {
             .flatten();
         if let Some((shared, hash)) = donor {
             let entry = self.remove(hash);
-            self.retire_compact(entry.compact);
+            self.retire_compact(hash, entry.compact);
             let old = entry.lines.expect("donor lines");
             for (line, old) in lines.iter_mut().zip(old).take(shared) {
                 if old.shape_opt().is_some() {
@@ -1431,7 +1467,7 @@ impl TextCache {
         };
         for hash in extended {
             let entry = self.remove(hash);
-            self.retire(entry);
+            self.retire(hash, entry);
         }
         (lines, metrics)
     }
@@ -1444,13 +1480,13 @@ impl TextCache {
     }
     /// Keep a dropped text's lines for new texts, and give back its part
     /// of the compact lists.
-    fn retire(&mut self, entry: Entry) {
+    fn retire(&mut self, hash: u64, entry: Entry) {
         self.recycle(entry.lines);
-        self.retire_compact(entry.compact);
+        self.retire_compact(hash, entry.compact);
     }
-    fn retire_compact(&mut self, compact: Option<Compact>) {
+    fn retire_compact(&mut self, hash: u64, compact: Option<Compact>) {
         if let Some(compact) = compact {
-            self.slab.drop(&compact, &mut self.entries);
+            self.slab.drop(&compact, hash, &mut self.entries);
         }
     }
     /// Keep `lines` for new texts to shape into.
@@ -1524,7 +1560,7 @@ impl TextCache {
                 let entry = self.entries.remove(&hash).expect("listed");
                 self.shaped_bytes -= entry.shaped_bytes();
                 self.compact_bytes -= entry.compact_bytes();
-                self.retire(entry);
+                self.retire(hash, entry);
             }
             self.recent.retain(|hash| self.entries.contains_key(hash));
         }

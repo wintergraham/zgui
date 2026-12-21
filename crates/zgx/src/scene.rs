@@ -2478,6 +2478,11 @@ pub struct Scene {
     #[cfg(test)]
     measure_calls: u64,
     geometry_revision: u64,
+    /// Bounding union of geometry/visibility changes since the last hover
+    /// check (`hover_touched`); `hover_bounds_full` forces a refresh
+    /// conservatively (viewport resize, transforms, inert/popup toggles).
+    hover_bounds: Option<Rect>,
+    hover_bounds_full: bool,
     cursor_styles: usize,
     /// Scroll content translated since the last flush: its transform before
     /// the first move, and whether it moved again (see `resolve_moves`).
@@ -2670,6 +2675,8 @@ impl Scene {
             #[cfg(test)]
             measure_calls: 0,
             geometry_revision: 0,
+            hover_bounds: None,
+            hover_bounds_full: false,
             cursor_styles: 0,
             contents_styles: Default::default(),
             given_styles: Default::default(),
@@ -2695,6 +2702,7 @@ impl Scene {
             self.inert.retain(|n| *n != id);
         }
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        self.hover_bounds_full = true;
     }
     /// Whether `id` is inert (`set_inert`): hit testing passes through it.
     pub fn is_inert(&self, id: NodeId) -> bool {
@@ -2729,6 +2737,7 @@ impl Scene {
         }
         self.damage_subtree(id);
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        self.hover_bounds_full = true;
         self.invalidate(id, COMPOSITE);
     }
     /// Roots shown in popup windows (`set_popup`), in the order set.
@@ -5122,6 +5131,7 @@ impl Scene {
             }
             self.node_mut(id).transform = transform;
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
+            self.hover_bounds_full = true;
             self.invalidate(id, COMPOSITE);
             return;
         }
@@ -5183,6 +5193,7 @@ impl Scene {
         }
         if (self.node(id).effects.opacity <= 0.) != (effects.opacity <= 0.) {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
+            self.hover_bounds_full = true;
             // A newly shown subtree may have scrolled while hidden.
             self.fade_layout = None;
         }
@@ -5291,6 +5302,7 @@ impl Scene {
     fn effects_changing(&mut self, id: NodeId, effects: &Effects) {
         if (self.node(id).effects.opacity <= 0.) != (effects.opacity <= 0.) {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
+            self.hover_bounds_full = true;
             // A newly shown subtree may have scrolled while hidden.
             self.fade_layout = None;
         }
@@ -5736,6 +5748,7 @@ impl Scene {
         // as the union of two that did: whole points, which quantize to
         // themselves.
         let rect = if GRID_FIRST { rect } else { quantized(rect) };
+        self.touch_hover(rect);
         let Some(mut rect) = rect.intersection(self.viewport) else {
             return;
         };
@@ -7526,7 +7539,14 @@ impl Scene {
             _ => {}
         }
         if changed {
+            let old = self.tree_node(id).bounds;
             self.tree_node_mut(id).bounds = bounds;
+            if self.transformed != 0 {
+                self.hover_bounds_full = true;
+            } else {
+                self.touch_hover(old);
+                self.touch_hover(bounds);
+            }
             self.invalidate(id, PAINTED);
         }
         // Where the children are damaged, worked out when the first moves.
@@ -7729,6 +7749,48 @@ impl Scene {
             true => self.arrange::<true>(id, x, y, report, false, 0, &mut None),
             false => self.arrange::<false>(id, x, y, report, false, 0, &mut None),
         }
+    }
+    #[inline]
+    fn touch_hover(&mut self, rect: Rect) {
+        if self.hover_bounds_full || rect.width <= 0. || rect.height <= 0. {
+            return;
+        }
+        self.hover_bounds = Some(match self.hover_bounds {
+            Some(prev) => {
+                let x = prev.x.min(rect.x);
+                let y = prev.y.min(rect.y);
+                let right = (prev.x + prev.width).max(rect.x + rect.width);
+                let bottom = (prev.y + prev.height).max(rect.y + rect.height);
+                Rect::new(x, y, right - x, bottom - y)
+            }
+            None => rect,
+        });
+    }
+    /// Whether any geometry or damage change since the last check touched `(x, y)`.
+    /// Resets the tracked hover-dirty bounds.
+    pub(crate) fn hover_touched(&mut self, x: f32, y: f32) -> bool {
+        let full = std::mem::replace(&mut self.hover_bounds_full, false);
+        let bounds = self.hover_bounds.take();
+        if full {
+            return true;
+        }
+        bounds.is_some_and(|r| x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height)
+    }
+    /// Clear tracked hover-dirty bounds (when no pointer is inside the window).
+    pub(crate) fn clear_hover_touched(&mut self) {
+        self.hover_bounds_full = false;
+        self.hover_bounds = None;
+    }
+    /// Whether layout has pending dirty work (`prepare_layout` would do work).
+    pub fn needs_layout(&self) -> bool {
+        self.node(self.root).dirty & LAYOUT != 0 || !self.layout_roots.is_empty()
+    }
+    /// Whether the scene has pending layout, paint, or damage changes since the
+    /// last `flush`.
+    pub fn has_pending_changes(&self) -> bool {
+        !self.dirty.is_empty()
+            || self.node(self.root).dirty != 0
+            || !self.layout_roots.is_empty()
     }
     pub(crate) fn geometry_revision(&self) -> u64 {
         self.geometry_revision

@@ -207,6 +207,8 @@ pub struct DebugCacheStats {
     pub layer_bytes: usize,
 }
 const SHAPE_BUDGET: usize = 8 * 1024 * 1024;
+/// Upper bound on cached shaped text nodes, relying primarily on `SHAPE_BUDGET`.
+const MAX_SHAPED_NODES: usize = 16_384;
 /// Shaping frames a cached word survives without being used.
 const SHAPE_RUN_AGES: u64 = 2;
 const VERTEX_BUDGET: usize = 32 * 1024 * 1024;
@@ -2306,6 +2308,8 @@ struct Prepared {
     texture_layout: wgpu::BindGroupLayout,
     viewport_layout: wgpu::BindGroupLayout,
     quad_layout: wgpu::PipelineLayout,
+    linear_sampler: wgpu::Sampler,
+    linear_mipmap_sampler: wgpu::Sampler,
     mapped_uploads: bool,
     vertex_ring: bool,
 }
@@ -2346,6 +2350,9 @@ struct GpuContextInner {
     /// Bind group layouts of the quad pipelines: texture and sampler, viewport.
     texture_layout: wgpu::BindGroupLayout,
     viewport_layout: wgpu::BindGroupLayout,
+    /// Shared linear samplers reused across atlas, layer, and image bind groups.
+    linear_sampler: wgpu::Sampler,
+    linear_mipmap_sampler: wgpu::Sampler,
     /// Vertex and small uniform uploads are CPU-mapped instead of copied
     /// (memory the CPU and GPU share).
     mapped_uploads: bool,
@@ -2614,6 +2621,19 @@ impl GpuContext {
             }));
         }
         let (texture_layout, viewport_layout, quad_layout) = create_quad_pipelines(&device);
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shared linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let linear_mipmap_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shared linear mipmap"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
         zgx::profile::mark("GPU device and pipelines");
         let fonts = font_cache::system_fonts();
         zgx::profile::mark("system fonts");
@@ -2628,6 +2648,8 @@ impl GpuContext {
             texture_layout,
             viewport_layout,
             quad_layout,
+            linear_sampler,
+            linear_mipmap_sampler,
             mapped_uploads,
             vertex_ring,
         })
@@ -2645,6 +2667,8 @@ impl GpuContext {
             texture_layout,
             viewport_layout,
             quad_layout,
+            linear_sampler,
+            linear_mipmap_sampler,
             mapped_uploads,
             vertex_ring,
         } = prepared;
@@ -2675,6 +2699,8 @@ impl GpuContext {
                 quads,
                 texture_layout,
                 viewport_layout,
+                linear_sampler,
+                linear_mipmap_sampler,
                 quad_layout,
                 mapped_uploads,
                 vertex_ring,
@@ -2971,9 +2997,17 @@ pub struct GpuRenderer {
     /// `None` inside if they could not be built.
     #[cfg(target_os = "macos")]
     metal_frame: std::cell::OnceCell<Option<metal_frame::MetalFrame>>,
-    /// A directly encoded frame, committed, until it is known complete.
+    /// A directly encoded frame, committed, not yet presented.
     #[cfg(target_os = "macos")]
     metal_inflight: RefCell<Option<metal_frame::CommandBuffer>>,
+    /// Directly encoded frames already scheduled & presented, kept until the
+    /// GPU completes them to harvest GPU timings and bound in-flight depth.
+    #[cfg(target_os = "macos")]
+    metal_submitted: RefCell<std::collections::VecDeque<metal_frame::CommandBuffer>>,
+    /// A wgpu layer submission committed ahead of `present_layer` so base and
+    /// overlay execute concurrently before synchronization.
+    #[cfg(target_os = "macos")]
+    pending_submission: RefCell<Option<wgpu::SubmissionIndex>>,
     /// Trimmed, and nothing drawn since: the next input wakes the GPU
     /// (`warm_up`).
     #[cfg(target_os = "macos")]
@@ -3342,9 +3376,7 @@ impl GpuRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(
-                        &device.create_sampler(&wgpu::SamplerDescriptor::default()),
-                    ),
+                    resource: wgpu::BindingResource::Sampler(&context.inner.linear_sampler),
                 },
             ],
         });
@@ -3433,6 +3465,10 @@ impl GpuRenderer {
             metal_frame: Default::default(),
             #[cfg(target_os = "macos")]
             metal_inflight: RefCell::new(None),
+            #[cfg(target_os = "macos")]
+            metal_submitted: RefCell::new(std::collections::VecDeque::new()),
+            #[cfg(target_os = "macos")]
+            pending_submission: RefCell::new(None),
             #[cfg(target_os = "macos")]
             idle: false,
             #[cfg(target_os = "macos")]
@@ -3636,6 +3672,7 @@ impl GpuRenderer {
             self.scale = scale;
             self.layers.clear();
             self.shapes.clear();
+            self.shaped_bytes = 0;
             self.fresh = true;
         }
     }
@@ -4538,13 +4575,7 @@ impl GpuRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.device.create_sampler(
-                        &wgpu::SamplerDescriptor {
-                            mag_filter: wgpu::FilterMode::Linear,
-                            min_filter: wgpu::FilterMode::Linear,
-                            ..Default::default()
-                        },
-                    )),
+                    resource: wgpu::BindingResource::Sampler(&self.context.inner.linear_sampler),
                 },
             ],
         })
@@ -6692,19 +6723,32 @@ impl GpuRenderer {
                         shaped.last_used = self.frame;
                         let bytes = shaped.bytes();
                         if bytes <= SHAPE_BUDGET {
-                            let mut used = self.shaped_bytes;
-                            while self.shapes.len() >= 1024 || used + bytes > SHAPE_BUDGET {
-                                let Some(id) = self
+                            if self.shapes.len() >= MAX_SHAPED_NODES
+                                || self.shaped_bytes + bytes > SHAPE_BUDGET
+                            {
+                                // Batch-evict oldest entries down to ~75% of budget
+                                // instead of an O(N) min_by_key scan on every insert.
+                                let target_bytes =
+                                    (SHAPE_BUDGET / 4 * 3).min(SHAPE_BUDGET.saturating_sub(bytes));
+                                let target_count = MAX_SHAPED_NODES / 4 * 3;
+                                let mut by_age: Vec<(u64, NodeId)> = self
                                     .shapes
                                     .iter()
-                                    .min_by_key(|(_, s)| s.last_used)
-                                    .map(|(id, _)| *id)
-                                else {
-                                    break;
-                                };
-                                used -= self.shapes.remove(&id).unwrap().bytes();
+                                    .map(|(&id, s)| (s.last_used, id))
+                                    .collect();
+                                by_age.sort_unstable_by_key(|(last_used, _)| *last_used);
+                                for (_, id) in by_age {
+                                    if self.shapes.len() <= target_count
+                                        && self.shaped_bytes <= target_bytes
+                                    {
+                                        break;
+                                    }
+                                    if let Some(removed) = self.shapes.remove(&id) {
+                                        self.shaped_bytes -= removed.bytes();
+                                    }
+                                }
                             }
-                            self.shaped_bytes = used + bytes;
+                            self.shaped_bytes += bytes;
                             self.shapes.insert(item.id, shaped);
                         }
                     }
@@ -7338,6 +7382,15 @@ impl GpuRenderer {
         mut stats: GpuStats,
     ) -> GpuStats {
         let _span = zgx::profile::span(zgx::profile::Phase::Encode);
+        let quads_bytes = quads.len() * size_of::<Quad>();
+        let clips_bytes: &[u8] = bytemuck::cast_slice(clips);
+        let points_bytes: &[u8] = points.map_or(&[][..], bytemuck::cast_slice);
+        // `Quad` (128 B) and `Region` (160 B) are both 16-byte aligned, so
+        // packing `[quads, clips, points]` into `MappedRing` keeps both clip
+        // regions and polyline points aligned with zero per-frame allocations.
+        let clips_range = (!clips_bytes.is_empty()).then_some((quads_bytes, clips_bytes.len()));
+        let points_range =
+            (!points_bytes.is_empty()).then_some((quads_bytes + clips_bytes.len(), points_bytes.len()));
         let vertices = {
             use objc2::Message;
             let mapped = self
@@ -7345,11 +7398,7 @@ impl GpuRenderer {
                 .as_mut()
                 .expect("checked by the caller")
                 .get_mut();
-            // Polyline strokes' points after the quads, where drawn.
-            let parts = [
-                bytemuck::cast_slice(&quads),
-                points.map_or(&[][..], bytemuck::cast_slice),
-            ];
+            let parts = [bytemuck::cast_slice(&quads), clips_bytes, points_bytes];
             let (_, allocated) = match &self.kept_upload {
                 Some((kept, bytes)) => mapped.write_kept(&parts, kept, *bytes, size_of::<Quad>()),
                 None => mapped.write_parts(&parts),
@@ -7416,9 +7465,8 @@ impl GpuRenderer {
                 &target,
                 &vertices,
                 self.viewport_values,
-                bytemuck::cast_slice(clips),
-                // After the quads (as written above).
-                points.map(|points| (quads.len() * size_of::<Quad>(), size_of_val(points))),
+                clips_range,
+                points_range,
                 &effect_passes,
             );
             let present = self.layer_present.as_ref();
@@ -7505,6 +7553,9 @@ impl GpuRenderer {
             let _span = zgx::profile::span(zgx::profile::Phase::Submit);
             pass.commit()
         };
+        if let Some(mapped) = self.mapped.as_mut() {
+            mapped.get_mut().submitted_metal(&committed);
+        }
         *self.metal_inflight.get_mut() = Some(committed);
         self.metal_frames += 1;
         stats.render_passes += 1;
@@ -7519,21 +7570,70 @@ impl GpuRenderer {
         self.frame_draws = draws;
         stats
     }
-    /// Wait for a directly encoded frame (`render_direct`) to complete.
+    /// Harvest GPU timings and release completed direct Metal frames without
+    /// blocking the main thread.
+    #[cfg(target_os = "macos")]
+    fn poll_direct_completed(&self) {
+        use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
+        let mut submitted = self.metal_submitted.borrow_mut();
+        while let Some(front) = submitted.front() {
+            if !matches!(
+                front.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            ) {
+                break;
+            }
+            let cmd = submitted.pop_front().expect("front checked");
+            let ran = cmd.GPUEndTime() - cmd.GPUStartTime();
+            if ran > 0. {
+                self.gpu_time
+                    .set(Some(std::time::Duration::from_secs_f64(ran)));
+            }
+        }
+        drop(submitted);
+        if let Some(mapped) = &self.mapped {
+            mapped.borrow_mut().poll_metal();
+        }
+    }
+    /// Wait for an unpresented directly encoded frame (`render_direct`) to
+    /// complete, and harvest any already-completed presented frames.
     #[cfg(target_os = "macos")]
     fn finish_direct(&self) -> bool {
         use objc2_metal::MTLCommandBuffer;
         let Some(buffer) = self.metal_inflight.borrow_mut().take() else {
+            self.poll_direct_completed();
             return false;
         };
         buffer.waitUntilCompleted();
         let ran = buffer.GPUEndTime() - buffer.GPUStartTime();
         self.gpu_time
             .set((ran > 0.).then(|| std::time::Duration::from_secs_f64(ran)));
+        self.poll_direct_completed();
         if let Some(mapped) = &self.mapped {
             mapped.borrow_mut().completed();
         }
         true
+    }
+    /// Wait for every directly encoded frame (unpresented and already
+    /// presented) to complete on the GPU: required before CPU readback or
+    /// tearing down buffers.
+    #[cfg(target_os = "macos")]
+    fn finish_all_direct(&self) {
+        use objc2_metal::MTLCommandBuffer;
+        self.finish_direct();
+        let mut submitted = self.metal_submitted.borrow_mut();
+        while let Some(cmd) = submitted.pop_front() {
+            cmd.waitUntilCompleted();
+            let ran = cmd.GPUEndTime() - cmd.GPUStartTime();
+            if ran > 0. {
+                self.gpu_time
+                    .set(Some(std::time::Duration::from_secs_f64(ran)));
+            }
+        }
+        drop(submitted);
+        if let Some(mapped) = &self.mapped {
+            mapped.borrow_mut().completed();
+        }
     }
     /// The spare retained texture (single-pass presentation's other target),
     /// created at the window's size if needed.
@@ -7679,7 +7779,15 @@ impl GpuRenderer {
     /// Submit commands recorded by the last render, if any.
     fn flush_pending(&self) {
         #[cfg(target_os = "macos")]
-        self.finish_direct();
+        {
+            self.finish_direct();
+            if let Some(submission) = self.pending_submission.borrow_mut().take() {
+                let _ = self.device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: None,
+                });
+            }
+        }
         let Some(mut pending) = self.pending.borrow_mut().take() else {
             return;
         };
@@ -8687,14 +8795,9 @@ impl GpuRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.device.create_sampler(
-                        &wgpu::SamplerDescriptor {
-                            mag_filter: wgpu::FilterMode::Linear,
-                            min_filter: wgpu::FilterMode::Linear,
-                            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                            ..Default::default()
-                        },
-                    )),
+                    resource: wgpu::BindingResource::Sampler(
+                        &self.context.inner.linear_mipmap_sampler,
+                    ),
                 },
             ],
         });
@@ -8783,20 +8886,16 @@ impl GpuRenderer {
             },
         );
     }
-    /// Before reusing atlas cells: the CPU writes them in place (macOS), so
-    /// every frame that sampled the old ones must have finished.
-    fn release_atlas_cells(&self) {
-        if cfg!(target_os = "macos") && self.mapped.is_some() {
-            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        }
-    }
-    /// Start the glyph atlas over in place: every glyph and icon cell
-    /// (`entries`, `image_cells`) given up together, so the next to take a
-    /// cell never draws over one still listed. (A scale change once kept
-    /// the icons' cells: back at a scale, an icon drew the glyphs written
-    /// over it meanwhile.)
+    /// Start the glyph atlas over: every glyph and icon cell (`entries`,
+    /// `image_cells`) given up together, so the next to take a cell never
+    /// draws over one still listed. On macOS with CPU-shared textures, swap to
+    /// a fresh atlas texture (`reset_atlas`) so in-flight GPU work keeps
+    /// reading the old texture without stalling the main thread.
     fn recycle_atlas(&mut self) {
-        self.release_atlas_cells();
+        if cfg!(target_os = "macos") && self.mapped.is_some() {
+            self.reset_atlas(self.atlas_size);
+            return;
+        }
         self.entries.clear();
         self.image_cells.clear();
         self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
@@ -9159,13 +9258,15 @@ impl GpuRenderer {
             present.shown = None;
             present.history.clear();
         }
-        // Certainly free: not the latest, and no use beyond the layer's own
-        // record of it (one on screen or queued has more). The most recent of
-        // them holds the frame nearest this one.
+        // Certainly free: not the latest, no use beyond the layer's own
+        // record of it, and no direct Metal write still running on it. The
+        // most recent of them holds the frame nearest this one.
         let idle = |present: &LayerPresent| -> Vec<usize> {
             let mut idle: Vec<usize> = (0..present.buffers.len())
                 .filter(|&i| {
-                    Some(i) != present.shown && present.buffers[i].0.surface.use_count() <= 1
+                    Some(i) != present.shown
+                        && present.buffers[i].0.surface.use_count() <= 1
+                        && !present.buffers[i].0.gpu_busy()
                 })
                 .collect();
             idle.sort_by_key(|&i| std::cmp::Reverse(present.buffers[i].1));
@@ -9191,7 +9292,9 @@ impl GpuRenderer {
         let pick = |present: &LayerPresent| {
             let busy = present.busy();
             (0..present.buffers.len())
-                .filter(|&i| Some(i) != present.shown && !busy[i])
+                .filter(|&i| {
+                    Some(i) != present.shown && !busy[i] && !present.buffers[i].0.gpu_busy()
+                })
                 .max_by_key(|&i| present.buffers[i].1)
         };
         let mut index = free.first().copied().or_else(|| pick(present));
@@ -9246,10 +9349,38 @@ impl GpuRenderer {
             )
         });
         let buffer = &present.buffers[index].0;
+        buffer.wait_gpu();
         self.target = buffer.texture.clone();
         self.view = buffer.view.clone();
         present.current = Some(index);
         Ok(())
+    }
+    /// Submit any pending wgpu layer command encoder ahead of `present_layer`
+    /// so base and overlay layers execute concurrently on the GPU before
+    /// pacing and synchronization. Direct Metal frames are already committed
+    /// during `render`.
+    #[cfg(target_os = "macos")]
+    pub fn submit_layer_frame(&mut self) {
+        if self
+            .layer_present
+            .as_ref()
+            .is_none_or(|present| present.current.is_none())
+        {
+            return;
+        }
+        if self.metal_inflight.borrow().is_some() || self.pending_submission.borrow().is_some() {
+            return;
+        }
+        let Some(encoder) = self.pending.get_mut().take() else {
+            return;
+        };
+        let submission = self.queue.submit([encoder.finish()]);
+        self.belt.get_mut().recall();
+        self.submitted();
+        if let Some(mapped) = self.mapped.as_mut() {
+            mapped.get_mut().submitted();
+        }
+        *self.pending_submission.get_mut() = Some(submission);
     }
     /// Show the retained frame (the current surface) through the layer.
     #[cfg(target_os = "macos")]
@@ -9275,14 +9406,13 @@ impl GpuRenderer {
             self.layer_present = Some(present);
             return Ok(PresentationStatus::Presented);
         };
-        // The window server reads the surface from its next composite: the
-        // frame must be complete by then. Its wait runs while the GPU does:
-        // `before_present` hands over at a set point before the refresh
-        // (`Host::decide`), so waiting for completion after it — usually an
-        // instant — costs no time of its own.
+        // Direct Metal frames are already committed; wgpu frames may have been
+        // submitted ahead via `submit_layer_frame` (base + overlay concurrency).
         let direct = self.metal_inflight.borrow().is_some();
         let submission = if direct {
             None
+        } else if let Some(submission) = self.pending_submission.get_mut().take() {
+            Some(submission)
         } else {
             let encoder = self
                 .pending
@@ -9297,14 +9427,21 @@ impl GpuRenderer {
             }
             Some(submission)
         };
-        if !*WAIT_OVERLAPS_PACING {
-            self.wait_submission(submission.clone(), present.frame);
-        }
+        let scheduled_cmd = if !*WAIT_OVERLAPS_PACING {
+            self.wait_submission(submission.clone(), present.frame)
+        } else {
+            None
+        };
         let paced_at = std::time::Instant::now();
         before_present();
         let gpu_waited_at = std::time::Instant::now();
-        if *WAIT_OVERLAPS_PACING {
-            self.wait_submission(submission, present.frame);
+        let scheduled_cmd = if *WAIT_OVERLAPS_PACING {
+            self.wait_submission(submission, present.frame)
+        } else {
+            scheduled_cmd
+        };
+        if let Some(cmd) = scheduled_cmd {
+            *present.buffers[index].0.inflight.borrow_mut() = Some(cmd);
         }
         present_log::log(|| {
             format!(
@@ -9364,25 +9501,58 @@ impl GpuRenderer {
         self.layer_present = Some(present);
         Ok(PresentationStatus::Presented)
     }
-    /// Wait for the frame's submission (the direct path's is already
-    /// committed). The window server reads the surface from its next
-    /// composite, so it must be complete by the time the commit lands;
-    /// `present_layer` calls this after `before_present` so the wait —
-    /// usually an instant — runs while the pacing handover does
-    /// (`WAIT_OVERLAPS_PACING`).
+    /// Synchronize the frame's submission ahead of handing its IOSurface to
+    /// Core Animation. Direct Metal frames only need `waitUntilScheduled()` so
+    /// the kernel attaches the IOSurface write fence before `CATransaction`
+    /// commits — WindowServer waits on that fence in hardware without stalling
+    /// the main thread on `waitUntilCompleted()`. Per-slot `MappedRing` and
+    /// `LayerPresent::Buffer` tracking prevent premature buffer reuse, and
+    /// `metal_submitted` bounds in-flight depth to at most 2 frames.
     #[cfg(target_os = "macos")]
-    fn wait_submission(&mut self, submission: Option<wgpu::SubmissionIndex>, frame: u64) {
+    fn wait_submission(
+        &mut self,
+        submission: Option<wgpu::SubmissionIndex>,
+        frame: u64,
+    ) -> Option<metal_frame::CommandBuffer> {
         if let Some(submission) = submission {
             let _ = self.device.poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
                 timeout: None,
             });
+            None
         } else {
-            self.finish_direct();
+            use objc2_metal::MTLCommandBuffer;
+            let cmd = self.metal_inflight.borrow_mut().take();
+            if let Some(buffer) = &cmd {
+                buffer.waitUntilScheduled();
+                let mut submitted = self.metal_submitted.borrow_mut();
+                submitted.push_back(buffer.clone());
+                drop(submitted);
+                self.poll_direct_completed();
+                // Bound GPU pipelining to at most 2 in-flight direct frames so
+                // heavy frames apply backpressure without queuing latency.
+                let mut submitted = self.metal_submitted.borrow_mut();
+                while submitted.len() > 2 {
+                    if let Some(oldest) = submitted.pop_front() {
+                        drop(submitted);
+                        oldest.waitUntilCompleted();
+                        let ran = oldest.GPUEndTime() - oldest.GPUStartTime();
+                        if ran > 0. {
+                            self.gpu_time
+                                .set(Some(std::time::Duration::from_secs_f64(ran)));
+                        }
+                        if let Some(mapped) = &self.mapped {
+                            mapped.borrow_mut().poll_metal();
+                        }
+                        submitted = self.metal_submitted.borrow_mut();
+                    }
+                }
+            }
             // wgpu still frees what was dropped once its own work is done.
             if frame.is_multiple_of(64) {
                 let _ = self.device.poll(wgpu::PollType::Poll);
             }
+            cmd
         }
     }
     /// Make the swap chain's current buffer the retained target for the
@@ -9554,8 +9724,14 @@ impl GpuRenderer {
     pub fn shown_frame(&self) -> Option<ShownFrame> {
         let present = self.layer_present.as_ref()?;
         let (buffer, _) = present.buffers.get(present.shown?)?;
+        let inflight = if buffer.gpu_busy() {
+            buffer.inflight.borrow().clone()
+        } else {
+            None
+        };
         Some(ShownFrame {
             surface: buffer.surface.clone(),
+            inflight,
         })
     }
     /// How long the GPU took to run the frame last presented, when it was
@@ -9564,6 +9740,7 @@ impl GpuRenderer {
     /// held it up. Taken: `None` until another such frame presents.
     #[cfg(target_os = "macos")]
     pub fn take_gpu_time(&mut self) -> Option<std::time::Duration> {
+        self.poll_direct_completed();
         self.gpu_time.take()
     }
     /// Whether frames come at the display's full rate (animating or
@@ -9588,6 +9765,7 @@ impl GpuRenderer {
     pub fn set_direct_metal(&mut self, #[allow(unused)] enabled: bool) {
         #[cfg(target_os = "macos")]
         {
+            self.finish_all_direct();
             self.flush_pending();
             self.metal_frame = if enabled {
                 Default::default()
@@ -9746,6 +9924,8 @@ impl GpuRenderer {
             let plane = "none";
             format!("{plane} trim")
         });
+        #[cfg(target_os = "macos")]
+        self.finish_all_direct();
         self.flush_pending();
         self.blur_scratch = None;
         // A frame's quads and draws: the next frame makes them again.
@@ -10011,6 +10191,8 @@ impl GpuRenderer {
         if let Some(reason) = self.context.lost() {
             return Err(GpuError::device_lost(&reason));
         }
+        #[cfg(target_os = "macos")]
+        self.finish_all_direct();
         self.flush_pending();
         self.read_texture(&self.target)
     }
@@ -10073,6 +10255,9 @@ const IMAGE_BUDGET: usize = 160 * 1024 * 1024;
 #[cfg(target_os = "macos")]
 pub struct ShownFrame {
     surface: objc2_core_foundation::CFRetained<objc2_io_surface::IOSurfaceRef>,
+    /// Direct Metal command buffer that wrote this surface, if still in flight
+    /// when `shown_frame()` was taken: waited on before CPU readback.
+    inflight: Option<metal_frame::CommandBuffer>,
 }
 #[cfg(target_os = "macos")]
 impl ShownFrame {
@@ -10080,6 +10265,10 @@ impl ShownFrame {
     /// to it) as premultiplied BGRA rows, with its size; `None` for a region
     /// outside it.
     pub fn read(&self, x: u32, y: u32, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
+        if let Some(cmd) = &self.inflight {
+            use objc2_metal::MTLCommandBuffer;
+            cmd.waitUntilCompleted();
+        }
         let surface = objc2_core_foundation::CFRetained::as_ptr(&self.surface)
             .as_ptr()
             .cast::<std::ffi::c_void>()

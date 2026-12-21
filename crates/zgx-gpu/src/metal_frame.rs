@@ -319,16 +319,16 @@ impl MetalFrame {
 
     /// Open a frame drawing into `target`, its pixels kept (loaded), after
     /// `effects`' passes (`effects` checked first) drawing from `vertices`;
-    /// quads lie in `regions` (`crate::Region`s, as bytes), and polyline
-    /// strokes' `points` (`polylines` checked first) at a byte offset and
-    /// length of `vertices`.
+    /// quads lie in `regions` (`crate::Region`s at `(offset, len)` inside
+    /// `vertices`, or `None` when empty), and polyline strokes' `points`
+    /// (`polylines` checked first) at a byte offset and length of `vertices`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin(
         &self,
         target: &ProtocolObject<dyn MTLTexture>,
         vertices: &ProtocolObject<dyn objc2_metal::MTLBuffer>,
         viewport: [f32; 4],
-        regions: &[u8],
+        regions: Option<(usize, usize)>,
         points: Option<(usize, usize)>,
         effects: &[EffectPass],
     ) -> Frame {
@@ -366,23 +366,11 @@ impl MetalFrame {
             encoder.endEncoding();
         }
         let encoder = pass(&buffer, target, MTLLoadAction::Load);
-        // Small tables ride inline with each pass; larger ones in a buffer.
-        let regions = match regions.len() {
-            0 => Regions::Inline(vec![0; size_of::<crate::Region>()]),
-            len if len <= 4096 => Regions::Inline(regions.to_vec()),
-            len => Regions::Buffer(
-                // SAFETY: `len` bytes of `regions`, read by Metal during the
-                // call (it copies them into the new buffer).
-                unsafe {
-                    self.device.newBufferWithBytes_length_options(
-                        std::ptr::NonNull::from(regions).cast(),
-                        len,
-                        objc2_metal::MTLResourceOptions::StorageModeShared,
-                    )
-                }
-                .expect("a regions buffer"),
-                len,
-            ),
+        // Regions ride inside the frame's persistent `MappedRing` buffer
+        // (`vertices`) at `(offset, len)` with zero per-frame allocations.
+        let regions = match regions {
+            Some((offset, len)) if len > 0 => Regions::Vertices { offset, len },
+            _ => Regions::Empty,
         };
         let mut frame = Frame {
             buffer,
@@ -472,17 +460,21 @@ pub(crate) struct Frame {
 
 /// A frame's clip regions, as Metal takes them.
 enum Regions {
-    Inline(Vec<u8>),
-    Buffer(Retained<ProtocolObject<dyn objc2_metal::MTLBuffer>>, usize),
+    Empty,
+    Vertices { offset: usize, len: usize },
 }
+
+/// Placeholder zeroed region bound inline when a frame has no clip regions.
+static EMPTY_REGION: [u8; size_of::<crate::Region>()] = [0; size_of::<crate::Region>()];
 
 impl Frame {
     /// The viewport, vertex buffer and clip regions quads draw with.
     fn quad_state(&mut self) {
         let bytes = std::ptr::NonNull::from(&self.viewport).cast();
         // SAFETY: Sixteen bytes of viewport for slot 0 of both stages, the
-        // frame's live vertex buffer, and its regions (copied by Metal, or
-        // a buffer the encoder retains) with their length.
+        // frame's live vertex buffer, and its regions (either the static
+        // placeholder copied by Metal, or a slice of `self.vertices`) with
+        // their length.
         unsafe {
             self.encoder
                 .setVertexBytes_length_atIndex(bytes, size_of_val(&self.viewport), 0);
@@ -490,17 +482,20 @@ impl Frame {
                 .setFragmentBytes_length_atIndex(bytes, size_of_val(&self.viewport), 0);
             self.encoder
                 .setVertexBuffer_offset_atIndex(Some(&self.vertices), 0, VERTICES);
-            let len = match &self.regions {
-                Regions::Inline(bytes) => {
-                    let pointer = std::ptr::NonNull::from(&bytes[..]).cast();
+            let len = match self.regions {
+                Regions::Empty => {
+                    let pointer = std::ptr::NonNull::from(&EMPTY_REGION[..]).cast();
                     self.encoder
-                        .setFragmentBytes_length_atIndex(pointer, bytes.len(), REGIONS);
-                    bytes.len()
+                        .setFragmentBytes_length_atIndex(pointer, EMPTY_REGION.len(), REGIONS);
+                    EMPTY_REGION.len()
                 }
-                Regions::Buffer(buffer, len) => {
-                    self.encoder
-                        .setFragmentBuffer_offset_atIndex(Some(buffer), 0, REGIONS);
-                    *len
+                Regions::Vertices { offset, len } => {
+                    self.encoder.setFragmentBuffer_offset_atIndex(
+                        Some(&self.vertices),
+                        offset,
+                        REGIONS,
+                    );
+                    len
                 }
             };
             let sizes = [len as u32, self.points.map_or(0, |(_, len)| len as u32)];

@@ -1143,6 +1143,26 @@ impl Engine {
         self.held
             .borrow_mut()
             .retain(|c| c.owner.strong_count() > 0);
+        // Drop ownership, additive slots, and restart-warning sites that belong
+        // only to orphaned/dropped clips so replaced scripts leave nothing behind.
+        let clips = self.clips.borrow();
+        let held = self.held.borrow();
+        self.owners.borrow_mut().retain(|_, owner| {
+            clips.iter().any(|c| c.id == owner.clip) || held.iter().any(|c| c.id == owner.clip)
+        });
+        self.adds.borrow_mut().retain(|(addr, key), _| {
+            clips.iter().any(|c| {
+                c.is_playing()
+                    && c.tracks.borrow().iter().any(|t| {
+                        t.composition == Composition::Add
+                            && t.target.addr() == *addr
+                            && t.key == *key
+                    })
+            })
+        });
+        self.sites
+            .borrow_mut()
+            .retain(|_, site| Rc::strong_count(site) > 1);
     }
     /// Ticks once per display frame while anything plays.
     pub async fn run(self: Rc<Self>, frames: FrameClock) {
@@ -1435,7 +1455,7 @@ impl Engine {
 
     /// Writes this frame's additive sums and every queued element.
     pub(crate) fn flush(&self) {
-        {
+        if !self.adds.borrow().is_empty() {
             let mut adds = self.adds.borrow_mut();
             let mut touched: Vec<_> = adds
                 .values_mut()
@@ -1452,6 +1472,23 @@ impl Engine {
                     })
                 })
                 .collect();
+            // Prune additive slots that no playing `Composition::Add` clip owns
+            // anymore so finished additive animations don't leak targets or
+            // permanently defeat `write()`'s non-additive fast path.
+            if let Ok(clips) = self.clips.try_borrow() {
+                adds.retain(|(addr, key), _| {
+                    clips.iter().any(|c| {
+                        c.is_playing()
+                            && c.tracks.try_borrow().is_ok_and(|tracks| {
+                                tracks.iter().any(|t| {
+                                    t.composition == Composition::Add
+                                        && t.target.addr() == *addr
+                                        && t.key == *key
+                                })
+                            })
+                    })
+                });
+            }
             drop(adds);
             // In the order the slots were made, not the map's: what they
             // damage comes in the same order every run.

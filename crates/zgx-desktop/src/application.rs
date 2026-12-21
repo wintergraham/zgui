@@ -2221,9 +2221,19 @@ impl Host {
                         self.resized_at
                             .is_none_or(|at| at.elapsed() >= RESIZE_SETTLE)
                     });
+                // Commit both base and overlay GPU work before pacing or
+                // synchronization so they execute concurrently on the GPU.
+                #[cfg(target_os = "macos")]
+                {
+                    self.native.submit_overlay();
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.submit_layer_frame();
+                    }
+                }
                 // With native views, both planes and the views' geometry
                 // change in one transaction (committed when it drops).
                 let transaction = self.native.begin();
+                #[cfg(not(target_os = "macos"))]
                 self.native.present_overlay()?;
                 // Checked above; `self` is borrowed in between, so no `if let`.
                 #[allow(clippy::unnecessary_unwrap)]
@@ -2262,6 +2272,8 @@ impl Host {
                         std::thread::sleep(wait);
                     }
                 })?;
+                #[cfg(target_os = "macos")]
+                self.native.present_overlay()?;
                 self.native.apply();
                 first_mark(&FIRST_PRESENT, "first frame presented");
                 // Commits the transaction (macOS; elsewhere there is none).
@@ -2341,64 +2353,8 @@ impl Host {
         if self.native.wants_frame() {
             window.request_redraw();
         }
+        self.sync_cursor(&window);
         let ui = &self.context.ui;
-        // While pressed, the node hovering the press point found, so the
-        // role's cursor doesn't change when an ancestor captures.
-        let pointer = ui
-            .input
-            .cursor_role_node(&ui.scene.borrow())
-            .filter(|id| ui.input.is_enabled(&ui.scene.borrow(), *id));
-        let role = pointer.and_then(|id| ui.semantics.borrow().get(id).map(|node| node.role));
-        let scene = ui.scene.borrow();
-        let revision = scene.interaction_revision();
-        if self.pointer_inside
-            && self
-                .cursor_query
-                .as_ref()
-                .is_none_or(|(point, version, _)| *point != self.cursor || *version != revision)
-        {
-            self.cursor_query = Some((
-                self.cursor,
-                revision,
-                ui.input
-                    .hover_cursor_at(&scene, self.cursor.0, self.cursor.1),
-            ));
-        }
-        // A press keeps the cursor hovering its point showed, until the
-        // release (`InputDispatcher::cursor_at`).
-        let explicit = if ui.input.captured().is_some_and(|id| scene.contains(id)) {
-            ui.input.cursor_at(&scene, self.cursor.0, self.cursor.1)
-        } else {
-            self.cursor_query.and_then(|(_, _, cursor)| cursor)
-        };
-        drop(scene);
-        let cursor = explicit
-            .map(native_cursor)
-            .unwrap_or_else(|| cursor_for_role(role));
-        // Over a native view, the view sets the cursor.
-        let over_native = self.native.pointer_over_native()
-            || ui
-                .input
-                .hovered()
-                .is_some_and(|node| self.native.is_native(node));
-        // Over an undecorated window's resize band, the band sets it.
-        #[cfg(target_os = "linux")]
-        let over_native = over_native || self.resize_edge.is_some();
-        #[cfg(target_os = "macos")]
-        if !std::mem::replace(&mut self.cursor_rects_off, true) {
-            crate::native_host::disable_cursor_rects(&window);
-        }
-        if over_native {
-            self.native_cursor = None;
-        } else if Some(cursor) != self.native_cursor {
-            // Only when zgx's own choice changes, so at a page's edge it never
-            // takes back a cursor the page has just set.
-            #[cfg(target_os = "macos")]
-            crate::native_host::set_cursor(&window, cursor);
-            #[cfg(not(target_os = "macos"))]
-            window.set_cursor(cursor);
-            self.native_cursor = Some(cursor);
-        }
         let editor = crate::native_ime::editable_editor(ui, self.native_focused);
         // The clause an input method converts, else the caret: where its
         // candidates show, as under a native field's marked text.
@@ -2429,6 +2385,60 @@ impl Host {
         }
         self.sync_accessibility();
         Ok(())
+    }
+    /// Update the native window cursor from the hovered/captured node, reusing
+    /// `InputDispatcher`'s cached hit test for `(cursor, interaction_revision)`.
+    fn sync_cursor(&mut self, window: &Window) {
+        let ui = &self.context.ui;
+        let scene = ui.scene.borrow();
+        let pointer = ui
+            .input
+            .cursor_role_node(&scene)
+            .filter(|id| ui.input.is_enabled(&scene, *id));
+        let role = pointer.and_then(|id| ui.semantics.borrow().get(id).map(|node| node.role));
+        let revision = scene.interaction_revision();
+        if self.pointer_inside
+            && self
+                .cursor_query
+                .as_ref()
+                .is_none_or(|(point, version, _)| *point != self.cursor || *version != revision)
+        {
+            self.cursor_query = Some((
+                self.cursor,
+                revision,
+                ui.input
+                    .hover_cursor_at(&scene, self.cursor.0, self.cursor.1),
+            ));
+        }
+        let explicit = if ui.input.captured().is_some_and(|id| scene.contains(id)) {
+            ui.input.cursor_at(&scene, self.cursor.0, self.cursor.1)
+        } else {
+            self.cursor_query.and_then(|(_, _, cursor)| cursor)
+        };
+        drop(scene);
+        let cursor = explicit
+            .map(native_cursor)
+            .unwrap_or_else(|| cursor_for_role(role));
+        let over_native = self.native.pointer_over_native()
+            || ui
+                .input
+                .hovered()
+                .is_some_and(|node| self.native.is_native(node));
+        #[cfg(target_os = "linux")]
+        let over_native = over_native || self.resize_edge.is_some();
+        #[cfg(target_os = "macos")]
+        if !std::mem::replace(&mut self.cursor_rects_off, true) {
+            crate::native_host::disable_cursor_rects(window);
+        }
+        if over_native {
+            self.native_cursor = None;
+        } else if Some(cursor) != self.native_cursor {
+            #[cfg(target_os = "macos")]
+            crate::native_host::set_cursor(window, cursor);
+            #[cfg(not(target_os = "macos"))]
+            window.set_cursor(cursor);
+            self.native_cursor = Some(cursor);
+        }
     }
     /// X11's and Wayland's primary selection follows what is selected in
     /// the focused editor, published as each selection settles (a pointer
@@ -4614,18 +4624,46 @@ impl Host {
         }
         // A key typed while frames follow the refresh draws at once: waiting
         // for the next refresh's frame cost it a refresh (8 ms at 120 Hz)
-        // more than at rest. The newest frame is the one shown. But at most
-        // once a refresh: input arriving faster than the display folds into
-        // `input_draw_at`'s turn (or the stream's next tick, whichever is
-        // first) instead of drawing per event.
+        // more than at rest. The newest frame is the one shown. Even when the
+        // display link isn't running, throttle non-forced redraws to at most
+        // once a refresh via `input_draw_hold` so 250-1000 Hz mouse moves
+        // coalesce into one frame per display refresh, and skip `draw()`
+        // completely when nothing is dirty, pending, or forced.
+        let now = std::time::Instant::now();
+        let a11y_dirty = self.context.ui.assistive_technology()
+            && (self.accessibility_geometry_dirty
+                || self.last_accessibility
+                    != Some((
+                        self.context.ui.semantics.borrow().revision(),
+                        self.context.ui.input.focused(),
+                    )));
+        let needs_draw = self.force
+            || due
+            || self.frame_arrived
+            || self.context.ui.has_pending_frame_work()
+            || self.theme_background.get().is_some()
+            || self.context.inspector.active()
+            || self.presentation.ready(now)
+            || self.native.has_pending()
+            || self.popups.showing()
+            || !self.context.ui.scene.borrow().popups().is_empty()
+            || self.renderer_retry.is_some_and(|at| at <= now)
+            || a11y_dirty;
         #[cfg(target_os = "macos")]
         let paced = {
-            let hold = if self.input_arrived {
-                input_draw_hold(
-                    self.presented_at,
-                    self.frame_interval,
-                    std::time::Instant::now(),
-                )
+            let unlimited = self.context.frame_mode.get() == FrameMode::Unlimited;
+            let link_running = self.vsync_paced
+                || self
+                    .display_link
+                    .as_ref()
+                    .is_some_and(|link| link.running());
+            let hold = if !unlimited
+                && !self.force
+                && !due
+                && !self.frame_arrived
+                && (self.input_arrived || (!link_running && needs_draw))
+            {
+                input_draw_hold(self.presented_at, self.frame_interval, now)
             } else {
                 None
             };
@@ -4634,12 +4672,11 @@ impl Host {
             if input_ready {
                 self.input_arrived = false;
             }
-            !input_ready
-                && (self.vsync_paced
-                    || self
-                        .display_link
-                        .as_ref()
-                        .is_some_and(|link| link.running()))
+            if link_running {
+                !input_ready
+            } else {
+                hold.is_some()
+            }
         };
         // Input draws at once: presents replace one another until the
         // compositor takes the newest (`present_mode`), so a key typed
@@ -4653,7 +4690,7 @@ impl Host {
         #[cfg(not(any(target_os = "macos", windows)))]
         let paced = false;
         // Scene damage accumulates until the refresh paints it in one frame.
-        if !paced || due || self.frame_arrived || self.force {
+        if needs_draw && (!paced || due || self.frame_arrived || self.force) {
             #[cfg(target_os = "macos")]
             {
                 self.refresh_frame = paced && self.frame_arrived;
@@ -4668,6 +4705,11 @@ impl Host {
                 self.input_arrived = false;
                 self.input_draw_at = None;
             }
+        } else if !needs_draw {
+            if let Some(window) = self.window.clone() {
+                self.sync_cursor(&window);
+            }
+            self.sync_ime_cancellation();
         }
         self.sync_frames();
         Ok(self.tasks.has_ready() || !self.pending.borrow().is_empty())

@@ -39,6 +39,9 @@ struct Slot {
     /// macOS: the buffer itself, for frames encoded with Metal directly.
     #[cfg(target_os = "macos")]
     metal: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>,
+    /// macOS: the direct Metal command buffer currently reading this slot, if any.
+    #[cfg(target_os = "macos")]
+    inflight: Option<crate::metal_frame::CommandBuffer>,
     /// Windows: the buffer's upload-heap memory, mapped for good and written
     /// in place; None off Direct3D 12, mapped through wgpu each frame.
     #[cfg(windows)]
@@ -191,15 +194,34 @@ impl MappedRing {
     /// allocation.
     pub(crate) fn write_parts(&mut self, parts: &[&[u8]]) -> (wgpu::Buffer, bool) {
         let len = parts.iter().map(|part| part.len() as u64).sum::<u64>();
+        #[cfg(target_os = "macos")]
+        self.poll_metal();
         let mut index = self.ready(len);
         if index.is_none() {
             // Deliver callbacks for frames the GPU has already finished.
             let _ = self.device.poll(wgpu::PollType::Poll);
+            #[cfg(target_os = "macos")]
+            self.poll_metal();
             index = self.ready(len);
+        }
+        #[cfg(target_os = "macos")]
+        if index.is_none() && self.slots.len() >= RING {
+            use objc2_metal::MTLCommandBuffer;
+            if let Some(cmd) = self
+                .slots
+                .iter()
+                .find_map(|slot| slot.inflight.as_ref().cloned())
+            {
+                cmd.waitUntilCompleted();
+                self.poll_metal();
+                index = self.ready(len);
+            }
         }
         if index.is_none() && self.slots.len() >= RING {
             // Every buffer is in flight: wait for the GPU rather than grow.
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            #[cfg(target_os = "macos")]
+            self.poll_metal();
             index = self.ready(len);
         }
         let allocated = index.is_none();
@@ -267,6 +289,8 @@ impl MappedRing {
         kept_bytes: usize,
         unit: usize,
     ) -> (wgpu::Buffer, bool) {
+        #[cfg(target_os = "macos")]
+        self.poll_metal();
         let len = parts.iter().map(|part| part.len() as u64).sum::<u64>();
         let holding = self
             .slots
@@ -331,10 +355,37 @@ impl MappedRing {
     pub(crate) fn last_metal(&self) -> &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer> {
         &self.slots[self.last].metal
     }
+    /// Track the direct Metal command buffer reading every written slot so it
+    /// becomes writable again once the GPU finishes that command buffer,
+    /// without stalling the main thread at present.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn submitted_metal(&mut self, cmd: &crate::metal_frame::CommandBuffer) {
+        for slot in self.slots.iter_mut().filter(|slot| slot.remap) {
+            slot.remap = false;
+            slot.inflight = Some(cmd.clone());
+        }
+    }
+    /// Release any slots whose direct Metal command buffers have completed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn poll_metal(&mut self) {
+        use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
+        for slot in &mut self.slots {
+            if let Some(cmd) = &slot.inflight
+                && matches!(
+                    cmd.status(),
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                )
+            {
+                slot.inflight = None;
+                slot.mapped.store(true, Ordering::Release);
+            }
+        }
+    }
     /// The GPU has finished every frame written so far (one encoded with
     /// Metal directly, waited for): their buffers are writable again.
     #[cfg(target_os = "macos")]
     pub(crate) fn completed(&mut self) {
+        self.poll_metal();
         for slot in self.slots.iter_mut().filter(|slot| slot.remap) {
             slot.remap = false;
             slot.mapped.store(true, Ordering::Release);
@@ -380,6 +431,7 @@ impl MappedRing {
             holds: None,
             contents,
             metal,
+            inflight: None,
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -439,6 +491,8 @@ impl MappedRing {
     }
     /// Drop buffers not in flight; in-flight ones are reused as usual.
     pub(crate) fn trim(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.poll_metal();
         self.slots
             .retain(|slot| !slot.mapped.load(Ordering::Acquire));
     }
