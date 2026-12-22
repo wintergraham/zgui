@@ -3815,8 +3815,24 @@ impl Scene {
             !self.inert.iter().any(|inert| self.is_within(id, *inert)) && take(id)
         };
         match self.popups.is_empty() {
-            true => self.hit_test_walk::<false>(x, y, &mut take),
-            false => self.hit_test_walk::<true>(x, y, &mut take),
+            true => self.hit_test_walk::<false, false>(x, y, &[], &mut take),
+            false => self.hit_test_walk::<true, false>(x, y, &[], &mut take),
+        }
+    }
+    /// `hit_test_until` with each node of `held` under the local transform
+    /// given with it, not its own: where things were when a press began.
+    pub(crate) fn hit_test_held(
+        &self,
+        x: f32,
+        y: f32,
+        held: &[(NodeId, LocalTransform)],
+        mut take: impl FnMut(NodeId) -> bool,
+    ) -> Option<NodeId> {
+        let mut take =
+            |id: NodeId| !self.inert.iter().any(|inert| self.is_within(id, *inert)) && take(id);
+        match self.popups.is_empty() {
+            true => self.hit_test_walk::<false, true>(x, y, held, &mut take),
+            false => self.hit_test_walk::<true, true>(x, y, held, &mut take),
         }
     }
     // One endpoint suffices to reject a point outside a subtree. Cache
@@ -3952,10 +3968,12 @@ impl Scene {
     }
     /// `POPUPS`: popup roots exist, whose subtrees are hit past the viewport.
     /// Topmost first: children last to first, each before its parent.
-    fn hit_test_walk<const POPUPS: bool>(
+    /// `HELD`: the nodes of `held_transforms` are hit under those.
+    fn hit_test_walk<const POPUPS: bool, const HELD: bool>(
         &self,
         x: f32,
         y: f32,
+        held_transforms: &[(NodeId, LocalTransform)],
         take: &mut dyn FnMut(NodeId) -> bool,
     ) -> Option<NodeId> {
         let inside = |r: Rect, (x, y): (f32, f32)| {
@@ -4009,11 +4027,20 @@ impl Scene {
             if !(opacity > 0.) {
                 continue;
             }
-            let (point, inherited_clip) = if !node.transformed() {
+            let held_transform = match HELD {
+                true => held_transforms.iter().find(|(held, _)| *held == id),
+                false => None,
+            };
+            let transformed = match held_transform {
+                Some((_, local)) => !local.is_identity(),
+                None => node.transformed(),
+            };
+            let (point, inherited_clip) = if !transformed {
                 (point, inherited_clip)
             } else {
+                let local = held_transform.map_or_else(|| node.local(), |(_, local)| *local);
                 // Clipped around it, or flattened to nothing, nothing in it is hit.
-                let Some(inverse) = node.local().projective(bounds).inverse() else {
+                let Some(inverse) = local.projective(bounds).inverse() else {
                     continue;
                 };
                 if !inside(inherited_clip, point) {
@@ -4056,8 +4083,9 @@ impl Scene {
             // node's own box's space, which translation preserves. Only a
             // local transform mixes the spaces: `point` was remapped through
             // the node's inverse while `bounds` was not, so it is excluded
-            // rather than every node that moved.
-            if !hit && !POPUPS && !node.transformed() && self.hit_outside(node, bounds, point) {
+            // rather than every node that moved. The proofs are of the
+            // nodes' own transforms, so held ones go without.
+            if !hit && !POPUPS && !HELD && !transformed && self.hit_outside(node, bounds, point) {
                 continue;
             }
             if held.is_some() || !siblings.as_slice().is_empty() {

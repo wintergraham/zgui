@@ -1,7 +1,7 @@
 //! Retained event routing. Bindings disconnect when dropped; callbacks run without a scene borrow.
 use crate::{
     reactive::{Runtime, Signal},
-    scene::{NodeId, Scene},
+    scene::{LocalTransform, NodeId, Scene},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -772,6 +772,9 @@ struct State {
     pointer: Option<(f32, f32)>,
     file_hovered: Option<NodeId>,
     pressed: Option<NodeId>,
+    /// The local transforms `pressed` and its ancestors had as the primary
+    /// button went down, before anything heard the press (`press_targets`).
+    press_transforms: Vec<(NodeId, LocalTransform)>,
     key_pressed: Option<(NodeId, Key)>,
     /// The window's semantics: a control's role says which keys activate it
     /// (`activates`).
@@ -2385,7 +2388,20 @@ impl InputDispatcher {
         y: f32,
         secondary: bool,
     ) -> (Option<NodeId>, Option<NodeId>, Option<NodeId>) {
-        if !secondary {
+        self.hit_targets_held(scene, x, y, secondary, None)
+    }
+    /// `hit_targets`, with the nodes of `held` where those transforms put
+    /// them (`Scene::hit_test_held`), which is never cached.
+    fn hit_targets_held(
+        &self,
+        scene: &Scene,
+        x: f32,
+        y: f32,
+        secondary: bool,
+        held: Option<&[(NodeId, LocalTransform)]>,
+    ) -> (Option<NodeId>, Option<NodeId>, Option<NodeId>) {
+        let cached = !secondary && held.is_none();
+        if cached {
             let state = self.state.borrow();
             let key = (
                 x.to_bits(),
@@ -2405,7 +2421,7 @@ impl InputDispatcher {
             let mut fallback = None;
             let mut found: Option<(Option<NodeId>, Option<NodeId>)> = None;
             // Topmost first, no further than the node that takes it.
-            scene.hit_test_until(x, y, |hit| {
+            let take = |hit| {
                 if !receives_pointer(&state.options, scene, hit) {
                     return false;
                 }
@@ -2458,7 +2474,11 @@ impl InputDispatcher {
                     }
                 }
                 hover_hit.is_some() && found.is_some()
-            });
+            };
+            match held {
+                Some(held) => scene.hit_test_held(x, y, held, take),
+                None => scene.hit_test_until(x, y, take),
+            };
             let (target, hovered) = match found {
                 Some(targets) => targets,
                 None => {
@@ -2468,7 +2488,7 @@ impl InputDispatcher {
             };
             (hover_hit, target, hovered)
         };
-        if !secondary {
+        if cached {
             let mut state = self.state.borrow_mut();
             let rev = state.options_revision;
             state.hit_cache = Some((
@@ -2536,6 +2556,37 @@ impl InputDispatcher {
     ) -> (Option<NodeId>, Option<NodeId>) {
         let (_, target, hovered) = self.hit_targets(scene, x, y, secondary);
         (target, hovered)
+    }
+    /// `pointer_targets` while a press may be held: a pointer still where
+    /// what it pressed was as it went down is still on it. A button that
+    /// shrinks under a press draws away from a pointer near its edge, and
+    /// neither its click nor its hover is lost to that. What covers it now
+    /// takes the pointer, as ever.
+    fn press_targets(
+        &self,
+        scene: &Scene,
+        x: f32,
+        y: f32,
+        secondary: bool,
+    ) -> (Option<NodeId>, Option<NodeId>) {
+        let now = self.pointer_targets(scene, x, y, secondary);
+        let state = self.state.borrow();
+        let Some(pressed) = state.pressed.filter(|id| Some(*id) != now.0) else {
+            return now;
+        };
+        // Nothing it is in changed shape: it is hit where it was.
+        let held = &state.press_transforms;
+        if !held
+            .iter()
+            .any(|(id, then)| scene.contains(*id) && scene.local_transform(*id) != *then)
+        {
+            return now;
+        }
+        let (_, target, hovered) = self.hit_targets_held(scene, x, y, secondary, Some(held));
+        match target == Some(pressed) {
+            true => (target, hovered),
+            false => now,
+        }
     }
     /// Route `event` as the platform delivers it: pointer events to what is
     /// under the pointer or captures it, keys to the focused node.
@@ -2827,9 +2878,10 @@ impl InputDispatcher {
                     self.pointer_targets(&s, *x, *y, secondary)
                 }
             }
-            InputEvent::PointerUp { x, y, .. }
-            | InputEvent::PointerMove { x, y }
-            | InputEvent::Scroll { x, y, .. }
+            InputEvent::PointerUp { x, y, .. } | InputEvent::PointerMove { x, y } => {
+                self.press_targets(&scene.borrow(), *x, *y, secondary)
+            }
+            InputEvent::Scroll { x, y, .. }
             | InputEvent::Pinch { x, y, .. }
             | InputEvent::FileHover { x, y, .. }
             | InputEvent::FileDrop { x, y, .. }
@@ -2914,6 +2966,22 @@ impl InputDispatcher {
         } else {
             0
         };
+        if let InputEvent::PointerDown {
+            button: PointerButton::Primary,
+            ..
+        } = &event
+        {
+            let scene = scene.borrow();
+            let mut state = self.state.borrow_mut();
+            state.press_transforms.clear();
+            if let Some(id) = target.filter(|id| scene.contains(*id)) {
+                state.press_transforms.extend(
+                    std::iter::once(id)
+                        .chain(scene.ancestors(id))
+                        .map(|id| (id, scene.local_transform(id))),
+                );
+            }
+        }
         let mut prevented = false;
         if let Some(id) = target {
             let ctx = self.route_pointer(
@@ -3988,6 +4056,144 @@ mod tests {
         assert_eq!(clicks.get(), 0);
     }
 
+    fn scaled(by: f32) -> LocalTransform {
+        LocalTransform {
+            scale: (by, by),
+            ..LocalTransform::IDENTITY
+        }
+    }
+    /// `setup`'s `a` (0..100 by 0..40), counting its clicks and shrinking
+    /// `squish` to 0.8 as it is pressed: 10 points off each side of `a`.
+    fn squishing(
+        d: &InputDispatcher,
+        scene: &Rc<RefCell<Scene>>,
+        a: NodeId,
+        squish: NodeId,
+        capture: bool,
+    ) -> (InputBinding, Rc<Cell<u32>>) {
+        let clicks = Rc::new(Cell::new(0));
+        let (count, nodes) = (clicks.clone(), scene.clone());
+        let on = d.register(a, NodeInput::default(), move |e| match e.event {
+            InputEvent::PointerDown { .. } => {
+                if capture {
+                    e.capture_pointer();
+                }
+                nodes.borrow_mut().set_local_transform(squish, scaled(0.8));
+            }
+            InputEvent::PointerUp { .. } => nodes
+                .borrow_mut()
+                .set_local_transform(squish, LocalTransform::IDENTITY),
+            InputEvent::Activate => count.set(count.get() + 1),
+            _ => {}
+        });
+        (on, clicks)
+    }
+    #[test]
+    fn a_button_that_shrinks_under_its_press_is_clicked_where_it_was_pressed() {
+        for capture in [false, true] {
+            let (scene, a, _) = setup();
+            let d = InputDispatcher::new();
+            let (_on, clicks) = squishing(&d, &scene, a, a, capture);
+            d.dispatch(&scene, moved_to(2., 20.));
+            d.dispatch(&scene, down(2., 20.));
+            assert_ne!(scene.borrow().hit_test(2., 20.), Some(a), "it drew away");
+            // Still hovered as the pointer trembles there.
+            d.dispatch(&scene, moved_to(3., 20.));
+            assert_eq!(d.hovered(), Some(a));
+            d.dispatch(&scene, up(3., 20.));
+            assert_eq!(clicks.get(), 1);
+            // Dragged off what it was, the press is let go, as ever.
+            d.dispatch(&scene, down(98., 20.));
+            d.dispatch(&scene, moved_to(102., 20.));
+            assert_ne!(d.hovered(), Some(a));
+            d.dispatch(&scene, up(102., 20.));
+            assert_eq!(clicks.get(), 1);
+            // Off and back on is a click (let go elsewhere without a capture,
+            // it never heard the release that springs it back).
+            scene
+                .borrow_mut()
+                .set_local_transform(a, LocalTransform::IDENTITY);
+            d.dispatch(&scene, down(98., 20.));
+            d.dispatch(&scene, moved_to(150., 20.));
+            d.dispatch(&scene, up(98., 20.));
+            assert_eq!(clicks.get(), 2);
+        }
+    }
+    #[test]
+    fn a_button_whose_container_shrinks_under_the_press_is_clicked() {
+        let (scene, _, _) = setup();
+        let (card, child) = {
+            let mut scene = scene.borrow_mut();
+            let root = scene.root();
+            // Under the other two: 0..100 by 80..120.
+            let card = scene.append(
+                root,
+                NodeKind::Container(crate::scene::Layout::Row),
+                Style {
+                    width: Some(100.),
+                    height: Some(40.),
+                    ..Default::default()
+                },
+            );
+            let child = scene.append(
+                card,
+                NodeKind::Rect(Color(0, 0, 0, 255)),
+                Style {
+                    width: Some(20.),
+                    height: Some(40.),
+                    ..Default::default()
+                },
+            );
+            scene.flush();
+            (card, child)
+        };
+        assert_eq!(scene.borrow().hit_test(2., 100.), Some(child));
+        let d = InputDispatcher::new();
+        let (_on, clicks) = squishing(&d, &scene, child, card, false);
+        d.dispatch(&scene, down(2., 100.));
+        assert_ne!(scene.borrow().hit_test(2., 100.), Some(child));
+        d.dispatch(&scene, up(2., 100.));
+        assert_eq!(clicks.get(), 1);
+    }
+    #[test]
+    fn what_covers_a_pressed_button_takes_its_release() {
+        let (scene, a, b) = setup();
+        let d = InputDispatcher::new();
+        let (_on, clicks) = squishing(&d, &scene, a, a, false);
+        let _b = d.register(b, NodeInput::default(), |_| {});
+        d.dispatch(&scene, down(2., 20.));
+        // `b`, painted after `a`, slides over it.
+        scene
+            .borrow_mut()
+            .set_transform(b, crate::scene::Transform { x: 0., y: -40. });
+        scene.borrow_mut().flush();
+        d.dispatch(&scene, up(2., 20.));
+        assert_eq!(clicks.get(), 0);
+    }
+    #[test]
+    fn a_press_is_held_where_the_button_was_drawn_not_laid_out() {
+        let (scene, a, _) = setup();
+        let d = InputDispatcher::new();
+        let (_on, clicks) = squishing(&d, &scene, a, a, false);
+        // Drawn at half size (25..75) all along: its layout box is no target.
+        scene.borrow_mut().set_local_transform(a, scaled(0.5));
+        scene.borrow_mut().flush();
+        d.dispatch(&scene, down(50., 20.));
+        scene.borrow_mut().set_local_transform(a, scaled(0.4));
+        d.dispatch(&scene, up(5., 20.));
+        assert_eq!(clicks.get(), 0);
+        // And one that moved away is not clicked where it was.
+        scene
+            .borrow_mut()
+            .set_local_transform(a, LocalTransform::IDENTITY);
+        d.dispatch(&scene, down(50., 20.));
+        scene
+            .borrow_mut()
+            .set_transform(a, crate::scene::Transform { x: 100., y: 0. });
+        scene.borrow_mut().flush();
+        d.dispatch(&scene, up(50., 20.));
+        assert_eq!(clicks.get(), 0);
+    }
     #[test]
     fn capture_tracks_drag_but_does_not_activate_outside() {
         let (scene, a, _) = setup();
