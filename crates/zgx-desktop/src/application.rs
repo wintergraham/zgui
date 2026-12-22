@@ -4104,6 +4104,26 @@ impl Host {
             WindowEvent::CursorMoved { position, .. } => {
                 let p = position.to_logical::<f32>(self.scale_factor);
                 self.cursor = (p.x, p.y);
+                // Behind another app's window it still hears the pointer
+                // pass: nothing there is hovered, or its tooltips (windows
+                // of their own) would show over that app.
+                #[cfg(target_os = "macos")]
+                if !self.native_focused
+                    && self.context.ui.input.captured().is_none()
+                    && !self.context.ui.input.is_dragging()
+                    && self.window.as_deref().is_some_and(|window| {
+                        // In AppKit's points, whatever the zoom.
+                        let at = position.to_logical::<f64>(window.scale_factor());
+                        crate::popup_window::covered(window, at.x, at.y)
+                    })
+                {
+                    if self.pointer_inside {
+                        return self.window_event(WindowEvent::CursorLeft {
+                            device_id: winit::event::DeviceId::dummy(),
+                        });
+                    }
+                    return Ok(());
+                }
 
                 self.pointer_inside = true;
                 // An undecorated window's edge resizes it: the content
