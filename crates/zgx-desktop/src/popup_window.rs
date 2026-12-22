@@ -81,7 +81,8 @@ pub(crate) enum PopupInput {
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-    PopupHost, content_origin, enabled, popup_screens, server_move, warm, window_at, window_number,
+    PopupHost, content_origin, covered, enabled, popup_screens, server_move, warm, window_at,
+    window_number,
 };
 
 #[cfg(windows)]
@@ -1196,6 +1197,31 @@ mod macos {
             }
             below = number;
         }
+    }
+    /// Whether the pointer, which `window` heard at its content's point
+    /// `(x, y)`, is on another app's window over it: AppKit's tracking areas
+    /// go by a window's frame, not by what covers it. Of the app's own
+    /// windows (its popups) it says no. An event posted to the window from
+    /// elsewhere (UI automation in the background) isn't where the pointer
+    /// is, and counts as over it.
+    pub(crate) fn covered(window: &winit::window::Window, x: f64, y: f64) -> bool {
+        /// How far the pointer may be from an event it made, by the time
+        /// the event is heard.
+        const LAG: f64 = 64.;
+        let (Some(mtm), Some((left, top))) = (MainThreadMarker::new(), content_origin(window))
+        else {
+            return false;
+        };
+        let pointer = NSEvent::mouseLocation();
+        let (px, py) = (pointer.x, flip_height(mtm) - pointer.y);
+        if (px - left - x).abs() > LAG || (py - top - y).abs() > LAG {
+            return false;
+        }
+        window_at(px, py).is_some_and(|number| {
+            objc2_app_kit::NSApplication::sharedApplication(mtm)
+                .windowWithWindowNumber(number)
+                .is_none()
+        })
     }
     /// The backing scale of the screen holding `rect`'s centre (the
     /// parent's coordinates): a popup draws at the scale it shows at.

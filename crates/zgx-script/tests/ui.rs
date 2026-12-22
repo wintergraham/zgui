@@ -446,6 +446,41 @@ fn presses_count_their_clicks_and_keys_carry_their_physical_code() {
     assert_eq!(h.text("seen"), "12Digit1");
 }
 
+/// A button that shrinks as it is pressed (`anime.animate` on its scale) is
+/// still clicked at its edge, once it has drawn away from the pointer.
+#[test]
+fn a_button_that_squishes_is_clicked_at_its_edge() {
+    use zgx::input::{InputEvent, Modifiers, PointerButton};
+    let mut h = Harness::inline(
+        r##"local n = ui.state("n", 0)
+        local el = ui.ref()
+        return ui.column { w = 300, items = "start",
+            ui.button { id = "b", ref = el, w = 200, h = 40,
+                on_press = function() anime.animate(el, { scale = 0.94, duration = 80 }) end,
+                on_release = function() anime.animate(el, { scale = 1, duration = 80 }) end,
+                on_click = function() n:set(n:peek() + 1) end },
+            ui.text { "{n}", id = "n" } }"##,
+    );
+    h.frames(2);
+    let b = h.bounds("b");
+    let y = b.y + b.height / 2.;
+    // 6 points of each side draw away; past them was never the button.
+    for (x, clicks) in [
+        (b.x + 2., "1"),
+        (b.x + b.width - 2., "2"),
+        (b.x + 100., "3"),
+    ] {
+        let none = Modifiers::default();
+        let button = PointerButton::Primary;
+        h.ui.dispatch(InputEvent::PointerMove { x, y });
+        h.ui.dispatch_with_modifiers(InputEvent::PointerDown { x, y, button }, none);
+        h.frames(20);
+        h.ui.dispatch_with_modifiers(InputEvent::PointerUp { x, y, button }, none);
+        h.frames(60);
+        assert_eq!(h.text("n"), clicks, "pressed at {x}");
+    }
+}
+
 #[test]
 fn focus_styles_show_for_the_keyboard_not_a_click() {
     use zgx::input::{InputEvent, Key, Modifiers};

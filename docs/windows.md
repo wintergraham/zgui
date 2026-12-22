@@ -200,6 +200,14 @@ screen that every buffer is brought up to date; with
 `ZGX_DXGI_PRESENT_WHOLE=1` each present covers its whole buffer, which the
 compositor otherwise takes only within the dirty rectangles.
 
+While NVIDIA's Game Filter is on, its driver loads `NvCamera64.dll` into the
+process and draws the filter into each buffer as it is presented. A buffer
+that is also the retained frame would be filtered again at every present
+where nothing repainted it, so a window then presents through wgpu's swap
+chain: whole copies of a target the filter never sees, each filtered once.
+A window already open changes over within a second
+(`GpuRenderer::presents_filtered`).
+
 `ZGX_PRESENT_LOG=1` logs each shown present as DXGI reports it. The probes
 measure the same things on any machine:
 

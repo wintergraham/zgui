@@ -3658,6 +3658,7 @@ impl GpuRenderer {
             .filter(|_| {
                 own && *DXGI_PRESENT
                     && OWN_CHAINS.load(std::sync::atomic::Ordering::Relaxed)
+                    && !dxgi_present::filtered()
                     && info.backend == wgpu::Backend::Dx12
             })
             .and_then(|window| {
@@ -10619,6 +10620,16 @@ impl GpuRenderer {
         return self.layer_present.as_mut()?.chain.as_mut()?.never_shown();
         #[cfg(not(windows))]
         None
+    }
+    /// Windows: presenting through a swap chain of its own while a driver's
+    /// filter draws into what is presented (`dxgi_present::filtered`), which
+    /// would filter the retained frame over and over. A renderer made now
+    /// presents through wgpu's instead.
+    pub fn presents_filtered(&self) -> bool {
+        #[cfg(windows)]
+        return self.layer_present.is_some() && dxgi_present::filtered();
+        #[cfg(not(windows))]
+        false
     }
     /// Show the retained frame (the swap chain's current buffer), the
     /// regions it changed as the present's dirty rectangles.

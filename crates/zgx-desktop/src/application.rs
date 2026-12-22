@@ -1495,6 +1495,11 @@ struct Host {
     /// window's presents (`GpuRenderer::presents_never_shown`); None once it has.
     #[cfg(windows)]
     shown_check: Option<std::time::Instant>,
+    /// Windows: when next to ask whether a driver's filter draws into the
+    /// window's presents (`check_filtered`). Asked only on a turn the window
+    /// takes anyway: an idle one presents nothing to be filtered.
+    #[cfg(windows)]
+    filter_check: std::time::Instant,
     /// When a frame over the texture budget was last reported.
     over_budget_logged: Option<std::time::Instant>,
     /// When frames failed (`draw`) in the last few seconds, when the renderer
@@ -1893,6 +1898,8 @@ impl Host {
             renderer_retry: None,
             #[cfg(windows)]
             shown_check: Some(std::time::Instant::now() + SHOWN_CHECK_EVERY),
+            #[cfg(windows)]
+            filter_check: std::time::Instant::now(),
             over_budget_logged: None,
             frame_failures: Vec::new(),
             rebuilds: Vec::new(),
@@ -4104,6 +4111,26 @@ impl Host {
             WindowEvent::CursorMoved { position, .. } => {
                 let p = position.to_logical::<f32>(self.scale_factor);
                 self.cursor = (p.x, p.y);
+                // Behind another app's window it still hears the pointer
+                // pass: nothing there is hovered, or its tooltips (windows
+                // of their own) would show over that app.
+                #[cfg(target_os = "macos")]
+                if !self.native_focused
+                    && self.context.ui.input.captured().is_none()
+                    && !self.context.ui.input.is_dragging()
+                    && self.window.as_deref().is_some_and(|window| {
+                        // In AppKit's points, whatever the zoom.
+                        let at = position.to_logical::<f64>(window.scale_factor());
+                        crate::popup_window::covered(window, at.x, at.y)
+                    })
+                {
+                    if self.pointer_inside {
+                        return self.window_event(WindowEvent::CursorLeft {
+                            device_id: winit::event::DeviceId::dummy(),
+                        });
+                    }
+                    return Ok(());
+                }
 
                 self.pointer_inside = true;
                 // An undecorated window's edge resizes it: the content
@@ -5280,7 +5307,10 @@ impl Host {
             }
         }
         #[cfg(windows)]
-        self.check_shown(now);
+        {
+            self.check_shown(now);
+            self.check_filtered(now);
+        }
         let needs_draw = needs_draw || self.force;
         // Scene damage accumulates until the refresh paints it in one frame.
         if needs_draw && (!paced || due || self.frame_arrived || self.force) {
@@ -5393,6 +5423,21 @@ impl Host {
                 self.force = true;
             }
             Some(_) => {}
+        }
+    }
+    /// Windows: a driver's filter (NVIDIA's Game Filter) turned up after the
+    /// window's renderer was made: made again, it presents whole frames the
+    /// filter draws on once (`GpuRenderer::presents_filtered`).
+    #[cfg(windows)]
+    fn check_filtered(&mut self, now: std::time::Instant) {
+        if now < self.filter_check {
+            return;
+        }
+        self.filter_check = now + SHOWN_CHECK_EVERY;
+        if self.renderer.as_ref().is_some_and(|renderer| renderer.presents_filtered()) {
+            eprintln!("zgx: a driver's filter draws into presented frames; presenting through wgpu's swap chain instead");
+            self.renderer_retry = Some(now);
+            self.force = true;
         }
     }
     fn frames_presented(&self) -> bool {
