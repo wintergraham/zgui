@@ -1710,7 +1710,7 @@ struct VerticalBlur {
 /// The blur drawn back by dual-source blending: the blur scaled by how much
 /// of it shows, and that amount for the target's share.
 pub(crate) const BLUR_MIX: &str = "struct Mixed { @location(0) @blend_src(0) color:vec4<f32>, @location(0) @blend_src(1) amount:vec4<f32> }
-@fragment fn fs_mix(v:Vertex)->Mixed{let b=blurs[v.index];let blend=blurred(b,v.p.xy);let a=amount(b,v.p.xy)*blend.weight;return Mixed(blend.color*a,vec4(a));}";
+@fragment fn fs_mix(v:Vertex)->Mixed{let b=blurs[v.index];let a0=amount(b,v.p.xy);if a0<=0.{return Mixed(vec4(0.),vec4(0.));}let blend=blurred(b,v.p.xy);let a=a0*blend.weight;return Mixed(blend.color*a,vec4(a));}";
 /// A filter's header in `blur.wgsl` (`Blur`).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

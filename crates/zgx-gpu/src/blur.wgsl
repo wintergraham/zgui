@@ -65,9 +65,9 @@ fn sigma(b:Blur, p:vec2<f32>)->f32{
  let end=min(start+vec2(f),vec2<i32>(b.area.zw));
  var sum=vec4(0.);
  if f>1&&all(end-start==vec2(f)){
-  let size=vec2<f32>(textureDimensions(source));
+  let inv_size=1./vec2<f32>(textureDimensions(source));
   for(var y=0;y<f;y+=2){for(var x=0;x<f;x+=2){
-   sum+=textureSampleLevel(source,linear,(vec2<f32>(start+vec2(x,y))+1.)/size,0.);
+   sum+=textureSampleLevel(source,linear,(vec2<f32>(start+vec2(x,y))+1.)*inv_size,0.);
   }}
   return sum*4./f32(f*f);
  }
@@ -85,25 +85,27 @@ fn along(v:Vertex, step:vec2<i32>)->vec4<f32>{
  let s=slots[v.index];let o=vec2<i32>(s.atlas.xy);let n=vec2<i32>(s.atlas.zw);
  let l=vec2<i32>(v.p.xy)-o;let st=s.region.w;
  // Sigma is at most 8 texels (24 taps a side): held at 32.
- let r=clamp(i32(ceil(3.*st)),0,32);let q=exp(-.5/(st*st));
+ let r=clamp(i32(ceil(3.*st)),0,32);let q=exp(-.5/(st*st));let q2=q*q;
  let at=dot(l,step);let extent=dot(n,step);
- let size=vec2<f32>(textureDimensions(source));let axis=vec2<f32>(step);
+ let inv_size=1./vec2<f32>(textureDimensions(source));
+ let axis_uv=vec2<f32>(step)*inv_size;
+ let center=(vec2<f32>(o+l)+.5)*inv_size;
+ let across=o+l-step*at;
  var ratio=q;var w=1.;var sum=textureLoad(source,o+l,0);var total=1.;
  for(var i=1;i<=r;i+=2){
-  w*=ratio;ratio*=q*q;let wa=w;
-  w*=ratio;ratio*=q*q;let wb=select(0.,w,i<r);
+  w*=ratio;ratio*=q2;let wa=w;
+  w*=ratio;ratio*=q2;let wb=select(0.,w,i<r);
+  let wab=wa+wb;
   if at-i-1>=0&&at+i+1<extent{
-   let offset=axis*(f32(i)+wb/(wa+wb));
-   let center=vec2<f32>(o+l)+.5;
-   sum+=(textureSampleLevel(source,linear,(center-offset)/size,0.)+textureSampleLevel(source,linear,(center+offset)/size,0.))*(wa+wb);
+   let offset=axis_uv*(f32(i)+wb/wab);
+   sum+=(textureSampleLevel(source,linear,center-offset,0.)+textureSampleLevel(source,linear,center+offset,0.))*wab;
   }else{
    for(var k=0;k<2;k++){
     let j=i+k;let a=mirror(at-j,extent);let c=mirror(at+j,extent);
-    let across=l-step*at;
-    sum+=(textureLoad(source,o+across+step*a,0)+textureLoad(source,o+across+step*c,0))*select(wa,wb,k==1);
+    sum+=(textureLoad(source,across+step*a,0)+textureLoad(source,across+step*c,0))*select(wa,wb,k==1);
    }
   }
-  total+=2.*(wa+wb);
+  total+=2.*wab;
  }
  return sum/total;
 }
@@ -148,10 +150,10 @@ fn coverage(b:Blur, p:vec2<f32>)->f32{
 // How much of the blur replaces the original at `p`.
 fn amount(b:Blur, p:vec2<f32>)->f32{return b.effect.x*coverage(b,p);}
 // Level `k` at `p`, sampled up bilinearly inside its slot.
-fn level(b:Blur, k:u32, p:vec2<f32>)->vec4<f32>{
+fn level(b:Blur, k:u32, p:vec2<f32>, inv_size:vec2<f32>)->vec4<f32>{
  let s=slots[b.slots.x+k];
  let t=clamp((p-s.region.xy)/s.region.z-vec2(.5),vec2(0.),s.atlas.zw-vec2(1.));
- return textureSampleLevel(source,linear,(s.atlas.xy+t+.5)/vec2<f32>(textureDimensions(source)),0.);
+ return textureSampleLevel(source,linear,(s.atlas.xy+t+.5)*inv_size,0.);
 }
 // The blur at `p`, and how much of it replaces the backdrop: between levels
 // an octave apart, blended by where sigma falls; below the last level, that
@@ -159,19 +161,23 @@ fn level(b:Blur, k:u32, p:vec2<f32>)->vec4<f32>{
 struct Blend { color:vec4<f32>, weight:f32 }
 fn blurred(b:Blur, p:vec2<f32>)->Blend{
  let n=b.slots.y;
- if b.effect.w<=0.{return Blend(level(b,0u,p),1.);}
+ let inv_size=1./vec2<f32>(textureDimensions(source));
+ if b.effect.w<=0.{return Blend(level(b,0u,p,inv_size),1.);}
  let s=sigma(b,p);
  if s<=0.{return Blend(vec4(0.),0.);}
- if s<=b.effect.w{return Blend(level(b,n-1u,p),s/b.effect.w);}
- let octave=max(log2(b.effect.y/s),0.);let k=u32(min(floor(octave),f32(n-2u)));
- return Blend(mix(level(b,k,p),level(b,k+1u,p),clamp(octave-f32(k),0.,1.)),1.);
+ if s>=b.effect.y{return Blend(level(b,0u,p,inv_size),1.);}
+ if s<=b.effect.w{return Blend(level(b,n-1u,p,inv_size),s/b.effect.w);}
+ let octave=log2(b.effect.y/s);let k=u32(min(floor(octave),f32(n-2u)));
+ return Blend(mix(level(b,k,p,inv_size),level(b,k+1u,p,inv_size),clamp(octave-f32(k),0.,1.)),1.);
 }
 // Without dual-source blending: the area's pixels as they were, from their slot.
 fn composite(b:Blur, p:vec4<f32>)->vec4<f32>{
  let s=slots[b.slots.z];
  let before=textureLoad(original,vec2<i32>(s.atlas.xy)+vec2<i32>(p.xy-s.region.xy),0);
+ let a0=amount(b,p.xy);
+ if a0<=0.{return before;}
  let blend=blurred(b,p.xy);
- return mix(before,blend.color,amount(b,p.xy)*blend.weight);
+ return mix(before,blend.color,a0*blend.weight);
 }
 @fragment fn fs(v:Vertex)->@location(0) vec4<f32>{return composite(blurs[v.index],v.p);}
 // Drawn at presentation: the retained target and the drawable.
