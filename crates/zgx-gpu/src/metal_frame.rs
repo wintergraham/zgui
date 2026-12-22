@@ -841,6 +841,7 @@ impl Frame {
         for (pipeline, source, into) in passes {
             self.encoder.endEncoding();
             self.encoder = pass(&self.buffer, into, MTLLoadAction::Clear);
+            self.scissor = None;
             self.encoder.setRenderPipelineState(pipeline);
             // SAFETY: Live textures for the blur's source slot.
             unsafe {

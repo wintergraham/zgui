@@ -9001,12 +9001,19 @@ impl GpuRenderer {
                 continue;
             };
             let index = blurs.len() as u32;
+            let active = filter.fade.active_bounds(filter.bounds);
             let before = draws.len();
             draws.extend(
                 filter
                     .outputs
                     .iter()
-                    .filter_map(|output| scissor(*output, scale, self.width, self.height))
+                    .filter_map(|output| {
+                        let clipped = match active {
+                            Some(active) => output.intersection(active)?,
+                            None => return None,
+                        };
+                        scissor(clipped, scale, self.width, self.height)
+                    })
                     .map(|output| (index, output)),
             );
             if draws.len() == before {
@@ -9026,21 +9033,30 @@ impl GpuRenderer {
                 bounds[0] + bounds[2],
                 bounds[1] + bounds[3],
             ];
-            let (mode, ramp, progressive, sides_px) = match filter.fade {
+            enum FadePlan {
+                Uniform,
+                Sides([f32; 4]),
+                From {
+                    side: zgx::scene::BlurSide,
+                    start: f32,
+                    end: f32,
+                },
+            }
+            let (mode, ramp, plan_kind) = match filter.fade {
                 zgx::scene::BlurFade::None => {
                     let fade = (filter.effects.edge_fade * scale).clamp(0., 1e6);
                     if fade > 0. {
-                        (0_u32, [fade; 4], true, Some([fade; 4]))
+                        (0_u32, [fade; 4], FadePlan::Sides([fade; 4]))
                     } else {
-                        (0_u32, [0.; 4], false, None)
+                        (0_u32, [0.; 4], FadePlan::Uniform)
                     }
                 }
                 zgx::scene::BlurFade::Sides(s) => {
                     let s = s.map(|v| (v * scale).clamp(0., 1e6));
                     if s.iter().any(|&v| v > 0.) {
-                        (0_u32, s, true, Some(s))
+                        (0_u32, s, FadePlan::Sides(s))
                     } else {
-                        (0_u32, [0.; 4], false, None)
+                        (0_u32, [0.; 4], FadePlan::Uniform)
                     }
                 }
                 zgx::scene::BlurFade::From { side, start, end } => {
@@ -9056,16 +9072,8 @@ impl GpuRenderer {
                     }
                     let span = end_px - start_px;
                     if span <= 0. {
-                        // Sharp cutoff at `end_px`: full blur for d <= end_px, 0 past it.
-                        let ramp = match side {
-                            zgx::scene::BlurSide::Top => [0., -1e6, (edges[1] + end_px) * 1e6, 0.],
-                            zgx::scene::BlurSide::Bottom => {
-                                [0., 1e6, (end_px - edges[3]) * 1e6, 0.]
-                            }
-                            zgx::scene::BlurSide::Left => [-1e6, 0., (edges[0] + end_px) * 1e6, 0.],
-                            zgx::scene::BlurSide::Right => [1e6, 0., (end_px - edges[2]) * 1e6, 0.],
-                        };
-                        (1_u32, ramp, true, None)
+                        // Outputs are already clipped to d <= end_px, where blur is full.
+                        (0_u32, [0.; 4], FadePlan::Uniform)
                     } else {
                         let inv = 1. / span;
                         let ramp = match side {
@@ -9076,49 +9084,91 @@ impl GpuRenderer {
                             zgx::scene::BlurSide::Left => [-inv, 0., (edges[0] + end_px) * inv, 0.],
                             zgx::scene::BlurSide::Right => [inv, 0., (end_px - edges[2]) * inv, 0.],
                         };
-                        (1_u32, ramp, true, None)
+                        (
+                            1_u32,
+                            ramp,
+                            FadePlan::From {
+                                side,
+                                start: start_px,
+                                end: end_px,
+                            },
+                        )
                     }
                 }
             };
+            let progressive = !matches!(plan_kind, FadePlan::Uniform);
             // Sigma, and under a ramp, each halving of it down to 2 px (below
             // which the backdrop shows through, the blur all but invisible).
-            let levels: Vec<f32> = if progressive {
+            let full_levels: Vec<f32> = if progressive {
                 std::iter::successors(Some(sigma), |s| (s / 2. >= 2.).then_some(s / 2.)).collect()
             } else {
                 vec![sigma]
             };
-            let first = slots.len() as u32;
-            for (k, &level) in levels.iter().enumerate() {
-                // Blurred where sigma spans 1.5 to 3 texels: a 16 px blur on a
-                // 2x display (sigma 32) runs at an eighth of the size (4
-                // texels), sigma 4 at half. Below sigma 3, the full size.
-                let factor = (level / 1.5).log2().floor().clamp(0., 3.).exp2();
-                // The pixels whose sigma lies within an octave of this
-                // level's (see `blurred`), and as far again as its taps reach.
-                let region = if levels.len() == 1 {
-                    Some(area)
-                } else if let Some(s) = sides_px {
-                    // Sigma at normalised inset t: sigma * t^2.
+            let full_n = full_levels.len();
+            // Compute each level's tight active pixel region, then trim unused
+            // leading/trailing octaves.
+            let mut level_regions: Vec<Option<[f32; 4]>> = Vec::with_capacity(full_n);
+            for k in 0..full_n {
+                let region = if full_n == 1 {
+                    match active {
+                        Some(act) => {
+                            let r = [
+                                (act.x * scale).max(area[0]),
+                                (act.y * scale).max(area[1]),
+                                ((act.x + act.width) * scale).min(area[2]),
+                                ((act.y + act.height) * scale).min(area[3]),
+                            ];
+                            (r[0] < r[2] && r[1] < r[3]).then_some(r)
+                        }
+                        None => None,
+                    }
+                } else {
                     let at = |octaves: i32| 2_f32.powi(-octaves).sqrt();
-                    let near = if k + 1 == levels.len() {
+                    let near_t = if k + 1 == full_n {
                         0.
                     } else {
                         at(k as i32 + 1)
                     };
-                    let far = if k == 0 {
+                    let far_t = if k == 0 {
                         f32::INFINITY
                     } else {
                         at(k as i32 - 1)
                     };
-                    band_sides(area, edges, s, near, far)
-                } else {
-                    Some(area)
+                    match plan_kind {
+                        FadePlan::Uniform => Some(area),
+                        FadePlan::Sides(s) => band_sides(area, edges, s, near_t, far_t),
+                        FadePlan::From { side, start, end } => {
+                            band_from(area, edges, side, start, end, near_t, far_t)
+                        }
+                    }
                 };
+                level_regions.push(region);
+            }
+            let Some(first_used) = level_regions.iter().position(Option::is_some) else {
+                draws.truncate(before);
+                continue;
+            };
+            let last_used = level_regions
+                .iter()
+                .rposition(Option::is_some)
+                .expect("at least one used");
+            let levels = &full_levels[first_used..=last_used];
+            let regions_used = &level_regions[first_used..=last_used];
+            let first = slots.len() as u32;
+            for (&level, &region) in levels.iter().zip(regions_used.iter()) {
+                // Blurred where sigma spans 1.5 to 3 texels: a 16 px blur on a
+                // 2x display (sigma 32) runs at an eighth of the size (4
+                // texels), sigma 4 at half. Below sigma 3, the full size.
+                let factor = (level / 1.5).log2().floor().clamp(0., 3.).exp2();
                 let reach = ((3. * level / factor).ceil() + 1.) * factor;
+                let lo = |v: f32, base: f32| match plan_kind {
+                    FadePlan::From { .. } => base + ((v - base).max(0.) / factor).floor() * factor,
+                    _ => v.max(base).floor(),
+                };
                 let [x0, y0, x1, y1] = region.map_or([area[0], area[1], area[0], area[1]], |r| {
                     [
-                        (r[0] - reach).max(area[0]).floor(),
-                        (r[1] - reach).max(area[1]).floor(),
+                        lo(r[0] - reach, area[0]),
+                        lo(r[1] - reach, area[1]),
                         (r[2] + reach).min(area[2]).ceil(),
                         (r[3] + reach).min(area[3]).ceil(),
                     ]
@@ -9151,17 +9201,22 @@ impl GpuRenderer {
                 ));
                 slots.len() as u32 - 1
             };
+            let last_level_sigma = if !progressive {
+                0.
+            } else if last_used + 1 == full_n {
+                *levels.last().expect("one level")
+            } else if levels.len() == 1 {
+                0.
+            } else {
+                1e-6
+            };
             blurs.push(BlurRecord {
                 bounds,
                 effect: [
                     filter.effects.opacity,
                     levels[0],
                     sigma,
-                    if progressive {
-                        *levels.last().expect("one level")
-                    } else {
-                        0.
-                    },
+                    last_level_sigma,
                 ],
                 area,
                 shape: filter.corners.map(|radius| radius * scale),
@@ -11344,6 +11399,45 @@ fn batch_filters(draws: &[Draw], regions: &[(Rect, Scissor)], members: &[usize])
             }
         })
         .collect()
+}
+/// The strip of `area` whose directional ramp `t = clamp((end - d) / (end - start), 0, 1)`
+/// lies in `[near_t, far_t]` (where `d` is distance inward from `side`).
+fn band_from(
+    area: [f32; 4],
+    edges: [f32; 4],
+    side: zgx::scene::BlurSide,
+    start: f32,
+    end: f32,
+    near_t: f32,
+    far_t: f32,
+) -> Option<[f32; 4]> {
+    let span = end - start;
+    let d_min = if !far_t.is_finite() {
+        0.
+    } else {
+        (end - span * far_t).max(0.)
+    };
+    let d_max = if near_t <= 0. {
+        end
+    } else {
+        (end - span * near_t).max(0.)
+    };
+    if d_max <= d_min {
+        return None;
+    }
+    let strip = match side {
+        zgx::scene::BlurSide::Top => [edges[0], edges[1] + d_min, edges[2], edges[1] + d_max],
+        zgx::scene::BlurSide::Bottom => [edges[0], edges[3] - d_max, edges[2], edges[3] - d_min],
+        zgx::scene::BlurSide::Left => [edges[0] + d_min, edges[1], edges[0] + d_max, edges[3]],
+        zgx::scene::BlurSide::Right => [edges[2] - d_max, edges[1], edges[2] - d_min, edges[3]],
+    };
+    let r = [
+        area[0].max(strip[0]),
+        area[1].max(strip[1]),
+        area[2].min(strip[2]),
+        area[3].min(strip[3]),
+    ];
+    (r[0] < r[2] && r[1] < r[3]).then_some(r)
 }
 /// The bounding box of the part of `area` whose per-side normalised fade
 /// depth lies in `[near_t, far_t]` for `sides` (`[top, right, bottom, left]`).
