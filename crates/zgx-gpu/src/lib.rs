@@ -6053,9 +6053,13 @@ impl GpuRenderer {
                 && d.x + d.width >= viewport.width
                 && d.y + d.height >= viewport.height
         });
-        let has_blur = items
-            .iter()
-            .any(|item| item.effects.opacity > 0. && item.effects.blur_radius > 0.);
+        let has_blur = if made {
+            self.frame_draws.iter().any(|draw| draw.blur.is_some())
+        } else {
+            items
+                .iter()
+                .any(|item| item.effects.opacity > 0. && item.effects.blur_radius > 0.)
+        };
         // Reconstruct every sampled backdrop pixel before replaying filters. A
         // dependency can reach another filter, so expand to a fixed point.
         let damage = if self.fresh {
