@@ -1041,12 +1041,24 @@ impl BlurFade {
                 if end_px <= 0. {
                     return None;
                 }
-                // Maximum distance from `side` any tap can read: convex over
-                // `[start_px, end_px]`, so achieved at `start_px` (full blur)
-                // or `end_px` (smallest level), plus downsample block margin.
-                let pad = 16. / scale.max(1.);
+                // Maximum distance from `side` any octave's Gaussian taps can
+                // read: convex across octaves, so bounded by the smallest level
+                // (`end_px`) and the widest level (`k = 0`, active out to
+                // `start + (end - start) * (1 - 1/sqrt(2))`, or `end` when
+                // single-level), plus downsample block & rounding margin.
+                let s = if scale.is_finite() && scale > 0. {
+                    scale
+                } else {
+                    1.
+                };
+                let pad = 25. / s;
+                let k0_active = if blur_radius * s < 4. {
+                    end_px
+                } else {
+                    start_px + (end_px - start_px) * (1. - std::f32::consts::FRAC_1_SQRT_2)
+                };
                 let reach = (end_px + pad)
-                    .max(start_px + 3. * blur_radius + pad)
+                    .max(k0_active + 3. * blur_radius + pad)
                     .min(extent);
                 Some(match side {
                     BlurSide::Top => Rect::new(bounds.x, bounds.y, bounds.width, reach),
@@ -8430,16 +8442,7 @@ impl Scene {
             let mut blur_regions: Vec<(Rect, bool)> = self
                 .blur_nodes
                 .iter()
-                .filter_map(|id| {
-                    let (bounds, effects) = self.world_box(*id);
-                    // Fully transparent filters cannot change the visible backdrop.
-                    // Hide/show still damages both old and new subtree bounds.
-                    let bounds = match self.transformed {
-                        0 => bounds,
-                        _ => self.transformed_bounds(*id),
-                    };
-                    (effects.opacity > 0.0).then_some((bounds, false))
-                })
+                .filter_map(|id| self.blur_sample_rect(*id).map(|(rect, _)| (rect, false)))
                 .collect();
             loop {
                 let mut changed = false;
@@ -8740,8 +8743,9 @@ impl Scene {
             let isolated = layered;
             let filtered = |scene: &Self, clip: Rect| {
                 scene.blur_nodes.iter().any(|blur| {
-                    let (bounds, effects) = scene.world_box(*blur);
-                    effects.opacity > 0. && bounds.intersects(clip)
+                    scene
+                        .blur_sample_rect(*blur)
+                        .is_some_and(|(rect, _)| rect.intersects(clip))
                 })
             };
             let usable = clip.filter(|clip| {
@@ -8947,44 +8951,40 @@ impl Scene {
                     && !self.ancestors(id).any(|id| self.is_layer(id)))
         })
     }
-    /// Visible backdrop-blur regions (world bounds + blur radius) for damage
-    /// expansion and culling; ignores hidden/zero-opacity/empty blur nodes.
+    fn blur_sample_rect(&self, id: NodeId) -> Option<(Rect, f32)> {
+        let (bounds, effects) = self.world_box(id);
+        if effects.opacity <= 0.0 || effects.blur_radius <= 0.0 {
+            return None;
+        }
+        let scale = if self.pixel_scale > 0. {
+            self.pixel_scale
+        } else {
+            1.
+        };
+        let rect = if self.transformed == 0 {
+            self.blur_fade(id)
+                .sample_bounds(bounds, effects.blur_radius, scale)?
+        } else {
+            self.transformed_bounds(id)
+        };
+        (rect.width > 0.0 && rect.height > 0.0).then_some((rect, effects.blur_radius))
+    }
+    /// Visible backdrop-blur regions (world sampled bounds + blur radius) for
+    /// damage expansion and culling; ignores hidden/zero-opacity/empty blur nodes.
     pub fn visible_blur_bounds(&self) -> Vec<(Rect, f32)> {
         if self.blur_nodes.is_empty() {
             return Vec::new();
         }
         self.blur_nodes
             .iter()
-            .filter_map(|id| {
-                let (bounds, effects) = self.world_box(*id);
-                if effects.opacity <= 0.0 {
-                    return None;
-                }
-                let radius = effects.blur_radius;
-                if radius <= 0.0 {
-                    return None;
-                }
-                let bounds = match self.transformed {
-                    0 => bounds,
-                    _ => self.transformed_bounds(*id),
-                };
-                (bounds.width > 0.0 && bounds.height > 0.0).then_some((bounds, radius))
-            })
+            .filter_map(|id| self.blur_sample_rect(*id))
             .collect()
     }
     /// True when at least one visible node currently applies a backdrop blur.
     pub fn has_visible_backdrop_blur(&self) -> bool {
-        self.blur_nodes.iter().any(|id| {
-            let (bounds, effects) = self.world_box(*id);
-            if effects.opacity <= 0.0 || effects.blur_radius <= 0.0 {
-                return false;
-            }
-            let bounds = match self.transformed {
-                0 => bounds,
-                _ => self.transformed_bounds(*id),
-            };
-            bounds.width > 0.0 && bounds.height > 0.0
-        })
+        self.blur_nodes
+            .iter()
+            .any(|id| self.blur_sample_rect(*id).is_some())
     }
     /// The paint items in paint order: the window's with `None` (popups left
     /// out), or popup `root`'s alone.

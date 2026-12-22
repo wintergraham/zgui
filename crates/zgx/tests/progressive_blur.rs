@@ -96,3 +96,62 @@ fn compose_blur_fade_updates_reactively() {
     active.set(false);
     assert_eq!(ui.scene.borrow().blur_fade(root.node()), BlurFade::None);
 }
+
+#[test]
+fn directional_blur_damage_stays_tight_to_sample_bounds() {
+    let mut scene = Scene::new(400., 600.);
+    scene.set_pixel_scale(2.);
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+    let dot = scene.append(
+        scene.root(),
+        NodeKind::Rect(zgx::scene::Color(255, 0, 0, 255)),
+        Style {
+            width: Some(20.),
+            height: Some(20.),
+            ..Default::default()
+        },
+    );
+    scene.set_transform(dot, zgx::scene::Transform { x: 100., y: 400. });
+    let halo_dot = scene.append(
+        scene.root(),
+        NodeKind::Rect(zgx::scene::Color(0, 255, 0, 255)),
+        Style {
+            width: Some(10.),
+            height: Some(10.),
+            ..Default::default()
+        },
+    );
+    scene.set_transform(halo_dot, zgx::scene::Transform { x: 100., y: 84. });
+    let overlay = scene.append(
+        scene.root(),
+        NodeKind::Rect(zgx::scene::Color(0, 0, 0, 0)),
+        Style {
+            width: Some(400.),
+            height: Some(600.),
+            ..Default::default()
+        },
+    );
+    scene.set_effects(
+        overlay,
+        Effects {
+            blur_radius: 16.,
+            ..Default::default()
+        },
+    );
+    scene.set_blur_fade(overlay, BlurFade::from_top().to(80.));
+    scene.flush();
+
+    // Mutating far outside sample_bounds does not expand damage to the overlay.
+    scene.set_kind(dot, NodeKind::Rect(zgx::scene::Color(0, 0, 255, 255)));
+    let frame = scene.flush();
+    assert_eq!(frame.damage, vec![Rect::new(100., 400., 20., 20.)]);
+
+    // Mutating inside the Gaussian halo past `to` expands to sample_bounds (not 600px).
+    scene.set_kind(halo_dot, NodeKind::Rect(zgx::scene::Color(255, 255, 0, 255)));
+    let frame = scene.flush();
+    assert!(
+        frame.damage.iter().any(|r| r.y == 0. && r.width == 400. && r.height >= 80. && r.height < 120.),
+        "halo damage should expand to tight sample_bounds, got {:?}",
+        frame.damage
+    );
+}

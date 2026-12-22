@@ -6085,7 +6085,7 @@ impl GpuRenderer {
         } else if let Some(merged) = merged {
             merged
         } else if MODE != PATCH && has_blur {
-            backdrop_damage(&items, damage, viewport, self.scale)
+            backdrop_damage(scene, &items, damage, viewport, self.scale)
                 .unwrap_or_else(|| merge_damage(damage, viewport, self.scale))
         } else {
             merge_damage(damage, viewport, self.scale)
@@ -7460,11 +7460,14 @@ impl GpuRenderer {
         // must not force every unrelated quad into its own render pass.
         let has_damaged_blur = has_blur
             && draws.iter().any(|draw| {
-                draw.blur.as_deref().is_some_and(|&(bounds, _, _, _)| {
+                draw.blur.as_deref().is_some_and(|&(bounds, _, _, fade)| {
+                    let Some(active) = fade.active_bounds(bounds) else {
+                        return false;
+                    };
                     damage.iter().any(|region| {
                         region
                             .intersection(draw.clip)
-                            .and_then(|rect| rect.intersection(bounds))
+                            .and_then(|rect| rect.intersection(active))
                             .and_then(|output| scissor(output, self.scale, self.width, self.height))
                             .is_some()
                     })
@@ -7472,33 +7475,38 @@ impl GpuRenderer {
             });
         // The part of a filter's output inside `region`, if it reaches it.
         let filtered = |draw: &Draw, region: &Rect| {
-            let &(bounds, _, _, _) = draw.blur.as_deref()?;
-            region.intersection(draw.clip)?.intersection(bounds)
+            let &(bounds, _, _, fade) = draw.blur.as_deref()?;
+            let active = fade.active_bounds(bounds)?;
+            region.intersection(draw.clip)?.intersection(active)
         };
         // A filter samples everything painted before it, so the filters a
         // damaged region reaches end passes. A filter joins the batch before
-        // it when nothing drawn since that batch's first filter reaches its
-        // area (its backdrop is complete there already): the batch blurs
-        // together and draws back at its start, in one split. It may also
-        // sit on another filter of the batch whose blur alone reaches it, at
-        // most half as wide there (a frosted pill on a softly blurred edge):
-        // it then blurs the backdrop under that blur, which differs from
-        // blurring the blur by under an eighth of its radius. Between
-        // splits, every region shares one pass: a scissor per region, draws
-        // batched within it.
+        // it when nothing drawn since that batch's first filter shares any
+        // device pixel with its sampled area (its backdrop is complete there
+        // already): the batch blurs together and draws back at its start, in
+        // one split. It may also sit on another filter of the batch whose blur
+        // alone reaches it, at most half as wide there (a frosted pill on a
+        // softly blurred edge): it then blurs the backdrop under that blur,
+        // which differs from blurring the blur by under an eighth of its
+        // radius. Between splits, every region shares one pass: a scissor per
+        // region, draws batched within it.
         let mut batches: Vec<(usize, Vec<usize>)> = Vec::new();
         if has_damaged_blur {
-            let margin = 1. / self.scale;
-            // What a draw paints: its quads and, for a filter, its blur.
-            let reaches = |draw: &Draw, area: Rect| {
-                let blur = draw
-                    .blur
-                    .as_deref()
-                    .and_then(|(bounds, _, _, _)| bounds.intersection(draw.clip));
+            let to_scissor = |rect: Rect| scissor(rect, self.scale, self.width, self.height);
+            let scissors_overlap = |a: Scissor, b: Scissor| {
+                a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+            };
+            // What a draw paints in device pixels: its quads and, for a
+            // filter, its active blur output.
+            let reaches = |draw: &Draw, area_px: Scissor| {
+                let blur = draw.blur.as_deref().and_then(|&(bounds, _, _, fade)| {
+                    fade.active_bounds(bounds)?.intersection(draw.clip)
+                });
                 [draw.bounds.intersection(draw.clip), blur]
                     .into_iter()
                     .flatten()
-                    .any(|painted| painted.intersection(area).is_some())
+                    .filter_map(to_scissor)
+                    .any(|painted| scissors_overlap(painted, area_px))
             };
             for i in 0..draws.len() {
                 let draw = &draws[i];
@@ -7508,20 +7516,26 @@ impl GpuRenderer {
                 {
                     continue;
                 }
-                let Some(&(bounds, effects, _, _)) = draw.blur.as_deref() else {
+                let Some(&(bounds, effects, _, fade)) = draw.blur.as_deref() else {
                     continue;
                 };
-                let area = bounds.intersection(draw.clip);
+                let area = fade
+                    .sample_bounds(bounds, effects.blur_radius, self.scale)
+                    .and_then(|sampled| sampled.intersection(draw.clip));
                 let joins = area
+                    .and_then(|area| Some((area, to_scissor(area)?)))
                     .zip(batches.last())
-                    .is_some_and(|(area, (start, filters))| {
-                        let area = area.expand(margin);
+                    .is_some_and(|((area, area_px), (start, filters))| {
                         (*start..i).all(|k| {
                             let before = &draws[k];
-                            let quads = before.bounds.intersection(before.clip);
-                            !reaches(before, area)
+                            let quads_hit = before
+                                .bounds
+                                .intersection(before.clip)
+                                .and_then(to_scissor)
+                                .is_some_and(|q| scissors_overlap(q, area_px));
+                            !reaches(before, area_px)
                                 || filters.contains(&k)
-                                    && quads.is_none_or(|quads| quads.intersection(area).is_none())
+                                    && !quads_hit
                                     && before.blur.as_deref().is_some_and(
                                         |&(under, beneath, _, beneath_fade)| {
                                             2. * peak_blur(under, &beneath, beneath_fade, area)
@@ -12991,6 +13005,7 @@ fn scissor(r: Rect, scale: f32, width: u32, height: u32) -> Option<(u32, u32, u3
     (right > x && bottom > y).then(|| (x, y, right - x, bottom - y))
 }
 fn backdrop_damage(
+    scene: &Scene,
     items: &[zgx::scene::PaintItem<'_>],
     damage: &[Rect],
     viewport: Rect,
@@ -13002,8 +13017,10 @@ fn backdrop_damage(
             if item.effects.opacity <= 0. || item.effects.blur_radius <= 0. {
                 return None;
             }
-            let output = item
-                .bounds
+            let sampled = scene
+                .blur_fade(item.id)
+                .sample_bounds(item.bounds, item.effects.blur_radius, scale)?;
+            let output = sampled
                 .intersection(item.clip.unwrap_or(viewport))?
                 .intersection(viewport)?;
             Some((output, item.effects.blur_radius))
