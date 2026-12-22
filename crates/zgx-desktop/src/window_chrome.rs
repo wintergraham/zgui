@@ -394,13 +394,25 @@ mod win {
         }
     }
 
-    /// Toggle Windows DWM backdrop and extended client-area margins: when
+    /// Toggle Windows DWM backdrop and extended client-area margins for windows
+    /// whose glass backdrop is managed by zgx (`caption.glass.is_some()`): when
     /// `opaque` is true, disable the system backdrop (`DWMSBT_NONE` = 1) and
     /// reset margins to 0 so DWM stops running Acrylic/Mica blur and can
     /// promote the window to DirectFlip/MPO; when `opaque` is false, re-apply
-    /// `frost()` if the window was created with `glass`.
+    /// `frost()`. When `caption.glass.is_none()`, the host app manages its own
+    /// DWM backdrop and frame margins, so leave DWM attributes untouched.
     pub(super) fn set_opaque(window: &Window, opaque: bool) {
         let Some(hwnd) = hwnd(window) else {
+            return;
+        };
+        let glass = CAPTIONS.with(|captions| {
+            captions
+                .borrow()
+                .iter()
+                .find(|(w, _)| *w == hwnd.0 as usize)
+                .and_then(|(_, caption)| caption.glass)
+        });
+        let Some(glass) = glass else {
             return;
         };
         if opaque {
@@ -423,20 +435,11 @@ mod win {
                 let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
             }
         } else {
-            let glass = CAPTIONS.with(|captions| {
-                captions
-                    .borrow()
-                    .iter()
-                    .find(|(w, _)| *w == hwnd.0 as usize)
-                    .and_then(|(_, caption)| caption.glass)
-            });
-            if let Some(glass) = glass {
-                frost(
-                    hwnd,
-                    glass,
-                    window.theme() != Some(winit::window::Theme::Light),
-                );
-            }
+            frost(
+                hwnd,
+                glass,
+                window.theme() != Some(winit::window::Theme::Light),
+            );
         }
     }
 
