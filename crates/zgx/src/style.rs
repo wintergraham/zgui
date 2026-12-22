@@ -749,6 +749,8 @@ pub(crate) struct RareStyles {
     pub(crate) layer_uniforms: Option<crate::decoration::ShaderUniforms>,
     /// `Styled::blend`.
     pub(crate) blend: Option<crate::scene::BlendMode>,
+    /// `Styled::blur_fade`.
+    pub(crate) blur_fade: Option<crate::scene::BlurFade>,
     /// `Styled::relative`: a containing block for absolute descendants.
     pub(crate) relative: Option<bool>,
 }
@@ -787,6 +789,7 @@ impl RareStyles {
         layer_shader: None,
         layer_uniforms: None,
         blend: None,
+        blur_fade: None,
         relative: None,
     };
     /// Overlay explicitly supplied properties, preserving all others.
@@ -883,6 +886,9 @@ impl RareStyles {
         }
         if other.blend.is_some() {
             self.blend = other.blend;
+        }
+        if other.blur_fade.is_some() {
+            self.blur_fade = other.blur_fade;
         }
         if other.relative.is_some() {
             self.relative = other.relative;
@@ -2117,6 +2123,12 @@ pub trait Styled: Sized {
     fn blur(mut self, value: impl Into<crate::theme::Themed<f32>>) -> Self {
         value_or_token!(self, value, crate::theme::Field::Blur);
         self.styles_mut().fields_mut(bit::BLUR).overflow_mut().blur = Some(value).into();
+        self
+    }
+    /// Directional or per-side progressive ramp for `blur` (`BlurFade::from_top()`,
+    /// `BlurFade::from_bottom().to(96.)`, `BlurFade::sides(t, r, b, l)`).
+    fn blur_fade(mut self, value: crate::scene::BlurFade) -> Self {
+        self.styles_mut().rare_mut().blur_fade = Some(value);
         self
     }
     /// Content blur (CSS `filter: blur()`): the node and its subtree blur by

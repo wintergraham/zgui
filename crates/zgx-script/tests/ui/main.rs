@@ -15,6 +15,8 @@ mod failures;
 mod layout_gaps;
 #[path = "../layout_motion.rs"]
 mod layout_motion;
+#[path = "../progressive_blur.rs"]
+mod progressive_blur;
 #[path = "../regions.rs"]
 mod regions;
 #[path = "../rtl.rs"]

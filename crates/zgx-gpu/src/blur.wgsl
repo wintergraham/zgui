@@ -16,10 +16,13 @@
 // changes there never make it re-blur. `shape`: corner radii (top-left,
 // top-right, bottom-right, bottom-left); a rounded panel blurs only inside
 // its curve, antialiased over one pixel.
-// `effect`: opacity, fade, sigma (px), and the last level's sigma. `slots`:
-// the first level's slot, the number of levels, and the slot holding the
-// area's original pixels (where mixed over a copy).
-struct Blur { bounds:vec4<f32>, effect:vec4<f32>, area:vec4<f32>, shape:vec4<f32>, slots:vec4<u32> }
+// `effect`: opacity, top allocated level's sigma, full sigma (px), and the last
+// level's sigma (0 for uniform blur). `ramp`: mode 0 holds per-side inward fade
+// widths (top, right, bottom, left in px; 0 keeps an edge full); mode 1 holds
+// directional `(nx, ny, c, 0)` where `t = clamp(dot(p, ramp.xy) + ramp.z, 0, 1)`.
+// `slots`: the first level's slot, the number of levels, the slot holding the
+// area's original pixels (where mixed over a copy), and the ramp mode (0 or 1).
+struct Blur { bounds:vec4<f32>, effect:vec4<f32>, area:vec4<f32>, shape:vec4<f32>, ramp:vec4<f32>, slots:vec4<u32> }
 // `atlas`: the slot's texels (x, y, width, height); `region`: the target
 // pixel its first texel starts at, its factor, and its sigma in texels;
 // `owner.x`: its filter.
@@ -37,9 +40,18 @@ struct Vertex { @builtin(position) p:vec4<f32>, @location(0) @interpolate(flat) 
 }
 // Sigma at target pixel `p`.
 fn sigma(b:Blur, p:vec2<f32>)->f32{
- if b.effect.y<=0.{return b.effect.z;}
- let d=min(p-b.bounds.xy,b.bounds.xy+b.bounds.zw-p);
- let t=clamp(min(d.x,d.y)/b.effect.y,0.,1.);
+ if b.slots.w==1u{
+  let t=clamp(dot(p,b.ramp.xy)+b.ramp.z,0.,1.);
+  return b.effect.z*t*t;
+ }
+ let r=b.ramp;
+ if all(r<=vec4(0.)){return b.effect.z;}
+ let hi=b.bounds.xy+b.bounds.zw;
+ var t=1.;
+ if r.x>0.{t=min(t,clamp((p.y-b.bounds.y)/r.x,0.,1.));}
+ if r.y>0.{t=min(t,clamp((hi.x-p.x)/r.y,0.,1.));}
+ if r.z>0.{t=min(t,clamp((hi.y-p.y)/r.z,0.,1.));}
+ if r.w>0.{t=min(t,clamp((p.x-b.bounds.x)/r.w,0.,1.));}
  return b.effect.z*t*t;
 }
 // Each texel: the mean of the area pixels in its factor-wide square, every
@@ -118,10 +130,11 @@ fn level(b:Blur, k:u32, p:vec2<f32>)->vec4<f32>{
 struct Blend { color:vec4<f32>, weight:f32 }
 fn blurred(b:Blur, p:vec2<f32>)->Blend{
  let n=b.slots.y;
- if n==1u{return Blend(level(b,0u,p),1.);}
+ if b.effect.w<=0.{return Blend(level(b,0u,p),1.);}
  let s=sigma(b,p);
+ if s<=0.{return Blend(vec4(0.),0.);}
  if s<=b.effect.w{return Blend(level(b,n-1u,p),s/b.effect.w);}
- let octave=log2(b.effect.z/s);let k=u32(min(floor(octave),f32(n-2u)));
+ let octave=max(log2(b.effect.y/s),0.);let k=u32(min(floor(octave),f32(n-2u)));
  return Blend(mix(level(b,k,p),level(b,k+1u,p),clamp(octave-f32(k),0.,1.)),1.);
 }
 // Without dual-source blending: the area's pixels as they were, from their slot.

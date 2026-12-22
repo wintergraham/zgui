@@ -1760,6 +1760,7 @@ fn apply_resolved(
     if let Some(mode) = resolved.rare().blend {
         scene.set_blend(node, mode);
     }
+    scene.set_blur_fade(node, resolved.rare().blur_fade.unwrap_or_default());
     style
 }
 

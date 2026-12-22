@@ -860,6 +860,214 @@ const UNCLIPPED: Rect = Rect {
     width: f32::MAX / 2.,
     height: f32::MAX / 2.,
 };
+/// Which side a directional backdrop-blur ramp starts at full strength from
+/// (`BlurFade::From`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlurSide {
+    /// Full blur at the top edge, clearing downward.
+    Top,
+    /// Full blur at the right edge, clearing leftward.
+    Right,
+    /// Full blur at the bottom edge, clearing upward.
+    Bottom,
+    /// Full blur at the left edge, clearing rightward.
+    Left,
+}
+
+/// How a node's backdrop blur ramps across its box (`Scene::set_blur_fade`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum BlurFade {
+    /// No directional fade: uniform blur, or all-sides via `Effects::edge_fade`.
+    #[default]
+    None,
+    /// Full blur at `side`, holding for `start`, then ramping quadratically to
+    /// sharp (0) at `end`; pixels past `end` stay sharp.
+    From {
+        /// Edge at full blur strength.
+        side: BlurSide,
+        /// Distance from `side` where the ramp begins (full blur up to here).
+        start: crate::layout::Length,
+        /// Distance from `side` where the blur reaches 0 (sharp past here).
+        end: crate::layout::Length,
+    },
+    /// Inward edge fade from each side (top, right, bottom, left in CSS order):
+    /// 0 at any edge with a positive width, ramping quadratically to full blur
+    /// that far inside. A width of 0 keeps that edge at full blur.
+    Sides([f32; 4]),
+}
+impl BlurFade {
+    /// Directional ramp from `side` (full blur at `side`, clearing to 0 at the
+    /// opposite edge). Refine with [`start`](Self::start) and [`to`](Self::to).
+    pub const fn from(side: BlurSide) -> Self {
+        Self::From {
+            side,
+            start: crate::layout::Length::Px(0.),
+            end: crate::layout::Length::Percent(1.),
+        }
+    }
+    /// Full blur at the top edge, clearing downward.
+    pub const fn from_top() -> Self {
+        Self::from(BlurSide::Top)
+    }
+    /// Full blur at the right edge, clearing leftward.
+    pub const fn from_right() -> Self {
+        Self::from(BlurSide::Right)
+    }
+    /// Full blur at the bottom edge, clearing upward.
+    pub const fn from_bottom() -> Self {
+        Self::from(BlurSide::Bottom)
+    }
+    /// Full blur at the left edge, clearing rightward.
+    pub const fn from_left() -> Self {
+        Self::from(BlurSide::Left)
+    }
+    /// Distance from the starting edge to hold full blur before ramping down.
+    pub fn start(mut self, length: impl Into<crate::layout::Length>) -> Self {
+        if let Self::From { start, .. } = &mut self {
+            *start = length.into();
+        }
+        self
+    }
+    /// Distance from the starting edge where the blur reaches 0 (sharp past it).
+    pub fn to(mut self, length: impl Into<crate::layout::Length>) -> Self {
+        if let Self::From { end, .. } = &mut self {
+            *end = length.into();
+        }
+        self
+    }
+    /// Fade inward from all four edges over `width` logical points.
+    pub const fn all(width: f32) -> Self {
+        Self::Sides([width; 4])
+    }
+    /// Fade inward from each side (CSS order: top, right, bottom, left).
+    pub const fn sides(top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        Self::Sides([top, right, bottom, left])
+    }
+    /// Whether no directional or per-side blur fade is set.
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+    /// Normalize non-finite and negative lengths cleanly.
+    pub fn normalize(self) -> Self {
+        let pos = |v: f32| if v.is_finite() && v > 0. { v } else { 0. };
+        let len = |l: crate::layout::Length, auto: crate::layout::Length| match l {
+            crate::layout::Length::Px(v) => crate::layout::Length::Px(pos(v)),
+            crate::layout::Length::Percent(v) => crate::layout::Length::Percent(pos(v)),
+            crate::layout::Length::Auto => auto,
+        };
+        match self {
+            Self::None => Self::None,
+            Self::From { side, start, end } => Self::From {
+                side,
+                start: len(start, crate::layout::Length::Px(0.)),
+                end: len(end, crate::layout::Length::Percent(1.)),
+            },
+            Self::Sides(s) => {
+                let s = s.map(pos);
+                if s == [0.; 4] {
+                    Self::None
+                } else {
+                    Self::Sides(s)
+                }
+            }
+        }
+    }
+    /// Resolve `(start, end)` in logical points along a box extent.
+    pub fn resolve_range(
+        start: crate::layout::Length,
+        end: crate::layout::Length,
+        extent: f32,
+    ) -> (f32, f32) {
+        let resolve = |l: crate::layout::Length| match l {
+            crate::layout::Length::Px(v) if v.is_finite() && v > 0. => v,
+            crate::layout::Length::Percent(p) if p.is_finite() && p > 0. => p * extent,
+            _ => 0.,
+        };
+        let s = resolve(start);
+        let e = resolve(end).max(s);
+        (s, e)
+    }
+    /// Sub-rectangle of `bounds` where blur sigma can be positive, or `None` if
+    /// the ramp is empty.
+    pub fn active_bounds(&self, bounds: Rect) -> Option<Rect> {
+        if bounds.width <= 0. || bounds.height <= 0. {
+            return None;
+        }
+        match *self {
+            Self::None | Self::Sides(_) => Some(bounds),
+            Self::From { side, start, end } => {
+                let extent = match side {
+                    BlurSide::Top | BlurSide::Bottom => bounds.height,
+                    BlurSide::Left | BlurSide::Right => bounds.width,
+                };
+                let (_, end_px) = Self::resolve_range(start, end, extent);
+                let reach = end_px.min(extent);
+                if reach <= 0. {
+                    return None;
+                }
+                Some(match side {
+                    BlurSide::Top => Rect::new(bounds.x, bounds.y, bounds.width, reach),
+                    BlurSide::Bottom => Rect::new(
+                        bounds.x,
+                        bounds.y + bounds.height - reach,
+                        bounds.width,
+                        reach,
+                    ),
+                    BlurSide::Left => Rect::new(bounds.x, bounds.y, reach, bounds.height),
+                    BlurSide::Right => Rect::new(
+                        bounds.x + bounds.width - reach,
+                        bounds.y,
+                        reach,
+                        bounds.height,
+                    ),
+                })
+            }
+        }
+    }
+    /// Sub-rectangle of `bounds` whose backdrop pixels can be sampled by this
+    /// filter at `blur_radius` (logical points) and device `scale`.
+    pub fn sample_bounds(&self, bounds: Rect, blur_radius: f32, scale: f32) -> Option<Rect> {
+        if bounds.width <= 0. || bounds.height <= 0. || blur_radius <= 0. {
+            return None;
+        }
+        match *self {
+            Self::None | Self::Sides(_) => Some(bounds),
+            Self::From { side, start, end } => {
+                let extent = match side {
+                    BlurSide::Top | BlurSide::Bottom => bounds.height,
+                    BlurSide::Left | BlurSide::Right => bounds.width,
+                };
+                let (start_px, end_px) = Self::resolve_range(start, end, extent);
+                if end_px <= 0. {
+                    return None;
+                }
+                // Maximum distance from `side` any tap can read: convex over
+                // `[start_px, end_px]`, so achieved at `start_px` (full blur)
+                // or `end_px` (smallest level), plus downsample block margin.
+                let pad = 16. / scale.max(1.);
+                let reach = (end_px + pad)
+                    .max(start_px + 3. * blur_radius + pad)
+                    .min(extent);
+                Some(match side {
+                    BlurSide::Top => Rect::new(bounds.x, bounds.y, bounds.width, reach),
+                    BlurSide::Bottom => Rect::new(
+                        bounds.x,
+                        bounds.y + bounds.height - reach,
+                        bounds.width,
+                        reach,
+                    ),
+                    BlurSide::Left => Rect::new(bounds.x, bounds.y, reach, bounds.height),
+                    BlurSide::Right => Rect::new(
+                        bounds.x + bounds.width - reach,
+                        bounds.y,
+                        reach,
+                        bounds.height,
+                    ),
+                })
+            }
+        }
+    }
+}
 /// How a node composites: its opacity, blurs, filters and edge fades.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Effects {
@@ -2584,6 +2792,9 @@ pub struct Scene {
     /// Layer shaders and their uniforms, by node (`set_layer_shader`):
     /// usually none.
     layer_shaders: NodeMap<LayerShader>,
+    /// Directional or per-side backdrop-blur ramps, by node (`set_blur_fade`):
+    /// usually none.
+    blur_fades: NodeMap<BlurFade>,
     /// Subtrees hit testing skips (`set_inert`): usually none.
     inert: Vec<NodeId>,
     /// Text selection's settings and highlights (`set_user_select`).
@@ -2750,6 +2961,7 @@ impl Scene {
             given_styles: Default::default(),
             directions: Default::default(),
             layer_shaders: Default::default(),
+            blur_fades: Default::default(),
             inert: Vec::new(),
             selectable: Default::default(),
             views: Default::default(),
@@ -3153,6 +3365,34 @@ impl Scene {
             self.promoted_count += 1;
         }
         self.invalidate(id, COMPOSITE);
+    }
+    /// `id`'s directional or per-side backdrop-blur fade (`set_blur_fade`).
+    pub fn blur_fade(&self, id: NodeId) -> BlurFade {
+        if self.blur_fades.is_empty() {
+            return BlurFade::None;
+        }
+        self.blur_fades.get(&id).copied().unwrap_or(BlurFade::None)
+    }
+    /// Set how `id`'s backdrop blur ramps across its box (`BlurFade::None`
+    /// restores uniform blur or `Effects::edge_fade`).
+    pub fn set_blur_fade(&mut self, id: NodeId, fade: BlurFade) {
+        let fade = fade.normalize();
+        if self.blur_fades.is_empty() && fade == BlurFade::None {
+            return;
+        }
+        if self.blur_fade(id) == fade {
+            return;
+        }
+        if fade == BlurFade::None {
+            self.blur_fades.remove(&id);
+        } else {
+            self.blur_fades.insert(id, fade);
+        }
+        let effects = self.node(id).effects;
+        if effects.blur_radius > 0. && effects.opacity > 0. {
+            self.damage_subtree(id);
+            self.invalidate(id, COMPOSITE);
+        }
     }
     /// `id`'s layer shader and its uniforms, if either is set.
     pub fn layer_shader(&self, id: NodeId) -> Option<&LayerShader> {
@@ -4943,6 +5183,9 @@ impl Scene {
         }
         if !self.layer_shaders.is_empty() {
             self.layer_shaders.remove(&id);
+        }
+        if !self.blur_fades.is_empty() {
+            self.blur_fades.remove(&id);
         }
         self.transformed -= usize::from(node.transformed());
         self.filtered -= usize::from(node.filtered());

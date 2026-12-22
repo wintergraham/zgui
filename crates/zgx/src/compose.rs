@@ -6264,6 +6264,7 @@ pub mod prelude {
     pub use crate::cursor::Cursor;
     pub use crate::decoration::{Background, BorderStyle, Corners};
     pub use crate::rich_text::Decoration;
+    pub use crate::scene::{BlurFade, BlurSide};
     pub use crate::style::{ObjectFit, StrokeAlign, Styled, Styles, rgb, rgba};
     pub use crate::svg::SvgData;
     pub use crate::text_layout::{FontFamily, FontFeatures, TextAlign, TextOptions, TextOverflow};

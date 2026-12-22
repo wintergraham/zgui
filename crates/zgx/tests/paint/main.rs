@@ -28,6 +28,8 @@ mod image_cache;
 mod image_updates;
 #[path = "../moving_layers.rs"]
 mod moving_layers;
+#[path = "../progressive_blur.rs"]
+mod progressive_blur;
 #[path = "../repaints.rs"]
 mod repaints;
 #[path = "../rounded_clip.rs"]

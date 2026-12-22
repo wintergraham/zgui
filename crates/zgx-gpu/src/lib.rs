@@ -148,8 +148,14 @@ pub struct GpuStats {
     pub draw_calls: usize,
     /// Encoded render passes, including repainted isolated layers; excludes presentation.
     pub render_passes: usize,
-    /// Backdrop filter passes (three per batch of filters blurred together), included in render_passes.
+    /// Backdrop filter passes (up to three per batch of filters blurred together), included in render_passes.
     pub blur_passes: usize,
+    /// Non-empty blur atlas slots planned across the frame's batches.
+    pub blur_slots: usize,
+    /// Atlas texels rendered across the blur's reduce, across and down passes.
+    pub blur_texels: u64,
+    /// Target pixels shaded when drawing blurred backdrops back.
+    pub blur_output_pixels: u64,
     /// Quad instances drawn.
     pub instances: usize,
     /// Text nodes shaped (not reused from the cache).
@@ -1649,8 +1655,8 @@ impl GpuStats {
         self.geometry_rebuilds += made.geometry_rebuilds;
     }
 }
-/// A backdrop filter's bounds, effects and corner radii (`Draw::blur`).
-type Backdrop = (Rect, zgx::scene::Effects, [f32; 4]);
+/// A backdrop filter's bounds, effects, corner radii and directional fade (`Draw::blur`).
+type Backdrop = (Rect, zgx::scene::Effects, [f32; 4], zgx::scene::BlurFade);
 #[derive(Clone)]
 struct Draw {
     /// How its quads are drawn; set by `push_draw`.
@@ -1713,6 +1719,7 @@ struct BlurRecord {
     effect: [f32; 4],
     area: [f32; 4],
     shape: [f32; 4],
+    ramp: [f32; 4],
     slots: [u32; 4],
 }
 /// A slot of the blur atlas (`Slot` in `blur.wgsl`).
@@ -1741,6 +1748,7 @@ struct Filter {
     outputs: Vec<Rect>,
     effects: zgx::scene::Effects,
     corners: [f32; 4],
+    fade: zgx::scene::BlurFade,
 }
 /// Backdrop blur pipelines (blur.wgsl): average each area down into its
 /// atlas slots, blur them across and down at that size, then draw them back
@@ -4587,6 +4595,9 @@ impl GpuRenderer {
         stats.draw_calls += layer_stats.draw_calls;
         stats.render_passes += layer_stats.render_passes;
         stats.blur_passes += layer_stats.blur_passes;
+        stats.blur_slots += layer_stats.blur_slots;
+        stats.blur_texels += layer_stats.blur_texels;
+        stats.blur_output_pixels += layer_stats.blur_output_pixels;
         stats.effect_passes += layer_stats.effect_passes;
         stats.instances += layer_stats.instances;
         stats.shaped_nodes += layer_stats.shaped_nodes;
@@ -4872,6 +4883,9 @@ impl GpuRenderer {
         stats.draw_calls += result.draw_calls;
         stats.render_passes += result.render_passes;
         stats.blur_passes += result.blur_passes;
+        stats.blur_slots += result.blur_slots;
+        stats.blur_texels += result.blur_texels;
+        stats.blur_output_pixels += result.blur_output_pixels;
         stats.effect_passes += result.effect_passes;
         stats.instances += result.instances;
         stats.shaped_nodes += result.shaped_nodes;
@@ -6303,6 +6317,7 @@ impl GpuRenderer {
                             item.bounds,
                             item.effects,
                             blur_corners(item.kind, item.bounds),
+                            scene.blur_fade(item.id),
                         ))
                     }),
                 });
@@ -7335,7 +7350,12 @@ impl GpuRenderer {
                     shading: fill_shading.unwrap_or(Shading::Full),
                     layer: None,
                     blur: (item.effects.blur_radius > 0.).then(|| {
-                        Box::new((bounds, item.effects, blur_corners(item.kind, item.bounds)))
+                        Box::new((
+                            bounds,
+                            item.effects,
+                            blur_corners(item.kind, item.bounds),
+                            scene.blur_fade(item.id),
+                        ))
                     }),
                     start,
                     end: quads.len() as u32,
@@ -7436,7 +7456,7 @@ impl GpuRenderer {
         // must not force every unrelated quad into its own render pass.
         let has_damaged_blur = has_blur
             && draws.iter().any(|draw| {
-                draw.blur.as_deref().is_some_and(|&(bounds, _, _)| {
+                draw.blur.as_deref().is_some_and(|&(bounds, _, _, _)| {
                     damage.iter().any(|region| {
                         region
                             .intersection(draw.clip)
@@ -7448,7 +7468,7 @@ impl GpuRenderer {
             });
         // The part of a filter's output inside `region`, if it reaches it.
         let filtered = |draw: &Draw, region: &Rect| {
-            let &(bounds, _, _) = draw.blur.as_deref()?;
+            let &(bounds, _, _, _) = draw.blur.as_deref()?;
             region.intersection(draw.clip)?.intersection(bounds)
         };
         // A filter samples everything painted before it, so the filters a
@@ -7470,7 +7490,7 @@ impl GpuRenderer {
                 let blur = draw
                     .blur
                     .as_deref()
-                    .and_then(|(bounds, _, _)| bounds.intersection(draw.clip));
+                    .and_then(|(bounds, _, _, _)| bounds.intersection(draw.clip));
                 [draw.bounds.intersection(draw.clip), blur]
                     .into_iter()
                     .flatten()
@@ -7484,7 +7504,7 @@ impl GpuRenderer {
                 {
                     continue;
                 }
-                let Some(&(bounds, effects, _)) = draw.blur.as_deref() else {
+                let Some(&(bounds, effects, _, _)) = draw.blur.as_deref() else {
                     continue;
                 };
                 let area = bounds.intersection(draw.clip);
@@ -7498,9 +7518,12 @@ impl GpuRenderer {
                             !reaches(before, area)
                                 || filters.contains(&k)
                                     && quads.is_none_or(|quads| quads.intersection(area).is_none())
-                                    && before.blur.as_deref().is_some_and(|&(under, beneath, _)| {
-                                        2. * peak_blur(under, &beneath, area) <= effects.blur_radius
-                                    })
+                                    && before.blur.as_deref().is_some_and(
+                                        |&(under, beneath, _, beneath_fade)| {
+                                            2. * peak_blur(under, &beneath, beneath_fade, area)
+                                                <= effects.blur_radius
+                                        },
+                                    )
                         })
                     });
                 match batches.last_mut() {
@@ -8059,6 +8082,11 @@ impl GpuRenderer {
                     let blur = blur_atlas.as_ref().expect("planned");
                     pass.mixes(frame, &blur[0], &records, &plan.draws);
                     stats.draw_calls += plan.draws.len();
+                    stats.blur_output_pixels += plan
+                        .draws
+                        .iter()
+                        .map(|(_, (_, _, w, h))| u64::from(*w) * u64::from(*h))
+                        .sum::<u64>();
                 }
                 for (index, (region, region_scissor)) in regions.iter().enumerate() {
                     pass.scissor(*region_scissor);
@@ -8106,7 +8134,14 @@ impl GpuRenderer {
                 pass.resume(&target);
                 pass.texture(&atlas);
                 sampled = (None, None);
-                stats.draw_calls += 3 * rects.iter().filter(|r| r.2 > 0 && r.3 > 0).count();
+                let active_slots = rects.iter().filter(|r| r.2 > 0 && r.3 > 0).count();
+                let pass_texels: u64 = rects
+                    .iter()
+                    .map(|r| u64::from(r.2) * u64::from(r.3))
+                    .sum();
+                stats.draw_calls += 3 * active_slots;
+                stats.blur_slots += active_slots;
+                stats.blur_texels += 3 * pass_texels;
                 stats.render_passes += 4;
                 stats.blur_passes += 3;
                 blurred = Some((plan, slots, rects));
@@ -8978,15 +9013,6 @@ impl GpuRenderer {
                 continue;
             }
             let sigma = (filter.effects.blur_radius * scale).clamp(0.1, 64.);
-            // Finite and non-negative (`Scene::set_effects`).
-            let fade = (filter.effects.edge_fade * scale).clamp(0., 1e6);
-            // Sigma, and under a fade, each halving of it down to 2 px (below
-            // which the backdrop shows through, the blur all but invisible).
-            let levels: Vec<f32> = if fade > 0. {
-                std::iter::successors(Some(sigma), |s| (s / 2. >= 2.).then_some(s / 2.)).collect()
-            } else {
-                vec![sigma]
-            };
             let area = [ax as f32, ay as f32, (ax + aw) as f32, (ay + ah) as f32];
             let bounds = [
                 filter.bounds.x * scale,
@@ -9000,6 +9026,67 @@ impl GpuRenderer {
                 bounds[0] + bounds[2],
                 bounds[1] + bounds[3],
             ];
+            let (mode, ramp, progressive, sides_px) = match filter.fade {
+                zgx::scene::BlurFade::None => {
+                    let fade = (filter.effects.edge_fade * scale).clamp(0., 1e6);
+                    if fade > 0. {
+                        (0_u32, [fade; 4], true, Some([fade; 4]))
+                    } else {
+                        (0_u32, [0.; 4], false, None)
+                    }
+                }
+                zgx::scene::BlurFade::Sides(s) => {
+                    let s = s.map(|v| (v * scale).clamp(0., 1e6));
+                    if s.iter().any(|&v| v > 0.) {
+                        (0_u32, s, true, Some(s))
+                    } else {
+                        (0_u32, [0.; 4], false, None)
+                    }
+                }
+                zgx::scene::BlurFade::From { side, start, end } => {
+                    let extent = match side {
+                        zgx::scene::BlurSide::Top | zgx::scene::BlurSide::Bottom => bounds[3],
+                        zgx::scene::BlurSide::Left | zgx::scene::BlurSide::Right => bounds[2],
+                    };
+                    let (start_px, end_px) =
+                        zgx::scene::BlurFade::resolve_range(start, end, extent);
+                    if end_px <= 0. {
+                        draws.truncate(before);
+                        continue;
+                    }
+                    let span = end_px - start_px;
+                    if span <= 0. {
+                        // Sharp cutoff at `end_px`: full blur for d <= end_px, 0 past it.
+                        let ramp = match side {
+                            zgx::scene::BlurSide::Top => [0., -1e6, (edges[1] + end_px) * 1e6, 0.],
+                            zgx::scene::BlurSide::Bottom => {
+                                [0., 1e6, (end_px - edges[3]) * 1e6, 0.]
+                            }
+                            zgx::scene::BlurSide::Left => [-1e6, 0., (edges[0] + end_px) * 1e6, 0.],
+                            zgx::scene::BlurSide::Right => [1e6, 0., (end_px - edges[2]) * 1e6, 0.],
+                        };
+                        (1_u32, ramp, true, None)
+                    } else {
+                        let inv = 1. / span;
+                        let ramp = match side {
+                            zgx::scene::BlurSide::Top => [0., -inv, (edges[1] + end_px) * inv, 0.],
+                            zgx::scene::BlurSide::Bottom => {
+                                [0., inv, (end_px - edges[3]) * inv, 0.]
+                            }
+                            zgx::scene::BlurSide::Left => [-inv, 0., (edges[0] + end_px) * inv, 0.],
+                            zgx::scene::BlurSide::Right => [inv, 0., (end_px - edges[2]) * inv, 0.],
+                        };
+                        (1_u32, ramp, true, None)
+                    }
+                }
+            };
+            // Sigma, and under a ramp, each halving of it down to 2 px (below
+            // which the backdrop shows through, the blur all but invisible).
+            let levels: Vec<f32> = if progressive {
+                std::iter::successors(Some(sigma), |s| (s / 2. >= 2.).then_some(s / 2.)).collect()
+            } else {
+                vec![sigma]
+            };
             let first = slots.len() as u32;
             for (k, &level) in levels.iter().enumerate() {
                 // Blurred where sigma spans 1.5 to 3 texels: a 16 px blur on a
@@ -9010,9 +9097,9 @@ impl GpuRenderer {
                 // level's (see `blurred`), and as far again as its taps reach.
                 let region = if levels.len() == 1 {
                     Some(area)
-                } else {
-                    // Sigma at distance d in: sigma * (d / fade)^2.
-                    let at = |octaves: i32| fade * 2_f32.powi(-octaves).sqrt();
+                } else if let Some(s) = sides_px {
+                    // Sigma at normalised inset t: sigma * t^2.
+                    let at = |octaves: i32| 2_f32.powi(-octaves).sqrt();
                     let near = if k + 1 == levels.len() {
                         0.
                     } else {
@@ -9023,7 +9110,9 @@ impl GpuRenderer {
                     } else {
                         at(k as i32 - 1)
                     };
-                    band(area, edges, near, far)
+                    band_sides(area, edges, s, near, far)
+                } else {
+                    Some(area)
                 };
                 let reach = ((3. * level / factor).ceil() + 1.) * factor;
                 let [x0, y0, x1, y1] = region.map_or([area[0], area[1], area[0], area[1]], |r| {
@@ -9066,13 +9155,18 @@ impl GpuRenderer {
                 bounds,
                 effect: [
                     filter.effects.opacity,
-                    fade,
+                    levels[0],
                     sigma,
-                    *levels.last().expect("one level"),
+                    if progressive {
+                        *levels.last().expect("one level")
+                    } else {
+                        0.
+                    },
                 ],
                 area,
                 shape: filter.corners.map(|radius| radius * scale),
-                slots: [first, levels.len() as u32, original, 0],
+                ramp,
+                slots: [first, levels.len() as u32, original, mode],
             });
         }
         if blurs.is_empty() {
@@ -9251,8 +9345,10 @@ impl GpuRenderer {
                 pass.set_scissor_rect(record.atlas[0] as u32, record.atlas[1] as u32, *w, *h);
                 pass.draw(0..3, k as u32..k as u32 + 1);
                 stats.draw_calls += 1;
+                stats.blur_texels += u64::from(*w) * u64::from(*h);
             }
         }
+        stats.blur_slots += slots.iter().filter(|(_, (w, h), _)| *w > 0 && *h > 0).count();
         stats.render_passes += passes.len();
         stats.blur_passes += passes.len();
         Some(VerticalBlur {
@@ -9275,6 +9371,7 @@ impl GpuRenderer {
             pass.set_scissor_rect(x, y, width, height);
             pass.draw(0..3, index..index + 1);
             stats.draw_calls += 1;
+            stats.blur_output_pixels += u64::from(width) * u64::from(height);
         }
     }
     /// Record `id` as `node`'s raster, dropping the texture it replaces.
@@ -10833,6 +10930,11 @@ impl GpuRenderer {
     pub fn debug_metal_frames(&self) -> u64 {
         self.metal_frames
     }
+    /// Wait for any pending GPU work to complete, harvesting its timing.
+    #[doc(hidden)]
+    pub fn debug_finish(&self) {
+        self.flush_pending();
+    }
     /// Frames drawn through a stencil of their damage: none, as frames no
     /// longer draw so (kept for 0.1.0's callers).
     #[deprecated(
@@ -11139,28 +11241,86 @@ impl ShownFrame {
 /// `rect` less `cut`, as up to four rectangles pushed to `out`.
 /// The widest a filter of `bounds` and `effects` blurs anywhere in `area`:
 /// its radius, less under an edge fade (as blur.wgsl's `sigma`).
-fn peak_blur(bounds: Rect, effects: &zgx::scene::Effects, area: Rect) -> f32 {
-    if effects.edge_fade <= 0. {
-        return effects.blur_radius;
-    }
-    // How far in from either edge of `lo..hi` the span `from..to` reaches.
-    let deepest = |lo: f32, hi: f32, from: f32, to: f32| {
-        let at = ((lo + hi) / 2.).clamp(from, to);
-        (at - lo).min(hi - at)
+fn peak_blur(
+    bounds: Rect,
+    effects: &zgx::scene::Effects,
+    fade: zgx::scene::BlurFade,
+    area: Rect,
+) -> f32 {
+    let peak_axis = |lo: f32, hi: f32, a: f32, b: f32, from: f32, to: f32| {
+        if a <= 0. && b <= 0. {
+            1.
+        } else if a > 0. && b <= 0. {
+            ((to - lo) / a).clamp(0., 1.)
+        } else if b > 0. && a <= 0. {
+            ((hi - from) / b).clamp(0., 1.)
+        } else {
+            let at = (lo + (hi - lo) * a / (a + b)).clamp(from, to);
+            ((at - lo) / a).min((hi - at) / b).clamp(0., 1.)
+        }
     };
-    let depth = deepest(
-        bounds.x,
-        bounds.x + bounds.width,
-        area.x,
-        area.x + area.width,
-    )
-    .min(deepest(
-        bounds.y,
-        bounds.y + bounds.height,
-        area.y,
-        area.y + area.height,
-    ));
-    let t = (depth / effects.edge_fade).clamp(0., 1.);
+    let t = match fade {
+        zgx::scene::BlurFade::None => {
+            if effects.edge_fade <= 0. {
+                return effects.blur_radius;
+            }
+            let f = effects.edge_fade;
+            peak_axis(
+                bounds.x,
+                bounds.x + bounds.width,
+                f,
+                f,
+                area.x,
+                area.x + area.width,
+            )
+            .min(peak_axis(
+                bounds.y,
+                bounds.y + bounds.height,
+                f,
+                f,
+                area.y,
+                area.y + area.height,
+            ))
+        }
+        zgx::scene::BlurFade::Sides([top, right, bottom, left]) => peak_axis(
+            bounds.x,
+            bounds.x + bounds.width,
+            left,
+            right,
+            area.x,
+            area.x + area.width,
+        )
+        .min(peak_axis(
+            bounds.y,
+            bounds.y + bounds.height,
+            top,
+            bottom,
+            area.y,
+            area.y + area.height,
+        )),
+        zgx::scene::BlurFade::From { side, start, end } => {
+            let (extent, d_min) = match side {
+                zgx::scene::BlurSide::Top => (bounds.height, (area.y - bounds.y).max(0.)),
+                zgx::scene::BlurSide::Bottom => (
+                    bounds.height,
+                    (bounds.y + bounds.height - (area.y + area.height)).max(0.),
+                ),
+                zgx::scene::BlurSide::Left => (bounds.width, (area.x - bounds.x).max(0.)),
+                zgx::scene::BlurSide::Right => (
+                    bounds.width,
+                    (bounds.x + bounds.width - (area.x + area.width)).max(0.),
+                ),
+            };
+            let (start_px, end_px) = zgx::scene::BlurFade::resolve_range(start, end, extent);
+            if end_px <= 0. || d_min >= end_px {
+                0.
+            } else if end_px <= start_px {
+                1.
+            } else {
+                ((end_px - d_min) / (end_px - start_px)).clamp(0., 1.)
+            }
+        }
+    };
     effects.blur_radius * t * t
 }
 /// A batch's filters (draws `members`), each with the parts of its output
@@ -11170,7 +11330,7 @@ fn batch_filters(draws: &[Draw], regions: &[(Rect, Scissor)], members: &[usize])
         .iter()
         .map(|&i| {
             let draw = &draws[i];
-            let &(bounds, effects, corners) = draw.blur.as_deref().expect("batched filter");
+            let &(bounds, effects, corners, fade) = draw.blur.as_deref().expect("batched filter");
             Filter {
                 bounds,
                 clip: draw.clip,
@@ -11180,14 +11340,28 @@ fn batch_filters(draws: &[Draw], regions: &[(Rect, Scissor)], members: &[usize])
                     .collect(),
                 effects,
                 corners,
+                fade,
             }
         })
         .collect()
 }
-/// The bounding box of the part of `area` lying `near` to `far` in from the
-/// nearest edge of `edges` (each x0, y0, x1, y1), if any.
-fn band(area: [f32; 4], edges: [f32; 4], near: f32, far: f32) -> Option<[f32; 4]> {
-    let inset = |by: f32| [edges[0] + by, edges[1] + by, edges[2] - by, edges[3] - by];
+/// The bounding box of the part of `area` whose per-side normalised fade
+/// depth lies in `[near_t, far_t]` for `sides` (`[top, right, bottom, left]`).
+fn band_sides(
+    area: [f32; 4],
+    edges: [f32; 4],
+    sides: [f32; 4],
+    near_t: f32,
+    far_t: f32,
+) -> Option<[f32; 4]> {
+    let inset = |t: f32| {
+        [
+            edges[0] + sides[3] * t,
+            edges[1] + sides[0] * t,
+            edges[2] - sides[1] * t,
+            edges[3] - sides[2] * t,
+        ]
+    };
     let meet = |a: [f32; 4], b: [f32; 4]| {
         let r = [
             a[0].max(b[0]),
@@ -11197,8 +11371,8 @@ fn band(area: [f32; 4], edges: [f32; 4], near: f32, far: f32) -> Option<[f32; 4]
         ];
         (r[0] < r[2] && r[1] < r[3]).then_some(r)
     };
-    let within = meet(area, inset(near))?;
-    let Some(hole) = far.is_finite().then(|| meet(within, inset(far))).flatten() else {
+    let within = meet(area, inset(near_t))?;
+    let Some(hole) = far_t.is_finite().then(|| meet(within, inset(far_t))).flatten() else {
         return Some(within);
     };
     // `within` less `hole`: the strips above, below and beside it.

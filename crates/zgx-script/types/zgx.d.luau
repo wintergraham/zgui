@@ -340,6 +340,18 @@ export type Pair = number | { number }
 export type Corners = { number } | { tl: number?, tr: number?, br: number?, bl: number? }
 -- `{ top, right, bottom, left }`, in CSS's order.
 export type Sides = { number }
+export type BlurSide = "top" | "right" | "bottom" | "left"
+-- How a backdrop blur ramps across its box: a number fades in from every edge
+-- (and fades the node's own paint), a side (`"top"`, `"bottom"`, `"left"`,
+-- `"right"`) or `{ from, start?, to? }` puts full blur at that edge clearing
+-- to sharp inward, and `{ top, right, bottom, left }` (list or keyed) fades
+-- inward per edge.
+export type BlurFade =
+	Num
+	| BlurSide
+	| Sides
+	| { from: BlurSide, start: Length?, to: Length? }
+	| { top: number?, right: number?, bottom: number?, left: number? }
 export type ShadowSpec = { x: number?, y: number?, blur: number?, spread: number?, color: Color? }
 -- Or a shadow token (`"$shadow.md"`, an app's own too).
 export type Shadow = string | ShadowSpec | { ShadowSpec } | false
@@ -1221,9 +1233,7 @@ export type Styles = {
 	blend: BlendMode?,
 	blur: number?,
 	backdrop_blur: Num?,
-	-- The backdrop blur (and the node's own paint) ramps in from nothing at the top and bottom edges over this many
-	-- points: a progressive blur.
-	backdrop_fade: Num?,
+	backdrop_fade: BlurFade?,
 	fade: Pair?,
 	fade_x: Pair?,
 	fade_sides: Sides?,
@@ -1390,7 +1400,7 @@ export type StyleProps = {
 	blend: Reactive<BlendMode>?,
 	blur: Reactive<number>?,
 	backdrop_blur: Reactive<Num>?,
-	backdrop_fade: Reactive<Num>?,
+	backdrop_fade: Reactive<BlurFade>?,
 	fade: Reactive<Pair>?,
 	fade_x: Reactive<Pair>?,
 	fade_sides: Reactive<Sides>?,
@@ -2092,7 +2102,7 @@ export type Props_saturate = Reactive<number>?
 export type Props_blend = Reactive<BlendMode>?
 export type Props_blur = Reactive<number>?
 export type Props_backdrop_blur = Reactive<Num>?
-export type Props_backdrop_fade = Reactive<Num>?
+export type Props_backdrop_fade = Reactive<BlurFade>?
 export type Props_fade = Reactive<Pair>?
 export type Props_fade_x = Reactive<Pair>?
 export type Props_fade_sides = Reactive<Sides>?

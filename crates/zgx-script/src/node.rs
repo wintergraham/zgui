@@ -1223,6 +1223,7 @@ pub(crate) enum Lit {
     Shadows(Arc<[BoxShadow]>),
     Gradient(f32, Arc<[GradientStop]>),
     Corners(Corners),
+    BlurFade(zgx::scene::BlurFade),
     /// A theme token (`"$surface.raised"`), resolved when the node styles.
     Token(zgx::theme::TokenId),
     /// A theme token's colour `t` of the way to another colour or token:
@@ -1299,6 +1300,7 @@ pub(crate) enum Ty {
     Shadow,
     Gradient,
     Corners,
+    BlurFade,
 }
 
 macro_rules! props {
@@ -1359,7 +1361,7 @@ props! {
     "outline" => Outline: Num, "outline_color" => OutlineColor: Color, "outline_offset" => OutlineOffset: Num,
     "border_over" => BorderOver: Bool, "border_dash" => BorderDash: Pair,
     "shadow" => Shadow: Shadow, "inset_shadow" => InsetShadow: Shadow, "opacity" => Opacity: Num,
-    "brightness" => Brightness: Num, "contrast" => Contrast: Num, "saturate" => Saturate: Num, "blur" => Blur: Num, "backdrop_blur" => BackdropBlur: Num, "backdrop_fade" => BackdropFade: Num,
+    "brightness" => Brightness: Num, "contrast" => Contrast: Num, "saturate" => Saturate: Num, "blur" => Blur: Num, "backdrop_blur" => BackdropBlur: Num, "backdrop_fade" => BackdropFade: BlurFade,
     "blend" => Blend: Str,
     "fade" => Fade: Pair, "fade_x" => FadeX: Pair, "fade_sides" => FadeSides: Corners,
     "fade_overflow" => FadeOverflow: Bool, "snap" => Snap: Bool,
@@ -1603,7 +1605,10 @@ pub(crate) fn lit(value: &Value, ty: Ty) -> Option<Lit> {
     if let Value::Str(s) = value
         && let Some(name) = s.strip_prefix('$')
         && !name.is_empty()
-        && matches!(ty, Ty::Color | Ty::Num | Ty::Len | Ty::Shadow | Ty::Str)
+        && matches!(
+            ty,
+            Ty::Color | Ty::Num | Ty::Len | Ty::Shadow | Ty::Str | Ty::BlurFade
+        )
     {
         return Some(Lit::Token(zgx::theme::token(name)));
     }
@@ -1671,8 +1676,77 @@ pub(crate) fn lit(value: &Value, ty: Ty) -> Option<Lit> {
             bottom_right: num(v, "br"),
             bottom_left: num(v, "bl"),
         }),
+        (Ty::BlurFade, Value::Num(n)) => Lit::Num(*n as f32),
+        (Ty::BlurFade, Value::Str(s)) => Lit::BlurFade(zgx::scene::BlurFade::from(blur_side(s)?)),
+        (Ty::BlurFade, Value::List(r)) if r.len() == 4 => {
+            Lit::BlurFade(zgx::scene::BlurFade::sides(
+                r[0].as_f64()? as f32,
+                r[1].as_f64()? as f32,
+                r[2].as_f64()? as f32,
+                r[3].as_f64()? as f32,
+            ))
+        }
+        (Ty::BlurFade, Value::List(r)) if r.is_empty() => Lit::BlurFade(zgx::scene::BlurFade::None),
+        (Ty::BlurFade, Value::Map(entries)) => Lit::BlurFade(blur_fade_map(entries)?),
         _ => return None,
     })
+}
+
+fn blur_side(name: &str) -> Option<zgx::scene::BlurSide> {
+    Some(match name {
+        "top" => zgx::scene::BlurSide::Top,
+        "right" => zgx::scene::BlurSide::Right,
+        "bottom" => zgx::scene::BlurSide::Bottom,
+        "left" => zgx::scene::BlurSide::Left,
+        _ => return None,
+    })
+}
+
+fn blur_fade_map(entries: &[(Rc<str>, Value)]) -> Option<zgx::scene::BlurFade> {
+    let mut from = None;
+    let mut start = Length::Px(0.);
+    let mut end = Length::Percent(1.);
+    let mut sides = [0_f32; 4];
+    let mut has_sides = false;
+    for (k, v) in entries {
+        match &**k {
+            "from" => {
+                let Value::Str(s) = v else { return None };
+                from = Some(blur_side(s)?);
+            }
+            "start" => start = length(v)?,
+            "to" => end = length(v)?,
+            "top" => {
+                sides[0] = v.as_f64()? as f32;
+                has_sides = true;
+            }
+            "right" => {
+                sides[1] = v.as_f64()? as f32;
+                has_sides = true;
+            }
+            "bottom" => {
+                sides[2] = v.as_f64()? as f32;
+                has_sides = true;
+            }
+            "left" => {
+                sides[3] = v.as_f64()? as f32;
+                has_sides = true;
+            }
+            _ => return None,
+        }
+    }
+    if let Some(side) = from {
+        if has_sides {
+            return None;
+        }
+        Some(zgx::scene::BlurFade::From { side, start, end })
+    } else if has_sides {
+        Some(zgx::scene::BlurFade::Sides(sides))
+    } else if entries.is_empty() {
+        Some(zgx::scene::BlurFade::None)
+    } else {
+        None
+    }
 }
 
 /// A property's value as a script gives it (`name = value`): a literal is
