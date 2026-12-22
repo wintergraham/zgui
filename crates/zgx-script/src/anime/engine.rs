@@ -242,6 +242,9 @@ struct State {
     playing: bool,
     /// Has advanced at least once.
     advanced: bool,
+    /// Has played since before the engine's current sleep began
+    /// (`Engine::sleep_passive`), so the time slept is its own too.
+    slept: bool,
 }
 
 pub(crate) struct Clip {
@@ -682,6 +685,7 @@ impl Clip {
     }
     pub fn pause(self: &Rc<Self>) {
         let was = std::mem::replace(&mut self.state.borrow_mut().paused, true);
+        self.state.borrow_mut().slept = false;
         if !was {
             self.queue(Event::Pause);
             if let Some(engine) = self.engine() {
@@ -713,6 +717,7 @@ impl Clip {
         {
             let mut s = self.state.borrow_mut();
             s.time = 0.;
+            s.slept = false;
             s.began = false;
             s.completed = false;
             s.paused = false;
@@ -727,6 +732,7 @@ impl Clip {
         {
             let mut s = self.state.borrow_mut();
             s.time = 0.;
+            s.slept = false;
             s.completed = false;
             s.paused = true;
             s.backwards = false;
@@ -738,7 +744,11 @@ impl Clip {
     pub fn seek(self: &Rc<Self>, time: f64) {
         let total = self.total();
         let time = time.clamp(0., total.min(f64::MAX));
-        self.state.borrow_mut().time = time;
+        {
+            let mut s = self.state.borrow_mut();
+            s.time = time;
+            s.slept = false;
+        }
         if let Some(engine) = self.engine() {
             engine.runtime.clone().batch(|| {
                 self.render(time, &engine, true);
@@ -819,6 +829,7 @@ impl Clip {
             let mut s = self.state.borrow_mut();
             s.paused = true;
             s.playing = false;
+            s.slept = false;
         }
         if let Some(engine) = self.engine() {
             for track in self.tracks.borrow().iter() {
@@ -1296,6 +1307,10 @@ impl Engine {
         Some((dur, has_unseen))
     }
     async fn sleep_passive(&self, wait: std::time::Duration, watch_scene: bool) {
+        for clip in self.clips.borrow().iter() {
+            let playing = clip.is_playing();
+            clip.state.borrow_mut().slept = playing;
+        }
         if wait.is_zero() {
             return;
         }
@@ -1349,7 +1364,11 @@ impl Engine {
                     let dt = started.elapsed().as_secs_f64() * 1000.;
                     last = None;
                     stalled = false;
-                    self.tick(dt);
+                    // What started during the sleep (and ended it) starts
+                    // now: given the time slept too, an animation begun a
+                    // second into a pending timer's wait skipped its first
+                    // second, most of them straight to their end.
+                    self.advance_all(dt, true);
                     continue;
                 }
                 let rate = match (self.fps.get(), self.needed_rate()) {
@@ -1378,6 +1397,12 @@ impl Engine {
 
     /// Advances every playing clip by `dt` ms and writes the results.
     pub fn tick(&self, dt: f64) {
+        self.advance_all(dt, false);
+    }
+    /// `tick`; after a sleep (`slept`), only the clips that played through it
+    /// have the `dt` ms behind them. The others take a step of none, and so
+    /// do the tickers: with one running there is no sleeping.
+    fn advance_all(&self, dt: f64, slept: bool) {
         if self.paused.get() {
             return;
         }
@@ -1413,9 +1438,11 @@ impl Engine {
         self.unseen.set(playing.is_empty() && tickers.is_empty());
         self.runtime.clone().batch(|| {
             for clip in &playing {
-                clip.advance(dt, self);
+                let began_since = slept && !clip.state.borrow().slept;
+                clip.advance(if began_since { 0. } else { dt }, self);
             }
             if !tickers.is_empty() {
+                let dt = if slept { 0. } else { dt };
                 let done: Vec<usize> = tickers
                     .iter()
                     .enumerate()

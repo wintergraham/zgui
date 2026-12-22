@@ -815,6 +815,34 @@ fn a_reflow_leaves_timers_running() {
 }
 
 #[test]
+fn an_animation_begun_while_a_timer_waits_starts_at_its_start() {
+    // Only a timer playing, the engine sleeps on it. The time it had slept is
+    // the timer's, not the animation's whose start ends the sleep.
+    let mut h = Harness::inline(
+        r##"local done = ui.state("done", false)
+        anime.createTimer { duration = 400, onComplete = function() done:set(true) end }
+        return ui.column {
+            ui.button { id = "go", w = 10, h = 10, on_click = function()
+                anime.animate("#box", { x = { 0, 100 }, duration = 200, ease = "linear" })
+            end },
+            ui.div { id = "box", w = 10, h = 10 },
+            ui.show(function() return done:get() end, ui.div { id = "done", w = 1, h = 1 }),
+        }"##,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    h.click("go");
+    h.settle();
+    h.frame();
+    assert!(h.x("box") < 20., "it starts, not ends: {}", h.x("box"));
+    h.run_ms(100.);
+    let mid = h.x("box");
+    assert!(mid > 30. && mid < 70., "halfway there, at {mid}");
+    h.run_ms(100.);
+    close(h.x("box"), 100., "arrives");
+    assert!(h.wait_until(|h| h.find("done").is_some()), "the timer still completes");
+}
+
+#[test]
 fn layout_boxes_still_ease_content_that_widens_them() {
     // A box sized by its content (a bubble) that gains a wider line grows in
     // both directions: that is new content, not a reflow, so it eases.
