@@ -91,7 +91,11 @@ fn directional_ramps_match_direction_and_direct_vs_wgpu() {
         let at = |x: usize, y: usize| px[(y * 160 + x) * 4];
         // Just right of the x=80 boundary (at x=86): heavily blurred near top,
         // monotonically decreasing to 0 (sharp black) at bottom.
-        assert!(at(86, 4) > 50, "top edge blurred, direct={direct}: {}", at(86, 4));
+        assert!(
+            at(86, 4) > 50,
+            "top edge blurred, direct={direct}: {}",
+            at(86, 4)
+        );
         assert!(at(86, 80) < at(86, 4), "middle less blurred than top");
         assert!(at(86, 158) <= 2, "bottom edge sharp: {}", at(86, 158));
 
@@ -123,8 +127,20 @@ fn directional_ramps_match_direction_and_direct_vs_wgpu() {
         assert!(atr(2, 86) <= 2, "left edge sharp: {}", atr(2, 86));
     }
     // Direct Metal and wgpu produce identical pixels (within 1/255 rounding).
-    let mut a = split_scene(160., 160., true, BlurFade::from_top().start(20.).to(120.), 12.);
-    let mut b = split_scene(160., 160., true, BlurFade::from_top().start(20.).to(120.), 12.);
+    let mut a = split_scene(
+        160.,
+        160.,
+        true,
+        BlurFade::from_top().start(20.).to(120.),
+        12.,
+    );
+    let mut b = split_scene(
+        160.,
+        160.,
+        true,
+        BlurFade::from_top().start(20.).to(120.),
+        12.,
+    );
     let direct_px = render_pixels(320, 320, 2., true, &mut a);
     let wgpu_px = render_pixels(320, 320, 2., false, &mut b);
     let max_diff = direct_px
@@ -139,7 +155,13 @@ fn directional_ramps_match_direction_and_direct_vs_wgpu() {
 #[test]
 fn directional_partial_ramp_leaves_past_end_untouched_and_matches_gaussian() {
     let _gpu_fixture = gpu_fixture();
-    let mut s = split_scene(256., 256., true, BlurFade::from_top().start(32.).to(160.), 16.);
+    let mut s = split_scene(
+        256.,
+        256.,
+        true,
+        BlurFade::from_top().start(32.).to(160.),
+        16.,
+    );
     let px = render_pixels(256, 256, 1., true, &mut s);
     let at = |x: usize, y: usize| px[(y * 256 + x) * 4];
     // Hold region [0..32]: full Gaussian blur (sigma = 16).
@@ -150,6 +172,20 @@ fn directional_partial_ramp_leaves_past_end_untouched_and_matches_gaussian() {
         worst_full <= 3.,
         "full-blur plateau matches Gaussian, worst={worst_full:.2}"
     );
+    // Mid-ramp octave points (sigma = 8, 4, 2) match exact Gaussian reference too.
+    for (label, target_sigma) in [("sigma=8", 8.0_f64), ("sigma=4", 4.0), ("sigma=2", 2.0)] {
+        let t = (target_sigma / 16.0).sqrt();
+        let y = (160.0 - 128.0 * t).round() as usize;
+        let actual_t = ((160.0 - (y as f64 + 0.5)) / 128.0).clamp(0., 1.);
+        let sigma_y = 16.0 * actual_t * actual_t;
+        let worst = (0..256_i64)
+            .map(|x| (at(x as usize, y) as f64 - exact_step_gaussian(256, 128, x, sigma_y)).abs())
+            .fold(0_f64, f64::max);
+        assert!(
+            worst <= 3.5,
+            "mid-ramp {label} (y={y}, sigma={sigma_y:.2}) matches Gaussian, worst={worst:.2}"
+        );
+    }
     // Past `to` (y >= 160): strictly sharp, zero blur bleed.
     for y in [162, 200, 250] {
         assert_eq!(at(127, y), 255, "sharp white left of split at y={y}");
@@ -174,9 +210,21 @@ fn legacy_all_sides_and_uniform_blur_stay_identical() {
     // Legacy `edge_fade` matches `BlurFade::all` identically on a transparent blur node.
     let mut legacy = Scene::new(200., 200.);
     legacy.set_kind(legacy.root(), NodeKind::Container(Layout::Overlay));
-    legacy.append(legacy.root(), NodeKind::Rect(Color(0, 0, 0, 255)), fixed(200., 200.));
-    legacy.append(legacy.root(), NodeKind::Rect(Color(255, 255, 255, 255)), fixed(100., 200.));
-    let g_legacy = legacy.append(legacy.root(), NodeKind::Rect(Color(0, 0, 0, 0)), fixed(200., 200.));
+    legacy.append(
+        legacy.root(),
+        NodeKind::Rect(Color(0, 0, 0, 255)),
+        fixed(200., 200.),
+    );
+    legacy.append(
+        legacy.root(),
+        NodeKind::Rect(Color(255, 255, 255, 255)),
+        fixed(100., 200.),
+    );
+    let g_legacy = legacy.append(
+        legacy.root(),
+        NodeKind::Rect(Color(0, 0, 0, 0)),
+        fixed(200., 200.),
+    );
     legacy.set_effects(
         g_legacy,
         Effects {
@@ -189,12 +237,19 @@ fn legacy_all_sides_and_uniform_blur_stay_identical() {
     let mut via_sides = split_scene(200., 200., true, BlurFade::all(40.), 12.);
     let p_legacy = render_pixels(200, 200, 1., true, &mut legacy);
     let p_sides = render_pixels(200, 200, 1., true, &mut via_sides);
-    assert_eq!(p_legacy, p_sides, "legacy edge_fade matches BlurFade::all bit-for-bit");
+    assert_eq!(
+        p_legacy, p_sides,
+        "legacy edge_fade matches BlurFade::all bit-for-bit"
+    );
 
     // Legacy clipped-overhang trick (`examples/zeron.rs`) matches `BlurFade::from_top()`!
     let mut overhang = Scene::new(200., 80.);
     overhang.set_kind(overhang.root(), NodeKind::Container(Layout::Overlay));
-    overhang.append(overhang.root(), NodeKind::Rect(Color(0, 0, 0, 255)), fixed(200., 80.));
+    overhang.append(
+        overhang.root(),
+        NodeKind::Rect(Color(0, 0, 0, 255)),
+        fixed(200., 80.),
+    );
     overhang.append(
         overhang.root(),
         NodeKind::Rect(Color(255, 255, 255, 255)),
@@ -241,10 +296,22 @@ fn rounded_corners_and_mirrored_edges_preserved_with_directional_blur() {
     let mut s = Scene::new(120., 120.);
     s.set_kind(s.root(), NodeKind::Container(Layout::Overlay));
     // Red outside the panel, white/black split inside.
-    s.append(s.root(), NodeKind::Rect(Color(255, 0, 0, 255)), fixed(120., 120.));
-    let inner = s.append(s.root(), NodeKind::Rect(Color(0, 0, 0, 255)), fixed(80., 80.));
+    s.append(
+        s.root(),
+        NodeKind::Rect(Color(255, 0, 0, 255)),
+        fixed(120., 120.),
+    );
+    let inner = s.append(
+        s.root(),
+        NodeKind::Rect(Color(0, 0, 0, 255)),
+        fixed(80., 80.),
+    );
     s.set_transform(inner, Transform { x: 20., y: 20. });
-    let half = s.append(s.root(), NodeKind::Rect(Color(255, 255, 255, 255)), fixed(40., 80.));
+    let half = s.append(
+        s.root(),
+        NodeKind::Rect(Color(255, 255, 255, 255)),
+        fixed(40., 80.),
+    );
     s.set_transform(half, Transform { x: 20., y: 20. });
     let glass = s.append(
         s.root(),
@@ -272,8 +339,14 @@ fn rounded_corners_and_mirrored_edges_preserved_with_directional_blur() {
     assert_eq!(rgb(21, 21), (255, 255, 255));
     // Inside near top-right black half (95, 45): blurred greyscale only, NO red bleed from x=100!
     let (r, g, b) = rgb(95, 45);
-    assert_eq!(r, g, "no external red bleed at mirrored edge: ({r},{g},{b})");
-    assert_eq!(g, b, "no external red bleed at mirrored edge: ({r},{g},{b})");
+    assert_eq!(
+        r, g,
+        "no external red bleed at mirrored edge: ({r},{g},{b})"
+    );
+    assert_eq!(
+        g, b,
+        "no external red bleed at mirrored edge: ({r},{g},{b})"
+    );
     // Top center across split (64, 24) is blurred; bottom center (64, 98) is sharp black.
     assert!(rgb(64, 24).0 > 40, "top blurred: {:?}", rgb(64, 24));
     assert!(rgb(64, 98).0 <= 2, "bottom sharp: {:?}", rgb(64, 98));
@@ -285,12 +358,28 @@ fn outside_damage_skips_directional_blur_and_halo_damage_reblurs() {
     let mut s = Scene::new(320., 400.);
     s.set_pixel_scale(2.);
     s.set_kind(s.root(), NodeKind::Container(Layout::Overlay));
-    s.append(s.root(), NodeKind::Rect(Color(20, 24, 34, 255)), fixed(320., 400.));
-    let halo = s.append(s.root(), NodeKind::Rect(Color(20, 24, 34, 255)), fixed(40., 16.));
+    s.append(
+        s.root(),
+        NodeKind::Rect(Color(20, 24, 34, 255)),
+        fixed(320., 400.),
+    );
+    let halo = s.append(
+        s.root(),
+        NodeKind::Rect(Color(20, 24, 34, 255)),
+        fixed(40., 16.),
+    );
     s.set_transform(halo, Transform { x: 100., y: 64. });
-    let dot = s.append(s.root(), NodeKind::Rect(Color(60, 220, 120, 255)), fixed(24., 24.));
+    let dot = s.append(
+        s.root(),
+        NodeKind::Rect(Color(60, 220, 120, 255)),
+        fixed(24., 24.),
+    );
     s.set_transform(dot, Transform { x: 260., y: 320. });
-    let overlay = s.append(s.root(), NodeKind::Rect(Color(0, 0, 0, 0)), fixed(320., 400.));
+    let overlay = s.append(
+        s.root(),
+        NodeKind::Rect(Color(0, 0, 0, 0)),
+        fixed(320., 400.),
+    );
     s.set_effects(
         overlay,
         Effects {
@@ -318,12 +407,28 @@ fn outside_damage_skips_directional_blur_and_halo_damage_reblurs() {
         let mut f = Scene::new(320., 400.);
         f.set_pixel_scale(2.);
         f.set_kind(f.root(), NodeKind::Container(Layout::Overlay));
-        f.append(f.root(), NodeKind::Rect(Color(20, 24, 34, 255)), fixed(320., 400.));
-        let h = f.append(f.root(), NodeKind::Rect(Color(20, 24, 34, 255)), fixed(40., 16.));
+        f.append(
+            f.root(),
+            NodeKind::Rect(Color(20, 24, 34, 255)),
+            fixed(320., 400.),
+        );
+        let h = f.append(
+            f.root(),
+            NodeKind::Rect(Color(20, 24, 34, 255)),
+            fixed(40., 16.),
+        );
         f.set_transform(h, Transform { x: 100., y: 64. });
-        let dt = f.append(f.root(), NodeKind::Rect(Color(240, 80, 90, 255)), fixed(24., 24.));
+        let dt = f.append(
+            f.root(),
+            NodeKind::Rect(Color(240, 80, 90, 255)),
+            fixed(24., 24.),
+        );
         f.set_transform(dt, Transform { x: 260., y: 320. });
-        let ov = f.append(f.root(), NodeKind::Rect(Color(0, 0, 0, 0)), fixed(320., 400.));
+        let ov = f.append(
+            f.root(),
+            NodeKind::Rect(Color(0, 0, 0, 0)),
+            fixed(320., 400.),
+        );
         f.set_effects(
             ov,
             Effects {
@@ -334,24 +439,46 @@ fn outside_damage_skips_directional_blur_and_halo_damage_reblurs() {
         f.set_blur_fade(ov, BlurFade::from_top().to(60.));
         f
     });
-    assert_eq!(kept, fresh, "outside-damage retained frame matches fresh frame");
+    assert_eq!(
+        kept, fresh,
+        "outside-damage retained frame matches fresh frame"
+    );
 
     // Mutate inside the Gaussian halo past `to` (y = 64..80): re-blurs and matches fresh!
     s.set_kind(halo, NodeKind::Rect(Color(255, 255, 255, 255)));
     let d = s.flush().damage;
     let stats = gpu.render(&s, &d).unwrap();
-    assert_eq!(stats.blur_passes, 3, "halo damage must trigger blur: {stats:?}");
+    assert_eq!(
+        stats.blur_passes, 3,
+        "halo damage must trigger blur: {stats:?}"
+    );
     let kept = gpu.readback().unwrap();
     let fresh = render_pixels(640, 800, 2., true, &mut {
         let mut f = Scene::new(320., 400.);
         f.set_pixel_scale(2.);
         f.set_kind(f.root(), NodeKind::Container(Layout::Overlay));
-        f.append(f.root(), NodeKind::Rect(Color(20, 24, 34, 255)), fixed(320., 400.));
-        let h = f.append(f.root(), NodeKind::Rect(Color(255, 255, 255, 255)), fixed(40., 16.));
+        f.append(
+            f.root(),
+            NodeKind::Rect(Color(20, 24, 34, 255)),
+            fixed(320., 400.),
+        );
+        let h = f.append(
+            f.root(),
+            NodeKind::Rect(Color(255, 255, 255, 255)),
+            fixed(40., 16.),
+        );
         f.set_transform(h, Transform { x: 100., y: 64. });
-        let dt = f.append(f.root(), NodeKind::Rect(Color(240, 80, 90, 255)), fixed(24., 24.));
+        let dt = f.append(
+            f.root(),
+            NodeKind::Rect(Color(240, 80, 90, 255)),
+            fixed(24., 24.),
+        );
         f.set_transform(dt, Transform { x: 260., y: 320. });
-        let ov = f.append(f.root(), NodeKind::Rect(Color(0, 0, 0, 0)), fixed(320., 400.));
+        let ov = f.append(
+            f.root(),
+            NodeKind::Rect(Color(0, 0, 0, 0)),
+            fixed(320., 400.),
+        );
         f.set_effects(
             ov,
             Effects {
@@ -362,7 +489,10 @@ fn outside_damage_skips_directional_blur_and_halo_damage_reblurs() {
         f.set_blur_fade(ov, BlurFade::from_top().to(60.));
         f
     });
-    assert_eq!(kept, fresh, "halo-damage retained frame matches fresh frame");
+    assert_eq!(
+        kept, fresh,
+        "halo-damage retained frame matches fresh frame"
+    );
 }
 
 #[test]
@@ -370,22 +500,60 @@ fn adjacent_directional_blurs_batch_into_one_split() {
     let _gpu_fixture = gpu_fixture();
     let mut s = Scene::new(320., 240.);
     s.set_kind(s.root(), NodeKind::Container(Layout::Overlay));
-    s.append(s.root(), NodeKind::Rect(Color(20, 30, 50, 255)), fixed(320., 240.));
-    s.append(s.root(), NodeKind::Rect(Color(240, 120, 40, 255)), fixed(160., 240.));
+    s.append(
+        s.root(),
+        NodeKind::Rect(Color(20, 30, 50, 255)),
+        fixed(320., 240.),
+    );
+    s.append(
+        s.root(),
+        NodeKind::Rect(Color(240, 120, 40, 255)),
+        fixed(160., 240.),
+    );
 
-    let top = s.append(s.root(), NodeKind::Rect(Color(10, 14, 22, 40)), fixed(320., 48.));
-    s.set_effects(top, Effects { blur_radius: 12., ..Default::default() });
+    let top = s.append(
+        s.root(),
+        NodeKind::Rect(Color(10, 14, 22, 40)),
+        fixed(320., 48.),
+    );
+    s.set_effects(
+        top,
+        Effects {
+            blur_radius: 12.,
+            ..Default::default()
+        },
+    );
     s.set_blur_fade(top, BlurFade::from_top());
 
-    let bottom = s.append(s.root(), NodeKind::Rect(Color(10, 14, 22, 40)), fixed(320., 48.));
+    let bottom = s.append(
+        s.root(),
+        NodeKind::Rect(Color(10, 14, 22, 40)),
+        fixed(320., 48.),
+    );
     s.set_transform(bottom, Transform { x: 0., y: 192. });
-    s.set_effects(bottom, Effects { blur_radius: 12., ..Default::default() });
+    s.set_effects(
+        bottom,
+        Effects {
+            blur_radius: 12.,
+            ..Default::default()
+        },
+    );
     s.set_blur_fade(bottom, BlurFade::from_bottom());
 
     // Touches both top (y = 48) and bottom (y = 192) on exact pixel edges.
-    let left = s.append(s.root(), NodeKind::Rect(Color(10, 14, 22, 40)), fixed(96., 144.));
+    let left = s.append(
+        s.root(),
+        NodeKind::Rect(Color(10, 14, 22, 40)),
+        fixed(96., 144.),
+    );
     s.set_transform(left, Transform { x: 0., y: 48. });
-    s.set_effects(left, Effects { blur_radius: 12., ..Default::default() });
+    s.set_effects(
+        left,
+        Effects {
+            blur_radius: 12.,
+            ..Default::default()
+        },
+    );
     s.set_blur_fade(left, BlurFade::from_left());
 
     let mut gpu = GpuRenderer::new(640, 480).unwrap();

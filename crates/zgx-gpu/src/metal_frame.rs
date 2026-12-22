@@ -830,8 +830,8 @@ impl Frame {
         target: &ProtocolObject<dyn MTLTexture>,
         atlas: [&ProtocolObject<dyn MTLTexture>; 2],
         records: &BlurRecords<'_>,
-        reduce_draws: &[(u32, (u32, u32, u32, u32))],
-        blur_draws: &[(u32, (u32, u32, u32, u32))],
+        reduce_draws: &[(u32, crate::Scissor)],
+        blur_draws: &[(u32, crate::Scissor)],
     ) {
         let blur = frame.blur().expect("checked by `blurs`");
         if !reduce_draws.is_empty() {

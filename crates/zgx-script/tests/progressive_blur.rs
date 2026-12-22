@@ -28,7 +28,7 @@ return ui.column {
 "#,
     );
     assert_eq!(h.error(), None);
-    let mut fade = |h: &mut Harness, id: &str| {
+    let fade = |h: &mut Harness, id: &str| {
         let node = h.find(id).unwrap_or_else(|| panic!("no node `{id}`"));
         let scene = h.ui.scene.borrow();
         (scene.effects(node).edge_fade, scene.blur_fade(node))
@@ -60,7 +60,10 @@ return ui.column {
             }
         )
     );
-    assert_eq!(fade(&mut h, "list"), (0., BlurFade::sides(12., 0., 24., 0.)));
+    assert_eq!(
+        fade(&mut h, "list"),
+        (0., BlurFade::sides(12., 0., 24., 0.))
+    );
     assert_eq!(fade(&mut h, "map"), (0., BlurFade::sides(10., 0., 30., 0.)));
     assert_eq!(fade(&mut h, "reactive"), (0., BlurFade::from_top()));
 

@@ -6,7 +6,10 @@ use zgx::widgets::Ui;
 
 #[test]
 fn blur_fade_normalization_and_bounds() {
-    assert_eq!(BlurFade::sides(0., -5., f32::NAN, 0.).normalize(), BlurFade::None);
+    assert_eq!(
+        BlurFade::sides(0., -5., f32::NAN, 0.).normalize(),
+        BlurFade::None
+    );
     assert_eq!(
         BlurFade::sides(12., -1., f32::INFINITY, 8.).normalize(),
         BlurFade::sides(12., 0., 0., 8.)
@@ -38,7 +41,10 @@ fn blur_fade_normalization_and_bounds() {
         Some(Rect::new(290., 20., 120., 300.))
     );
     assert_eq!(BlurFade::from_top().to(0.).active_bounds(box_rect), None);
-    let sampled = BlurFade::from_top().to(80.).sample_bounds(box_rect, 16., 2.).unwrap();
+    let sampled = BlurFade::from_top()
+        .to(80.)
+        .sample_bounds(box_rect, 16., 2.)
+        .unwrap();
     assert!(sampled.height >= 80. && sampled.height < 120.);
 }
 
@@ -80,19 +86,17 @@ fn compose_blur_fade_updates_reactively() {
     let mut ui = Ui::new(200., 200.);
     let active = ui.signal(true);
     let read = active.clone();
-    let root = ui.mount(
-        div()
-            .size(200., 80.)
-            .blur(16.)
-            .reactive_style(move || {
-                if read.get() {
-                    Styles::new().blur_fade(BlurFade::from_top())
-                } else {
-                    Styles::new()
-                }
-            }),
+    let root = ui.mount(div().size(200., 80.).blur(16.).reactive_style(move || {
+        if read.get() {
+            Styles::new().blur_fade(BlurFade::from_top())
+        } else {
+            Styles::new()
+        }
+    }));
+    assert_eq!(
+        ui.scene.borrow().blur_fade(root.node()),
+        BlurFade::from_top()
     );
-    assert_eq!(ui.scene.borrow().blur_fade(root.node()), BlurFade::from_top());
     active.set(false);
     assert_eq!(ui.scene.borrow().blur_fade(root.node()), BlurFade::None);
 }
@@ -147,10 +151,16 @@ fn directional_blur_damage_stays_tight_to_sample_bounds() {
     assert_eq!(frame.damage, vec![Rect::new(100., 400., 20., 20.)]);
 
     // Mutating inside the Gaussian halo past `to` expands to sample_bounds (not 600px).
-    scene.set_kind(halo_dot, NodeKind::Rect(zgx::scene::Color(255, 255, 0, 255)));
+    scene.set_kind(
+        halo_dot,
+        NodeKind::Rect(zgx::scene::Color(255, 255, 0, 255)),
+    );
     let frame = scene.flush();
     assert!(
-        frame.damage.iter().any(|r| r.y == 0. && r.width == 400. && r.height >= 80. && r.height < 120.),
+        frame
+            .damage
+            .iter()
+            .any(|r| r.y == 0. && r.width == 400. && r.height >= 80. && r.height < 120.),
         "halo damage should expand to tight sample_bounds, got {:?}",
         frame.damage
     );

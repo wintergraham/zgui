@@ -9150,8 +9150,7 @@ impl GpuRenderer {
             let full_n = full_levels.len();
             // Compute each level's tight active pixel region (and optional dead
             // interior hole for multi-side fades), then trim unused octaves.
-            let mut level_regions: Vec<Option<([f32; 4], Option<[f32; 4]>)>> =
-                Vec::with_capacity(full_n);
+            let mut level_regions = Vec::with_capacity(full_n);
             for k in 0..full_n {
                 let region = if full_n == 1 {
                     match active {
@@ -9280,12 +9279,7 @@ impl GpuRenderer {
             };
             blurs.push(BlurRecord {
                 bounds,
-                effect: [
-                    filter.effects.opacity,
-                    levels[0],
-                    sigma,
-                    last_level_sigma,
-                ],
+                effect: [filter.effects.opacity, levels[0], sigma, last_level_sigma],
                 area,
                 shape: filter.corners.map(|radius| radius * scale),
                 ramp,

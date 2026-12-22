@@ -39,21 +39,111 @@ enum Kind {
 }
 
 const CASES: &[Case] = &[
-    Case { name: "top_header_scroll", width: W, height: H, scale: 2., kind: Kind::TopHeaderScroll },
-    Case { name: "bottom_bar", width: W, height: H, scale: 2., kind: Kind::BottomBar },
-    Case { name: "left_sidebar", width: W, height: H, scale: 2., kind: Kind::LeftSidebar },
-    Case { name: "right_sidebar", width: W, height: H, scale: 2., kind: Kind::RightSidebar },
-    Case { name: "all_sides_panel", width: W, height: H, scale: 2., kind: Kind::AllSidesPanel },
-    Case { name: "rounded_panel", width: W, height: H, scale: 2., kind: Kind::RoundedPanel },
-    Case { name: "tiny_node", width: 200., height: 120., scale: 2., kind: Kind::TinyNode },
-    Case { name: "full_window_short", width: W, height: H, scale: 2., kind: Kind::FullWindowShortRamp },
-    Case { name: "full_window_long", width: W, height: H, scale: 2., kind: Kind::FullWindowLongRamp },
-    Case { name: "scale_1_header", width: W, height: H, scale: 1., kind: Kind::TopHeaderScroll },
-    Case { name: "short_ramp_band", width: W, height: H, scale: 2., kind: Kind::ShortRampBand },
-    Case { name: "long_ramp_band", width: W, height: H, scale: 2., kind: Kind::LongRampBand },
-    Case { name: "multi_blur", width: W, height: H, scale: 2., kind: Kind::MultiBlur },
-    Case { name: "outside_damage", width: W, height: H, scale: 2., kind: Kind::OutsideDamage },
-    Case { name: "uniform_panel", width: W, height: H, scale: 2., kind: Kind::UniformPanel },
+    Case {
+        name: "top_header_scroll",
+        width: W,
+        height: H,
+        scale: 2.,
+        kind: Kind::TopHeaderScroll,
+    },
+    Case {
+        name: "bottom_bar",
+        width: W,
+        height: H,
+        scale: 2.,
+        kind: Kind::BottomBar,
+    },
+    Case {
+        name: "left_sidebar",
+        width: W,
+        height: H,
+        scale: 2.,
+        kind: Kind::LeftSidebar,
+    },
+    Case {
+        name: "right_sidebar",
+        width: W,
+        height: H,
+        scale: 2.,
+        kind: Kind::RightSidebar,
+    },
+    Case {
+        name: "all_sides_panel",
+        width: W,
+        height: H,
+        scale: 2.,
+        kind: Kind::AllSidesPanel,
+    },
+    Case {
+        name: "rounded_panel",
+        width: W,
+        height: H,
+        scale: 2.,
+        kind: Kind::RoundedPanel,
+    },
+    Case {
+        name: "tiny_node",
+        width: 200.,
+        height: 120.,
+        scale: 2.,
+        kind: Kind::TinyNode,
+    },
+    Case {
+        name: "full_window_short",
+        width: W,
+        height: H,
+        scale: 2.,
+        kind: Kind::FullWindowShortRamp,
+    },
+    Case {
+        name: "full_window_long",
+        width: W,
+        height: H,
+        scale: 2.,
+        kind: Kind::FullWindowLongRamp,
+    },
+    Case {
+        name: "scale_1_header",
+        width: W,
+        height: H,
+        scale: 1.,
+        kind: Kind::TopHeaderScroll,
+    },
+    Case {
+        name: "short_ramp_band",
+        width: W,
+        height: H,
+        scale: 2.,
+        kind: Kind::ShortRampBand,
+    },
+    Case {
+        name: "long_ramp_band",
+        width: W,
+        height: H,
+        scale: 2.,
+        kind: Kind::LongRampBand,
+    },
+    Case {
+        name: "multi_blur",
+        width: W,
+        height: H,
+        scale: 2.,
+        kind: Kind::MultiBlur,
+    },
+    Case {
+        name: "outside_damage",
+        width: W,
+        height: H,
+        scale: 2.,
+        kind: Kind::OutsideDamage,
+    },
+    Case {
+        name: "uniform_panel",
+        width: W,
+        height: H,
+        scale: 2.,
+        kind: Kind::UniformPanel,
+    },
 ];
 
 fn fixed(width: f32, height: f32) -> Style {
@@ -93,7 +183,13 @@ fn build_backdrop(scene: &mut Scene, w: f32, h: f32) -> (NodeId, NodeId) {
                 palette[i % palette.len()]
             };
             let stripe = scene.append(content, NodeKind::Rect(color), fixed(10., h + 60.));
-            scene.set_transform(stripe, Transform { x: i as f32 * 10., y: 0. });
+            scene.set_transform(
+                stripe,
+                Transform {
+                    x: i as f32 * 10.,
+                    y: 0.,
+                },
+            );
         }
         let pill = scene.append(
             content,
@@ -113,7 +209,13 @@ fn build_backdrop(scene: &mut Scene, w: f32, h: f32) -> (NodeId, NodeId) {
             NodeKind::Rect(palette[c % palette.len()]),
             fixed((col_w * 0.45).max(8.), h + 400.),
         );
-        scene.set_transform(bar, Transform { x: c as f32 * col_w + 8., y: 0. });
+        scene.set_transform(
+            bar,
+            Transform {
+                x: c as f32 * col_w + 8.,
+                y: 0.,
+            },
+        );
     }
     // Horizontal cards, hairlines and crisp text rows.
     for r in 0..24 {
@@ -168,12 +270,17 @@ fn build_backdrop(scene: &mut Scene, w: f32, h: f32) -> (NodeId, NodeId) {
         }),
         fixed(24., 24.),
     );
-    scene.set_transform(dot, Transform { x: w - 60., y: 600. });
+    scene.set_transform(
+        dot,
+        Transform {
+            x: w - 60.,
+            y: 600.,
+        },
+    );
     (content, dot)
 }
 
 /// Add each layout's backdrop blur node(s).
-
 fn add_blur(scene: &mut Scene, w: f32, h: f32, kind: Kind) {
     let root = scene.root();
     match kind {
@@ -262,11 +369,7 @@ fn add_blur(scene: &mut Scene, w: f32, h: f32, kind: Kind) {
             scene.set_blur_fade(panel, BlurFade::from_top().start(40.).to(260.));
         }
         Kind::TinyNode => {
-            let node = scene.append(
-                root,
-                NodeKind::Rect(Color(18, 22, 34, 40)),
-                fixed(40., 24.),
-            );
+            let node = scene.append(root, NodeKind::Rect(Color(18, 22, 34, 40)), fixed(40., 24.));
             scene.set_transform(node, Transform { x: 80., y: 48. });
             scene.set_effects(
                 node,
@@ -423,6 +526,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut only: Option<String> = None;
     let mut frames: usize = 20;
     let mut reps: usize = 5;
+    let mut warmup: usize = 12;
     let mut dump: Option<PathBuf> = None;
     let mut dump_raw: Option<PathBuf> = None;
     let mut check_raw: Option<PathBuf> = None;
@@ -432,6 +536,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--only" => only = args.next(),
             "--frames" => frames = args.next().expect("frames").parse()?,
             "--reps" => reps = args.next().expect("reps").parse()?,
+            "--warmup" => warmup = args.next().expect("warmup").parse()?,
             "--dump" => dump = args.next().map(PathBuf::from),
             "--dump-raw" => dump_raw = args.next().map(PathBuf::from),
             "--check-raw" => check_raw = args.next().map(PathBuf::from),
@@ -447,7 +552,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!(
         "{:<20} {:>6} {:>6} {:>7} {:>7} {:>8} {:>9} {:>10} {:>10} {:>5} {:>5} {:>5}",
-        "layout", "scale", "gpu_lo", "gpu_med", "gpu_hi", "spread", "cpu_us", "texels", "out_px", "pass", "slots", "draws"
+        "layout",
+        "scale",
+        "gpu_lo",
+        "gpu_med",
+        "gpu_hi",
+        "spread",
+        "cpu_us",
+        "texels",
+        "out_px",
+        "pass",
+        "slots",
+        "draws"
     );
     for case in CASES {
         if let Some(filter) = &only
@@ -488,8 +604,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .max()
                     .unwrap_or(0);
                 let changed = expected
-                    .chunks_exact(4)
-                    .zip(px.chunks_exact(4))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(px.as_chunks::<4>().0)
                     .filter(|(a, b)| a != b)
                     .count();
                 eprintln!(
@@ -499,8 +617,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // Warm-up frames.
-        for f in 0..4 {
+        // Warm-up frames (extra on first case to wake virtual GPU clocks).
+        let warm = if case.name == "top_header_scroll" {
+            warmup.max(24)
+        } else {
+            warmup
+        };
+        for f in 0..warm {
             step(&mut scene, content, dot, case.kind, f);
             let d = scene.flush().damage;
             gpu.render(&scene, &d)?;
@@ -571,7 +694,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn step(scene: &mut Scene, content: NodeId, dot: NodeId, kind: Kind, frame: usize) {
     match kind {
         Kind::OutsideDamage => {
-            let x = if frame % 2 == 0 { 1220. } else { 1200. };
+            let x = if frame.is_multiple_of(2) {
+                1220.
+            } else {
+                1200.
+            };
             scene.set_transform(dot, Transform { x, y: 600. });
         }
         _ => {
