@@ -830,7 +830,7 @@ impl Frame {
         target: &ProtocolObject<dyn MTLTexture>,
         atlas: [&ProtocolObject<dyn MTLTexture>; 2],
         records: &BlurRecords<'_>,
-        slots: &[(u32, u32, u32, u32)],
+        draws: &[(u32, (u32, u32, u32, u32))],
     ) {
         let blur = frame.blur().expect("checked by `blurs`");
         let passes = [
@@ -849,12 +849,12 @@ impl Frame {
                     .setFragmentTexture_atIndex(Some(source), BLUR_SOURCE);
             }
             self.records(frame, records);
-            for (index, &(x, y, width, height)) in slots.iter().enumerate() {
+            for &(index, (x, y, width, height)) in draws {
                 if width == 0 || height == 0 {
                     continue;
                 }
                 self.scissor((x, y, width, height));
-                self.triangle(index as u32);
+                self.triangle(index);
             }
         }
         self.current = None;

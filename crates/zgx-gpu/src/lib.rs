@@ -1736,6 +1736,9 @@ struct BlurPlan {
     /// Each slot with its size in texels and whether it is blurred (else a
     /// copy of an area).
     slots: Vec<(SlotRecord, (u32, u32), bool)>,
+    /// Per-pass slot draws: `(slot_index, atlas_scissor, blurred)`.
+    /// A slot with a dead interior hole splits into up to four perimeter strips.
+    slot_draws: Vec<(u32, Scissor, bool)>,
     /// The filter and output of each draw back.
     draws: Vec<(u32, Scissor)>,
     mixed: bool,
@@ -8005,12 +8008,10 @@ impl GpuRenderer {
             .map(|(_, members)| {
                 let plan = self.plan_blur(&batch_filters(&draws, regions, members))?;
                 let slots: Vec<SlotRecord> = plan.slots.iter().map(|slot| slot.0).collect();
-                let rects: Vec<Scissor> = plan
-                    .slots
+                let rects: Vec<(u32, Scissor)> = plan
+                    .slot_draws
                     .iter()
-                    .map(|(record, (w, h), _)| {
-                        (record.atlas[0] as u32, record.atlas[1] as u32, *w, *h)
-                    })
+                    .map(|&(index, scissor, _)| (index, scissor))
                     .collect();
                 Some((plan, slots, rects))
             })
@@ -8134,12 +8135,17 @@ impl GpuRenderer {
                 pass.resume(&target);
                 pass.texture(&atlas);
                 sampled = (None, None);
-                let active_slots = rects.iter().filter(|r| r.2 > 0 && r.3 > 0).count();
+                let active_slots = plan
+                    .slots
+                    .iter()
+                    .filter(|(_, (w, h), _)| *w > 0 && *h > 0)
+                    .count();
+                let active_draws = rects.iter().filter(|(_, r)| r.2 > 0 && r.3 > 0).count();
                 let pass_texels: u64 = rects
                     .iter()
-                    .map(|r| u64::from(r.2) * u64::from(r.3))
+                    .map(|(_, r)| u64::from(r.2) * u64::from(r.3))
                     .sum();
-                stats.draw_calls += 3 * active_slots;
+                stats.draw_calls += 3 * active_draws;
                 stats.blur_slots += active_slots;
                 stats.blur_texels += 3 * pass_texels;
                 stats.render_passes += 4;
@@ -8989,8 +8995,10 @@ impl GpuRenderer {
         let scale = self.scale;
         let mut blurs = Vec::new();
         // Each slot with its size in texels and whether it is blurred (else
-        // a copy of an area).
+        // a copy of an area), plus an optional slot-local dead interior hole
+        // skipped by scissoring in reduce/across/down.
         let mut slots: Vec<(SlotRecord, (u32, u32), bool)> = Vec::new();
+        let mut slot_holes: Vec<Option<Scissor>> = Vec::new();
         let mut draws = Vec::new();
         for filter in filters {
             let Some((ax, ay, aw, ah)) = filter
@@ -9105,9 +9113,10 @@ impl GpuRenderer {
                 vec![sigma]
             };
             let full_n = full_levels.len();
-            // Compute each level's tight active pixel region, then trim unused
-            // leading/trailing octaves.
-            let mut level_regions: Vec<Option<[f32; 4]>> = Vec::with_capacity(full_n);
+            // Compute each level's tight active pixel region (and optional dead
+            // interior hole for multi-side fades), then trim unused octaves.
+            let mut level_regions: Vec<Option<([f32; 4], Option<[f32; 4]>)>> =
+                Vec::with_capacity(full_n);
             for k in 0..full_n {
                 let region = if full_n == 1 {
                     match active {
@@ -9118,7 +9127,7 @@ impl GpuRenderer {
                                 ((act.x + act.width) * scale).min(area[2]),
                                 ((act.y + act.height) * scale).min(area[3]),
                             ];
-                            (r[0] < r[2] && r[1] < r[3]).then_some(r)
+                            (r[0] < r[2] && r[1] < r[3]).then_some((r, None))
                         }
                         None => None,
                     }
@@ -9135,10 +9144,11 @@ impl GpuRenderer {
                         at(k as i32 - 1)
                     };
                     match plan_kind {
-                        FadePlan::Uniform => Some(area),
+                        FadePlan::Uniform => Some((area, None)),
                         FadePlan::Sides(s) => band_sides(area, edges, s, near_t, far_t),
                         FadePlan::From { side, start, end } => {
                             band_from(area, edges, side, start, end, near_t, far_t)
+                                .map(|r| (r, None))
                         }
                     }
                 };
@@ -9155,7 +9165,7 @@ impl GpuRenderer {
             let levels = &full_levels[first_used..=last_used];
             let regions_used = &level_regions[first_used..=last_used];
             let first = slots.len() as u32;
-            for (&level, &region) in levels.iter().zip(regions_used.iter()) {
+            for (&level, &region_info) in levels.iter().zip(regions_used.iter()) {
                 // Blurred where sigma spans 1.5 to 3 texels: a 16 px blur on a
                 // 2x display (sigma 32) runs at an eighth of the size (4
                 // texels), sigma 4 at half. Below sigma 3, the full size.
@@ -9165,18 +9175,39 @@ impl GpuRenderer {
                     FadePlan::From { .. } => base + ((v - base).max(0.) / factor).floor() * factor,
                     _ => v.max(base).floor(),
                 };
-                let [x0, y0, x1, y1] = region.map_or([area[0], area[1], area[0], area[1]], |r| {
-                    [
-                        lo(r[0] - reach, area[0]),
-                        lo(r[1] - reach, area[1]),
-                        (r[2] + reach).min(area[2]).ceil(),
-                        (r[3] + reach).min(area[3]).ceil(),
-                    ]
-                });
+                let [x0, y0, x1, y1] =
+                    region_info.map_or([area[0], area[1], area[0], area[1]], |(r, _)| {
+                        [
+                            lo(r[0] - reach, area[0]),
+                            lo(r[1] - reach, area[1]),
+                            (r[2] + reach).min(area[2]).ceil(),
+                            (r[3] + reach).min(area[3]).ceil(),
+                        ]
+                    });
                 let size = (
                     ((x1 - x0) / factor).ceil() as u32,
                     ((y1 - y0) / factor).ceil() as u32,
                 );
+                // Exclude the interior hole shrunk by the filter's full tap
+                // support when it saves meaningful texels.
+                let hole = region_info.and_then(|(_, hole)| {
+                    let h = hole?;
+                    let pad = (3. * level / factor).ceil() as u32 + 2;
+                    let dx0 = ((h[0] - x0) / factor).ceil().max(0.) as u32 + pad;
+                    let dy0 = ((h[1] - y0) / factor).ceil().max(0.) as u32 + pad;
+                    let dx1 = (((h[2] - x0) / factor).floor().max(0.) as u32)
+                        .saturating_sub(pad)
+                        .min(size.0);
+                    let dy1 = (((h[3] - y0) / factor).floor().max(0.) as u32)
+                        .saturating_sub(pad)
+                        .min(size.1);
+                    if dx0 < dx1 && dy0 < dy1 && u64::from(dx1 - dx0) * u64::from(dy1 - dy0) >= 4096
+                    {
+                        Some((dx0, dy0, dx1 - dx0, dy1 - dy0))
+                    } else {
+                        None
+                    }
+                });
                 slots.push((
                     SlotRecord {
                         atlas: [0., 0., size.0 as f32, size.1 as f32],
@@ -9186,6 +9217,7 @@ impl GpuRenderer {
                     size,
                     true,
                 ));
+                slot_holes.push(hole);
             }
             let original = if mixed {
                 u32::MAX
@@ -9199,6 +9231,7 @@ impl GpuRenderer {
                     (aw, ah),
                     false,
                 ));
+                slot_holes.push(None);
                 slots.len() as u32 - 1
             };
             let last_level_sigma = if !progressive {
@@ -9267,10 +9300,29 @@ impl GpuRenderer {
                 )
             }
         });
+        let mut slot_draws = Vec::with_capacity(slots.len());
+        let mut pieces = Vec::new();
+        for (k, ((record, (w, h), blurred), hole)) in slots.iter().zip(&slot_holes).enumerate() {
+            if *w == 0 || *h == 0 {
+                continue;
+            }
+            let (ax, ay) = (record.atlas[0] as u32, record.atlas[1] as u32);
+            let rect = (ax, ay, *w, *h);
+            if let Some(&(dx0, dy0, dw, dh)) = hole.as_ref() {
+                pieces.clear();
+                scissor_minus(rect, (ax + dx0, ay + dy0, dw, dh), &mut pieces);
+                for &piece in &pieces {
+                    slot_draws.push((k as u32, piece, *blurred));
+                }
+            } else {
+                slot_draws.push((k as u32, rect, *blurred));
+            }
+        }
         self.blur_scratch = Some(BlurScratch { atlas });
         Some(BlurPlan {
             blurs,
             slots,
+            slot_draws,
             draws,
             mixed,
         })
@@ -9289,6 +9341,7 @@ impl GpuRenderer {
     ) -> Option<VerticalBlur> {
         let BlurPlan {
             slots,
+            slot_draws,
             draws,
             mixed,
             ..
@@ -9393,14 +9446,14 @@ impl GpuRenderer {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
-            for (k, (record, (w, h), blurred)) in slots.iter().enumerate() {
-                if *w == 0 || *h == 0 || (*blurred_only && !blurred) {
+            for &(k, (x, y, w, h), blurred) in slot_draws {
+                if w == 0 || h == 0 || (*blurred_only && !blurred) {
                     continue;
                 }
-                pass.set_scissor_rect(record.atlas[0] as u32, record.atlas[1] as u32, *w, *h);
-                pass.draw(0..3, k as u32..k as u32 + 1);
+                pass.set_scissor_rect(x, y, w, h);
+                pass.draw(0..3, k..k + 1);
                 stats.draw_calls += 1;
-                stats.blur_texels += u64::from(*w) * u64::from(*h);
+                stats.blur_texels += u64::from(w) * u64::from(h);
             }
         }
         stats.blur_slots += slots.iter().filter(|(_, (w, h), _)| *w > 0 && *h > 0).count();
@@ -11439,15 +11492,16 @@ fn band_from(
     ];
     (r[0] < r[2] && r[1] < r[3]).then_some(r)
 }
-/// The bounding box of the part of `area` whose per-side normalised fade
-/// depth lies in `[near_t, far_t]` for `sides` (`[top, right, bottom, left]`).
+/// The bounding box (and optional interior hole) of the part of `area` whose
+/// per-side normalised fade depth lies in `[near_t, far_t]` for `sides`
+/// (`[top, right, bottom, left]`).
 fn band_sides(
     area: [f32; 4],
     edges: [f32; 4],
     sides: [f32; 4],
     near_t: f32,
     far_t: f32,
-) -> Option<[f32; 4]> {
+) -> Option<([f32; 4], Option<[f32; 4]>)> {
     let inset = |t: f32| {
         [
             edges[0] + sides[3] * t,
@@ -11467,10 +11521,10 @@ fn band_sides(
     };
     let within = meet(area, inset(near_t))?;
     let Some(hole) = far_t.is_finite().then(|| meet(within, inset(far_t))).flatten() else {
-        return Some(within);
+        return Some((within, None));
     };
     // `within` less `hole`: the strips above, below and beside it.
-    [
+    let bbox = [
         [within[0], within[1], within[2], hole[1]],
         [within[0], hole[3], within[2], within[3]],
         [within[0], hole[1], hole[0], hole[3]],
@@ -11485,7 +11539,8 @@ fn band_sides(
             a[2].max(b[2]),
             a[3].max(b[3]),
         ]
-    })
+    })?;
+    Some((bbox, Some(hole)))
 }
 /// Repaint fractional scroll edges except where normal damage already
 /// paints them. Subtract in pixels so a shared edge cannot leave a gap.
