@@ -59,7 +59,7 @@ wgpu = { version = "29.0.4", default-features = false, features = ["vulkan"] }
 
 # DXGI frame statistics for ZGX_PRESENT_LOG (dxgi.rs); the version wgpu-hal uses.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dwm", "Win32_System_Performance", "Win32_System_Threading"] }
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Threading"] }
 # wgpu's own (`wgpu::hal`), named so build.rs reads whether it is the
 # repository's (its `links` metadata: `preferred_dx12_adapter`).
 wgpu-hal = { version = "29.0.4", default-features = false }
@@ -87,6 +87,10 @@ harfrust = { package = "zgx-harfrust", version = "0.5.3", path = "../../vendor/h
 windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_DirectComposition", "Win32_Graphics_Gdi", "Win32_Foundation", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
 # The debug layer's errors, collected (tests/d3d12_validation.rs).
 wgpu-hal = { version = "29.0.4", default-features = false, features = ["validation_canary"] }
+
+# A process of its own: it loads a DLL under the name of NVIDIA's filter.
+[[test]]
+name = "present_filter"
 
 # Tests of a format need its feature.
 # On the main thread, as layer presentation runs (`fn main`).

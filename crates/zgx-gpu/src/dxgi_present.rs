@@ -77,6 +77,22 @@ static WHOLE: std::sync::LazyLock<bool> =
 static NEVER_SHOWN: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_DXGI_NEVER_SHOWN").is_some());
 
+/// Whether NVIDIA's Game Filter (Freestyle) is loaded in this process: it
+/// draws its filter into each buffer as it is presented. A swap chain of the
+/// renderer's own keeps its buffers as the retained frame, so what a frame
+/// doesn't repaint is filtered again at every present: colors drift further
+/// each time, in rectangles where the damage was. wgpu's swap chain is given
+/// the whole frame, from a target the filter never sees, for each present.
+///
+/// The driver loads the DLL as it makes a device, for an app it filters and
+/// only while the user has filters on (`FreestyleEnabled`; seen with driver
+/// 32.0.16.2147): the overlay alone doesn't.
+pub(crate) fn filtered() -> bool {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    // SAFETY: Looks a loaded module up by name, and doesn't keep it.
+    unsafe { GetModuleHandleW(windows::core::w!("NvCamera64.dll")) }.is_ok()
+}
+
 /// Whether DWM keeps `hwnd` out of sight (cloaked: on another virtual
 /// desktop, or by its app), so that its presents aren't composed.
 fn cloaked(hwnd: HWND) -> bool {
