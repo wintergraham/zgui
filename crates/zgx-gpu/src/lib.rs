@@ -1736,9 +1736,10 @@ struct BlurPlan {
     /// Each slot with its size in texels and whether it is blurred (else a
     /// copy of an area).
     slots: Vec<(SlotRecord, (u32, u32), bool)>,
-    /// Per-pass slot draws: `(slot_index, atlas_scissor, blurred)`.
-    /// A slot with a dead interior hole splits into up to four perimeter strips.
-    slot_draws: Vec<(u32, Scissor, bool)>,
+    /// Per-pass slot draws: `(slot_index, atlas_scissor, needs_reduce, blurred)`.
+    /// A slot with a dead interior hole splits into up to four perimeter strips;
+    /// factor-1 blurred slots skip `reduce` and sample the target directly in `across`.
+    slot_draws: Vec<(u32, Scissor, bool, bool)>,
     /// The filter and output of each draw back.
     draws: Vec<(u32, Scissor)>,
     mixed: bool,
@@ -8008,12 +8009,19 @@ impl GpuRenderer {
             .map(|(_, members)| {
                 let plan = self.plan_blur(&batch_filters(&draws, regions, members))?;
                 let slots: Vec<SlotRecord> = plan.slots.iter().map(|slot| slot.0).collect();
-                let rects: Vec<(u32, Scissor)> = plan
+                let reduce_rects: Vec<(u32, Scissor)> = plan
                     .slot_draws
                     .iter()
-                    .map(|&(index, scissor, _)| (index, scissor))
+                    .filter(|&&(_, _, reduce, _)| reduce)
+                    .map(|&(index, scissor, _, _)| (index, scissor))
                     .collect();
-                Some((plan, slots, rects))
+                let blur_rects: Vec<(u32, Scissor)> = plan
+                    .slot_draws
+                    .iter()
+                    .filter(|&&(_, _, _, blur)| blur)
+                    .map(|&(index, scissor, _, _)| (index, scissor))
+                    .collect();
+                Some((plan, slots, reduce_rects, blur_rects))
             })
             .collect();
         let committed = {
@@ -8074,7 +8082,7 @@ impl GpuRenderer {
             // The batch drawn back at the start of the pass after its blur.
             let mut blurred = None;
             for (segment, end) in splits.chain([draws.len()]).enumerate() {
-                if let Some((plan, slots, _)) = blurred.take() {
+                if let Some((plan, slots)) = blurred.take() {
                     let plan: &BlurPlan = plan;
                     let records = metal_frame::BlurRecords {
                         blurs: bytemuck::cast_slice(&plan.blurs),
@@ -8122,7 +8130,7 @@ impl GpuRenderer {
                         stats.instances += (batch.end - batch.start) as usize;
                     });
                 }
-                let Some(Some((plan, slots, rects))) = plans.get(segment) else {
+                let Some(Some((plan, slots, reduce_rects, blur_rects))) = plans.get(segment) else {
                     from = end;
                     continue;
                 };
@@ -8131,7 +8139,14 @@ impl GpuRenderer {
                     slots: bytemuck::cast_slice(slots),
                 };
                 let blur = blur_atlas.as_ref().expect("planned");
-                pass.blur(frame, &target, [&blur[0], &blur[1]], &records, rects);
+                pass.blur(
+                    frame,
+                    &target,
+                    [&blur[0], &blur[1]],
+                    &records,
+                    reduce_rects,
+                    blur_rects,
+                );
                 pass.resume(&target);
                 pass.texture(&atlas);
                 sampled = (None, None);
@@ -8140,17 +8155,23 @@ impl GpuRenderer {
                     .iter()
                     .filter(|(_, (w, h), _)| *w > 0 && *h > 0)
                     .count();
-                let active_draws = rects.iter().filter(|(_, r)| r.2 > 0 && r.3 > 0).count();
-                let pass_texels: u64 = rects
+                let reduce_draws = reduce_rects.iter().filter(|(_, r)| r.2 > 0 && r.3 > 0).count();
+                let blur_draws = blur_rects.iter().filter(|(_, r)| r.2 > 0 && r.3 > 0).count();
+                let reduce_texels: u64 = reduce_rects
                     .iter()
                     .map(|(_, r)| u64::from(r.2) * u64::from(r.3))
                     .sum();
-                stats.draw_calls += 3 * active_draws;
+                let blur_texels: u64 = blur_rects
+                    .iter()
+                    .map(|(_, r)| u64::from(r.2) * u64::from(r.3))
+                    .sum();
+                let passes = 2 + usize::from(!reduce_rects.is_empty());
+                stats.draw_calls += reduce_draws + 2 * blur_draws;
                 stats.blur_slots += active_slots;
-                stats.blur_texels += 3 * pass_texels;
-                stats.render_passes += 4;
-                stats.blur_passes += 3;
-                blurred = Some((plan, slots, rects));
+                stats.blur_texels += reduce_texels + 2 * blur_texels;
+                stats.render_passes += passes + 1;
+                stats.blur_passes += passes;
+                blurred = Some((plan, slots));
                 from = end;
             }
             let _span = zgx::profile::span(zgx::profile::Phase::Submit);
@@ -9308,14 +9329,17 @@ impl GpuRenderer {
             }
             let (ax, ay) = (record.atlas[0] as u32, record.atlas[1] as u32);
             let rect = (ax, ay, *w, *h);
+            // Copy slots (!blurred) always need reduce; factor-1 blurred slots
+            // read the target directly in `fs_across` and skip reduce.
+            let reduce = !*blurred || record.region[2] > 1.5;
             if let Some(&(dx0, dy0, dw, dh)) = hole.as_ref() {
                 pieces.clear();
                 scissor_minus(rect, (ax + dx0, ay + dy0, dw, dh), &mut pieces);
                 for &piece in &pieces {
-                    slot_draws.push((k as u32, piece, *blurred));
+                    slot_draws.push((k as u32, piece, reduce, *blurred));
                 }
             } else {
-                slot_draws.push((k as u32, rect, *blurred));
+                slot_draws.push((k as u32, rect, reduce, *blurred));
             }
         }
         self.blur_scratch = Some(BlurScratch { atlas });
@@ -9400,21 +9424,42 @@ impl GpuRenderer {
         // so a partly damaged filter matches a fresh frame. Copies land in
         // the first atlas with the averages and stay there.
         let copies = slots.iter().any(|slot| !slot.2);
+        let has_reduce = slot_draws.iter().any(|&(_, _, reduce, _)| reduce);
+        let mut blur_passes = 0usize;
+        if has_reduce {
+            let group = bind(&self.view, &views[1]);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("blur reduce"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &views[0],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipelines.reduce);
+            pass.set_bind_group(0, &group, &[]);
+            for &(k, (x, y, w, h), reduce, _) in slot_draws {
+                if !reduce || w == 0 || h == 0 {
+                    continue;
+                }
+                pass.set_scissor_rect(x, y, w, h);
+                pass.draw(0..3, k..k + 1);
+                stats.draw_calls += 1;
+                stats.blur_texels += u64::from(w) * u64::from(h);
+            }
+            blur_passes += 1;
+        }
         let passes = [
-            (
-                "blur reduce",
-                &pipelines.reduce,
-                bind(&self.view, &views[1]),
-                &views[0],
-                false,
-                false,
-            ),
             (
                 "blur across",
                 &pipelines.across,
-                bind(&views[0], &views[0]),
+                bind(&views[0], &self.view),
                 &views[1],
-                true,
                 false,
             ),
             (
@@ -9422,11 +9467,10 @@ impl GpuRenderer {
                 &pipelines.down,
                 bind(&views[1], &views[1]),
                 &views[0],
-                true,
                 copies,
             ),
         ];
-        for (label, pipeline, group, target, blurred_only, keep) in &passes {
+        for (label, pipeline, group, target, keep) in &passes {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -9446,8 +9490,8 @@ impl GpuRenderer {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
-            for &(k, (x, y, w, h), blurred) in slot_draws {
-                if w == 0 || h == 0 || (*blurred_only && !blurred) {
+            for &(k, (x, y, w, h), _, blurred) in slot_draws {
+                if !blurred || w == 0 || h == 0 {
                     continue;
                 }
                 pass.set_scissor_rect(x, y, w, h);
@@ -9455,10 +9499,11 @@ impl GpuRenderer {
                 stats.draw_calls += 1;
                 stats.blur_texels += u64::from(w) * u64::from(h);
             }
+            blur_passes += 1;
         }
         stats.blur_slots += slots.iter().filter(|(_, (w, h), _)| *w > 0 && *h > 0).count();
-        stats.render_passes += passes.len();
-        stats.blur_passes += passes.len();
+        stats.render_passes += blur_passes;
+        stats.blur_passes += blur_passes;
         Some(VerticalBlur {
             bind: bind(&views[0], &views[0]),
             draws: draws.clone(),

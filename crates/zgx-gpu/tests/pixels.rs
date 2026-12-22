@@ -4425,7 +4425,8 @@ fn clean_blur_streaming_uses_one_pass_including_isolated_layer_accounting() {
         scene.set_transform(text, Transform { x: 130., y: 120. });
         let damage = scene.flush().damage;
         let initial = gpu.render(&scene, &damage).unwrap();
-        assert_eq!(initial.blur_passes, 3);
+        // radius 2 at scale 1 runs at factor 1, skipping the reduce pass (across + down).
+        assert_eq!(initial.blur_passes, 2);
         assert!(initial.render_passes > initial.blur_passes);
         for n in 1..5 {
             scene.set_kind(text, text_kind(n));
@@ -4435,7 +4436,7 @@ fn clean_blur_streaming_uses_one_pass_including_isolated_layer_accounting() {
                 // Repainted isolated layers currently redraw their whole target.
                 assert_eq!(stats.layer_repaints, 1);
                 assert_eq!(
-                    stats.blur_passes, 3,
+                    stats.blur_passes, 2,
                     "nested passes reach caller statistics"
                 );
                 assert!(stats.render_passes > stats.blur_passes + 1);
@@ -4779,10 +4780,11 @@ fn damaged_blur_batches_surrounding_draws_instead_of_one_pass_each() {
         );
         let d = s.flush().damage;
         let stats = gpu.render(&s, &d).unwrap();
-        assert_eq!(stats.blur_passes, 3);
-        // Clear+draws, the three blur passes, then the blur drawn back and the rest.
+        let expected_blur_passes = if radius < 3. { 2 } else { 3 };
+        assert_eq!(stats.blur_passes, expected_blur_passes);
+        // Clear+draws, the blur passes, then the blur drawn back and the rest.
         assert!(
-            stats.render_passes <= 5,
+            stats.render_passes <= expected_blur_passes + 2,
             "{} render passes for one filter",
             stats.render_passes
         );

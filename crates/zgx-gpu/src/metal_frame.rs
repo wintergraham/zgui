@@ -820,36 +820,59 @@ impl Frame {
         }
     }
     /// A batch of backdrop filters' blur passes (`GpuRenderer::plan_blur`):
-    /// `target` averaged down into `atlas[0]`, blurred across into
-    /// `atlas[1]` and down into `atlas[0]`, each slot (atlas x, y, width,
-    /// height) drawn in each. The pass into the target ends; `resume` opens
-    /// the next.
+    /// downsampled slots averaged into `atlas[0]`, then every blurred slot
+    /// blurred across into `atlas[1]` (factor-1 slots reading `target`
+    /// directly) and down into `atlas[0]`. The pass into the target ends;
+    /// `resume` opens the next.
     pub(crate) fn blur(
         &mut self,
         frame: &MetalFrame,
         target: &ProtocolObject<dyn MTLTexture>,
         atlas: [&ProtocolObject<dyn MTLTexture>; 2],
         records: &BlurRecords<'_>,
-        draws: &[(u32, (u32, u32, u32, u32))],
+        reduce_draws: &[(u32, (u32, u32, u32, u32))],
+        blur_draws: &[(u32, (u32, u32, u32, u32))],
     ) {
         let blur = frame.blur().expect("checked by `blurs`");
+        if !reduce_draws.is_empty() {
+            self.encoder.endEncoding();
+            self.encoder = pass(&self.buffer, atlas[0], MTLLoadAction::Clear);
+            self.scissor = None;
+            self.encoder.setRenderPipelineState(&blur.reduce);
+            // SAFETY: Live texture for the blur's source slot.
+            unsafe {
+                self.encoder
+                    .setFragmentTexture_atIndex(Some(target), BLUR_SOURCE);
+            }
+            self.records(frame, records);
+            for &(index, (x, y, width, height)) in reduce_draws {
+                if width == 0 || height == 0 {
+                    continue;
+                }
+                self.scissor((x, y, width, height));
+                self.triangle(index);
+            }
+        }
         let passes = [
-            (&blur.reduce, target, atlas[0]),
-            (&blur.across, atlas[0], atlas[1]),
-            (&blur.down, atlas[1], atlas[0]),
+            (&blur.across, atlas[0], Some(target), atlas[1]),
+            (&blur.down, atlas[1], None, atlas[0]),
         ];
-        for (pipeline, source, into) in passes {
+        for (pipeline, source, original, into) in passes {
             self.encoder.endEncoding();
             self.encoder = pass(&self.buffer, into, MTLLoadAction::Clear);
             self.scissor = None;
             self.encoder.setRenderPipelineState(pipeline);
-            // SAFETY: Live textures for the blur's source slot.
+            // SAFETY: Live textures for the blur's source slots.
             unsafe {
                 self.encoder
                     .setFragmentTexture_atIndex(Some(source), BLUR_SOURCE);
+                if let Some(original) = original {
+                    self.encoder
+                        .setFragmentTexture_atIndex(Some(original), BLUR_SOURCE + 1);
+                }
             }
             self.records(frame, records);
-            for &(index, (x, y, width, height)) in draws {
+            for &(index, (x, y, width, height)) in blur_draws {
                 if width == 0 || height == 0 {
                     continue;
                 }

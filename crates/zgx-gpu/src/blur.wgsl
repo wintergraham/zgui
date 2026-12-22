@@ -107,7 +107,36 @@ fn along(v:Vertex, step:vec2<i32>)->vec4<f32>{
  }
  return sum/total;
 }
-@fragment fn fs_across(v:Vertex)->@location(0) vec4<f32>{return along(v,vec2(1,0));}
+// Horizontal blur straight from `original` (the target) for factor-1 slots,
+// skipping `fs_reduce` and sampling 4 B/px instead of 8 B/px.
+fn across_direct(s:Slot, l:vec2<i32>)->vec4<f32>{
+ let o=vec2<i32>(s.region.xy);let extent=i32(s.atlas.z);let st=s.region.w;
+ let r=clamp(i32(ceil(3.*st)),0,32);let q=exp(-.5/(st*st));let q2=q*q;
+ let inv_size=1./vec2<f32>(textureDimensions(original));
+ let row=o.y+l.y;let center=(vec2<f32>(f32(o.x+l.x),f32(row))+.5)*inv_size;
+ var ratio=q;var w=1.;var sum=textureLoad(original,vec2(o.x+l.x,row),0);var total=1.;
+ for(var i=1;i<=r;i+=2){
+  w*=ratio;ratio*=q2;let wa=w;
+  w*=ratio;ratio*=q2;let wb=select(0.,w,i<r);
+  let wab=wa+wb;
+  if l.x-i-1>=0&&l.x+i+1<extent{
+   let dx=(f32(i)+wb/wab)*inv_size.x;
+   sum+=(textureSampleLevel(original,linear,vec2(center.x-dx,center.y),0.)+textureSampleLevel(original,linear,vec2(center.x+dx,center.y),0.))*wab;
+  }else{
+   for(var k=0;k<2;k++){
+    let j=i+k;let a=mirror(l.x-j,extent);let c=mirror(l.x+j,extent);
+    sum+=(textureLoad(original,vec2(o.x+a,row),0)+textureLoad(original,vec2(o.x+c,row),0))*select(wa,wb,k==1);
+   }
+  }
+  total+=2.*wab;
+ }
+ return sum/total;
+}
+@fragment fn fs_across(v:Vertex)->@location(0) vec4<f32>{
+ let s=slots[v.index];
+ if s.region.z<=1.5{return across_direct(s,vec2<i32>(v.p.xy)-vec2<i32>(s.atlas.xy));}
+ return along(v,vec2(1,0));
+}
 @fragment fn fs_down(v:Vertex)->@location(0) vec4<f32>{return along(v,vec2(0,1));}
 fn coverage(b:Blur, p:vec2<f32>)->f32{
  let half=b.bounds.zw*.5;let q=p-b.bounds.xy-half;
