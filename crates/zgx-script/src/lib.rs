@@ -32,6 +32,7 @@ mod calls;
 mod canvas;
 pub mod check;
 mod command;
+mod ctype;
 mod data;
 mod design;
 pub mod driver;
@@ -2739,6 +2740,7 @@ impl ScriptHost {
              build with LUAU_CXXFLAGS=-DNDEBUG (docs/scripting.md, Cost)"
                 .into(),
         );
+        ctype::keep_ascii();
         // The handle `Lua::new` returns collects all garbage when it drops,
         // a full pass over everything the script just built; a clone does
         // not, and the VM frees all it holds when the last one goes.
