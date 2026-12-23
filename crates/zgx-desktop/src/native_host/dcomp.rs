@@ -36,11 +36,11 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, SetCapture, SetFocus},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            HTCLIENT, IsChild, SetCursor, WM_CAPTURECHANGED, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
-            WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_RBUTTONDBLCLK,
-            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN,
-            WM_XBUTTONUP,
+            DM_POINTERHITTEST, HTCLIENT, IsChild, SetCursor, WM_CAPTURECHANGED, WM_EXITSIZEMOVE,
+            WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
+            WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY,
+            WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_XBUTTONDBLCLK,
+            WM_XBUTTONDOWN, WM_XBUTTONUP,
         },
     },
 };
@@ -333,6 +333,15 @@ impl Pointer {
                     return true;
                 }
                 false
+            }
+            // A touchpad's contact over a page: kept from the window's own
+            // gestures (`touchpad`), so the page has its wheel messages.
+            DM_POINTERHITTEST => {
+                let (x, y) = client();
+                let mut point = POINT { x, y };
+                // SAFETY: our own window; writes a local.
+                let _ = unsafe { ScreenToClient(hwnd, &mut point) };
+                matches!(self.route(hwnd, point.x, point.y), PointerRoute::Native(_))
             }
             WM_MOUSELEAVE => {
                 if self.pressed.get().is_none() {

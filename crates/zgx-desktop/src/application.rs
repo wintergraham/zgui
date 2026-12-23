@@ -1698,6 +1698,12 @@ struct Host {
     /// Where the trackpad's scroll gesture is: what its phases report
     /// (`InputEvent::ScrollGesture`, for elastic scrolling).
     trackpad: Trackpad,
+    /// The window's precision touchpad, and whether what it is being told
+    /// is momentum's.
+    #[cfg(windows)]
+    touchpad: Option<crate::touchpad::Touchpad>,
+    #[cfg(windows)]
+    touchpad_momentum: Option<bool>,
     /// Devtools' wheel recordings, and what they play back (`Ui::wheel_tape`).
     wheel_tape: std::rc::Rc<std::cell::RefCell<crate::wheel_tape::Tape>>,
     /// Native views (web pages) over and under this window's zgx content.
@@ -1936,6 +1942,10 @@ impl Host {
             #[cfg(windows)]
             touch_keyboard: false,
             trackpad: Trackpad::Idle,
+            #[cfg(windows)]
+            touchpad: None,
+            #[cfg(windows)]
+            touchpad_momentum: None,
             wheel_tape,
             pending_file_drops: Default::default(),
             modifiers: Modifiers::default(),
@@ -3232,6 +3242,10 @@ impl Host {
                 crate::window_chrome::CaptionHost::new(&window, &self.context.ui, move || {
                     let _ = proxy.send_event(Event::Wake(token));
                 });
+            let proxy = self.proxy.clone();
+            self.touchpad = crate::touchpad::Touchpad::new(&window, move || {
+                let _ = proxy.send_event(Event::Wake(token));
+            });
         }
         #[cfg(target_os = "linux")]
         {
@@ -3337,10 +3351,11 @@ impl Host {
         }
         crate::system_colors::sync(&self.context.ui);
         crate::scrollers::sync(&self.context.ui);
-        // A trackpad pushed past an edge stretches it, as AppKit's views do.
+        // A trackpad pushed past an edge stretches it, as AppKit's views do
+        // (and, on Windows, Edge's pages under a touchpad).
         self.context
             .ui
-            .set_elastic_scrolling(cfg!(target_os = "macos"));
+            .set_elastic_scrolling(cfg!(any(target_os = "macos", windows)));
         if let Some(renderer) = renderer.as_mut() {
             renderer.install_text(&mut self.context.ui.scene.borrow_mut());
             self.context.ui.refresh_text_geometry();
@@ -3887,6 +3902,10 @@ impl Host {
         {
             self.caption = None;
         }
+        #[cfg(windows)]
+        {
+            self.touchpad = None;
+        }
         self.frame_deadline = None;
         self.frame_heartbeat = None;
         self.frame_redraw_requested = false;
@@ -4340,7 +4359,7 @@ impl Host {
                 let continuing_touch = matches!(self.trackpad, Trackpad::Fingers)
                     && phase != winit::event::TouchPhase::Started
                     && matches!(delta, MouseScrollDelta::PixelDelta(_));
-                let gesture = if cfg!(target_os = "macos")
+                let gesture = if cfg!(any(target_os = "macos", windows))
                     && matches!(delta, MouseScrollDelta::PixelDelta(_))
                 {
                     #[cfg(target_os = "macos")]
@@ -4352,7 +4371,9 @@ impl Host {
                     } else {
                         None
                     };
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(windows)]
+                    let momentum = self.touchpad_momentum;
+                    #[cfg(not(any(target_os = "macos", windows)))]
                     let momentum = None;
                     self.trackpad.phase(phase, std::time::Instant::now(), momentum)
                 } else {
@@ -4909,6 +4930,57 @@ impl Host {
             self.deactivate();
         }
     }
+    /// What the touchpad's fingers have done since the last refresh, as a
+    /// trackpad's: moved on once a refresh, or at once with none coming.
+    #[cfg(windows)]
+    fn touchpad_input(&mut self) -> Result<(), Box<dyn Error>> {
+        use crate::touchpad::Touch;
+        let steps = self.frame_arrived || !self.frames_presented();
+        if let Some(touchpad) = self.touchpad.as_ref().filter(|pad| steps && pad.active()) {
+            touchpad.step();
+        }
+        while let Some(touch) = self.touchpad.as_ref().and_then(|pad| pad.next()) {
+            match touch {
+                Touch::Scroll {
+                    phase,
+                    momentum,
+                    delta: (x, y),
+                } => {
+                    self.touchpad_momentum = Some(momentum);
+                    let scrolled = self.window_event(WindowEvent::MouseWheel {
+                        device_id: winit::event::DeviceId::dummy(),
+                        delta: MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(
+                            x, y,
+                        )),
+                        phase,
+                    });
+                    self.touchpad_momentum = None;
+                    scrolled?;
+                }
+                Touch::Pinch(factor) => {
+                    let pinch = InputEvent::Pinch {
+                        x: self.cursor.0,
+                        y: self.cursor.1,
+                        delta: factor - 1.,
+                    };
+                    // Nothing took it: it zooms the window, a level for each
+                    // tenth, as the Control-wheel Windows makes of a pinch
+                    // otherwise does.
+                    if !self.dispatch_prevented(pinch)? && self.context.ui.wheel_zooms() {
+                        self.context.ui.zoom_wheel(factor.ln() / 1.1f32.ln());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    /// The touchpad's fingers are down, or their scroll coasts.
+    fn touchpad_active(&self) -> bool {
+        #[cfg(windows)]
+        return self.touchpad.as_ref().is_some_and(|pad| pad.active());
+        #[cfg(not(windows))]
+        false
+    }
     /// Pointer input over a popup window, as the window's own (its point in
     /// the window's coordinates, past its edges).
     fn popup_input(
@@ -5055,6 +5127,8 @@ impl Host {
                 phase,
             })?;
         }
+        #[cfg(windows)]
+        self.touchpad_input()?;
         if self.scroll.pending() {
             // Each refresh applies the motion due by then; with no refreshes
             // coming (hidden, minimized), everything applies at once.
@@ -5586,7 +5660,7 @@ impl Host {
     /// Start, stop or schedule this window's frame source to match demand.
     fn sync_frames(&mut self) {
         let now = std::time::Instant::now();
-        let scrolling = self.scroll.active(now) || self.touch.flinging();
+        let scrolling = self.scroll.active(now) || self.touch.flinging() || self.touchpad_active();
         let continuous = self.continuous();
         let wanted =
             (self.frames.wants_frame() || scrolling || continuous) && self.frames_presented();

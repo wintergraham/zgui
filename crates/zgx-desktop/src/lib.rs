@@ -136,6 +136,8 @@ mod scoped_task;
 mod scroll_resample;
 mod system_colors;
 mod touch;
+#[cfg(windows)]
+mod touchpad;
 mod wheel_tape;
 pub use scoped_task::ScopedTask;
 
