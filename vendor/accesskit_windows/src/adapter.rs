@@ -33,13 +33,18 @@ fn focus_event(context: &Arc<Context>, node_id: NodeId) -> QueuedEvent {
     }
 }
 
+/// zgx patch: the most nodes new in one update that raise a text change
+/// (`AdapterChangeHandler::enqueue_text_changes`).
+const NEW_TEXTS: usize = 4;
+
 struct AdapterChangeHandler<'a> {
     context: &'a Arc<Context>,
     queue: Vec<QueuedEvent>,
     text_changed: HashSet<NodeId>,
-    /// zgx patch: the nodes this update adds and those it removes
-    /// (`enqueue_text_changes`).
-    added_or_removed: HashSet<NodeId>,
+    /// zgx patch: the nodes this update adds (`enqueue_text_changes`).
+    added: HashSet<NodeId>,
+    /// zgx patch: the nodes this update removes.
+    removed: HashSet<NodeId>,
     selection_changed: HashMap<NodeId, SelectionChanges>,
     /// zgx patch: whether a screen reader runs, read once for the update.
     screen_reader: bool,
@@ -51,7 +56,8 @@ impl<'a> AdapterChangeHandler<'a> {
             context,
             queue: Vec::new(),
             text_changed: HashSet::new(),
-            added_or_removed: HashSet::new(),
+            added: HashSet::new(),
+            removed: HashSet::new(),
             selection_changed: HashMap::new(),
             screen_reader: crate::context::screen_reader(),
         }
@@ -72,26 +78,35 @@ impl AdapterChangeHandler<'_> {
         self.text_changed.insert(node.id());
     }
 
-    /// zgx patch: a text change for each node whose text changed, but none
-    /// for a node the update added or removed: its text came or went with
-    /// it, and did not change. A client has nothing of a new element to
-    /// bring up to date, and a removed one no longer answers. A view closing
-    /// or opening raised one for every label in it, hundreds at once, and
-    /// with a client listening each took UIA about a millisecond of the
-    /// window's thread.
+    /// zgx patch: a text change for each node whose text changed. Of the
+    /// nodes the update added only [`NEW_TEXTS`] raise one, and those it
+    /// removed, which no longer answer, none. A view closing or opening
+    /// raised one for every label in it, hundreds at once, and with a client
+    /// listening each took UIA about a millisecond of the window's thread.
+    /// A text or two that is new (a message, a paragraph made again as its
+    /// formatting changes) is still told of: this adapter raises no
+    /// structure change that would tell a client instead.
     fn enqueue_text_changes(&mut self) {
-        let changed = std::mem::take(&mut self.text_changed);
-        let events = changed
-            .into_iter()
-            .filter(|id| !self.added_or_removed.contains(id))
-            .map(|id| QueuedEvent::Simple {
+        let mut new_texts = 0;
+        let mut events = Vec::new();
+        for id in std::mem::take(&mut self.text_changed) {
+            if self.removed.contains(&id) {
+                continue;
+            }
+            if self.added.contains(&id) {
+                new_texts += 1;
+                if new_texts > NEW_TEXTS {
+                    continue;
+                }
+            }
+            events.push(QueuedEvent::Simple {
                 element: self
                     .context
                     .get_or_create_platform_node(id)
                     .into_interface(),
                 event_id: UIA_Text_TextChangedEventId,
-            })
-            .collect::<Vec<_>>();
+            });
+        }
         // Text change events must come before selection change
         // events. It doesn't matter if text change events come
         // before other events.
@@ -260,7 +275,7 @@ struct SelectionChanges {
 
 impl TreeChangeHandler for AdapterChangeHandler<'_> {
     fn node_added(&mut self, node: &Node) {
-        self.added_or_removed.insert(node.id());
+        self.added.insert(node.id());
         self.insert_text_change_if_needed(node);
         if filter(node) != FilterResult::Include {
             return;
@@ -370,7 +385,7 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
     }
 
     fn node_removed(&mut self, node: &Node) {
-        self.added_or_removed.insert(node.id());
+        self.removed.insert(node.id());
         self.insert_text_change_if_needed(node);
         self.context.remove_platform_node(node.id());
         if filter(node) != FilterResult::Include {
@@ -904,8 +919,8 @@ mod placeholder_tests {
     }
 }
 
-/// zgx patch: text changes are raised for elements whose text changed, not
-/// for those an update adds or removes (`enqueue_text_changes`).
+/// zgx patch: text changes are raised for elements whose text changed, a few
+/// of those an update adds and none it removes (`enqueue_text_changes`).
 #[cfg(test)]
 mod text_change_tests {
     use super::*;
@@ -976,7 +991,8 @@ mod text_change_tests {
             let id = LocalNodeId(100 * (index as u64 + 1));
             root.push_child(id);
             let mut node = NodeProvider::new(match index % 4 {
-                0 | 1 => Role::Label,
+                0 => Role::Label,
+                1 => Role::TextInput,
                 2 => Role::Document,
                 _ => Role::Terminal,
             });
@@ -1061,7 +1077,7 @@ mod text_change_tests {
     }
 
     #[test]
-    fn the_texts_that_stay_are_raised_as_upstream_raises_them() {
+    fn texts_are_raised_as_upstream_raises_them_but_for_most_new_ones() {
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
         let (mut raised, mut dropped) = (0, 0);
         for round in 0..400 {
@@ -1079,8 +1095,21 @@ mod text_change_tests {
                 change(&mut random, &mut texts);
                 let mut upstream = Upstream::default();
                 reference.update_and_process_changes(snapshot(&texts), &mut upstream);
-                let mut now = text_changes(&context, snapshot(&texts), screen_reader);
+                let (new, mut now): (Vec<_>, Vec<_>) =
+                    text_changes(&context, snapshot(&texts), screen_reader)
+                        .into_iter()
+                        .partition(|id| upstream.added.contains(id));
                 now.sort();
+                // Of the new texts, all when they are few.
+                let all_new: HashSet<_> = upstream
+                    .changed
+                    .intersection(&upstream.added)
+                    .copied()
+                    .collect();
+                assert_eq!(new.len(), all_new.len().min(NEW_TEXTS));
+                let new: HashSet<_> = new.into_iter().collect();
+                assert_eq!(new.len(), all_new.len().min(NEW_TEXTS));
+                assert!(new.is_subset(&all_new));
                 let mut expected: Vec<_> = upstream
                     .changed
                     .iter()
@@ -1097,14 +1126,14 @@ mod text_change_tests {
                     .count();
                 assert_eq!(now.len(), differ);
                 raised += now.len();
-                dropped += upstream.changed.len() - now.len();
+                dropped += upstream.changed.len() - now.len() - new.len();
             }
         }
         assert!(raised > 1000 && dropped > 1000, "{raised} {dropped}");
     }
 
     #[test]
-    fn a_view_closing_as_another_opens_raises_only_the_text_that_changed() {
+    fn a_view_closing_as_another_opens_raises_few_of_its_texts() {
         let mut texts: Texts = vec![None; 802];
         for text in &mut texts[..400] {
             *text = Some(vec!["row".into()]);
@@ -1120,9 +1149,12 @@ mod text_change_tests {
             other[800] = Some(vec!["Page 2".into()]);
             other
         });
-        assert_eq!(text_changes(&context, snapshot(&texts), false).len(), 1);
+        assert_eq!(
+            text_changes(&context, snapshot(&texts), false).len(),
+            1 + NEW_TEXTS
+        );
         // The rows removed are let go, not made again to raise an event from:
-        // what is left is the window and the text that changed.
-        assert_eq!(context.platform_node_count(), 2);
+        // what is left is the window and the texts raised.
+        assert_eq!(context.platform_node_count(), 2 + NEW_TEXTS);
     }
 }

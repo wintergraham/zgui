@@ -1,8 +1,8 @@
 // zgx patch: what a UI Automation client hears as one view replaces another:
-// everything but text changes of the elements that came and went.
+// everything but text changes of most elements that came, and of any that went.
 
 use accesskit::{Action, ActivationHandler, Live, Node, NodeId, Role, Tree, TreeId, TreeUpdate};
-use std::time::Instant;
+use std::{collections::HashSet, time::Instant};
 
 use super::{simple::NullActionHandler, *};
 
@@ -56,7 +56,7 @@ fn view(second: bool) -> TreeUpdate {
     }
     for row in 0..ROWS {
         let id = NodeId(if second { 200 } else { 100 } + row);
-        let label = text(id, "Row", &mut nodes);
+        let label = text(id, &format!("Row {}", id.0), &mut nodes);
         nodes.push((id, label));
         children.push(id);
     }
@@ -75,6 +75,37 @@ fn view(second: bool) -> TreeUpdate {
         tree_id: TreeId::ROOT,
         focus: if second { DIALOG } else { BUTTON },
     }
+}
+
+/// The second view with its first row made again, as a paragraph is when its
+/// formatting changes, and a live text and a filled field that are new.
+fn few_new_texts() -> TreeUpdate {
+    let mut update = view(true);
+    let (_, root) = update.nodes.last_mut().unwrap();
+    let mut children = root.children().to_vec();
+    children.retain(|id| *id != NodeId(200));
+    children.extend([NodeId(300), NodeId(301), NodeId(302)]);
+    root.set_children(children);
+    update
+        .nodes
+        .retain(|(id, _)| ![NodeId(200), NodeId(1200)].contains(id));
+    let again = text(NodeId(300), "Made again", &mut update.nodes);
+    let mut alert = text(NodeId(301), "Alert", &mut update.nodes);
+    alert.set_live(Live::Assertive);
+    let mut field = Node::new(Role::TextInput);
+    field.set_label("Field");
+    field.set_value("Filled");
+    field.set_children(
+        text(NodeId(302), "Filled", &mut update.nodes)
+            .children()
+            .to_vec(),
+    );
+    update.nodes.extend([
+        (NodeId(300), again),
+        (NodeId(301), alert),
+        (NodeId(302), field),
+    ]);
+    update
 }
 
 struct FirstView;
@@ -167,8 +198,9 @@ fn a_client_hears_what_changed_as_one_view_replaces_another() -> Result<()> {
         focus.wait(|element| unsafe { element.CurrentName() }.unwrap() == "Button");
         s.update(view(true));
         focus.wait(|element| unsafe { element.CurrentName() }.unwrap() == "Dialog");
+        s.update(few_new_texts());
         // A last change, heard after all of the update's.
-        let mut last = view(true);
+        let mut last = few_new_texts();
         let mut nodes = Vec::new();
         let title = text(TITLE, "Last", &mut nodes);
         nodes.push((TITLE, title));
@@ -186,6 +218,10 @@ fn a_client_hears_what_changed_as_one_view_replaces_another() -> Result<()> {
         for event in [
             named(UIA_Text_TextChangedEventId.0, "Title 2"),
             named(UIA_Text_TextChangedEventId.0, "Saved"),
+            named(UIA_Text_TextChangedEventId.0, "Made again"),
+            named(UIA_Text_TextChangedEventId.0, "Alert"),
+            named(UIA_Text_TextChangedEventId.0, "Field"),
+            named(UIA_LiveRegionChangedEventId.0, "Alert"),
             named(UIA_NamePropertyId.0, "Title 2"),
             named(UIA_LiveRegionChangedEventId.0, "Saved"),
             named(UIA_Window_WindowOpenedEventId.0, "Dialog"),
@@ -195,16 +231,22 @@ fn a_client_hears_what_changed_as_one_view_replaces_another() -> Result<()> {
         ] {
             assert!(heard.contains(&event), "{event:?} in {heard:?}");
         }
-        // The rows that came and went: none of their text changed. (By sender,
-        // not by count: UIA hands some events to a client twice.)
-        let others: Vec<_> = heard
+        // A few of the rows that came. (By sender, not by count: UIA hands
+        // some events to a client twice.)
+        let rows: HashSet<_> = heard
             .iter()
             .filter(|(id, name)| {
                 *id == UIA_Text_TextChangedEventId.0
-                    && !["Title 2", "Saved", "Last"].contains(&name.as_str())
+                    && !["Title 2", "Saved", "Made again", "Alert", "Field", "Last"]
+                        .contains(&name.as_str())
             })
+            .map(|(_, name)| name)
             .collect();
-        assert!(others.is_empty(), "{others:?}");
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(
+            rows.iter().all(|name| name.starts_with("Row 2")),
+            "{rows:?}"
+        );
         // And the tree a client reads is the second view.
         let window = unsafe { s.uia.ElementFromHandle(s.window.0) }?;
         let all = unsafe { window.FindAll(TreeScope_Children, &s.uia.CreateTrueCondition()?) }?;
@@ -216,8 +258,8 @@ fn a_client_hears_what_changed_as_one_view_replaces_another() -> Result<()> {
             })
             .collect();
         assert_eq!(
-            names.iter().filter(|name| *name == "Row").count(),
-            ROWS as usize
+            names.iter().filter(|name| name.starts_with("Row ")).count(),
+            ROWS as usize - 1
         );
         assert!(names.iter().any(|name| name == "Dialog"), "{names:?}");
         Ok(())

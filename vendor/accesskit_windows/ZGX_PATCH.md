@@ -90,15 +90,17 @@ WebView2 set it. 0.35.1 and upstream main still leave it out.
      same path as Narrator; an NVDA that reads such a window through MSAA
      instead takes the read-past-the-placeholder path.
 
-7. Text changes only of elements that stay (`enqueue_text_changes` in
-   `src/adapter.rs`). AccessKit raises `Text_TextChanged` for every node whose
-   text runs an update adds or removes, so also for each label that is itself
-   new or gone.
+7. Text changes of few new elements, and of none removed
+   (`enqueue_text_changes` in `src/adapter.rs`). AccessKit raises
+   `Text_TextChanged` for every node whose text runs an update adds or
+   removes, so also for each label that is itself new or gone.
    - Why: a view opening or closing raised one per label, up to some 560 at
      once in Ask. With a client listening for text changes, UIA spends about a
-     millisecond of the window's thread on each: a freeze of about 0.3 s. A new
-     element had no text to change, and a removed one no longer answers.
-     Chromium raises none as it creates a subtree.
+     millisecond of the window's thread on each: a freeze of about 0.3 s.
+   - Now at most `NEW_TEXTS` (4) of the elements new in one update raise one,
+     and removed ones, which no longer answer, none. Not zero: this adapter
+     raises no structure change, so a new message, or a paragraph made again
+     as its formatting changes, would otherwise come unannounced.
    - The same whether or not a screen reader runs. Text that changes in an
      element that stays, focus, live regions, dialogs, selection, names and
      values are raised as before.
