@@ -41,7 +41,8 @@ struct AdapterChangeHandler<'a> {
     context: &'a Arc<Context>,
     queue: Vec<QueuedEvent>,
     text_changed: HashSet<NodeId>,
-    /// zgx patch: the nodes this update adds (`enqueue_text_changes`).
+    /// zgx patch: the nodes this update adds, fields aside
+    /// (`enqueue_text_changes`).
     added: HashSet<NodeId>,
     /// zgx patch: the nodes this update removes.
     removed: HashSet<NodeId>,
@@ -79,8 +80,8 @@ impl AdapterChangeHandler<'_> {
     }
 
     /// zgx patch: a text change for each node whose text changed. Of the
-    /// nodes the update added only [`NEW_TEXTS`] raise one, and those it
-    /// removed, which no longer answer, none. A view closing or opening
+    /// nodes the update added, fields aside, only [`NEW_TEXTS`] raise one, and
+    /// those it removed, which no longer answer, none. A view closing or opening
     /// raised one for every label in it, hundreds at once, and with a client
     /// listening each took UIA about a millisecond of the window's thread.
     /// A text or two that is new (a message, a paragraph made again as its
@@ -275,7 +276,10 @@ struct SelectionChanges {
 
 impl TreeChangeHandler for AdapterChangeHandler<'_> {
     fn node_added(&mut self, node: &Node) {
-        self.added.insert(node.id());
+        // A field always raises its text: a screen reader follows what is edited.
+        if !node.is_text_input() {
+            self.added.insert(node.id());
+        }
         self.insert_text_change_if_needed(node);
         if filter(node) != FilterResult::Include {
             return;
@@ -938,6 +942,7 @@ mod text_change_tests {
     struct Upstream {
         changed: HashSet<NodeId>,
         added: HashSet<NodeId>,
+        added_fields: HashSet<NodeId>,
         removed: HashSet<NodeId>,
     }
     impl Upstream {
@@ -953,6 +958,9 @@ mod text_change_tests {
     impl TreeChangeHandler for Upstream {
         fn node_added(&mut self, node: &Node) {
             self.added.insert(node.id());
+            if node.role() == Role::TextInput {
+                self.added_fields.insert(node.id());
+            }
             self.run(node);
         }
         fn node_updated(&mut self, old_node: &Node, new_node: &Node) {
@@ -1100,15 +1108,22 @@ mod text_change_tests {
                         .into_iter()
                         .partition(|id| upstream.added.contains(id));
                 now.sort();
-                // Of the new texts, all when they are few.
+                // Of the new texts, the fields, and of others all when few.
                 let all_new: HashSet<_> = upstream
                     .changed
                     .intersection(&upstream.added)
                     .copied()
                     .collect();
-                assert_eq!(new.len(), all_new.len().min(NEW_TEXTS));
+                let fields = all_new.intersection(&upstream.added_fields).count();
+                let expected_new = fields + (all_new.len() - fields).min(NEW_TEXTS);
+                assert_eq!(new.len(), expected_new);
                 let new: HashSet<_> = new.into_iter().collect();
-                assert_eq!(new.len(), all_new.len().min(NEW_TEXTS));
+                assert_eq!(new.len(), expected_new);
+                assert!(
+                    all_new
+                        .intersection(&upstream.added_fields)
+                        .all(|id| new.contains(id))
+                );
                 assert!(new.is_subset(&all_new));
                 let mut expected: Vec<_> = upstream
                     .changed
@@ -1135,7 +1150,12 @@ mod text_change_tests {
     #[test]
     fn a_view_closing_as_another_opens_raises_few_of_its_texts() {
         let mut texts: Texts = vec![None; 802];
-        for text in &mut texts[..400] {
+        // Rows of all kinds but fields, which always raise their text.
+        for (_, text) in texts[..400]
+            .iter_mut()
+            .enumerate()
+            .filter(|(i, _)| i % 4 != 1)
+        {
             *text = Some(vec!["row".into()]);
         }
         texts[800] = Some(vec!["Page 1".into()]);
@@ -1143,7 +1163,11 @@ mod text_change_tests {
         context.advise(&[UIA_Text_TextChangedEventId.0], true);
         texts.swap_with_slice(&mut {
             let mut other: Texts = vec![None; 802];
-            for text in &mut other[400..800] {
+            for (_, text) in other[400..800]
+                .iter_mut()
+                .enumerate()
+                .filter(|(i, _)| i % 4 != 1)
+            {
                 *text = Some(vec!["row".into()]);
             }
             other[800] = Some(vec!["Page 2".into()]);

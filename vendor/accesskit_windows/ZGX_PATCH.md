@@ -98,7 +98,8 @@ WebView2 set it. 0.35.1 and upstream main still leave it out.
      once in Ask. With a client listening for text changes, UIA spends about a
      millisecond of the window's thread on each: a freeze of about 0.3 s.
    - Now at most `NEW_TEXTS` (4) of the elements new in one update raise one,
-     and removed ones, which no longer answer, none. Not zero: this adapter
+     and removed ones, which no longer answer, none. A new field always does:
+     a screen reader follows what is edited. Not zero for the others: this adapter
      raises no structure change, so a new message, or a paragraph made again
      as its formatting changes, would otherwise come unannounced.
    - The same whether or not a screen reader runs. Text that changes in an

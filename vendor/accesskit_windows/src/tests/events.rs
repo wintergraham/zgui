@@ -12,6 +12,7 @@ const TITLE: NodeId = NodeId(2);
 const STATUS: NodeId = NodeId(3);
 const LIST: NodeId = NodeId(4);
 const DIALOG: NodeId = NodeId(7);
+const FILTER: NodeId = NodeId(8);
 const ROWS: u64 = 60;
 
 fn text(id: NodeId, value: &str, nodes: &mut Vec<(NodeId, Node)>) -> Node {
@@ -23,6 +24,15 @@ fn text(id: NodeId, value: &str, nodes: &mut Vec<(NodeId, Node)>) -> Node {
     let mut node = Node::new(Role::Label);
     node.set_value(value);
     node.set_children(vec![run]);
+    node
+}
+
+fn field(id: NodeId, label: &str, nodes: &mut Vec<(NodeId, Node)>) -> Node {
+    let runs = text(id, "Filled", nodes);
+    let mut node = Node::new(Role::TextInput);
+    node.set_label(label);
+    node.set_value("Filled");
+    node.set_children(runs.children().to_vec());
     node
 }
 
@@ -66,6 +76,10 @@ fn view(second: bool) -> TreeUpdate {
         dialog.add_action(Action::Focus);
         nodes.push((DIALOG, dialog));
         children.push(DIALOG);
+        // A field among more new texts than raise a change.
+        let field = field(FILTER, "Filter", &mut nodes);
+        nodes.push((FILTER, field));
+        children.push(FILTER);
     }
     root.set_children(children);
     nodes.push((WINDOW, root));
@@ -92,14 +106,7 @@ fn few_new_texts() -> TreeUpdate {
     let again = text(NodeId(300), "Made again", &mut update.nodes);
     let mut alert = text(NodeId(301), "Alert", &mut update.nodes);
     alert.set_live(Live::Assertive);
-    let mut field = Node::new(Role::TextInput);
-    field.set_label("Field");
-    field.set_value("Filled");
-    field.set_children(
-        text(NodeId(302), "Filled", &mut update.nodes)
-            .children()
-            .to_vec(),
-    );
+    let field = field(NodeId(302), "Field", &mut update.nodes);
     update.nodes.extend([
         (NodeId(300), again),
         (NodeId(301), alert),
@@ -218,6 +225,7 @@ fn a_client_hears_what_changed_as_one_view_replaces_another() -> Result<()> {
         for event in [
             named(UIA_Text_TextChangedEventId.0, "Title 2"),
             named(UIA_Text_TextChangedEventId.0, "Saved"),
+            named(UIA_Text_TextChangedEventId.0, "Filter"),
             named(UIA_Text_TextChangedEventId.0, "Made again"),
             named(UIA_Text_TextChangedEventId.0, "Alert"),
             named(UIA_Text_TextChangedEventId.0, "Field"),
@@ -237,8 +245,16 @@ fn a_client_hears_what_changed_as_one_view_replaces_another() -> Result<()> {
             .iter()
             .filter(|(id, name)| {
                 *id == UIA_Text_TextChangedEventId.0
-                    && !["Title 2", "Saved", "Made again", "Alert", "Field", "Last"]
-                        .contains(&name.as_str())
+                    && ![
+                        "Title 2",
+                        "Saved",
+                        "Filter",
+                        "Made again",
+                        "Alert",
+                        "Field",
+                        "Last",
+                    ]
+                    .contains(&name.as_str())
             })
             .map(|(_, name)| name)
             .collect();
