@@ -90,6 +90,24 @@ WebView2 set it. 0.35.1 and upstream main still leave it out.
      same path as Narrator; an NVDA that reads such a window through MSAA
      instead takes the read-past-the-placeholder path.
 
+7. Text changes of few new elements, and of none removed
+   (`enqueue_text_changes` in `src/adapter.rs`). AccessKit raises
+   `Text_TextChanged` for every node whose text runs an update adds or
+   removes, so also for each label that is itself new or gone.
+   - Why: a view opening or closing raised one per label, up to some 560 at
+     once in Ask. With a client listening for text changes, UIA spends about a
+     millisecond of the window's thread on each: a freeze of about 0.3 s.
+   - Now at most `NEW_TEXTS` (4) of the elements new in one update raise one,
+     and removed ones, which no longer answer, none. A new field always does:
+     a screen reader follows what is edited. Not zero for the others: this adapter
+     raises no structure change, so a new message, or a paragraph made again
+     as its formatting changes, would otherwise come unannounced.
+   - The same whether or not a screen reader runs. Text that changes in an
+     element that stays, focus, live regions, dialogs, selection, names and
+     values are raised as before.
+   - Tested by `adapter::text_change_tests` (against AccessKit's rule, on
+     random trees) and `src/tests/events.rs` (through a UIA client).
+
 Run the crate's tests on Windows with
 `cargo test --manifest-path vendor/accesskit_windows/Cargo.toml --locked`.
 Upstream's `simple::focus` brings its window to the foreground, and fails

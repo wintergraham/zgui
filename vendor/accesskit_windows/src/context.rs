@@ -170,6 +170,11 @@ impl Context {
         result
     }
 
+    #[cfg(test)]
+    pub(crate) fn platform_node_count(&self) -> usize {
+        self.platform_nodes.lock().unwrap().len()
+    }
+
     pub(crate) fn remove_platform_node(&self, id: NodeId) {
         let mut platform_nodes = self.platform_nodes.lock().unwrap();
         platform_nodes.remove(&id);

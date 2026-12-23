@@ -3,7 +3,7 @@
 // the LICENSE-APACHE file) or the MIT license (found in
 // the LICENSE-MIT file), at your option.
 
-use accesskit::{ActionHandler, ActivationHandler};
+use accesskit::{ActionHandler, ActivationHandler, TreeUpdate};
 use once_cell::sync::Lazy;
 use std::{
     cell::RefCell,
@@ -30,6 +30,9 @@ use super::{
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// zgx patch: a tree update for the window's adapter, in a box.
+const UPDATE_MSG: u32 = WM_APP;
 
 static WINDOW_CLASS_ATOM: Lazy<u16> = Lazy::new(|| {
     let class_name = w!("AccessKitTest");
@@ -122,6 +125,16 @@ extern "system" fn wndproc(window: HWND, message: u32, wparam: WPARAM, lparam: L
                 |result| result.into(),
             )
         }
+        // zgx patch: `Scope::update`.
+        UPDATE_MSG => {
+            let state = unsafe { &*get_window_state(window) };
+            let update = unsafe { Box::from_raw(lparam.0 as *mut TreeUpdate) };
+            let events = state.adapter.borrow_mut().update_if_active(|| *update);
+            if let Some(events) = events {
+                events.raise();
+            }
+            LRESULT(0)
+        }
         WM_SETFOCUS | WM_EXITMENULOOP | WM_EXITSIZEMOVE => {
             update_window_focus_state(window, true);
             LRESULT(0)
@@ -177,6 +190,20 @@ impl Scope {
     pub(crate) fn show_and_focus_window(&self) {
         let _ = unsafe { ShowWindow(self.window.0, SW_SHOW) };
         let _ = unsafe { SetForegroundWindow(self.window.0) };
+    }
+
+    /// zgx patch: updates the window's tree and raises what that queues, on
+    /// the window's thread, as an application does.
+    pub(crate) fn update(&self, update: TreeUpdate) {
+        let update = Box::into_raw(Box::new(update));
+        unsafe {
+            SendMessageW(
+                self.window.0,
+                UPDATE_MSG,
+                None,
+                Some(LPARAM(update as isize)),
+            )
+        };
     }
 }
 
@@ -335,6 +362,7 @@ impl IUIAutomationFocusChangedEventHandler_Impl for FocusEventHandler_Impl {
 }
 
 mod cell_name;
+mod events;
 mod heading;
 mod simple;
 mod subclassed;
