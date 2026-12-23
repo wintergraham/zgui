@@ -37,6 +37,9 @@ struct AdapterChangeHandler<'a> {
     context: &'a Arc<Context>,
     queue: Vec<QueuedEvent>,
     text_changed: HashSet<NodeId>,
+    /// zgx patch: the nodes this update adds and those it removes
+    /// (`enqueue_text_changes`).
+    added_or_removed: HashSet<NodeId>,
     selection_changed: HashMap<NodeId, SelectionChanges>,
     /// zgx patch: whether a screen reader runs, read once for the update.
     screen_reader: bool,
@@ -48,6 +51,7 @@ impl<'a> AdapterChangeHandler<'a> {
             context,
             queue: Vec::new(),
             text_changed: HashSet::new(),
+            added_or_removed: HashSet::new(),
             selection_changed: HashMap::new(),
             screen_reader: crate::context::screen_reader(),
         }
@@ -65,23 +69,33 @@ impl AdapterChangeHandler<'_> {
         if !node.supports_text_ranges() || !self.wanted(UIA_Text_TextChangedEventId, None) {
             return;
         }
-        let id = node.id();
-        if self.text_changed.contains(&id) {
-            return;
-        }
-        let platform_node = self.context.get_or_create_platform_node(node.id());
-        let element: IRawElementProviderSimple = platform_node.into_interface();
+        self.text_changed.insert(node.id());
+    }
+
+    /// zgx patch: a text change for each node whose text changed, but none
+    /// for a node the update added or removed: its text came or went with
+    /// it, and did not change. A client has nothing of a new element to
+    /// bring up to date, and a removed one no longer answers. A view closing
+    /// or opening raised one for every label in it, hundreds at once, and
+    /// with a client listening each took UIA about a millisecond of the
+    /// window's thread.
+    fn enqueue_text_changes(&mut self) {
+        let changed = std::mem::take(&mut self.text_changed);
+        let events = changed
+            .into_iter()
+            .filter(|id| !self.added_or_removed.contains(id))
+            .map(|id| QueuedEvent::Simple {
+                element: self
+                    .context
+                    .get_or_create_platform_node(id)
+                    .into_interface(),
+                event_id: UIA_Text_TextChangedEventId,
+            })
+            .collect::<Vec<_>>();
         // Text change events must come before selection change
         // events. It doesn't matter if text change events come
         // before other events.
-        self.queue.insert(
-            0,
-            QueuedEvent::Simple {
-                element,
-                event_id: UIA_Text_TextChangedEventId,
-            },
-        );
-        self.text_changed.insert(id);
+        self.queue.splice(0..0, events);
     }
 
     fn insert_text_change_if_needed(&mut self, node: &Node) {
@@ -246,6 +260,7 @@ struct SelectionChanges {
 
 impl TreeChangeHandler for AdapterChangeHandler<'_> {
     fn node_added(&mut self, node: &Node) {
+        self.added_or_removed.insert(node.id());
         self.insert_text_change_if_needed(node);
         if filter(node) != FilterResult::Include {
             return;
@@ -355,6 +370,7 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
     }
 
     fn node_removed(&mut self, node: &Node) {
+        self.added_or_removed.insert(node.id());
         self.insert_text_change_if_needed(node);
         self.context.remove_platform_node(node.id());
         if filter(node) != FilterResult::Include {
@@ -493,6 +509,7 @@ impl Adapter {
                 let mut handler = AdapterChangeHandler::new(context);
                 let mut tree = context.tree.write().unwrap();
                 tree.update_and_process_changes(update_factory(), &mut handler);
+                handler.enqueue_text_changes();
                 handler.enqueue_selection_changes(&tree);
                 // zgx patch: only what a client listens for (`Context::wanted`).
                 let queue = std::mem::take(&mut handler.queue);
@@ -884,5 +901,228 @@ mod placeholder_tests {
         assert!(matches!(adapter.state, State::Active(_)));
         // SAFETY: the window made above.
         unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+}
+
+/// zgx patch: text changes are raised for elements whose text changed, not
+/// for those an update adds or removes (`enqueue_text_changes`).
+#[cfg(test)]
+mod text_change_tests {
+    use super::*;
+    use accesskit::ActionRequest;
+    use windows::core::Interface;
+
+    struct NoActions;
+    impl ActionHandler for NoActions {
+        fn do_action(&mut self, _request: ActionRequest) {}
+    }
+
+    /// The nodes AccessKit's own rule raises a text change for: any whose
+    /// runs an update adds, removes or changes, itself new or gone or not.
+    #[derive(Default)]
+    struct Upstream {
+        changed: HashSet<NodeId>,
+        added: HashSet<NodeId>,
+        removed: HashSet<NodeId>,
+    }
+    impl Upstream {
+        fn run(&mut self, node: &Node) {
+            if node.role() == Role::TextRun
+                && let Some(parent) = node.filtered_parent(&filter)
+                && parent.supports_text_ranges()
+            {
+                self.changed.insert(parent.id());
+            }
+        }
+    }
+    impl TreeChangeHandler for Upstream {
+        fn node_added(&mut self, node: &Node) {
+            self.added.insert(node.id());
+            self.run(node);
+        }
+        fn node_updated(&mut self, old_node: &Node, new_node: &Node) {
+            if old_node.raw_value() != new_node.raw_value() {
+                self.run(new_node);
+            }
+        }
+        fn focus_moved(&mut self, _old_node: Option<&Node>, _new_node: Option<&Node>) {}
+        fn node_removed(&mut self, node: &Node) {
+            self.removed.insert(node.id());
+            self.run(node);
+        }
+    }
+
+    /// A small xorshift: the same trees every run.
+    struct Random(u64);
+    impl Random {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    const ROOT: LocalNodeId = LocalNodeId(1);
+    /// A window of texts: `texts[i]`, when there, is label (or document,
+    /// field or terminal) `i` with a text run for each of its parts.
+    type Texts = Vec<Option<Vec<String>>>;
+
+    fn snapshot(texts: &Texts) -> TreeUpdate {
+        let mut nodes = Vec::new();
+        let mut root = NodeProvider::new(Role::Window);
+        for (index, runs) in texts.iter().enumerate() {
+            let Some(runs) = runs else { continue };
+            let id = LocalNodeId(100 * (index as u64 + 1));
+            root.push_child(id);
+            let mut node = NodeProvider::new(match index % 4 {
+                0 | 1 => Role::Label,
+                2 => Role::Document,
+                _ => Role::Terminal,
+            });
+            for (at, text) in runs.iter().enumerate() {
+                let run = LocalNodeId(id.0 + 1 + at as u64);
+                node.push_child(run);
+                let mut provider = NodeProvider::new(Role::TextRun);
+                provider.set_character_lengths(vec![1; text.len()]);
+                provider.set_value(text.as_str());
+                nodes.push((run, provider));
+            }
+            nodes.push((id, node));
+        }
+        nodes.push((ROOT, root));
+        TreeUpdate {
+            nodes,
+            tree: Some(TreeData::new(ROOT)),
+            tree_id: TreeId::ROOT,
+            focus: ROOT,
+        }
+    }
+
+    fn change(random: &mut Random, texts: &mut Texts) {
+        for text in texts.iter_mut() {
+            match random.below(6) {
+                0 => *text = None,
+                1 => {
+                    let runs = 1 + random.below(3);
+                    *text = Some((0..runs).map(|_| format!("t{}", random.below(3))).collect());
+                }
+                2 => {
+                    if let Some(runs) = text {
+                        runs.push("more".into());
+                    }
+                }
+                3 => {
+                    if let Some(runs) = text
+                        && runs.len() > 1
+                    {
+                        runs.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn context(tree: Tree) -> Arc<Context> {
+        Context::new(
+            HWND::default().into(),
+            tree,
+            Arc::new(ActionHandlerWrapper::new(NoActions)),
+            false,
+        )
+    }
+
+    /// The nodes `update` queues a text change for, in `context`'s tree.
+    fn text_changes(
+        context: &Arc<Context>,
+        update: TreeUpdate,
+        screen_reader: bool,
+    ) -> Vec<NodeId> {
+        let mut handler = AdapterChangeHandler::new(context);
+        handler.screen_reader = screen_reader;
+        let mut tree = context.tree.write().unwrap();
+        tree.update_and_process_changes(update, &mut handler);
+        handler.enqueue_text_changes();
+        handler
+            .queue
+            .iter()
+            .filter_map(|event| match event {
+                QueuedEvent::Simple { element, event_id }
+                    if *event_id == UIA_Text_TextChangedEventId =>
+                {
+                    let node: windows::core::ComObject<PlatformNode> =
+                        element.cast_object().unwrap();
+                    node.node_id
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_texts_that_stay_are_raised_as_upstream_raises_them() {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let (mut raised, mut dropped) = (0, 0);
+        for round in 0..400 {
+            let mut texts: Texts = vec![None; 1 + random.below(24) as usize];
+            change(&mut random, &mut texts);
+            let context = context(Tree::new(snapshot(&texts), true));
+            let mut reference = Tree::new(snapshot(&texts), true);
+            // A client listening, or a screen reader with none advised.
+            let screen_reader = round % 2 == 0;
+            if !screen_reader {
+                context.advise(&[UIA_Text_TextChangedEventId.0], true);
+            }
+            for _ in 0..4 {
+                let before = texts.clone();
+                change(&mut random, &mut texts);
+                let mut upstream = Upstream::default();
+                reference.update_and_process_changes(snapshot(&texts), &mut upstream);
+                let mut now = text_changes(&context, snapshot(&texts), screen_reader);
+                now.sort();
+                let mut expected: Vec<_> = upstream
+                    .changed
+                    .iter()
+                    .copied()
+                    .filter(|id| !upstream.added.contains(id) && !upstream.removed.contains(id))
+                    .collect();
+                expected.sort();
+                assert_eq!(now, expected);
+                // And straight from the texts: one for each that stayed and differs.
+                let differ = before
+                    .iter()
+                    .zip(&texts)
+                    .filter(|(a, b)| a.is_some() && b.is_some() && a != b)
+                    .count();
+                assert_eq!(now.len(), differ);
+                raised += now.len();
+                dropped += upstream.changed.len() - now.len();
+            }
+        }
+        assert!(raised > 1000 && dropped > 1000, "{raised} {dropped}");
+    }
+
+    #[test]
+    fn a_view_closing_as_another_opens_raises_only_the_text_that_changed() {
+        let mut texts: Texts = vec![None; 802];
+        for text in &mut texts[..400] {
+            *text = Some(vec!["row".into()]);
+        }
+        texts[800] = Some(vec!["Page 1".into()]);
+        let context = context(Tree::new(snapshot(&texts), true));
+        context.advise(&[UIA_Text_TextChangedEventId.0], true);
+        texts.swap_with_slice(&mut {
+            let mut other: Texts = vec![None; 802];
+            for text in &mut other[400..800] {
+                *text = Some(vec!["row".into()]);
+            }
+            other[800] = Some(vec!["Page 2".into()]);
+            other
+        });
+        assert_eq!(text_changes(&context, snapshot(&texts), false).len(), 1);
+        // The rows removed are let go, not made again to raise an event from:
+        // what is left is the window and the text that changed.
+        assert_eq!(context.platform_node_count(), 2);
     }
 }
