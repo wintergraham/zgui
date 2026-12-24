@@ -684,6 +684,53 @@ fn drags_cross_windows_and_tear_off() {
     assert!(source.input.take_drag_ended().unwrap().outside);
 }
 
+/// The keyboard going to one of the window's own native views mid-drag (a
+/// page shown by the tab the drag hovers) leaves the drag be, to be torn off
+/// or dropped; the window losing it to another app still cancels it.
+#[test]
+fn a_drag_outlives_the_keyboard_moving_within_its_window() {
+    let mut ui = Ui::new(300., 200.);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let (ended, outside, blurred) = (log.clone(), log.clone(), log.clone());
+    let view = ui.mount(
+        row()
+            .child(
+                div()
+                    .size(100., 40.)
+                    .on_drag(|| Card(4))
+                    .on_drag_end(move |_: &Card, accepted| {
+                        ended.borrow_mut().push(format!("end:{accepted}"))
+                    })
+                    .on_drag_outside(move |_: &Card, _| {
+                        outside.borrow_mut().push("outside".to_owned())
+                    }),
+            )
+            .child(button().id("field").size(100., 40.).on_event(move |cx| {
+                if matches!(cx.event, InputEvent::Blur) {
+                    blurred.borrow_mut().push("blur".to_owned())
+                }
+            })),
+    );
+    ui.prepare_frame();
+    let field = ui.scene.borrow().children(view.node())[1];
+    down(&ui, 10., 10.);
+    moved(&ui, 30., 10.);
+    assert!(ui.input.is_dragging());
+    ui.input.focus(&ui.scene, Some(field));
+    ui.input.blur_keeping_pointer(&ui.scene);
+    assert!(ui.input.is_dragging());
+    assert_eq!(*log.borrow(), ["blur"]);
+    moved(&ui, 40., 60.);
+    ui.input.end_drag_elsewhere(&ui.scene, false, true);
+    assert_eq!(*log.borrow(), ["blur", "end:false", "outside"]);
+    log.borrow_mut().clear();
+    down(&ui, 10., 10.);
+    moved(&ui, 30., 10.);
+    pointer(&ui, InputEvent::Blur);
+    assert!(!ui.input.is_dragging());
+    assert!(log.borrow().contains(&"end:false".to_owned()));
+}
+
 /// A source whose drag moves its window says so as it starts
 /// (`drag_moves_window`), for the value it carries.
 #[test]
