@@ -70,6 +70,10 @@ pub(crate) fn chose(
             .join(" "),
         kind: kind(info.device_type),
     };
+    SOFTWARE.store(
+        on_processor(info),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut slot = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
     let own_swap_chain = slot.as_ref().and_then(|used| used.own_swap_chain);
     *slot = Some(InUse {
@@ -94,6 +98,51 @@ pub(crate) fn presenting(own_swap_chain: bool) {
     }
 }
 
+static SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether zgx draws on the processor (WARP, lavapipe), as of the last device
+/// it made: every frame then takes the time of several cores, so a host can
+/// draw fewer (`FrameClock::set_max_rate`).
+pub fn draws_in_software() -> bool {
+    SOFTWARE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether an adapter is the processor. WARP's second entry (`is_software`)
+/// doesn't say so, but has its name.
+pub(crate) fn on_processor(info: &wgpu::AdapterInfo) -> bool {
+    info.device_type == wgpu::DeviceType::Cpu
+        || (info.vendor == 0x1414 && info.name.contains("Basic Render Driver"))
+}
+
+/// Windows: whether DXGI lists a GPU. Opens no device.
+#[cfg(windows)]
+pub(crate) fn lists_gpu() -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    // SAFETY: Plain DXGI calls on objects made here; only read.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return false;
+        };
+        (0..)
+            .map_while(|i| factory.EnumAdapters1(i).ok())
+            .any(|adapter| adapter.GetDesc1().is_ok_and(|desc| !is_software(&desc)))
+    }
+}
+
+/// Without a GPU, DXGI lists WARP twice, once claiming to be hardware.
+#[cfg(windows)]
+fn is_software(desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1) -> bool {
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
+    let len = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..len]);
+    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        || (desc.VendorId == 0x1414 && name.contains("Basic Render Driver"))
+}
+
 /// The adapter zgx draws with, once it made a device.
 pub fn in_use() -> Option<InUse> {
     IN_USE.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -107,7 +156,7 @@ pub fn in_use() -> Option<InUse> {
 #[cfg(windows)]
 pub(crate) fn low_power_gpu_drives_no_display() -> bool {
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS,
         DXGI_GPU_PREFERENCE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
         DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter1, IDXGIFactory6,
     };
@@ -126,17 +175,7 @@ pub(crate) fn low_power_gpu_drives_no_display() -> bool {
                 })
                 .find_map(|adapter| {
                     let desc = adapter.GetDesc1().ok()?;
-                    let len = desc
-                        .Description
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(desc.Description.len());
-                    let name = String::from_utf16_lossy(&desc.Description[..len]);
-                    // Without a GPU, DXGI lists WARP twice, once claiming to be
-                    // hardware.
-                    let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
-                        || (desc.VendorId == 0x1414 && name.contains("Basic Render Driver"));
-                    (!software).then_some((adapter, desc.AdapterLuid))
+                    (!is_software(&desc)).then_some((adapter, desc.AdapterLuid))
                 })
         };
         let (Some((low, low_luid)), Some((high, high_luid))) = (

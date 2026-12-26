@@ -3093,6 +3093,17 @@ impl GpuContext {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
+    /// Whether it draws on the processor.
+    pub fn is_software(&self) -> bool {
+        system::on_processor(&self.inner.info)
+    }
+    /// Windows: whether it draws on the processor though the system lists a
+    /// GPU and `ZGX_GPU_SOFTWARE` didn't ask for that: made while a driver was
+    /// resetting or being updated, when only WARP opened.
+    #[cfg(windows)]
+    pub fn could_use_gpu(&self) -> bool {
+        self.is_software() && !software_only() && system::lists_gpu()
+    }
     /// Lose the device, as a driver reset would: for tests of recovery.
     pub fn debug_lose_device(&self) {
         self.inner.device.destroy();

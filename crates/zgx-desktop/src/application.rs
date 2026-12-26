@@ -1491,6 +1491,11 @@ struct Host {
     /// When to try making a renderer again after the GPU device was lost
     /// (`recover_renderer`), while none could be made.
     renderer_retry: Option<std::time::Instant>,
+    /// Windows: while it draws on the processor, when to look for a GPU
+    /// again, and how many times one that was listed didn't open
+    /// (`return_to_gpu`).
+    #[cfg(windows)]
+    gpu_return: Option<(std::time::Instant, u32)>,
     /// Windows: when next to ask whether the compositor has shown any of the
     /// window's presents (`GpuRenderer::presents_never_shown`); None once it has.
     #[cfg(windows)]
@@ -1903,6 +1908,8 @@ impl Host {
             renderer: None,
             renderer_retry: None,
             #[cfg(windows)]
+            gpu_return: None,
+            #[cfg(windows)]
             shown_check: Some(std::time::Instant::now() + SHOWN_CHECK_EVERY),
             #[cfg(windows)]
             filter_check: std::time::Instant::now(),
@@ -2249,6 +2256,8 @@ impl Host {
         {
             self.recover_renderer();
         }
+        #[cfg(windows)]
+        self.return_to_gpu();
         match self.draw_frame() {
             // Whatever failed while the device is lost (a swap chain call
             // that reported the loss its own way) is the loss too.
@@ -3082,6 +3091,46 @@ impl Host {
         if let Some(window) = &self.window {
             window.request_redraw();
         }
+    }
+    /// A device lost to a driver reset or update is replaced at once
+    /// (`recover_renderer`), often before the GPU can be opened again. DXGI's
+    /// software adapter then stood in, and the window drew on every core of
+    /// the processor until the app was restarted. Looked at as frames are
+    /// drawn, so a still window costs nothing.
+    #[cfg(windows)]
+    fn return_to_gpu(&mut self) {
+        use std::time::{Duration, Instant};
+        /// How long a driver gets to come back, and how often to look while
+        /// the system lists no GPU.
+        const SETTLES: Duration = Duration::from_secs(3);
+        const LOOK: Duration = Duration::from_secs(30);
+        /// A GPU that is listed and still doesn't open (too old for Direct3D
+        /// 12) isn't tried for good: each try makes the renderer again.
+        const TRIES: u32 = 6;
+        let Some(context) = self.renderer.as_ref().map(GpuRenderer::context) else {
+            return;
+        };
+        if !context.is_software() {
+            self.gpu_return = None;
+            return;
+        }
+        let now = Instant::now();
+        let (at, tries) = *self.gpu_return.get_or_insert((now + SETTLES, 0));
+        if now < at || tries >= TRIES {
+            return;
+        }
+        if !context.could_use_gpu() {
+            self.gpu_return = Some((now + LOOK, tries));
+            return;
+        }
+        self.gpu_return = Some((now + LOOK * 2u32.pow(tries), tries + 1));
+        eprintln!("zgx: drawing on the processor though there is a GPU; trying it");
+        self.context
+            .windows
+            .gpu_contexts
+            .borrow_mut()
+            .retain(|context| !context.is_software());
+        self.recover_renderer();
     }
     /// The GPU device was lost (a driver reset, a GPU removed): a renderer
     /// on a new context, its text and background set up again, and the
