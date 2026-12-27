@@ -12,8 +12,8 @@ use std::{
 
 /// The scripts' entry: `--scripts <dir>`'s `app.luau`; shipped in a macOS
 /// app bundle (`<name>.app/Contents/MacOS/<executable>`), the bundle's
-/// `Contents/Resources/<executable>/app.luau` when it has one; otherwise
-/// `checkout`'s.
+/// `Contents/Resources/<executable>/app.luau` when it has one, or its
+/// `Contents/Resources/monitor/app.luau`; otherwise `checkout`'s.
 pub fn script(args: &[String], exe: Option<&Path>, checkout: &Path) -> PathBuf {
     if let Some(dir) = args
         .iter()
@@ -28,11 +28,14 @@ pub fn script(args: &[String], exe: Option<&Path>, checkout: &Path) -> PathBuf {
         let bundled = macos.file_name()? == "MacOS"
             && contents.file_name()? == "Contents"
             && contents.parent()?.extension()? == "app";
-        let path = contents
-            .join("Resources")
-            .join(exe.file_name()?)
-            .join("app.luau");
-        (bundled && path.exists()).then_some(path)
+        if !bundled {
+            return None;
+        }
+        let resources = contents.join("Resources");
+        [exe.file_name()?, "monitor".as_ref()]
+            .into_iter()
+            .map(|name| resources.join(name).join("app.luau"))
+            .find(|path| path.exists())
     });
     shipped.unwrap_or_else(|| checkout.join("app.luau"))
 }
@@ -60,6 +63,8 @@ pub struct Labels {
     pub names: HashMap<i32, Rc<str>>,
     /// An app's pid, what it counts and how many.
     pub counts: Vec<(i32, Rc<str>, f32)>,
+    /// A process and a tab it draws, where it draws several.
+    pub tabs: Vec<(i32, Rc<str>)>,
 }
 
 /// What one labels file says.
@@ -69,6 +74,8 @@ pub struct Said {
     pub names: Vec<(i32, Rc<str>)>,
     /// `#\t<label>\t<count>` lines.
     pub counts: Vec<(Rc<str>, f32)>,
+    /// `@\t<pid>\t<title>` lines.
+    pub tabs: Vec<(i32, Rc<str>)>,
 }
 
 /// One labels file's lines. Other lines are skipped.
@@ -82,6 +89,13 @@ pub fn parse(text: &str) -> Said {
                 && count.is_finite()
             {
                 said.counts.push((label.into(), count));
+            }
+        } else if let Some(tab) = line.strip_prefix("@\t") {
+            if let Some((pid, title)) = tab.split_once('\t')
+                && let Ok(pid) = pid.parse::<i32>()
+                && pid > 0
+            {
+                said.tabs.push((pid, title.into()));
             }
         } else if let Some((pid, label)) = line.split_once('\t')
             && let Ok(pid) = pid.parse::<i32>()
@@ -163,9 +177,15 @@ impl LabelReader {
                 self.files.insert(owner, File { written, said });
             }
             let file = &self.files[&owner];
+            let named = |pid: i32| matches!(process(pid), Process::Started(started) if started <= file.written);
             for (pid, label) in &file.said.names {
-                if matches!(process(*pid), Process::Started(started) if started <= file.written) {
+                if named(*pid) {
                     labels.names.insert(*pid, label.clone());
+                }
+            }
+            for (pid, title) in &file.said.tabs {
+                if named(*pid) {
+                    labels.tabs.push((*pid, title.clone()));
                 }
             }
             for (label, count) in &file.said.counts {

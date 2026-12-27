@@ -133,14 +133,14 @@ fn localized_with_app(english: &str) -> Option<String> {
 }
 #[cfg(target_os = "macos")]
 fn localized_some(english: &str) -> Option<String> {
-    LOCALIZER.with_borrow(|l| l.clone()).and_then(|l| l(english))
+    LOCALIZER
+        .with_borrow(|l| l.clone())
+        .and_then(|l| l(english))
 }
 impl AppMenu {
-    /// The label of the application menu's own items: a menu so titled is
-    /// not a menu of its own on macOS, its entries lead the application
-    /// menu (About, Settings…), above Services, Hide and Quit. Elsewhere it
-    /// is an ordinary menu.
-    pub const APPLICATION: &'static str = "Application";
+    /// The title of the app's own items in macOS's application menu
+    /// ([`APPLICATION_MENU`]).
+    pub const APPLICATION: &'static str = APPLICATION_MENU;
     /// A menu titled `label` holding `entries`.
     pub fn new(label: impl Into<String>, entries: impl IntoIterator<Item = AppMenuEntry>) -> Self {
         Self {
@@ -176,15 +176,9 @@ pub enum StandardItem {
     Paste,
     /// Selects everything in the focused view.
     SelectAll,
-<<<<<<< HEAD
-    /// Enters or leaves full screen: on macOS AppKit's own item, sent to the
-    /// key window, which retitles it "Exit Full Screen" while it is.
-||||||| d919995ea
-=======
     /// Enters or leaves full screen. On macOS AppKit's own item, sent to
     /// the key window, which titles it Enter or Exit Full Screen as it is
     /// (⌃⌘F); elsewhere it toggles the focused window.
->>>>>>> v0.4.1
     ToggleFullScreen,
 }
 impl StandardItem {
@@ -197,12 +191,7 @@ impl StandardItem {
             Self::Copy => "Copy",
             Self::Paste => "Paste",
             Self::SelectAll => "Select All",
-<<<<<<< HEAD
-            Self::ToggleFullScreen => "Enter Full Screen",
-||||||| d919995ea
-=======
             Self::ToggleFullScreen => "Toggle Full Screen",
->>>>>>> v0.4.1
         }
     }
     /// Its shortcut, as [`MenuAccelerator`] names one (macOS's).
@@ -565,8 +554,11 @@ fn entries(
                     .disabled(!enabled)
                     .on_click(move || dispatch(action.clone()))
             }
-            AppMenuEntry::Submenu(menu) => compose::submenu(localized(&menu.label), cx.state(false))
-                .children(self::entries(cx, menu.entries, dispatch.clone())),
+            AppMenuEntry::Submenu(menu) => compose::submenu(
+                localized(&menu.label),
+                cx.state(false),
+            )
+            .children(self::entries(cx, menu.entries, dispatch.clone())),
             // As zgx's separator draws one, in the theme's divider colour.
             AppMenuEntry::Separator => compose::row()
                 .h(1.)
@@ -795,31 +787,24 @@ fn binds_zoom_keys(menus: &[AppMenu]) -> bool {
 /// standard edit items and nested submenus.
 #[cfg(target_os = "macos")]
 fn native_submenu(model: &AppMenu) -> Result<muda::Submenu, AppMenuError> {
-<<<<<<< HEAD
     let menu = muda::Submenu::new(localized(&model.label), true);
-    append_entries(&menu, &model.entries)?;
-    Ok(menu)
-}
-/// Appends `entries` to the AppKit menu `menu`.
-||||||| d919995ea
-    let menu = muda::Submenu::new(&model.label, true);
-    for entry in &model.entries {
-=======
-    let menu = muda::Submenu::new(&model.label, true);
     append_entries(&menu, &model.entries)?;
     Ok(menu)
 }
 
 /// A Window menu holding `entries`, AppKit's items around them: Minimize
 /// and Zoom over them, Bring All to Front under, as AppKit apps have them.
-/// One the app put there itself (by its title, or Minimize's ⌘M) is left
-/// to the app's, not shown twice.
+/// One the app put there itself (by its title, in English or as the app's
+/// localizer has it, or Minimize's ⌘M) is left to the app's, not shown
+/// twice.
 #[cfg(target_os = "macos")]
 fn window_submenu(entries: &[AppMenuEntry]) -> Result<muda::Submenu, AppMenuError> {
     let has = |title: &str, shortcut: Option<&str>| {
+        let shown = localized(title);
         entries.iter().any(|entry| {
             matches!(entry, AppMenuEntry::Item { label, accelerator, .. }
             if label == title
+                || *label == shown
                 || shortcut.is_some_and(|shortcut| {
                     accelerator.as_ref().is_some_and(|a| a.label() == shortcut)
                 }))
@@ -827,14 +812,19 @@ fn window_submenu(entries: &[AppMenuEntry]) -> Result<muda::Submenu, AppMenuErro
     };
     let mut over = Vec::new();
     if !has("Minimize", Some("Super+M")) {
-        over.push(muda::PredefinedMenuItem::minimize(None));
+        over.push(muda::PredefinedMenuItem::minimize(
+            localized_some("Minimize").as_deref(),
+        ));
     }
     if !has("Zoom", None) {
-        over.push(muda::PredefinedMenuItem::maximize(Some("Zoom")));
+        over.push(muda::PredefinedMenuItem::maximize(Some(&localized("Zoom"))));
     }
-    let under = (!has("Bring All to Front", None))
-        .then(|| muda::PredefinedMenuItem::bring_all_to_front(None));
-    let menu = muda::Submenu::new("Window", true);
+    let under = (!has("Bring All to Front", None)).then(|| {
+        muda::PredefinedMenuItem::bring_all_to_front(
+            localized_some("Bring All to Front").as_deref(),
+        )
+    });
+    let menu = muda::Submenu::new(localized("Window"), true);
     let separator = |menu: &muda::Submenu| {
         menu.append(&muda::PredefinedMenuItem::separator())
             .map_err(|e| AppMenuError(e.to_string()))
@@ -857,7 +847,6 @@ fn window_submenu(entries: &[AppMenuEntry]) -> Result<muda::Submenu, AppMenuErro
 }
 
 /// `entries` added to `menu`, in order.
->>>>>>> v0.4.1
 #[cfg(target_os = "macos")]
 fn append_entries(menu: &muda::Submenu, entries: &[AppMenuEntry]) -> Result<(), AppMenuError> {
     for entry in entries {
@@ -897,7 +886,6 @@ fn append_entries(menu: &muda::Submenu, entries: &[AppMenuEntry]) -> Result<(), 
             }
             AppMenuEntry::Submenu(child) => menu.append(&native_submenu(child)?),
             AppMenuEntry::Separator => menu.append(&muda::PredefinedMenuItem::separator()),
-<<<<<<< HEAD
             AppMenuEntry::Standard(item) => {
                 let title = localized_some(item.label());
                 let title = title.as_deref();
@@ -908,34 +896,12 @@ fn append_entries(menu: &muda::Submenu, entries: &[AppMenuEntry]) -> Result<(), 
                     StandardItem::Copy => muda::PredefinedMenuItem::copy(title),
                     StandardItem::Paste => muda::PredefinedMenuItem::paste(title),
                     StandardItem::SelectAll => muda::PredefinedMenuItem::select_all(title),
+                    // AppKit retitles it Exit Full Screen while the window is.
                     StandardItem::ToggleFullScreen => {
-                        muda::PredefinedMenuItem::fullscreen(Some(title.unwrap_or(item.label())))
+                        muda::PredefinedMenuItem::fullscreen(Some(&localized("Enter Full Screen")))
                     }
                 })
             }
-||||||| d919995ea
-            AppMenuEntry::Standard(item) => menu.append(&match item {
-                StandardItem::Undo => muda::PredefinedMenuItem::undo(None),
-                StandardItem::Redo => muda::PredefinedMenuItem::redo(None),
-                StandardItem::Cut => muda::PredefinedMenuItem::cut(None),
-                StandardItem::Copy => muda::PredefinedMenuItem::copy(None),
-                StandardItem::Paste => muda::PredefinedMenuItem::paste(None),
-                StandardItem::SelectAll => muda::PredefinedMenuItem::select_all(None),
-            }),
-=======
-            AppMenuEntry::Standard(item) => menu.append(&match item {
-                StandardItem::Undo => muda::PredefinedMenuItem::undo(None),
-                StandardItem::Redo => muda::PredefinedMenuItem::redo(None),
-                StandardItem::Cut => muda::PredefinedMenuItem::cut(None),
-                StandardItem::Copy => muda::PredefinedMenuItem::copy(None),
-                StandardItem::Paste => muda::PredefinedMenuItem::paste(None),
-                StandardItem::SelectAll => muda::PredefinedMenuItem::select_all(None),
-                // AppKit retitles it Exit Full Screen while the window is.
-                StandardItem::ToggleFullScreen => {
-                    muda::PredefinedMenuItem::fullscreen(Some("Enter Full Screen"))
-                }
-            }),
->>>>>>> v0.4.1
         };
         result.map_err(|e| AppMenuError(e.to_string()))?;
     }
@@ -978,24 +944,15 @@ pub(crate) struct NativeMenu {
     /// The Window menu AppKit keeps: the app's own (titled "Window"), else
     /// a standard one after the app's menus.
     window: Option<muda::Submenu>,
-<<<<<<< HEAD
-    /// The app's menu titled "Help", where AppKit adds its menu search.
-||||||| d919995ea
-=======
     /// The app's menu titled "Help", which AppKit makes its help menu: it
     /// holds the menu bar's search.
->>>>>>> v0.4.1
     help: Option<muda::Submenu>,
     /// The standard edit items it has, whose shortcuts zgx's view takes.
     standard: Vec<StandardItem>,
     /// The model it shows.
     model: Vec<AppMenu>,
-<<<<<<< HEAD
     /// The localizer's generation it was built with (`set_menu_localizer`).
     generation: u64,
-||||||| d919995ea
-=======
->>>>>>> v0.4.1
 }
 /// `menus` with every item untitled, enabled and unchecked: two models of one
 /// shape differ only in their items' titles and states.
@@ -1032,16 +989,11 @@ fn shape(menus: &[AppMenu]) -> Vec<AppMenu> {
 impl NativeMenu {
     /// Shows `menus` in place when they differ from what it shows only in
     /// its items' titles and states (a page's Back turning on, Pin Tab
-    /// becoming Unpin Tab): the items change and the bar stays. Installing a new main menu instead
-    /// makes AppKit draw the whole bar again, a flash across it. Whether it
-    /// could.
+    /// becoming Unpin Tab): the items change and the bar stays. Installing a
+    /// new main menu instead makes AppKit draw the whole bar again, a flash
+    /// across it, as a changed localizer has to. Whether it could.
     pub(crate) fn update_states(&mut self, menus: &[AppMenu]) -> bool {
-<<<<<<< HEAD
         if shape(&self.model) != shape(menus) || self.generation != LOCALIZER_GENERATION.get() {
-||||||| d919995ea
-=======
-        if shape(&self.model) != shape(menus) {
->>>>>>> v0.4.1
             return false;
         }
         type Wanted = std::collections::HashMap<String, (String, bool, Option<bool>)>;
@@ -1110,17 +1062,6 @@ impl NativeMenu {
         // its title with the process name. Keep user menus in subsequent slots,
         // including after dynamic model replacement.
         let application = muda::Submenu::new("Application", true);
-<<<<<<< HEAD
-        // The app's own items lead it (`AppMenu::APPLICATION`).
-        if let Some(own) = menus.iter().find(|m| m.label == AppMenu::APPLICATION) {
-            append_entries(&application, &own.entries)?;
-            if !own.entries.is_empty() {
-                application
-                    .append(&muda::PredefinedMenuItem::separator())
-                    .map_err(|e| AppMenuError(e.to_string()))?;
-            }
-||||||| d919995ea
-=======
         // The app's own items first (`APPLICATION_MENU`), as AppKit apps
         // have About and Settings… over Services.
         if let Some(own) = menus
@@ -1131,7 +1072,6 @@ impl NativeMenu {
             application
                 .append(&muda::PredefinedMenuItem::separator())
                 .map_err(|e| AppMenuError(e.to_string()))?;
->>>>>>> v0.4.1
         }
         application
             .append_items(&[
@@ -1150,46 +1090,15 @@ impl NativeMenu {
         menu.append(&application)
             .map_err(|e| AppMenuError(e.to_string()))?;
         let mut window = None;
-<<<<<<< HEAD
-        // AppKit puts its menu search in the Help menu.
-||||||| d919995ea
-=======
->>>>>>> v0.4.1
         let mut help = None;
         let find = !binds_find_keys(menus);
         let zoom = !binds_zoom_keys(menus);
-<<<<<<< HEAD
-        for model in menus.iter().filter(|m| m.label != AppMenu::APPLICATION) {
-            let submenu = if model.label == "Window" {
-                // The app's Window menu keeps the standard items around its
-                // own: Minimize and Zoom above, Bring All to Front below.
-                let submenu = muda::Submenu::new(localized("Window"), true);
-                submenu
-                    .append_items(&[
-                        &muda::PredefinedMenuItem::minimize(localized_some("Minimize").as_deref()),
-                        &muda::PredefinedMenuItem::maximize(Some(&localized("Zoom"))),
-                        &muda::PredefinedMenuItem::separator(),
-                    ])
-                    .map_err(|e| AppMenuError(e.to_string()))?;
-                append_entries(&submenu, &model.entries)?;
-                submenu
-                    .append_items(&[
-                        &muda::PredefinedMenuItem::separator(),
-                        &muda::PredefinedMenuItem::bring_all_to_front(localized_some("Bring All to Front").as_deref()),
-                    ])
-                    .map_err(|e| AppMenuError(e.to_string()))?;
-                submenu
-||||||| d919995ea
-        for model in menus {
-            let submenu = native_submenu(model)?;
-=======
         for model in menus {
             if model.label == APPLICATION_MENU {
                 continue;
             }
             let submenu = if model.label == "Window" {
                 window_submenu(&model.entries)?
->>>>>>> v0.4.1
             } else {
                 native_submenu(model)?
             };
@@ -1228,29 +1137,7 @@ impl NativeMenu {
         // Every Mac app has a Window menu: AppKit lists the app's windows in
         // it (with its tabs' commands, and tiling), and ⌘` cycles them.
         if window.is_none() {
-<<<<<<< HEAD
-            let standard = muda::Submenu::new(localized("Window"), true);
-            standard
-                .append_items(&[
-                    &muda::PredefinedMenuItem::minimize(localized_some("Minimize").as_deref()),
-                    &muda::PredefinedMenuItem::maximize(Some(&localized("Zoom"))),
-                    &muda::PredefinedMenuItem::separator(),
-                    &muda::PredefinedMenuItem::bring_all_to_front(localized_some("Bring All to Front").as_deref()),
-                ])
-                .map_err(|e| AppMenuError(e.to_string()))?;
-||||||| d919995ea
-            let standard = muda::Submenu::new("Window", true);
-            standard
-                .append_items(&[
-                    &muda::PredefinedMenuItem::minimize(None),
-                    &muda::PredefinedMenuItem::maximize(Some("Zoom")),
-                    &muda::PredefinedMenuItem::separator(),
-                    &muda::PredefinedMenuItem::bring_all_to_front(None),
-                ])
-                .map_err(|e| AppMenuError(e.to_string()))?;
-=======
             let standard = window_submenu(&[])?;
->>>>>>> v0.4.1
             menu.append(&standard)
                 .map_err(|e| AppMenuError(e.to_string()))?;
             window = Some(standard);
@@ -1274,11 +1161,7 @@ impl NativeMenu {
             help,
             standard,
             model: menus.to_vec(),
-<<<<<<< HEAD
             generation: LOCALIZER_GENERATION.get(),
-||||||| d919995ea
-=======
->>>>>>> v0.4.1
         })
     }
     pub(crate) fn install(&self) {
@@ -1286,11 +1169,6 @@ impl NativeMenu {
         if let Some(window) = &self.window {
             window.set_as_windows_menu_for_nsapp();
         }
-<<<<<<< HEAD
-        if let Some(help) = &self.help {
-            help.set_as_help_menu_for_nsapp();
-||||||| d919995ea
-=======
         match &self.help {
             Some(help) => help.set_as_help_menu_for_nsapp(),
             // Not the last bar's, gone from this one.
@@ -1299,7 +1177,6 @@ impl NativeMenu {
                     objc2_app_kit::NSApplication::sharedApplication(mtm).setHelpMenu(None);
                 }
             }
->>>>>>> v0.4.1
         }
         services_menu_for_nsapp();
         list_open_windows();
@@ -1368,20 +1245,13 @@ fn menu_bar_services_item() -> Option<objc2::rc::Retained<objc2_app_kit::NSMenuI
         .mainMenu()?
         .itemAtIndex(0)?
         .submenu()?;
-<<<<<<< HEAD
-    // `NativeMenu::new`'s: the app's own items (`AppMenu::APPLICATION`) may
-    // come before it.
-    application.itemWithTitle(&objc2_foundation::NSString::from_str(&localized("Services")))
-||||||| d919995ea
-        .submenu()?
-        .itemAtIndex(0)
-=======
     // After the app's own items (`APPLICATION_MENU`), when it has some: the
     // last item so titled, as theirs come first.
+    let services = localized("Services");
     (0..application.numberOfItems())
         .rev()
         .filter_map(|i| application.itemAtIndex(i))
-        .find(|item| item.title().to_string() == "Services")
+        .find(|item| item.title().to_string() == services)
 }
 /// While `on` (focus in a node that records a shortcut,
 /// `InputDispatcher::captures_keys`), every key goes to zgx's view and the
@@ -1389,7 +1259,6 @@ fn menu_bar_services_item() -> Option<objc2::rc::Retained<objc2_app_kit::NSMenuI
 #[cfg(target_os = "macos")]
 pub(crate) fn capture_keys(on: bool) {
     edit_keys::capture(on);
->>>>>>> v0.4.1
 }
 /// Offer the key AppKit is dispatching to the menu bar, as AppKit offers
 /// every key before the window has it: whether an item took it.
@@ -1578,7 +1447,6 @@ pub(crate) fn drain_retired() {
         .ok();
     drop(to_drop);
 }
-/// Test hook: ⌘`key` pressed before the menu bar is made, as the host
 /// Whether AppKit is dispatching a key that is held and repeating.
 #[cfg(target_os = "macos")]
 pub(crate) fn current_key_held() -> bool {
@@ -1591,6 +1459,7 @@ pub(crate) fn current_key_held() -> bool {
             event.r#type() == objc2_app_kit::NSEventType::KeyDown && event.isARepeat()
         })
 }
+/// Test hook: ⌘`key` pressed before the menu bar is made, as the host
 /// handles one (`WindowManager::window_event_turn`): `menus` are made the
 /// menu bar then and offered the key. Whether an item took it.
 #[cfg(target_os = "macos")]
@@ -1782,7 +1651,7 @@ pub fn debug_menu_bar_services_filled(menus: &[AppMenu]) -> Result<bool, AppMenu
         .filter(|item| item.submenu().as_deref() == Some(&*filled))
         .map(|item| item.title().to_string())
         .collect();
-    Ok(shown_by == ["Services"])
+    Ok(shown_by == [localized("Services")])
 }
 /// The standard edit items' shortcuts while zgx's own view has the keyboard.
 /// AppKit offers a ⌘ key to the menu bar before the view, and the item for it
@@ -1809,16 +1678,8 @@ mod edit_keys {
         static SHORTCUTS: RefCell<Vec<(&'static str, bool)>> = const { RefCell::new(Vec::new()) };
     }
 
-<<<<<<< HEAD
-    /// The edit item's ⌘ key, and whether it takes Shift; `None` for an
-    /// item that is no edit (full screen), which the window answers itself.
-||||||| d919995ea
-    fn shortcut(item: StandardItem) -> (&'static str, bool) {
-        match item {
-=======
     /// The edit item's ⌘ key, and whether it takes Shift; `None` for full
     /// screen, which the window answers itself, so its key stays the menu's.
->>>>>>> v0.4.1
     fn shortcut(item: StandardItem) -> Option<(&'static str, bool)> {
         Some(match item {
             StandardItem::Undo => ("z", false),

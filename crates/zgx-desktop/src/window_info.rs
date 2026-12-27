@@ -459,17 +459,6 @@ pub(crate) fn attributes(
         }
         // Frames show through a DirectComposition visual (`zgx_gpu`), not
         // a surface Windows keeps for the window, which would sit under the
-<<<<<<< HEAD
-        // visual, opaque, where zgx paints nothing.
-        attrs = attrs.with_no_redirection_bitmap(true);
-        // Native views' child windows show that visual under them wherever
-        // they draw nothing; clipped out of them, the glass showed the
-        // desktop there (native_host/child.rs `unclip_children`).
-        attrs = attrs.with_clip_children(false);
-||||||| d919995ea
-        // visual, opaque, where zgx paints nothing.
-        attrs = attrs.with_no_redirection_bitmap(true);
-=======
         // visual, opaque, where zgx paints nothing. A window the raster
         // draws keeps that surface: softbuffer copies its frames into it,
         // and without it they'd show nothing (`raster_window::raster_shows`).
@@ -479,7 +468,10 @@ pub(crate) fn attributes(
         if !crate::raster_window::raster_first(choice, options.is_transparent()) {
             attrs = attrs.with_no_redirection_bitmap(true);
         }
->>>>>>> v0.4.1
+        // Native views' child windows show that visual under them wherever
+        // they draw nothing; clipped out of them, the glass showed the
+        // desktop there (native_host/child.rs `unclip_children`).
+        attrs = attrs.with_clip_children(false);
     }
     if let Some((w, h)) = options.min_size {
         if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {

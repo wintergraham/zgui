@@ -80,31 +80,13 @@ pub(crate) fn resolve_full_hz(
 /// would pace full-rate content at half rate.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn refresh_period(nominal: Duration, spacings: &[u64; PERIOD_SAMPLES]) -> Duration {
-<<<<<<< HEAD
     let mut plausible = *spacings;
     plausible.sort_unstable();
-    let from = plausible.partition_point(|ns| *ns < 2_000_000);
-    let to = plausible.partition_point(|ns| *ns <= 100_000_000);
+    let from = plausible.partition_point(|ns| ns < PLAUSIBLE_SPACING_NS.start());
+    let to = plausible.partition_point(|ns| ns <= PLAUSIBLE_SPACING_NS.end());
     let plausible = &plausible[from..to.max(from)];
     if plausible.len() < 3 {
         return nominal;
-||||||| d919995ea
-    let plausible = spacings
-        .iter()
-        .copied()
-        .filter(|ns| (2_000_000..=100_000_000).contains(ns));
-    match plausible.clone().count() >= 3 {
-        true => plausible.min().map_or(nominal, Duration::from_nanos),
-        false => nominal,
-=======
-    let plausible = spacings
-        .iter()
-        .copied()
-        .filter(|ns| PLAUSIBLE_SPACING_NS.contains(ns));
-    match plausible.clone().count() >= 3 {
-        true => plausible.min().map_or(nominal, Duration::from_nanos),
-        false => nominal,
->>>>>>> v0.4.1
     }
     let shortest = plausible
         .windows(2)
@@ -210,7 +192,13 @@ impl FrameTimer {
                 .first
                 .saturating_sub(count(self.epoch.duration_since(epoch))),
         };
-        Self { epoch, first }
+        // Indices carry over, so what was delivered and set to be still was.
+        Self {
+            epoch,
+            first,
+            scheduled: self.scheduled,
+            delivered: self.delivered,
+        }
     }
     fn index(&self, at: Instant, interval: Duration) -> u64 {
         (at.saturating_duration_since(self.epoch).as_secs_f64() / interval.as_secs_f64()) as u64
@@ -261,31 +249,28 @@ impl FrameTimer {
         self.scheduled = Some(next);
         self.boundary(next, interval)
     }
-<<<<<<< HEAD
     /// The refresh that fell due while the frame for `served` was being made,
     /// when a frame started `now` can still be ready for it: the last one by
     /// `now`, less than half a refresh ago.
     #[cfg(target_os = "macos")]
     pub(crate) fn missed(
-        &self,
+        &mut self,
         served: Instant,
         now: Instant,
         interval: Duration,
     ) -> Option<Instant> {
         let last = self.next_deadline(now, interval).checked_sub(interval)?;
-        (last > served + interval / 2 && now.saturating_duration_since(last) < interval / 2)
-            .then_some(last)
+        if last <= served + interval / 2
+            || now.saturating_duration_since(last) >= interval / 2
+        {
+            return None;
+        }
+        self.scheduled = Some(match now < self.epoch {
+            true => self.first.saturating_sub(1),
+            false => self.first + self.index(now, interval),
+        });
+        Some(last)
     }
-    /// The frame for the boundary at or before `now`. It is expected on screen
-    /// one refresh later, once rendered.
-    pub(crate) fn frame(&self, now: Instant, interval: Duration) -> Frame {
-        let index = self.index(now, interval);
-||||||| d919995ea
-    /// The frame for the boundary at or before `now`. It is expected on screen
-    /// one refresh later, once rendered.
-    pub(crate) fn frame(&self, now: Instant, interval: Duration) -> Frame {
-        let index = self.index(now, interval);
-=======
     /// The frame for the refresh the deadline was set for, or else the
     /// boundary at or before `now` (a timer waking a little before its
     /// boundary would take the refresh before it, delivered already). It is
@@ -296,7 +281,6 @@ impl FrameTimer {
             None => self.first + self.index(now, interval),
         };
         self.delivered = Some(index);
->>>>>>> v0.4.1
         Frame {
             index,
             time: self.boundary(index + 1, interval),
@@ -346,17 +330,11 @@ mod display_link {
     //! stop only on the main thread and never while the registry lock is held,
     //! since the callback takes that lock under CoreVideo's own locks.
     use super::*;
-<<<<<<< HEAD
-    use objc2::{DefinedClass as _, msg_send, rc::Retained, runtime::AnyObject};
-||||||| d919995ea
-    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
-=======
     use objc2::{
         DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
         runtime::AnyObject, sel,
     };
     use objc2_foundation::{NSObject, NSObjectProtocol};
->>>>>>> v0.4.1
     use std::{
         collections::HashMap,
         ffi::c_void,
@@ -536,31 +514,15 @@ mod display_link {
             .grid
             .refreshed
             .swap(output.host_time, Ordering::AcqRel);
-<<<<<<< HEAD
+        // (A repeated or backward output time counts as no refresh elapsed.)
         let elapsed =
             nanos(output.host_time as i128 - previous as i128).clamp(0, u64::MAX as i128) as u64;
-        if previous != 0 && elapsed != 0 {
+        // Ignore stop/start gaps (`VSYNC_RESYNC` or display sleep): writing
+        // >100 ms gaps into the 8-slot ring evicts real refresh spacings and
+        // forces `refresh_period` back to the mode's nominal 60 Hz period.
+        if previous != 0 && super::PLAUSIBLE_SPACING_NS.contains(&elapsed) {
             let at = entry.spaced.fetch_add(1, Ordering::Relaxed) as usize % super::PERIOD_SAMPLES;
             entry.spacings[at].store(elapsed, Ordering::Relaxed);
-||||||| d919995ea
-        if previous != 0 && output.host_time > previous {
-            let at = entry.spaced.fetch_add(1, Ordering::Relaxed) as usize % super::PERIOD_SAMPLES;
-            let spacing =
-                nanos(output.host_time as i128 - previous as i128).clamp(0, u64::MAX as i128);
-            entry.spacings[at].store(spacing as u64, Ordering::Relaxed);
-=======
-        if previous != 0 && output.host_time > previous {
-            let spacing = nanos(output.host_time as i128 - previous as i128)
-                .clamp(0, u64::MAX as i128) as u64;
-            // Ignore stop/start gaps (`VSYNC_RESYNC` or display sleep): writing
-            // >100 ms gaps into the 8-slot ring evicts real refresh spacings and
-            // forces `refresh_period` back to the mode's nominal 60 Hz period.
-            if super::PLAUSIBLE_SPACING_NS.contains(&spacing) {
-                let at =
-                    entry.spaced.fetch_add(1, Ordering::Relaxed) as usize % super::PERIOD_SAMPLES;
-                entry.spacings[at].store(spacing, Ordering::Relaxed);
-            }
->>>>>>> v0.4.1
         }
         let spacings = std::array::from_fn(|at| entry.spacings[at].load(Ordering::Relaxed));
         let interval = super::refresh_period(nominal, &spacings);
@@ -888,15 +850,11 @@ mod display_link {
         grid: Arc<Grid>,
         /// When the window's display was last checked (an AppKit round trip).
         checked: Instant,
-<<<<<<< HEAD
+        /// The view's own link, made the first time the view clock is asked for.
+        view_link: Option<ViewLink>,
         /// The window's own link, made at its first scroll (`Some(None)`:
         /// this macOS has none).
         exact: Option<Option<ExactLink>>,
-||||||| d919995ea
-=======
-        /// The view's own link, made the first time the view clock is asked for.
-        view_link: Option<ViewLink>,
->>>>>>> v0.4.1
     }
 
     impl DisplayLink {
@@ -946,15 +904,10 @@ mod display_link {
                 subscriber,
                 grid,
                 checked: Instant::now(),
-<<<<<<< HEAD
-                exact: None,
-||||||| d919995ea
-=======
                 view_link: None,
->>>>>>> v0.4.1
+                exact: None,
             })
         }
-<<<<<<< HEAD
         /// Follow each refresh exactly, or stop (see `ExactLink`). Whether it
         /// does.
         pub(crate) fn follow_exactly(&mut self, on: bool) -> bool {
@@ -981,11 +934,9 @@ mod display_link {
                 false => now.checked_sub(off)?,
             };
             Some((at, Duration::from_nanos(period)))
-||||||| d919995ea
-=======
+        }
         pub(crate) fn max_refresh_hz(&self) -> Option<f32> {
             self.max_refresh_hz
->>>>>>> v0.4.1
         }
         pub(crate) fn running(&self) -> bool {
             self.subscriber.active.load(Ordering::Acquire)
@@ -1146,11 +1097,11 @@ mod display_link {
     /// starts (host time), and the period (ns).
     type Reported = std::rc::Rc<std::cell::Cell<Option<(u64, u64)>>>;
 
-    objc2::define_class!(
+    define_class!(
         // SAFETY: NSObject has no subclassing requirements, and the class no
         // `Drop`.
-        #[unsafe(super(objc2::runtime::NSObject))]
-        #[thread_kind = objc2::MainThreadOnly]
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
         #[name = "ZgxRefreshReport"]
         #[ivars = Reported]
         struct RefreshReport;
@@ -1171,22 +1122,6 @@ mod display_link {
         }
     );
 
-    /// `CAFrameRateRange` (CAFrameRateRange.h): three floats.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct FrameRateRange {
-        minimum: f32,
-        maximum: f32,
-        preferred: f32,
-    }
-    // SAFETY: the C struct's layout and name.
-    unsafe impl objc2::Encode for FrameRateRange {
-        const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
-            "CAFrameRateRange",
-            &[f32::ENCODING, f32::ENCODING, f32::ENCODING],
-        );
-    }
-
     /// A window's own display link (`CADisplayLink`, macOS 14), on while it
     /// scrolls. `CVDisplayLink` says where refreshes are only roughly: for its
     /// first 10 to 30 callbacks after a start it goes by where they were
@@ -1203,7 +1138,7 @@ mod display_link {
     }
     impl ExactLink {
         fn new(view: &AnyObject) -> Option<Self> {
-            let mtm = objc2::MainThreadMarker::new()?;
+            let mtm = MainThreadMarker::new()?;
             let reported = Reported::default();
             // SAFETY: -[NSObject respondsToSelector:] with a selector;
             // -[NSView displayLinkWithTarget:selector:] (macOS 14, checked)
@@ -1213,25 +1148,28 @@ mod display_link {
             unsafe {
                 let has: bool = msg_send![
                     view,
-                    respondsToSelector: objc2::sel!(displayLinkWithTarget:selector:)
+                    respondsToSelector: sel!(displayLinkWithTarget:selector:)
                 ];
                 if !has {
                     return None;
                 }
-                use objc2::MainThreadOnly as _;
                 let target = RefreshReport::alloc(mtm).set_ivars(reported.clone());
                 let target: Retained<RefreshReport> = msg_send![super(target), init];
                 let link: Option<Retained<AnyObject>> = msg_send![
                     view,
                     displayLinkWithTarget: &*target,
-                    selector: objc2::sel!(refreshed:)
+                    selector: sel!(refreshed:)
                 ];
                 let link = link?;
                 let _: () = msg_send![&*link, setPaused: true];
                 let run_loop: Retained<AnyObject> =
                     msg_send![objc2::class!(NSRunLoop), mainRunLoop];
-                let mode = objc2_foundation::NSString::from_str("kCFRunLoopCommonModes");
-                let _: () = msg_send![&*link, addToRunLoop: &*run_loop, forMode: &*mode];
+                // The default mode too, as `ViewLink`'s: in the common modes
+                // alone, by their name, that one never fired.
+                for mode in ["kCFRunLoopCommonModes", "kCFRunLoopDefaultMode"] {
+                    let mode = objc2_foundation::NSString::from_str(mode);
+                    let _: () = msg_send![&*link, addToRunLoop: &*run_loop, forMode: &*mode];
+                }
                 Some(Self {
                     link,
                     reported,
@@ -1260,7 +1198,7 @@ mod display_link {
                         let most: isize = msg_send![&*screen, maximumFramesPerSecond];
                         let most = most as f32;
                         if most >= 1. {
-                            let range = FrameRateRange {
+                            let range = CaFrameRateRange {
                                 minimum: most,
                                 maximum: most,
                                 preferred: most,
@@ -2024,7 +1962,6 @@ mod tests {
             epoch + interval
         );
     }
-<<<<<<< HEAD
     #[cfg(target_os = "macos")]
     #[test]
     fn a_timer_moved_onto_the_displays_refreshes_keeps_counting() {
@@ -2033,7 +1970,7 @@ mod tests {
         let timer = FrameTimer::aligned(epoch, 100);
         // Ten refreshes on, 3 ms after where this grid had it.
         let at = epoch + interval * 10 + Duration::from_millis(3);
-        let moved = timer.realigned(at, interval);
+        let mut moved = timer.realigned(at, interval);
         assert_eq!(moved.frame(at, interval).index, 110);
         // Back onto one before either's start.
         assert_eq!(
@@ -2046,7 +1983,7 @@ mod tests {
     fn a_frame_that_ran_past_the_next_refresh_leaves_it_due_while_there_is_time() {
         let epoch = Instant::now();
         let interval = Duration::from_millis(8);
-        let timer = FrameTimer::aligned(epoch, 0);
+        let mut timer = FrameTimer::aligned(epoch, 0);
         let served = epoch + interval * 4;
         let at = |ms: u64| served + Duration::from_millis(ms);
         // Done within its own refresh: the next is still to come.
@@ -2057,8 +1994,7 @@ mod tests {
         assert_eq!(timer.missed(served, at(13), interval), None);
         // Held up for two: the last.
         assert_eq!(timer.missed(served, at(18), interval), Some(at(16)));
-||||||| d919995ea
-=======
+    }
     /// Once a refresh is delivered, the next deadline is the one after it,
     /// even where the turn ends just past its start (the timer's grid a
     /// little off the display's): no refresh skipped; a wake just before the
@@ -2098,7 +2034,6 @@ mod tests {
             timer.next_deadline_every(behind, interval, 2),
             epoch + interval * 6
         );
->>>>>>> v0.4.1
     }
     #[test]
     fn missing_or_bogus_refresh_rates_fall_back_to_60_hz() {

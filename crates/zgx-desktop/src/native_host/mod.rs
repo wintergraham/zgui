@@ -8,16 +8,10 @@
 //! backdrops under overlay glass in one Core Animation transaction (macOS)
 //! or DirectComposition commit (Windows, with the `webview2` feature), so
 //! they never drift a frame apart. A window without native views does none
-<<<<<<< HEAD
-//! of it.
-#[cfg(all(windows, not(feature = "webview2")))]
-mod child;
-||||||| d919995ea
-//! of it.
-=======
 //! of it. On Linux (the `webkitgtk` feature) pages are images in the
 //! window's own paint instead (`webkitgtk.rs`), and none of this applies.
->>>>>>> v0.4.1
+#[cfg(all(windows, not(feature = "webview2")))]
+mod child;
 #[cfg(all(windows, feature = "webview2"))]
 mod dcomp;
 #[cfg(all(target_os = "macos", feature = "ghostty"))]
@@ -55,13 +49,9 @@ use zgx::{
 #[cfg(target_os = "macos")]
 pub use macos::{BackdropReport, NativeDiagnostics, NativeViewReport};
 #[cfg(target_os = "macos")]
-<<<<<<< HEAD
-pub(crate) use macos::{commit_now, disable_cursor_rects, native_view_at, set_cursor, shield_drags};
-||||||| d919995ea
-pub(crate) use macos::{disable_cursor_rects, set_cursor};
-=======
-pub(crate) use macos::{disable_cursor_rects, set_cursor, show_cursor};
->>>>>>> v0.4.1
+pub(crate) use macos::{
+    commit_now, disable_cursor_rects, native_view_at, set_cursor, shield_drags, show_cursor,
+};
 #[cfg(target_os = "macos")]
 pub(crate) type NativeDiagnosticsHandle = NativeDiagnostics;
 #[cfg(not(target_os = "macos"))]
@@ -335,7 +325,9 @@ impl NativeHost {
         if self.planned == Some(key) {
             return (key, self.split.clone(), Vec::new());
         }
-        let (split, damage) = PlaneSplit::compute(scene, &self.natives.nodes(), &self.split);
+        // One node a page: the one that shows (`shown_nodes`).
+        let (split, damage) =
+            PlaneSplit::compute(scene, &self.natives.shown_nodes(scene), &self.split);
         (key, Rc::new(split), damage)
     }
     /// The native views went away with the window (suspend/recreate).
@@ -418,23 +410,13 @@ impl NativeHost {
                 }
             }
         }
-<<<<<<< HEAD
         let (key, split, damage) = self.split_for(scene, scale, zoom);
-||||||| d919995ea
-        let (split, damage) = PlaneSplit::compute(scene, &self.natives.nodes(), &self.split);
-        let split = Rc::new(split);
-=======
-        // One node a page: the one that shows (`shown_nodes`).
-        let (split, damage) =
-            PlaneSplit::compute(scene, &self.natives.shown_nodes(scene), &self.split);
-        let split = Rc::new(split);
         // Frames go with native geometry in one transaction only while a native
         // view actually shows (`!split.is_empty()`). When the last native view
         // unmounts or hides, `moved` still schedules `present_plain_for(SYNCED)`
         // for the transitional commit, and `with_natives` clears immediately so
         // `CAMetalLayer` drawables resume once no native view is visible.
         renderer.present_with_native_views(!split.is_empty());
->>>>>>> v0.4.1
         let surfaces = self.surfaces.as_mut().expect("made above");
         // A new zoom moves every view without the split changing.
         let rezoomed = self.zoom != zoom;
@@ -853,7 +835,8 @@ impl NativeHost {
                 }
             }
         }
-        let (split, damage) = PlaneSplit::compute(scene, &self.natives.nodes(), &self.split);
+        let (split, damage) =
+            PlaneSplit::compute(scene, &self.natives.shown_nodes(scene), &self.split);
         let split = Rc::new(split);
         let surfaces = self.surfaces.as_mut().expect("made above");
         let rezoomed = self.zoom != zoom;

@@ -153,7 +153,6 @@ pub(crate) fn apply(
     }
 }
 
-<<<<<<< HEAD
 /// Blur what lies behind `window`'s transparent areas by `radius` (macOS's
 /// window-server blur, `WindowOptions::background_blur`; 0 none). Elsewhere
 /// it does nothing.
@@ -195,8 +194,8 @@ pub(crate) fn set_window_buttons(window: &winit::window::Window, visible: bool, 
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (window, visible, dx, dy);
-||||||| d919995ea
-=======
+}
+
 /// Give `window` `glass` in place of the glass it has (`None`: none), as
 /// `WindowHandle::set_glass` asks. Its content shows the glass only where
 /// it is transparent: a window made opaque (neither `transparent` nor with
@@ -363,7 +362,6 @@ pub fn debug_titlebar_mid_resize(heights: impl FnOnce(f64) -> Vec<f64>) -> Vec<T
         let _ = heights;
         Vec::new()
     }
->>>>>>> v0.4.1
 }
 
 /// The title bar's free area and the window's buttons in it, in points
@@ -399,15 +397,10 @@ pub(crate) fn titlebar_area(
 }
 
 #[cfg(windows)]
-<<<<<<< HEAD
 pub(crate) use win::{
-    CaptionHost, any_button_down, fit_work_area, in_front, in_size_move, input_waiting, menu_theme,
+    CaptionHost, any_button_down, blur_behind, fit_work_area, in_front, in_size_move,
+    input_waiting, menu_theme, popup_blur_behind,
 };
-||||||| d919995ea
-pub(crate) use win::{CaptionHost, fit_work_area, menu_theme};
-=======
-pub(crate) use win::{CaptionHost, blur_behind, fit_work_area, menu_theme, popup_blur_behind};
->>>>>>> v0.4.1
 
 #[cfg(windows)]
 mod win {
@@ -461,25 +454,6 @@ mod win {
     };
     use zgx::widgets::Ui;
 
-<<<<<<< HEAD
-    /// Windows 11's caption buttons, in logical pixels.
-    const BUTTON_WIDTH: f64 = 46.;
-    const BUTTON_HEIGHT: f64 = 32.;
-    /// Resize bands inside a frameless window's edges, in logical pixels:
-    /// it has no frame outside them to take the pointer.
-    const RESIZE_BAND: f64 = 5.;
-    /// How far along an edge from a corner resizes both ways, as a framed
-    /// window's corners do: the band's own square is too small to find.
-    const RESIZE_CORNER: f64 = 16.;
-||||||| d919995ea
-    /// Windows 11's caption buttons, in logical pixels.
-    const BUTTON_WIDTH: f64 = 46.;
-    const BUTTON_HEIGHT: f64 = 32.;
-    /// Resize bands inside a frameless window's edges, in logical pixels:
-    /// it has no frame outside them to take the pointer.
-    const RESIZE_BAND: f64 = 5.;
-=======
->>>>>>> v0.4.1
     /// Windows 11's window corner radius, in logical pixels.
     const CORNER_RADIUS: f64 = 8.;
 
@@ -523,9 +497,6 @@ mod win {
         /// The window runs right to left (the user's language,
         /// `ZGX_DIRECTION`): its buttons are at its top left.
         rtl: bool,
-        /// The glass backdrop configured for the window, if any, so
-        /// `set_opaque(false)` can re-apply margins and backdrop.
-        glass: Option<Glass>,
         /// The buttons show: not in fullscreen, where a window has none.
         shown: Cell<bool>,
         /// `WindowOptions::caption_height`.
@@ -543,6 +514,8 @@ mod win {
         settings_changed: Cell<bool>,
         /// The window's glass, for plain glass to follow Transparency effects.
         glass: Cell<Option<Glass>>,
+        /// The window is opaque (`set_opaque`): its glass is kept, not shown.
+        opaque: Cell<bool>,
         /// Whether the window's accent is on (`blur_behind`).
         accent: Cell<bool>,
         hovered: Cell<Option<CaptionButton>>,
@@ -552,11 +525,15 @@ mod win {
         wake: RefCell<Option<Box<dyn Fn()>>>,
     }
     impl Caption {
+        /// The glass the window shows: none while it is opaque.
+        fn shown_glass(&self) -> Option<Glass> {
+            self.glass.get().filter(|_| !self.opaque.get())
+        }
         /// Plain glass again as Transparency effects now ask, if they changed;
         /// other glass has nothing of ours to change (Windows solidifies its
         /// backdrop itself), so nothing to read.
         fn follow_transparency(&self, hwnd: HWND) {
-            let Some(glass) = self.glass.get().filter(|glass| glass.plain) else {
+            let Some(glass) = self.shown_glass().filter(|glass| glass.plain) else {
                 return;
             };
             let accent = self.accent.get();
@@ -628,7 +605,12 @@ mod win {
             darken(hwnd, window.theme() != Some(winit::window::Theme::Light));
         }
         let caption = caption_of(hwnd.0 as usize);
-        let accent = frost(hwnd, glass, caption.as_ref().is_none_or(|c| c.accent.get()));
+        let opaque = caption.as_ref().is_some_and(|c| c.opaque.get());
+        let accent = frost(
+            hwnd,
+            glass.filter(|_| !opaque),
+            caption.as_ref().is_none_or(|c| c.accent.get()),
+        );
         if let Some(caption) = caption {
             caption.glass.set(glass);
             caption.accent.set(accent);
@@ -649,56 +631,30 @@ mod win {
         }
     }
 
-<<<<<<< HEAD
-    /// Toggle Windows DWM backdrop and extended client-area margins for windows
-    /// whose glass backdrop is managed by zgx (`caption.glass.is_some()`): when
-    /// `opaque` is true, disable the system backdrop (`DWMSBT_NONE` = 1) and
-    /// reset margins to 0 so DWM stops running Acrylic/Mica blur and can
-    /// promote the window to DirectFlip/MPO; when `opaque` is false, re-apply
-    /// `frost()`. When `caption.glass.is_none()`, the host app manages its own
-    /// DWM backdrop and frame margins, so leave DWM attributes untouched.
+    /// Takes the glass of a window made opaque away, its system backdrop, the
+    /// frame under its client and the accent's blur, and gives it back as the
+    /// window turns transparent again: DWM then blurs nothing behind it, and
+    /// can promote it to its own plane (DirectFlip, MPO). A window without
+    /// zgx's glass is left as it is: its app may have given it a backdrop and
+    /// a frame of its own.
     pub(super) fn set_opaque(window: &Window, opaque: bool) {
         let Some(hwnd) = hwnd(window) else {
             return;
         };
-        let glass = CAPTIONS.with(|captions| {
-            captions
-                .borrow()
-                .iter()
-                .find(|(w, _)| *w == hwnd.0 as usize)
-                .and_then(|(_, caption)| caption.glass)
-        });
-        let Some(glass) = glass else {
+        let Some(caption) = caption_of(hwnd.0 as usize) else {
             return;
         };
-        if opaque {
-            let margins = MARGINS {
-                cxLeftWidth: 0,
-                cxRightWidth: 0,
-                cyTopHeight: 0,
-                cyBottomHeight: 0,
-            };
-            // DWMSBT_NONE = 1
-            let none = DWM_SYSTEMBACKDROP_TYPE(1);
-            // SAFETY: our own window; each attribute is given its own size.
-            unsafe {
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_SYSTEMBACKDROP_TYPE,
-                    &none as *const _ as *const _,
-                    size_of_val(&none) as u32,
-                );
-                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-            }
-        } else {
-            frost(
-                hwnd,
-                glass,
-                window.theme() != Some(winit::window::Theme::Light),
-            );
+        caption.opaque.set(opaque);
+        if caption.glass.get().is_none() {
+            return;
         }
-||||||| d919995ea
-=======
+        if !opaque {
+            darken(hwnd, window.theme() != Some(winit::window::Theme::Light));
+        }
+        let accent = frost(hwnd, caption.shown_glass(), caption.accent.get());
+        caption.accent.set(accent);
+    }
+
     /// One thing a window's glass asks of Windows (`glass_steps`).
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum GlassStep {
@@ -898,7 +854,6 @@ mod win {
     /// blurs behind a window never activated, as a popup's is.
     pub(crate) fn popup_blur_behind() -> bool {
         build() >= 22000 && composition().is_some()
->>>>>>> v0.4.1
     }
 
     /// The executable's own icon (its first icon group, the one Explorer
@@ -1231,7 +1186,6 @@ mod win {
             frameless,
             buttons: titlebar == Titlebar::Inset,
             rtl: rtl(),
-            glass,
             shown: Cell::new(true),
             height: caption_height,
             zoom: Cell::new(crate::popup_window::zoom_of(window.id())),
@@ -1239,6 +1193,7 @@ mod win {
             fixed_size: Cell::new(false),
             settings_changed: Cell::new(false),
             glass: Cell::new(glass),
+            opaque: Cell::new(false),
             accent: Cell::new(accent),
             hovered: Cell::new(None),
             pressed: Cell::new(None),
@@ -1367,107 +1322,6 @@ mod win {
         crate::system_colors::locale_direction() == zgx::scene::Direction::Rtl
     }
 
-<<<<<<< HEAD
-    /// What client point (`x`, `y`) of a frameless window `width` by
-    /// `height` physical pixels is at `scale`, if not its content: a resize
-    /// band or one of its caption buttons (`buttons`), at its top right, or
-    /// top left where the window runs right to left (`rtl`), as Windows lays
-    /// out a mirrored (`WS_EX_LAYOUTRTL`) window's.
-    fn hit(
-        (x, y): (i32, i32),
-        (width, height): (i32, i32),
-        scale: f64,
-        maximized: bool,
-        buttons: bool,
-        rtl: bool,
-    ) -> Option<u32> {
-        let band = if maximized {
-            0
-        } else {
-            (RESIZE_BAND * scale).round() as i32
-        };
-        let (left, right) = (x < band, x >= width - band);
-        let (top, bottom) = (y < band, y >= height - band);
-        // The caption buttons keep all but the window's outermost pixels.
-        if buttons && y >= band.min(1) && f64::from(y) < BUTTON_HEIGHT * scale {
-            let button = (BUTTON_WIDTH * scale).round() as i32;
-            // Close nearest the edge they sit at.
-            let from_edge = if rtl { x } else { width - 1 - x };
-            if (band.min(1)..3 * button).contains(&from_edge) {
-                return Some(match from_edge / button {
-                    0 => HTCLOSE,
-                    1 => HTMAXBUTTON,
-                    _ => HTMINBUTTON,
-                });
-            }
-        }
-        if !(top || bottom || left || right) {
-            return None;
-        }
-        let reach = (RESIZE_CORNER * scale).round() as i32;
-        let (by_left, by_right) = (x < reach, x >= width - reach);
-        let (by_top, by_bottom) = (y < reach, y >= height - reach);
-        Some(match (by_top, by_bottom, by_left, by_right) {
-            (true, _, true, _) => HTTOPLEFT,
-            (true, _, _, true) => HTTOPRIGHT,
-            (_, true, true, _) => HTBOTTOMLEFT,
-            (_, true, _, true) => HTBOTTOMRIGHT,
-            _ if top => HTTOP,
-            _ if bottom => HTBOTTOM,
-            _ if left => HTLEFT,
-            _ => HTRIGHT,
-        })
-    }
-
-||||||| d919995ea
-    /// What client point (`x`, `y`) of a frameless window `width` by
-    /// `height` physical pixels is at `scale`, if not its content: a resize
-    /// band or one of its caption buttons (`buttons`), at its top right, or
-    /// top left where the window runs right to left (`rtl`), as Windows lays
-    /// out a mirrored (`WS_EX_LAYOUTRTL`) window's.
-    fn hit(
-        (x, y): (i32, i32),
-        (width, height): (i32, i32),
-        scale: f64,
-        maximized: bool,
-        buttons: bool,
-        rtl: bool,
-    ) -> Option<u32> {
-        let band = if maximized {
-            0
-        } else {
-            (RESIZE_BAND * scale).round() as i32
-        };
-        let (left, right) = (x < band, x >= width - band);
-        let (top, bottom) = (y < band, y >= height - band);
-        // The caption buttons keep all but the window's outermost pixels.
-        if buttons && y >= band.min(1) && f64::from(y) < BUTTON_HEIGHT * scale {
-            let button = (BUTTON_WIDTH * scale).round() as i32;
-            // Close nearest the edge they sit at.
-            let from_edge = if rtl { x } else { width - 1 - x };
-            if (band.min(1)..3 * button).contains(&from_edge) {
-                return Some(match from_edge / button {
-                    0 => HTCLOSE,
-                    1 => HTMAXBUTTON,
-                    _ => HTMINBUTTON,
-                });
-            }
-        }
-        Some(match (top, bottom, left, right) {
-            (true, _, true, _) => HTTOPLEFT,
-            (true, _, _, true) => HTTOPRIGHT,
-            (_, true, true, _) => HTBOTTOMLEFT,
-            (_, true, _, true) => HTBOTTOMRIGHT,
-            (true, ..) => HTTOP,
-            (_, true, ..) => HTBOTTOM,
-            (.., true, _) => HTLEFT,
-            (.., true) => HTRIGHT,
-            _ => return None,
-        })
-    }
-
-=======
->>>>>>> v0.4.1
     /// # Safety
     ///
     /// Called by comctl32 alone, as the subclass `apply` installs: `data` is
@@ -1505,7 +1359,6 @@ mod win {
                     return LRESULT(hit as isize);
                 }
             }
-<<<<<<< HEAD
             // The system's move and size loop (`in_size_move`): the app turns
             // on a timer through it.
             WM_ENTERSIZEMOVE => {
@@ -1526,8 +1379,7 @@ mod win {
                     wake();
                 }
                 return LRESULT(0);
-||||||| d919995ea
-=======
+            }
             // Every window's, buttons or not.
             WM_NCDESTROY => {
                 release_icons(hwnd);
@@ -1541,7 +1393,6 @@ mod win {
                         .borrow_mut()
                         .retain(|(window, _)| *window != hwnd.0 as usize)
                 });
->>>>>>> v0.4.1
             }
             // A standard frame's own buttons are the frame's.
             _ if !caption.buttons => {}
@@ -1758,117 +1609,6 @@ mod win {
         /// settings_changed`, then `system_colors::sync`): how Windows' colour
         /// settings, transparency effects among them, are read again.
         #[test]
-<<<<<<< HEAD
-        fn a_frameless_windows_edges_resize_and_its_corner_buttons_answer() {
-            let size = (800, 600);
-            let at = |x, y| hit((x, y), size, 1., false, true, false);
-            assert_eq!(at(400, 300), None, "content");
-            assert_eq!(at(0, 300), Some(HTLEFT));
-            assert_eq!(at(799, 300), Some(HTRIGHT));
-            assert_eq!(at(400, 599), Some(HTBOTTOM));
-            assert_eq!(at(0, 0), Some(HTTOPLEFT));
-            assert_eq!(at(799, 599), Some(HTBOTTOMRIGHT));
-            // The buttons, 46 wide from the right, 32 tall; the outermost
-            // pixel stays the resize band.
-            assert_eq!(at(790, 10), Some(HTCLOSE));
-            assert_eq!(at(799, 10), Some(HTTOPRIGHT));
-            assert_eq!(at(799, 20), Some(HTRIGHT));
-            assert_eq!(at(799, 2), Some(HTTOPRIGHT));
-            assert_eq!(at(740, 10), Some(HTMAXBUTTON));
-            assert_eq!(at(700, 10), Some(HTMINBUTTON));
-            assert_eq!(at(640, 10), None, "left of the buttons");
-            assert_eq!(at(790, 40), None, "below the buttons");
-            // Without buttons (`Titlebar::Hidden`) the corner resizes.
-            let bare = |x, y| hit((x, y), size, 1., false, false, false);
-            assert_eq!(bare(770, 2), Some(HTTOP));
-            // A corner reaches 16 along both its edges, and no further in.
-            assert_eq!(bare(790, 2), Some(HTTOPRIGHT));
-            assert_eq!(bare(799, 15), Some(HTTOPRIGHT));
-            assert_eq!(bare(799, 16), Some(HTRIGHT));
-            assert_eq!(bare(15, 599), Some(HTBOTTOMLEFT));
-            assert_eq!(bare(10, 590), None);
-        }
-
-        #[test]
-        fn bands_and_buttons_scale_and_a_maximized_window_has_no_bands() {
-            let size = (1600, 1200);
-            // At 200% the band is 10 pixels and the buttons 92 by 64.
-            assert_eq!(hit((9, 600), size, 2., false, false, false), Some(HTLEFT));
-            assert_eq!(hit((10, 600), size, 2., false, false, false), None);
-            assert_eq!(
-                hit((1599 - 91, 60), size, 2., false, true, false),
-                Some(HTCLOSE)
-            );
-            assert_eq!(
-                hit((1599 - 92, 60), size, 2., false, true, false),
-                Some(HTMAXBUTTON)
-            );
-            // Maximized, the edges are the screen's: nothing resizes, and the
-            // buttons reach the very corner.
-            assert_eq!(hit((0, 600), size, 1., true, true, false), None);
-            assert_eq!(hit((1599, 0), size, 1., true, true, false), Some(HTCLOSE));
-        }
-
-        #[test]
-        fn the_titlebar_area_is_the_caption_strip_less_the_buttons() {
-            use zgx::scene::Rect;
-            assert_eq!(
-                caption_strip(800., Titlebar::Inset, false),
-                (
-                    Some(Rect::new(0., 0., 662., 32.)),
-                    Some(Rect::new(662., 0., 138., 32.))
-||||||| d919995ea
-        fn a_frameless_windows_edges_resize_and_its_corner_buttons_answer() {
-            let size = (800, 600);
-            let at = |x, y| hit((x, y), size, 1., false, true, false);
-            assert_eq!(at(400, 300), None, "content");
-            assert_eq!(at(0, 300), Some(HTLEFT));
-            assert_eq!(at(799, 300), Some(HTRIGHT));
-            assert_eq!(at(400, 599), Some(HTBOTTOM));
-            assert_eq!(at(0, 0), Some(HTTOPLEFT));
-            assert_eq!(at(799, 599), Some(HTBOTTOMRIGHT));
-            // The buttons, 46 wide from the right, 32 tall; the outermost
-            // pixel stays the resize band.
-            assert_eq!(at(790, 10), Some(HTCLOSE));
-            assert_eq!(at(799, 10), Some(HTRIGHT));
-            assert_eq!(at(799, 2), Some(HTTOPRIGHT));
-            assert_eq!(at(740, 10), Some(HTMAXBUTTON));
-            assert_eq!(at(700, 10), Some(HTMINBUTTON));
-            assert_eq!(at(640, 10), None, "left of the buttons");
-            assert_eq!(at(790, 40), None, "below the buttons");
-            // Without buttons (`Titlebar::Hidden`) the corner resizes.
-            assert_eq!(hit((790, 2), size, 1., false, false, false), Some(HTTOP));
-        }
-
-        #[test]
-        fn bands_and_buttons_scale_and_a_maximized_window_has_no_bands() {
-            let size = (1600, 1200);
-            // At 200% the band is 10 pixels and the buttons 92 by 64.
-            assert_eq!(hit((9, 600), size, 2., false, false, false), Some(HTLEFT));
-            assert_eq!(hit((10, 600), size, 2., false, false, false), None);
-            assert_eq!(
-                hit((1599 - 91, 60), size, 2., false, true, false),
-                Some(HTCLOSE)
-            );
-            assert_eq!(
-                hit((1599 - 92, 60), size, 2., false, true, false),
-                Some(HTMAXBUTTON)
-            );
-            // Maximized, the edges are the screen's: nothing resizes, and the
-            // buttons reach the very corner.
-            assert_eq!(hit((0, 600), size, 1., true, true, false), None);
-            assert_eq!(hit((1599, 0), size, 1., true, true, false), Some(HTCLOSE));
-        }
-
-        #[test]
-        fn the_titlebar_area_is_the_caption_strip_less_the_buttons() {
-            use zgx::scene::Rect;
-            assert_eq!(
-                caption_strip(800., Titlebar::Inset, false),
-                (
-                    Some(Rect::new(0., 0., 662., 32.)),
-                    Some(Rect::new(662., 0., 138., 32.))
-=======
         fn a_settings_change_wakes_the_host_to_read_them_again() {
             use windows::Win32::UI::WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
@@ -1891,6 +1631,7 @@ mod win {
                 fixed_size: Cell::new(false),
                 settings_changed: Cell::new(false),
                 glass: Cell::new(glass),
+                opaque: Cell::new(false),
                 accent: Cell::new(accent),
                 hovered: Cell::new(None),
                 pressed: Cell::new(None),
@@ -1914,7 +1655,6 @@ mod win {
                     None,
                     None,
                     None,
->>>>>>> v0.4.1
                 )
                 .unwrap();
                 let data = Rc::into_raw(caption.clone()) as usize;
@@ -2058,6 +1798,7 @@ mod win {
                 fixed_size: Cell::new(false),
                 settings_changed: Cell::new(false),
                 glass: Cell::new(None),
+                opaque: Cell::new(false),
                 accent: Cell::new(false),
                 hovered: Cell::new(None),
                 pressed: Cell::new(None),
@@ -2928,50 +2669,48 @@ mod mac {
     }
 
     thread_local! {
-        /// Each window's buttons' origins as the title bar laid them out, the
-        /// first time they were moved: offsets count from these.
-        static BUTTON_HOMES: std::cell::RefCell<std::collections::HashMap<usize, [(f64, f64); 3]>> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
+        /// How far each window's buttons are moved from where its title bar
+        /// has them (`window_buttons`), by window number; none unmoved.
+        static OFFSETS: std::cell::RefCell<std::collections::HashMap<isize, (f64, f64)>> =
+            Default::default();
     }
 
+    /// The window's buttons shown or hidden, `dx`, `dy` points (right, down)
+    /// of its content from where the title bar has them: AppKit's places, or
+    /// those `place_buttons` gave them, which keep the offset too.
     pub(super) fn window_buttons(window: &NSWindow, visible: bool, dx: f64, dy: f64) {
-        use objc2_foundation::{NSPoint, NSRect};
-        let key = window as *const NSWindow as usize;
-        // NSWindowCloseButton, MiniaturizeButton, ZoomButton.
-        let buttons: Vec<Retained<NSView>> = [0_usize, 1, 2]
-            .into_iter()
-            .filter_map(|b| {
-                // SAFETY: `-standardWindowButton:` takes an NSUInteger and
-                // returns an NSButton (a view) or nil, retained here.
-                let button: Option<Retained<NSView>> =
-                    unsafe { msg_send![window, standardWindowButton: b] };
-                button
-            })
-            .collect();
-        if buttons.len() != 3 {
-            return;
-        }
-        let homes = BUTTON_HOMES.with(|homes| {
-            *homes.borrow_mut().entry(key).or_insert_with(|| {
-                let origin = |v: &NSView| {
-                    let f: NSRect = v.frame();
-                    (f.origin.x, f.origin.y)
-                };
-                [
-                    origin(&buttons[0]),
-                    origin(&buttons[1]),
-                    origin(&buttons[2]),
-                ]
-            })
+        let number = window.windowNumber();
+        OFFSETS.with_borrow_mut(|offsets| match (dx, dy) {
+            (0., 0.) => offsets.remove(&number),
+            offset => offsets.insert(number, offset),
         });
-        for (button, (x, y)) in buttons.iter().zip(homes) {
-            // The title bar's view is unflipped: down is a smaller y.
-            // SAFETY: `-superview` returns the view's parent (or nil), retained here.
-            let flipped = unsafe { button.superview() }.is_some_and(|s| s.isFlipped());
-            let y = if flipped { y + dy } else { y - dy };
-            button.setFrameOrigin(NSPoint::new(x + dx, y));
-            button.setHidden(!visible);
+        let (zoom, position) = PLACED
+            .with_borrow(|placed| {
+                placed
+                    .get(&number)
+                    .map(|placed| (placed.zoom, placed.position))
+            })
+            .unwrap_or((1., None));
+        let outer = REPLACING.replace(true);
+        place(window, zoom, position, false);
+        REPLACING.set(outer);
+        keep_placed(window, zoom, position);
+        // NSWindowCloseButton, MiniaturizeButton, ZoomButton.
+        for button in [0_usize, 1, 2] {
+            // SAFETY: `-standardWindowButton:` takes an NSUInteger and
+            // returns an NSButton (a view) or nil, retained here.
+            let button: Option<Retained<NSView>> =
+                unsafe { msg_send![window, standardWindowButton: button] };
+            if let Some(button) = button {
+                button.setHidden(!visible);
+            }
         }
+    }
+
+    /// How far `window_buttons` moved the buttons of the window numbered
+    /// `number`.
+    fn offset(number: isize) -> (f64, f64) {
+        OFFSETS.with_borrow(|offsets| offsets.get(&number).copied().unwrap_or_default())
     }
 
     pub(super) fn apply(
@@ -3575,7 +3314,7 @@ mod mac {
         use objc2_foundation::{NSNotification, NSNotificationCenter};
         let number = window.windowNumber();
         let center = NSNotificationCenter::defaultCenter();
-        let wanted = position.is_some() || zoom != 1.;
+        let wanted = position.is_some() || zoom != 1. || offset(number) != (0., 0.);
         let old = PLACED.with_borrow_mut(|placed| {
             if !wanted {
                 return placed.remove(&number);
@@ -3817,6 +3556,10 @@ mod mac {
         let size = close.frame().size;
         let places = super::button_places(base, size.height, zoom, position);
         let (left, centre, wanted) = places.unwrap_or((base.left, base.centre, base.container));
+        // And moved from there (`window_buttons`), as far as the zoomed
+        // content is.
+        let (dx, dy) = offset(number);
+        let (left, centre) = (left + dx * zoom, centre + dy * zoom);
         // Room for them: the container at the window's top (placed from the
         // window's height, not its own frame: a resize moves it later) and at
         // least as tall as they reach.
@@ -3846,7 +3589,7 @@ mod mac {
         }
         // Back in AppKit's places: read them again next time (another window
         // may take this one's number).
-        if places.is_none() {
+        if places.is_none() && (dx, dy) == (0., 0.) {
             BUTTONS.with_borrow_mut(|known| known.remove(&number));
         }
     }

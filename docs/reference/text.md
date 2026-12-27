@@ -68,45 +68,22 @@ Any [property](properties.md); these are the text ones (they also set the defaul
 | `bg` | `Color` | none | behind the run (a highlight) |
 | `text_size` | `number` | the paragraph's | |
 | `weight` | `number` | the paragraph's | `bold = true` is 700 |
-<<<<<<< HEAD
 | `bold`, `italic`, `underline`, `strike` | `boolean` | `false` | `underline = "dashed"` draws it (and a strikethrough) in dashes |
-| `font` | `"mono"` | the paragraph's | |
-||||||| d919995ea
-| `bold`, `italic`, `underline`, `strike` | `boolean` | `false` | |
-| `font` | `"mono"` | the paragraph's | |
-=======
-| `bold`, `italic`, `underline`, `strike` | `boolean` | `false` | |
 | `font` | `string` | the paragraph's | as `ui.text`'s: `"mono"`, `"sans"`, `"serif"`, or a family's name |
 | `lang` | `string` | the paragraph's | the language the run is in: a quote's Han characters in its language's fonts. A plain value, not followed |
->>>>>>> v0.4.1
 | `padding` | `number` or `{ across, down }` | `0` | room around the run: across, before and after it (it takes space in the line); with `bg`, the background hugs the text plus this instead of filling the line, an inline code chip |
 | `radius` | `number` | `0` | the background's corner radius |
-<<<<<<< HEAD
-| `underline_offset` | `number` | a tenth of the text size | how far below the baseline the underline sits (CSS's `text-underline-offset`) |
-| `underline_color` | `Color` | the run's | the underline's colour (CSS's `text-decoration-color`): under clear text laid over words drawn elsewhere, it marks them without drawing them twice |
-| `on_click` | `ClickHandler \| Handler \| Action` | none | a click on the run (a link, underlined), told the keys held (`{ shift, ctrl, alt, meta }`) and where its words are (`at = { x, y, w, h }` in the window, its first line's: a menu opens under them); a middle click passes as a ⌘-click (Control elsewhere), as a browser opens a background tab |
-||||||| d919995ea
-| `underline_offset` | `number` | a tenth of the text size | how far below the baseline the underline sits (CSS's `text-underline-offset`) |
-| `on_click` | `ClickHandler \| Handler \| Action` | none | a click on the run (a link, underlined), told the keys held (`{ shift, ctrl, alt, meta }`); a middle click passes as a ⌘-click (Control elsewhere), as a browser opens a background tab |
-=======
 | `underline_offset` | `number` | CSS's `auto`: a pixel, or half the line's thickness | how far below the baseline the underline sits (CSS's `text-underline-offset`) |
 | `underline_style` | `"solid"`, `"double"`, `"dotted"`, `"dashed"`, `"wavy"` | `"solid"` | how the underline is drawn (CSS's `text-decoration-style`): `"wavy"` marks a spelling mistake or a diagnostic. The software raster draws them all solid |
-| `underline_color` | `Color` | the text's | its colour, or a token (`"$danger"`) |
+| `underline_color` | `Color` | the text's | its colour, or a token (`"$danger"`) (CSS's `text-decoration-color`): under clear text laid over words drawn elsewhere, it marks them without drawing them twice |
 | `underline_thickness` | `number` | `1` | its thickness, in points. Any of these three underlines the span |
 | `fade_in` | `{ start: number, ms: number, power: number? }` | none | its text fading in, colour only: clear at `start` (milliseconds, as `ui.now()` says) to its colour `ms` later, its alpha easing out as `1 - (1 - t)^power` (`power` 2). The paragraph draws it in Rust a frame at a time while it fades, recolouring its glyphs: no script runs for it and nothing lays out again. A streamed reply's new words, each chunk a span with the time it came |
-| `on_click` | `ClickHandler \| Handler \| Action` | none | a click on the run (a link, underlined), told the keys held (`{ shift, ctrl, alt, meta }`); a middle click passes as a ⌘-click (Control elsewhere), as a browser opens a background tab. Returning `true` handled it, as `on_key`'s does: its `href` doesn't open (an app opening its links in a pane of its own, or asking first) |
->>>>>>> v0.4.1
+| `on_click` | `ClickHandler \| Handler \| Action` | none | a click on the run (a link, underlined), told the keys held (`{ shift, ctrl, alt, meta }`) and where its words are (`at = { x, y, w, h }` in the window, its first line's: a menu opens under them); a middle click passes as a ⌘-click (Control elsewhere), as a browser opens a background tab. Returning `true` handled it, as `on_key`'s does: its `href` doesn't open (an app opening its links in a pane of its own, or asking first) |
 | `href` | `string` | none | where the run links (`"https://…"`): a link, underlined, with the pointing hand; a click (after `on_click`'s) opens it with the system's handler if it is a web or mail link (`http:`, `https:`, `mailto:`; other schemes don't open), and its context menu has Open Link (those only) and Copy Link |
-<<<<<<< HEAD
+| `on_link_open` | `(url: string) -> boolean?` | none | on any node over the text: asked before a link in it opens (a click on an `href`, the Open Link menu item), told the URL; `false` leaves it unopened (the app opens it in its own view, or not at all). A guard further out is asked too: both must let it |
 | `hover` | `{ underline: boolean?, color: Color? }` | none | a link's look under the pointer (CSS's `a:hover`); with it, the link isn't underlined at rest unless `underline` says so, and gets no fill |
 | `active` | `boolean` | `false` | a link shown as chosen (the menu it opens is open): the rounded fill it has under the pointer, in the theme's `pressed` wash, kept there |
-||||||| d919995ea
-| `hover` | `{ underline: boolean?, color: Color? }` | none | a link's look under the pointer (CSS's `a:hover`); with it, the link isn't underlined at rest unless `underline` says so |
-=======
-| `on_link_open` | `(url: string) -> boolean?` | none | on any node over the text: asked before a link in it opens (a click on an `href`, the Open Link menu item), told the URL; `false` leaves it unopened (the app opens it in its own view, or not at all). A guard further out is asked too: both must let it |
-| `hover` | `{ underline: boolean?, color: Color? }` | none | a link's look under the pointer (CSS's `a:hover`); with it, the link isn't underlined at rest unless `underline` says so |
 | `context_menu` | `(e: PointerEvent) -> { Node }?` | none | the run's own context menu, as an element's (a secondary click, control-click on macOS, or Shift+F10 or the Menu key on a focused link): on a link it replaces Open Link and Copy Link. A click inside the text selected shows the selection's menu (Copy, Select All) instead; returning nil lets it through to the paragraph's. A run with only a menu stays text: no link, no focus, no pointing hand |
->>>>>>> v0.4.1
 | `icon` | `{ src?, code?, size?, gap?, tint? }` | none | an icon before the text, in the line (a file chip's file type): `src` (a file, `https://…`) or `code` (SVG markup), `size` square (12), `gap` from the text (4), centred on the line; `tint` a colour, or `"currentColor"` for the span's |
 
 A paragraph's own `context_menu` (on `ui.rich`) is told the run it was asked on: `e.span` is `{ index, href, text }`, the run's place among the paragraph's runs from 1, where it links, and its text, or nil off the runs. It is asked first on its links that have no menu of their own, so one function serves a whole paragraph; returning nil for a link shows that link's Open Link and Copy Link.

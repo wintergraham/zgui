@@ -81,15 +81,8 @@ pub(crate) enum PopupInput {
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-<<<<<<< HEAD
-    PopupHost, content_origin, covered, enabled, popup_screens, server_move, warm, window_at,
-    window_number,
-||||||| d919995ea
-    PopupHost, content_origin, enabled, popup_screens, server_move, warm, window_at, window_number,
-=======
-    PopupHost, content_origin, enabled, popup_backdrops, popup_screens, server_move, warm,
+    PopupHost, content_origin, covered, enabled, popup_backdrops, popup_screens, server_move, warm,
     window_at, window_number,
->>>>>>> v0.4.1
 };
 
 /// Whether anything in `node`'s subtree blurs what's behind it: what a

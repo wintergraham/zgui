@@ -170,17 +170,8 @@ pub fn release_thread_heap() {
 }
 
 pub use app_menu::{
-<<<<<<< HEAD
-    set_menu_localizer,
-    AppMenu, AppMenuEntry, AppMenuError, MenuAccelerator, MenuAction, StandardItem, app_menu_bar,
-    has_native_app_menu,
-||||||| d919995ea
-    AppMenu, AppMenuEntry, AppMenuError, MenuAccelerator, MenuAction, StandardItem, app_menu_bar,
-    has_native_app_menu,
-=======
     APPLICATION_MENU, AppMenu, AppMenuEntry, AppMenuError, MenuAccelerator, MenuAction,
-    StandardItem, app_menu_bar, has_native_app_menu,
->>>>>>> v0.4.1
+    StandardItem, app_menu_bar, has_native_app_menu, set_menu_localizer,
 };
 #[cfg(feature = "audio")]
 pub use audio::{AudioEvent, AudioListening};
@@ -274,19 +265,15 @@ mod window_control_examples {}
 /// The GPU's adapter, presentation and faults this run, for an app's reports.
 pub use zgx_gpu::diagnostics as gpu_diagnostics;
 pub use zgx_gpu::text::FontData;
-<<<<<<< HEAD
 /// The interface language that picks fallback faces for text (`zgx_gpu::set_text_locale`).
 pub use zgx_gpu::set_text_locale;
 /// A family's own fallback faces, tried first for what it lacks (`zgx_gpu::set_family_fallbacks`).
 pub use zgx_gpu::set_family_fallbacks;
 /// Windows laid out the way the app's interface language runs, over the system's.
 pub use system_colors::set_layout_direction;
-||||||| d919995ea
-=======
 /// GPU views: an app's own wgpu drawing in a box (`zgx::compose::gpu_view`),
 /// with the wgpu the renderer draws with.
 pub use zgx_gpu::{viewport, wgpu};
->>>>>>> v0.4.1
 
 mod file_drop;
 mod gpu_stats;

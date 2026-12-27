@@ -1486,7 +1486,6 @@ impl EventProcessor {
         // Set the timestamp.
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
-<<<<<<< HEAD
         // zgx patch: the window has the keyboard when its `keyboard_window` does, which it hands
         // the focus it is given. Without a window manager to give it, keys go where the pointer
         // is (`Pointer`).
@@ -1502,22 +1501,13 @@ impl EventProcessor {
             },
         };
 
-||||||| d919995ea
-=======
         // zgx patch: a hidden window (one closing) takes no input context
         // focus: libX11 makes it a round trip to the input method
         // (XGetICValues), which a closing window must not wait on (zgx#564).
->>>>>>> v0.4.1
         if let Some(ime) = wt.ime.as_ref() {
-<<<<<<< HEAD
-            ime.borrow_mut().focus(window as XWindow).expect("Failed to focus input context");
-||||||| d919995ea
-            ime.borrow_mut().focus(xev.event).expect("Failed to focus input context");
-=======
             if !self.hidden(window) {
-                ime.borrow_mut().focus(xev.event).expect("Failed to focus input context");
+                ime.borrow_mut().focus(window as XWindow).expect("Failed to focus input context");
             }
->>>>>>> v0.4.1
         }
 
         if self.active_window == Some(window) {
@@ -1588,15 +1578,11 @@ impl EventProcessor {
 
         // zgx patch: nor does a hidden one give it up (as above).
         if let Some(ime) = wt.ime.as_ref() {
-<<<<<<< HEAD
-            ime.borrow_mut().unfocus(window as XWindow).expect("Failed to unfocus input context");
-||||||| d919995ea
-            ime.borrow_mut().unfocus(xev.event).expect("Failed to unfocus input context");
-=======
             if !self.hidden(window) {
-                ime.borrow_mut().unfocus(xev.event).expect("Failed to unfocus input context");
+                ime.borrow_mut()
+                    .unfocus(window as XWindow)
+                    .expect("Failed to unfocus input context");
             }
->>>>>>> v0.4.1
         }
 
         if self.active_window.take() == Some(window) {
