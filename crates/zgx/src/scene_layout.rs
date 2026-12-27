@@ -577,7 +577,8 @@ impl Scene {
                     && self.holds_unsized_scroll(child)
                 {
                     true => {
-                        let least = self.automatic_minimum::<true>(child, constraints, true, size.0);
+                        let least =
+                            self.automatic_minimum::<true>(child, constraints, true, size.0);
                         size.0.min(least)
                     }
                     false => size.0,
@@ -997,14 +998,11 @@ impl Scene {
     pub(super) fn measure_hidden(&mut self, id: NodeId, constraints: Constraints) -> (f32, f32) {
         self.node_mut(id).advanced_layout = None;
         let ids = self.children_raw(self.node(id)).clone();
-        // A width no laid out box is forced to, and equal to itself (a NaN
-        // was not: no result measured with it was found again, and each
-        // arranging of the parent measured the subtree afresh, to its
-        // content's size at no width rather than this one's 0x0).
-        let hidden = Constraints {
-            force_width: Some(f32::INFINITY),
-            ..Constraints::default()
-        };
+        // Equal to itself (a NaN was not: no result measured with it was
+        // found again, and each arranging of the parent measured the subtree
+        // afresh, to its content's size at no width rather than this one's
+        // 0x0).
+        let hidden = Constraints::HIDDEN;
         let children = ids
             .into_iter()
             .map(|child| {

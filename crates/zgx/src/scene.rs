@@ -3241,6 +3241,22 @@ const UNMATCHED: Constraints = Constraints {
     force_height: None,
 };
 impl Constraints {
+    /// What a node under one not displayed is measured under
+    /// (`measure_hidden`): a width no laid out box is forced to, and equal to
+    /// itself. A mark, not a room: nothing is laid out in it.
+    const HIDDEN: Constraints = Constraints {
+        width: None,
+        height: None,
+        percent_width: None,
+        percent_height: None,
+        force_width: Some(f32::INFINITY),
+        force_height: None,
+    };
+    /// Whether these are `HIDDEN`, or what a node reads of them.
+    #[inline(always)]
+    fn hidden(&self) -> bool {
+        self.force_width == Self::HIDDEN.force_width
+    }
     /// Every length times `factor`: a zoomed node's room in its own points
     /// (`Scene::set_zoom`).
     fn scaled(self, factor: f32) -> Self {
@@ -11834,7 +11850,7 @@ impl Scene {
         // (Measured hidden, it was asked nothing: `measure_hidden`.)
         let asked = std::iter::once(current)
             .chain(&node.alternates)
-            .filter(|m| m.constraints.force_width != Some(f32::INFINITY));
+            .filter(|m| !m.constraints.hidden());
         let style = &node.style;
         let knows = (!across
             || style.width.is_some()
@@ -11867,7 +11883,11 @@ impl Scene {
                 && node.parent.is_some()
                 && node.dirty & LAYOUT == 0
                 && node.reads.get() & READS_KNOWN != 0
-                && node.measurement.is_some()
+                // (Hidden, it was given no box to lay out in: `stops_alone`.)
+                && node
+                    .measurement
+                    .as_ref()
+                    .is_some_and(|m| !m.constraints.hidden())
         };
         if !definite {
             return self.set_style(id, style);
@@ -13300,9 +13320,13 @@ impl Scene {
         // One result, the one its parent asked for: a child its parent
         // asked more of (its natural width, to stretch it to the widest)
         // changes what it answers there often, and its parent lays it out.
+        // None measured hidden: there is no room to lay it out in again.
         if !node.alternates.is_empty()
             || !node.sizes.is_empty()
-            || node.measurement.is_none()
+            || node
+                .measurement
+                .as_ref()
+                .is_none_or(|m| m.constraints.hidden())
             || node.special.any_but_fits()
         {
             return false;
@@ -13616,6 +13640,10 @@ impl Scene {
         matches!(node.kind, NodeKind::Container(_) | NodeKind::Panel { .. })
             && node.parent.is_some()
             && node.style.layout_options.is_none()
+            // (Under a node not displayed it has no box: laid out on its own
+            // it would get one, of the width it was marked hidden with. The
+            // walk goes on up to that node, and it waits to be shown.)
+            && !measured.constraints.hidden()
             // (Placed again from its parent: its edges come from where it was
             // given, not where they fell.)
             && !node.style.snap
@@ -13644,7 +13672,7 @@ impl Scene {
             return false;
         };
         // measure_hidden uses a sentinel, never a definite allocation.
-        if measured.constraints.force_width == Some(f32::INFINITY)
+        if measured.constraints.hidden()
             || s.snap
             || node.special.any_but_fits()
             || !matches!(node.kind, NodeKind::Container(_) | NodeKind::Panel { .. })

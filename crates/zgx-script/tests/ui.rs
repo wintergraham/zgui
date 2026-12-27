@@ -6066,6 +6066,129 @@ fn a_spring_or_tween_between_far_values_settles() {
     }
 }
 
+/// A target that isn't a number, or has no end, is not eased to: it would
+/// never be reached, and every frame asked for would step towards it. The
+/// next one that is a number is.
+#[test]
+fn a_spring_or_tween_to_a_target_not_finite_ends() {
+    let num = zgx_script::Value::Num;
+    for curve in ["spring", "tween"] {
+        for target in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut h = Harness::inline(&format!(
+                r#"local x = ui.state("x", 0.2)
+                return ui.div {{ id = "dot", w = 20, h = 20, opacity = ui.{curve}(x) }}"#
+            ));
+            for from in [0.2, target] {
+                h.host.set_state("x", num(from)).unwrap();
+                h.settle();
+                h.frames(600);
+                assert!(!h.clock.wants_frame(), "{curve} from {from} rests");
+                // The same again: still nothing to ease to.
+                h.host.set_state("x", num(target)).unwrap();
+                h.settle();
+                h.frames(2);
+                assert!(!h.clock.wants_frame(), "{curve} to {target} ends");
+            }
+            // On its way somewhere, it ends too.
+            h.host.set_state("x", num(0.9)).unwrap();
+            h.settle();
+            h.frames(3);
+            h.host.set_state("x", num(target)).unwrap();
+            h.settle();
+            h.frames(600);
+            assert!(!h.clock.wants_frame(), "{curve} turned to {target} ends");
+
+            h.host.set_state("x", num(0.5)).unwrap();
+            h.settle();
+            h.frames(600);
+            assert!(!h.clock.wants_frame(), "{curve} settles after {target}");
+            assert_eq!(h.opacity("dot"), 0.5, "{curve} after {target}");
+        }
+    }
+}
+
+/// A rail in a card built before it is first opened: what is in its scroll
+/// view changes while nothing of it is displayed. Its boxes are given no
+/// size then (one was as wide as a number goes), so a highlight placed by
+/// them eases to somewhere, and an interface at rest asks for no frames.
+#[test]
+fn a_hidden_rails_rows_change_without_a_box_or_a_frame() {
+    let mut h = Harness::inline(
+        r##"local open = ui.state("open", false)
+        local more = ui.state("more", true)
+        local bad = ui.state("bad", "")
+        local place = ui.state("place", { x = 0, w = 0 })
+        local box, row
+        local function finite(n) return n == n and math.abs(n) < 1e6 end
+        local function check(size)
+            if not (finite(size.w) and finite(size.h)) then bad:set(`size {size.w} {size.h}`) end
+            if box and row and box.x and row.x then
+                local x, w = row.x - box.x, row.width
+                if not (finite(x) and finite(w)) then bad:set(`place {x} {w}`) end
+                place:set({ x = x, w = w })
+            end
+        end
+        return ui.overlay { w = 800, h = 600,
+            ui.div { absolute = true, left = 0, top = 0, right = 0, bottom = 0,
+                hidden = function() return not open:get() end,
+                ui.row { w = 700, h = 500,
+                    ui.overlay { w = 52, h_full = true, shrink = 0, overflow = "hidden",
+                        ui.div { absolute = true, left = 0, top = 0, bottom = 0,
+                            ui.column { w = 52, h_full = true, px = 8, py = 12, items = "center",
+                                ui.div { w = 36, h = 32, shrink = 0 },
+                                ui.scroll { id = "list", w_full = true, grow = 1, basis = 0, min_h = 0, items = "center",
+                                    ui.column { id = "box", w_full = true, shrink = 0, items = "center",
+                                        on_mount = function(el) box = el end, on_resize = check,
+                                        ui.div { absolute = true, left = 0, top = 0, h = 32, bg = "#ff0000",
+                                            x = ui.tween(ui.computed(function() return place:get().x end)),
+                                            w = ui.tween(ui.computed(function() return place:get().w end)) },
+                                        ui.div { id = "row", w = 36, h = 32, on_resize = check,
+                                            on_mount = function(el) row = el end },
+                                        ui.show(function() return more:get() end,
+                                            ui.div { id = "more", w = 36, h = 32 }),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        }"##,
+    );
+    assert_eq!(h.error(), None);
+    let bad = |h: &Harness| {
+        let states = h.host.states();
+        let bad = states.into_iter().find(|(name, _)| name == "bad");
+        format!("{:?}", bad.expect("it's a state").1)
+    };
+    let none = bad(&h);
+    for hidden_again in [false, true] {
+        for more in [false, true, false] {
+            h.host
+                .set_state("more", zgx_script::Value::Bool(more))
+                .unwrap();
+            h.settle();
+            h.frames(60);
+            assert_eq!(bad(&h), none, "more {more}, hidden again {hidden_again}");
+            assert!(!h.clock.wants_frame(), "nothing moves, or can be seen to");
+        }
+        h.host
+            .set_state("open", zgx_script::Value::Bool(true))
+            .unwrap();
+        h.settle();
+        h.frames(60);
+        assert_eq!(bad(&h), none, "opened");
+        let (list, row) = (h.bounds("box"), h.bounds("row"));
+        assert_eq!((list.x, list.width, list.height), (8., 36., 32.));
+        assert_eq!((row.x, row.y, row.width, row.height), (8., 44., 36., 32.));
+        h.host
+            .set_state("open", zgx_script::Value::Bool(false))
+            .unwrap();
+        h.settle();
+        h.frames(60);
+    }
+}
+
 #[test]
 fn a_textarea_styles_its_highlight_spans_and_takes_its_own_caret() {
     use zgx::scene::Color;
