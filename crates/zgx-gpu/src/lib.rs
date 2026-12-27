@@ -301,9 +301,6 @@ pub struct GpuStats {
     pub glyph_uploads: usize,
     /// Images uploaded to textures.
     pub image_uploads: usize,
-    /// Images left out of the frame, their textures past the budget
-    /// (`GpuRenderer::ensure_image`); the rest of it drew.
-    pub images_dropped: usize,
     /// Native GPU imports/conversions, never CPU image uploads.
     pub native_surface_imports: usize,
     /// Native surfaces converted to a drawable format.
@@ -383,12 +380,6 @@ pub struct DebugCacheStats {
     pub layers_coarser: usize,
     /// Their bytes.
     pub layer_bytes: usize,
-    /// Images drawn from a texture smaller than their pixels, which passed
-    /// the device's largest texture or one image's share of the budget.
-    pub images_fitted: usize,
-    /// Images left out of a frame that drew the rest, their texture not made
-    /// (`GpuRenderer::ensure_image`).
-    pub images_dropped: usize,
     /// Pipelines of an app's own shaders (fills, layer shaders and their
     /// blends) held.
     pub shader_pipelines: usize,
@@ -443,6 +434,11 @@ fn kept_overgrown(total_quads: usize, wasted_quads: usize) -> bool {
 /// Image textures a renderer holds at once, each with its own bind group (a
 /// view in Direct3D 12's fixed-size heap; see `GpuContext::create`).
 const MAX_IMAGES: usize = 16_384;
+/// The bytes a window's native surfaces may come to with its images, where the
+/// images' own budget is less: a snapshot of the window over a capture of its
+/// page, both at a 5K display's size.
+#[cfg(target_os = "macos")]
+const NATIVE_SURFACES: usize = 160 * 1024 * 1024;
 /// The bytes images' own textures may hold (`upload_image`).
 const IMAGE_TEXTURES: usize = 64 * 1024 * 1024;
 /// The canvas tile atlas's entry in `GpuRenderer::images` (`TileAtlas`).
@@ -2276,8 +2272,7 @@ struct Glyph {
     local: f32,
 }
 /// A text's cached quad, in its own place: its box, atlas cell, colour and
-/// paint (corner radius, glyph flag, colour glyph flag, rounded-background
-/// flag). The rest of
+/// paint (corner radius, glyph flag, rounded-background flag). The rest of
 /// the GPU `Quad` is the same for every one of a text's and is made where it
 /// is placed (`render_flat`): half the bytes cached, copied and read.
 #[derive(Clone, Copy)]
@@ -4156,7 +4151,6 @@ impl GpuStats {
         self.shaped_nodes += made.shaped_nodes;
         self.glyph_uploads += made.glyph_uploads;
         self.image_uploads += made.image_uploads;
-        self.images_dropped += made.images_dropped;
         self.canvas_rasterizations += made.canvas_rasterizations;
         self.canvas_quads += made.canvas_quads;
         self.svg_rasterizations += made.svg_rasterizations;
@@ -4297,6 +4291,9 @@ fn plan_bytes(plan: &BlurPlan) -> Vec<u8> {
     for (record, (w, h), blurred) in &plan.slots {
         bytes.extend_from_slice(bytemuck::bytes_of(record));
         bytes.extend_from_slice(&[*w, *h, u32::from(*blurred)].map(u32::to_le_bytes).concat());
+    }
+    for (slot, (x, y, w, h), _) in &plan.slot_draws {
+        bytes.extend_from_slice(&[*slot, *x, *y, *w, *h].map(u32::to_le_bytes).concat());
     }
     bytes
 }
@@ -6497,12 +6494,15 @@ impl GpuContext {
         #[cfg(windows)]
         let blur = {
             let ready = Arc::new(std::sync::OnceLock::new());
-            let (slot, device) = (ready.clone(), device.clone());
-            let _ = std::thread::Builder::new()
-                .name("zgx blur".into())
-                .spawn(move || {
-                    let _ = slot.set(BlurPipelines::new(&device));
-                });
+            // (Nothing on the no-op backend a Direct3D 11 context has.)
+            if info.backend == wgpu::Backend::Dx12 {
+                let (slot, device) = (ready.clone(), device.clone());
+                let _ = std::thread::Builder::new()
+                    .name("zgx blur".into())
+                    .spawn(move || {
+                        let _ = slot.set(BlurPipelines::new(&device));
+                    });
+            }
             ready
         };
         Self {
@@ -6578,6 +6578,10 @@ impl GpuContext {
     /// targets and layers are kept within it.
     pub fn max_texture_dimension(&self) -> u32 {
         self.inner.device.limits().max_texture_dimension_2d
+    }
+    /// Whether `other` is this context (a clone of it), on the same device.
+    pub fn shares_device(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
     }
     /// Whether `other`, this context or another, draws with the same wgpu
     /// device: on Direct3D 12, every context does.
@@ -6683,14 +6687,42 @@ pub mod inject {
         take(&FRAME_FAILURES).then(|| super::GpuError("injected frame failure (debug)".into()))
     }
 }
-/// A target `width` by `height` the device can make: at least a pixel (a
-/// minimized window reports none), at most its largest texture (a window
-/// spanning several high-density displays can pass it). Past it the window
-/// shows its frame stretched, where a target too large fails every frame.
-fn target_size(device: &wgpu::Device, width: u32, height: u32) -> (u32, u32) {
-    let max = device.limits().max_texture_dimension_2d.max(1);
-    (width.clamp(1, max), height.clamp(1, max))
+/// What a tinted SVG's coverage becomes (an icon's strokes, svg.rs). On
+/// Windows, the curve DirectWrite's text has, as Chrome and the rest of the
+/// system draw it: coverage through a display gamma, then its enhanced
+/// contrast, so that a stroke is as dark as a text stem beside it (ASK-2).
+/// Glyphs have DirectWrite's own (zgx-text). Elsewhere coverage is kept.
+///
+/// `ZGX_TEXT_GAMMA` and `ZGX_TEXT_CONTRAST` override the two on Windows.
+fn mask_curve() -> &'static [u8; 256] {
+    static CURVE: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    CURVE.get_or_init(|| {
+        let (gamma, contrast) = if cfg!(windows) {
+            let env = |name: &str, default: f32| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.)
+                    .unwrap_or(default)
+            };
+            (
+                env("ZGX_TEXT_GAMMA", TEXT_GAMMA),
+                env("ZGX_TEXT_CONTRAST", TEXT_CONTRAST),
+            )
+        } else {
+            (1., 0.)
+        };
+        std::array::from_fn(|i| {
+            let a = (i as f32 / 255.).powf(1. / gamma);
+            let a = a * (contrast + 1.) / (a * contrast + 1.);
+            (a * 255.).round().clamp(0., 255.) as u8
+        })
+    })
 }
+/// Windows' text curve (`mask_curve`): matched by eye and by stem darkness
+/// to Chromium's DirectWrite text of the same font and size.
+const TEXT_GAMMA: f32 = 1.5;
+const TEXT_CONTRAST: f32 = 0.7;
 /// How a window renderer presents, for `diagnostics`.
 fn presentation(own_surfaces: bool, config: &wgpu::SurfaceConfiguration) -> String {
     let through = if own_surfaces {
@@ -6767,7 +6799,6 @@ pub struct GpuRenderer {
     scene_identity: Option<u64>,
     /// Scene content revision the per-node caches were last pruned at.
     pruned_revision: Option<u64>,
-    pruned_images: Option<u64>,
     /// The last render's still-open encoder. Present records its blit into it,
     /// so a frame is one command buffer and one submission. Flushed before
     /// anything that rewrites buffers or textures the commands read.
@@ -7216,7 +7247,6 @@ pub struct GpuRenderer {
     /// overlay execute concurrently before synchronization.
     #[cfg(target_os = "macos")]
     pending_submission: RefCell<Option<wgpu::SubmissionIndex>>,
-    #[cfg(target_os = "macos")]
     /// The latest async wgpu drawable submission, waited for by `ShownFrame::read`
     /// if a caller reads back pixels before the GPU finishes it.
     #[cfg(target_os = "macos")]
@@ -7869,19 +7899,12 @@ macro_rules! text_arm {
             shaped.last_used = $this.frame;
             let bytes = shaped.bytes();
             if bytes <= SHAPE_BUDGET {
-                let mut used = $this.shaped_bytes;
-                while $this.shapes.len() >= 1024 || used + bytes > SHAPE_BUDGET {
-                    let Some(id) = $this
-                        .shapes
-                        .iter()
-                        .min_by_key(|(_, s)| s.last_used)
-                        .map(|(id, _)| *id)
-                    else {
-                        break;
-                    };
-                    used -= $this.shapes.remove(&id).unwrap().bytes();
+                if $this.shapes.len() >= MAX_SHAPED_NODES
+                    || $this.shaped_bytes + bytes > SHAPE_BUDGET
+                {
+                    $this.make_shape_room(bytes);
                 }
-                $this.shaped_bytes = used + bytes;
+                $this.shaped_bytes += bytes;
                 $this.shapes.insert($item.id, shaped);
             }
         }
@@ -8333,9 +8356,9 @@ impl GpuRenderer {
         // (`begin_layer_frame`): a window-sized target would only be dropped,
         // and the driver keeps the memory it held.
         let target = if layer_presenting {
-            texture(&device, 1, 1, 1, "retained output placeholder")
+            texture(&device, 1, 1, "retained output placeholder")
         } else {
-            texture(&device, width, height, 1, "retained output")
+            texture(&device, width, height, "retained output")
         };
         let view = target.create_view(&Default::default());
         #[cfg(target_os = "macos")]
@@ -8345,7 +8368,6 @@ impl GpuRenderer {
         let atlas = sampled_texture(
             &device,
             context.inner.mapped_uploads,
-            1,
             1,
             1,
             "lazy glyph atlas placeholder",
@@ -8397,7 +8419,6 @@ impl GpuRenderer {
             composition: None,
             scene_identity: None,
             pruned_revision: None,
-            pruned_images: None,
             pending: RefCell::new(None),
             viewports: FxHashMap::default(),
             no_regions: device.create_buffer(&wgpu::BufferDescriptor {
@@ -9227,7 +9248,7 @@ impl GpuRenderer {
         if let Some(present) = &mut self.layer_present
             && let Some(chain) = present.chain.take()
         {
-            self.target = texture(&self.device, 1, 1, 1, "retained output placeholder");
+            self.target = texture(&self.device, 1, 1, "retained output placeholder");
             self.view = self.target.create_view(&Default::default());
             self.target_copy_bind = None;
             present.current = None;
@@ -9573,13 +9594,7 @@ impl GpuRenderer {
         #[cfg(not(own_surfaces))]
         let layered = false;
         let (target_width, target_height) = if layered { (1, 1) } else { (width, height) };
-        self.target = texture(
-            &self.device,
-            target_width,
-            target_height,
-            1,
-            "retained output",
-        );
+        self.target = texture(&self.device, target_width, target_height, "retained output");
         self.view = self.target.create_view(&Default::default());
         #[cfg(target_os = "macos")]
         if self.layer_present.is_none() {
@@ -10387,7 +10402,6 @@ impl GpuRenderer {
         stats.shaped_nodes += layer_stats.shaped_nodes;
         stats.glyph_uploads += layer_stats.glyph_uploads;
         stats.image_uploads += layer_stats.image_uploads;
-        stats.images_dropped += layer_stats.images_dropped;
         stats.native_surface_imports += layer_stats.native_surface_imports;
         stats.native_surface_conversions += layer_stats.native_surface_conversions;
         stats.canvas_rasterizations += layer_stats.canvas_rasterizations;
@@ -11352,7 +11366,8 @@ impl GpuRenderer {
             // window-sized layers of one frame (a 5K display) made coarse to
             // fit the room left turned the window into a smear that stayed
             // (ASK-400).
-            let shown = pixels(factor.min(1.), area) * 1.02;
+            let at = self.scale * factor.min(1.);
+            let shown = (area.width * at + 2.) * (area.height * at + 2.) * 1.02;
             let window = self.width as f32 * self.height as f32;
             let floor = match shown <= 2. * window {
                 true => (shown * 4.).ceil() as usize,
@@ -12023,22 +12038,13 @@ impl GpuRenderer {
             return;
         }
         let (device, layout) = (self.device.clone(), self.context.inner.quad_layout.clone());
-        let source = fill_source(shader.source());
         let backend = self.info.backend;
-        // An app's own shader (not the built-in radial one): on Direct3D 12
-        // with FXC its fragment stage compiles in a process of its own.
-        let apps = shader.source() != zgx::decoration::radial_shader().source()
-            && shader.source() != linear_shader().source();
-        let slot = compile::start(self.waits_for_shaders(), move || {
-            Self::app_built(
-                &device,
-                backend,
-                apps,
-                &source,
-                "zgx_fill",
-                AppLayout::Quads,
-                |vertex, fragment| fill_pipeline(&device, vertex, fragment, &layout, "zgx_fill"),
-            )
+        let shaders = self.context.inner.shaders.clone();
+        let user: Arc<str> = shader.source().into();
+        // Made ahead already (`compile_made_shaders`): taken here and now.
+        let here = self.waits_for_shaders() || shaders.has("zgx_fill", &user);
+        let slot = compile::start(here, move || {
+            shaders.built(&device, backend, &layout, &user, false)
         });
         self.fill_shaders.insert(shader.id(), shader.clone());
         (self.fill_pipelines).insert(shader.id(), compile::Compiled::Pending(slot));
@@ -12089,20 +12095,13 @@ impl GpuRenderer {
         let apps = shader.source() != zgx::decoration::color_filter_shader().source();
         if !self.filter_pipelines.contains_key(&shader.id()) {
             let (device, layout) = (self.device.clone(), self.context.inner.quad_layout.clone());
-            let source = filter_source(shader.source());
             let backend = self.info.backend;
-            let slot = compile::start(self.waits_for_shaders(), move || {
-                Self::app_built(
-                    &device,
-                    backend,
-                    apps,
-                    &source,
-                    "zgx_filter",
-                    AppLayout::Quads,
-                    |vertex, fragment| {
-                        fill_pipeline(&device, vertex, fragment, &layout, "zgx_filter")
-                    },
-                )
+            let shaders = self.context.inner.shaders.clone();
+            let user: Arc<str> = shader.source().into();
+            // As `start_fill`'s.
+            let here = self.waits_for_shaders() || shaders.has("zgx_filter", &user);
+            let slot = compile::start(here, move || {
+                shaders.built(&device, backend, &layout, &user, true)
             });
             self.filter_shaders.insert(shader.id(), shader.clone());
             (self.filter_pipelines).insert(shader.id(), compile::Compiled::Pending(slot));
@@ -13400,6 +13399,29 @@ impl GpuRenderer {
     /// This renderer, among a thread's (`TextPhases`).
     fn renderer_key(&self) -> usize {
         std::ptr::from_ref(&self.shapes) as usize
+    }
+    /// The shapes drawn longest ago let go of, down to three quarters of what
+    /// may be held and room for `bytes` more: many at once, sorted once, not a
+    /// search of them all for each one shaped past the budget.
+    #[cold]
+    #[inline(never)]
+    fn make_shape_room(&mut self, bytes: usize) {
+        let target_bytes = (SHAPE_BUDGET / 4 * 3).min(SHAPE_BUDGET.saturating_sub(bytes));
+        let target_count = MAX_SHAPED_NODES / 4 * 3;
+        let mut by_age: Vec<(u64, NodeId)> = (self
+            .shapes
+            .iter()
+            .map(|(&id, shaped)| (shaped.last_used, id)))
+        .collect();
+        by_age.sort_unstable_by_key(|(last_used, _)| *last_used);
+        for (_, id) in by_age {
+            if self.shapes.len() <= target_count && self.shaped_bytes <= target_bytes {
+                break;
+            }
+            if let Some(removed) = self.shapes.remove(&id) {
+                self.shaped_bytes = self.shaped_bytes.saturating_sub(removed.bytes());
+            }
+        }
     }
     /// A text item's shape made afresh (`render_flat_taking`, its old one
     /// stale or none): out of the frame's loop, which asks it of only the
@@ -17212,7 +17234,7 @@ impl GpuRenderer {
             .as_ref()
             .is_none_or(|t| t.texture.width() != self.width || t.texture.height() != self.height)
         {
-            let texture = texture(&self.device, self.width, self.height, 1, "retained output");
+            let texture = texture(&self.device, self.width, self.height, "retained output");
             let view = texture.create_view(&Default::default());
             self.spare = Some(Retained {
                 texture,
@@ -17753,7 +17775,7 @@ impl GpuRenderer {
             .as_ref()
             .is_none_or(|t| t.texture.width() != self.width || t.texture.height() != self.height)
         {
-            let texture = texture(&self.device, self.width, self.height, 1, "retained output");
+            let texture = texture(&self.device, self.width, self.height, "retained output");
             let view = texture.create_view(&Default::default());
             self.spare = Some(Retained {
                 texture,
@@ -18919,7 +18941,6 @@ impl GpuRenderer {
             && old != id
         {
             self.images.remove(&old);
-            self.image_used.remove(&old);
         }
     }
     /// What node `id`'s draw of `image` samples: the image, or, pixelated
@@ -19204,8 +19225,8 @@ impl GpuRenderer {
     }
     /// `item`'s canvas drawn in tiles (`CanvasCache::get_tiles`): their
     /// quads pushed, each tile's texture uploaded if new; each tile's image
-    /// and where its quads end into `tile_runs`. Out of line: canvases not
-    /// panned or zoomed never come here.
+    /// and where its quads end into `tile_runs`. Whether it draws. Out of
+    /// line: canvases not panned or zoomed never come here.
     #[cold]
     #[inline(never)]
     fn canvas_tiles(
@@ -19215,7 +19236,7 @@ impl GpuRenderer {
         view: zgx::scene::CanvasView,
         quads: &mut Vec<Quad>,
         stats: &mut GpuStats,
-    ) -> Result<(), GpuError> {
+    ) -> Result<bool, GpuError> {
         // Its raster's texture, if it had one, is not drawn now (but as its
         // tiles' stand-in, which the cache retires).
         if let Some(old) = self.node_images.remove(&item.id)
@@ -19229,7 +19250,7 @@ impl GpuRenderer {
         let bounds = item.bounds;
         let before = self.canvases.rasterizations();
         let mut shown = Vec::new();
-        let awaiting = self.canvases.get_tiles(
+        let tiles = self.canvases.get_tiles(
             item.id,
             canvas,
             view,
@@ -19239,7 +19260,16 @@ impl GpuRenderer {
             wait,
             self.image_frame,
             &mut shown,
-        )?;
+        );
+        // One that won't raster (an invalid gradient) shows nothing itself,
+        // and leaves the frame as it is.
+        let awaiting = match tiles {
+            Ok(awaiting) => awaiting,
+            Err(error) => {
+                self.warn(&error.0);
+                return Ok(false);
+            }
+        };
         stats.canvas_rasterizations += (self.canvases.rasterizations() - before) as usize;
         // Drawn again as tiles land.
         self.images_awaited |= awaiting;
@@ -19291,7 +19321,7 @@ impl GpuRenderer {
             runs.push((image, quads.len() as u32));
         }
         self.tile_runs = runs;
-        Ok(())
+        Ok(true)
     }
     /// `image`, a tile, written into a free slot of the tile atlas (made at
     /// the first): its slot, or `None` if none is free now.
@@ -19359,9 +19389,8 @@ impl GpuRenderer {
         }
     }
     /// The texture of `node`'s canvas raster, uploaded if it is new; the
-    /// cache then keeps no pixels. A lost texture rasterizes again.
-    /// `node`'s raster's image, uploaded if new. None for one that won't
-    /// raster (an invalid gradient, a raster over its budget): the
+    /// cache then keeps no pixels. A lost texture rasterizes again. None for
+    /// one that won't raster (an invalid gradient, a raster over its budget): the
     /// content's fault, not the frame's, so it alone shows nothing. Only
     /// the upload fails the frame (over the image budget).
     fn canvas_texture(
@@ -19740,7 +19769,10 @@ impl GpuRenderer {
                         .as_deref()
                         .and_then(|d| d.background.as_ref())
                     {
-                        Some(zgx::decoration::Background::Image { image, .. }) => image.id(),
+                        Some(
+                            zgx::decoration::Background::Image { image, .. }
+                            | zgx::decoration::Background::ShadedImage { image, .. },
+                        ) => image.id(),
                         _ => continue,
                     }
                 }
@@ -22292,7 +22324,7 @@ impl GpuRenderer {
         {
             // Made or resized: buffers of the window's size. The target may
             // be one of the old ones; it lets go first.
-            self.target = texture(&self.device, 1, 1, 1, "retained output placeholder");
+            self.target = texture(&self.device, 1, 1, "retained output placeholder");
             self.view = self.target.create_view(&Default::default());
             self.target_copy_bind = None;
             let present = self.layer_present.as_mut().expect("presenting");
@@ -24154,7 +24186,6 @@ impl ShownFrame {
         Some((w, h, pixels))
     }
 }
-/// `rect` less `cut`, as up to four rectangles pushed to `out`.
 /// The widest a filter of `bounds` and `effects` blurs anywhere in `area`:
 /// its radius, less under an edge fade (as blur.wgsl's `sigma`).
 fn peak_blur(
@@ -24356,7 +24387,7 @@ fn band_sides(
     })?;
     Some((bbox, Some(hole)))
 }
-
+/// `rect` less `cut`, as up to four rectangles pushed to `out`.
 fn scissor_minus(rect: Scissor, cut: Scissor, out: &mut Vec<Scissor>) {
     let (x, y, right, bottom) = (rect.0, rect.1, rect.0 + rect.2, rect.1 + rect.3);
     let (cx, cy, cr, cb) = (cut.0, cut.1, cut.0 + cut.2, cut.1 + cut.3);
@@ -24896,21 +24927,6 @@ fn untile_shadows(quads: &mut [Quad]) {
             quad.shape[1] = 0.;
         }
     }
-}
-/// A glyph quad's colour: a colour glyph takes only the text's alpha, its
-/// texels multiplied by white.
-#[inline]
-fn glyph_color(color: Option<zgx::scene::Color>, own_colors: bool) -> [f32; 4] {
-    let color = color.map_or([0.; 4], |c| rgba(c, 1.));
-    if own_colors {
-        [1., 1., 1., color[3]]
-    } else {
-        color
-    }
-}
-#[inline]
-fn glyph_paint(own_colors: bool) -> [f32; 4] {
-    [0., 1., if own_colors { 1. } else { 0. }, 0.]
 }
 fn rich_decoration_quad(d: &text::RichDecoration) -> TextQuad {
     let rect = [d.bounds.x, d.bounds.y, d.bounds.width, d.bounds.height];
@@ -26590,7 +26606,7 @@ fn quad_pipeline(
 pub(crate) fn copy_offset_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("shifted copy"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("copy_offset.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(wgsl!("copy_offset.wgsl").into()),
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("shifted copy"),
@@ -27522,84 +27538,6 @@ fn panel_whole(quad: &Quad, split: bool) -> bool {
         || quad.shape[3] <= 0.5
         || quad.rect != quad.fade
         || quad.rect[2] * quad.rect[3] < PANEL_INTERIOR
-}
-/// Where `rounded`'s corners cut nothing: the rows of its boxes below the
-/// top corners and above the bottom ones, on whole device pixels. There the
-/// clip covers every pixel whose centre lies in its boxes (`rounded` in
-/// draw.wgsl: at least half a pixel inside an edge, full coverage), and
-/// `PaintItem::clip` still cuts at their straight edges.
-fn unrounded(rounded: &zgx::scene::RoundedClip, scale: f32) -> Option<Rect> {
-    let mut out: Option<Rect> = None;
-    for clip in rounded.iter().flatten() {
-        // A feathered clip fades every edge: nothing inside it is uncut.
-        if clip.feather.points() > 0. {
-            return None;
-        }
-        let [tl, tr, br, bl] = clip.radii;
-        let r = clip.rect;
-        let top = r.y + tl.max(tr);
-        let band = Rect::new(r.x, top, r.width, r.y + r.height - br.max(bl) - top);
-        if band.width <= 0. || band.height <= 0. {
-            return None;
-        }
-        out = Some(match out {
-            None => band,
-            Some(o) => o.intersection(band)?,
-        });
-    }
-    let r = out?;
-    let (left, top) = ((r.x * scale).ceil() / scale, (r.y * scale).ceil() / scale);
-    let (right, bottom) = (
-        ((r.x + r.width) * scale).floor() / scale,
-        ((r.y + r.height) * scale).floor() / scale,
-    );
-    (right > left && bottom > top).then(|| Rect::new(left, top, right - left, bottom - top))
-}
-/// Push a quad inside rounded clip region `region`. A flat fill (a panel's
-/// interior, see `push_panel`) reaching into `unmasked` goes as that part
-/// without the mask, so it draws with the flat shader, and the bands around
-/// it with the mask; seams lie on whole device pixels.
-fn push_clipped(quads: &mut Vec<Quad>, quad: Quad, region: f32, unmasked: Option<Rect>) {
-    let mut masked = quad;
-    masked.mask[0] = region;
-    let flat = quad.mask == NO_MASK
-        && quad.options == [0.; 4]
-        && quad.shape == [0.; 4]
-        && quad.border == [0.; 4]
-        && quad.rect == quad.fade
-        && quad.rect[2] > 0.
-        && quad.rect[3] > 0.;
-    let Some(center) = unmasked
-        .filter(|_| flat)
-        .and_then(|safe| quad_rect(&quad).intersection(safe))
-        .filter(|c| c.width * c.height >= PANEL_INTERIOR)
-    else {
-        quads.push(masked);
-        return;
-    };
-    let [x, y, width, height] = quad.rect;
-    let (right, bottom) = (x + width, y + height);
-    let (c_right, c_bottom) = (center.x + center.width, center.y + center.height);
-    for rect in [
-        [x, y, width, center.y - y],
-        [x, c_bottom, width, bottom - c_bottom],
-        [x, center.y, center.x - x, center.height],
-        [c_right, center.y, right - c_right, center.height],
-    ] {
-        if rect[2] > 0. && rect[3] > 0. {
-            quads.push(Quad {
-                rect,
-                fade: rect,
-                ..masked
-            });
-        }
-    }
-    let rect = [center.x, center.y, center.width, center.height];
-    quads.push(Quad {
-        rect,
-        fade: rect,
-        ..quad
-    });
 }
 /// Nodes `shaped_like` remembers at most by what they show: past it, it
 /// starts again.
