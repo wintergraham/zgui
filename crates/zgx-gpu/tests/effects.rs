@@ -69,7 +69,9 @@ fn content_blur_spreads_past_the_bounds_and_animates_without_repainting() {
         scene.set_filter_blur(square, 4.);
         let (stats, p) = render(&mut gpu, &mut scene);
         assert_eq!(stats.layer_repaints, 1, "direct={direct}");
-        assert_eq!(stats.effect_passes, 2, "direct={direct}");
+        // From four pixels of blur on it is worked out at half the size: a
+        // pass that halves it, then across and down.
+        assert_eq!(stats.effect_passes, 3, "direct={direct}");
         // Opaque in the middle, soft at the edge, spilling outside it...
         assert!(pixel(&p, 100, 100)[3] > 250, "{:?}", pixel(&p, 100, 100));
         let edge = pixel(&p, 80, 100)[3];

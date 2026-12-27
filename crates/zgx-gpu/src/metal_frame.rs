@@ -76,7 +76,7 @@ const REGION_SIZES: usize = 3;
 const POINTS: usize = 4;
 
 pub(crate) struct MetalFrame {
-    /// The wgpu device it draws on (`context_of`), whose pipelines it shares.
+    /// The context it draws on (`new_context`), whose pipelines it shares.
     context: u64,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     /// (wgpu's, whose Metal queue is replaced as a window rests: `renew_queue`.)
@@ -273,7 +273,7 @@ impl Parts {
     }
 }
 
-/// The pipelines compiled on one wgpu device, ahead (warm.rs) or by the first
+/// The pipelines compiled on one context's device, ahead (warm.rs) or by the first
 /// frame that needed one, for every renderer on it: each window, popup and
 /// drag preview has a `MetalFrame` of its own, and made them all over again
 /// on the main thread, naga's translation included. They depend on nothing
@@ -306,13 +306,12 @@ const SHARED_MOST: usize = 2;
 /// start over.
 const SHARED_FILLS: usize = 256;
 
-/// Which wgpu device `device` is: never another's in this process, even once
-/// it is gone (wgpu numbers them).
-fn context_of(device: &wgpu::Device) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::hash::DefaultHasher::new();
-    device.hash(&mut hasher);
-    hasher.finish()
+/// A number for a new `GpuContext`, never another's in this process, even once
+/// it is gone. (Not wgpu's own for its device: each context has an instance
+/// of its own, which numbers its devices from the start again.)
+pub(crate) fn new_context() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 /// Keep `context`'s pipelines from here on (a renderer was made on it),
 /// letting go of the oldest context's past `SHARED_MOST`.
@@ -369,13 +368,13 @@ impl MetalFrame {
         hal.as_raw().commandBuffer()
     }
     /// Its pipelines `parts`, made ahead (warm.rs), else those another
-    /// renderer on `device` drew with (`Shared`), or made now.
+    /// renderer on `context` (`new_context`) drew with (`Shared`), or made now.
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        context: u64,
         parts: Option<Parts>,
     ) -> Result<Self, GpuError> {
-        let context = context_of(device);
         share(context);
         let kept = || with_shared(context, |shared| shared.parts.clone()).flatten();
         let mut parts = match parts.or_else(kept) {

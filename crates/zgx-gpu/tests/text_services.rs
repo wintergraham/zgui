@@ -272,7 +272,15 @@ fn link_box(w: f32, words: &str, shaped: bool) -> Rect {
         .find(|(_, s)| matches!(s.role, Role::Link | Role::Button))
         .map(|(id, _)| id)
         .expect("the link");
-    ui.scene.borrow().bounds(link)
+    // Its box holds its hover fill, 3 past its text each side and 1 above and
+    // below (`compose_rich.rs`'s `LINK_FILL_PAD`): its text's alone.
+    let filled = ui.scene.borrow().bounds(link);
+    Rect::new(
+        filled.x + 3.,
+        filled.y + 1.,
+        filled.width - 6.,
+        filled.height - 2.,
+    )
 }
 
 /// A line that must break where one span ends and the next begins (the first span's trailing space) breaks there,

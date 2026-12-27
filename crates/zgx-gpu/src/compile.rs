@@ -168,7 +168,7 @@ pub(crate) mod held {
             LET_GO.notify_all();
         }
     }
-    pub(super) fn wait() {
+    pub(crate) fn wait() {
         let holders = HOLDERS.lock().unwrap_or_else(|p| p.into_inner());
         let _ = LET_GO.wait_timeout_while(holders, LONGEST, |holders| *holders > 0);
     }

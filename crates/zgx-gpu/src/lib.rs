@@ -5854,6 +5854,10 @@ struct GpuContextInner {
     viewport_layout: wgpu::BindGroupLayout,
     /// Shared linear samplers reused across atlas, layer, and image bind groups.
     linear_sampler: wgpu::Sampler,
+    /// Its number (`metal_frame::new_context`), by which its renderers share
+    /// their direct Metal pipelines.
+    #[cfg(target_os = "macos")]
+    metal_context: u64,
     /// Vertex and small uniform uploads are CPU-mapped instead of copied
     /// (memory the CPU and GPU share).
     mapped_uploads: bool,
@@ -5978,6 +5982,8 @@ fn compile_made_shaders(
                         return;
                     };
                     let compile = || {
+                        #[cfg(test)]
+                        compile::held::wait();
                         shaders.built(&device, backend, &layout, &source, layer);
                     };
                     // Not while the host holds compiles off (`warm::hold`).
@@ -6526,6 +6532,8 @@ impl GpuContext {
                     viewport_layout,
                     linear_sampler,
                     quad_layout,
+                    #[cfg(target_os = "macos")]
+                    metal_context: metal_frame::new_context(),
                     mapped_uploads,
                     vertex_ring,
                     shaders,
@@ -7959,7 +7967,8 @@ impl GpuRenderer {
     #[cold]
     fn make_metal_frame(&self) -> Option<metal_frame::MetalFrame> {
         let parts = self.context.inner.warm_metal.take().flatten();
-        metal_frame::MetalFrame::new(&self.device, &self.queue, parts).ok()
+        let context = self.context.inner.metal_context;
+        metal_frame::MetalFrame::new(&self.device, &self.queue, context, parts).ok()
     }
     /// A renderer for `window`, on a context made for it, at its size and
     /// scale.
@@ -10132,6 +10141,11 @@ impl GpuRenderer {
         });
         // Only leaves repainted since the window was drawn whole: their
         // instances patched in place, the rest drawn as they were.
+        // Drawn whole anyway (a resize, another plane), the frame is kept
+        // anew: the one kept before isn't what was drawn last.
+        if self.fresh {
+            self.kept = None;
+        }
         let unpatched = self.kept.as_ref().is_some_and(|kept| !kept.patched);
         if let Some(regions) = &merged
             && let Some(stats) = self.render_kept(scene, damage, regions, viewport)?
@@ -30812,10 +30826,15 @@ mod shader_compile_tests {
     #[test]
     fn a_window_draws_on_while_a_fill_compiles() {
         let (mut gpu, mut scene) = renderer();
-        let shader = green();
-        filled(&mut scene, &shader);
-        // Still compiling as the frame is drawn, however fast it compiles.
+        // Still compiling as the frame is drawn, however fast it compiles:
+        // held before the shader is made, as the context compiles ahead what
+        // is (`compile_made_shaders`), and its source no other test's.
         let held = compile::held::hold();
+        let shader = FillShader::new(
+            "fn fill(input: FillInput) -> vec4<f32> { return vec4(0.0, 1.0, 0.0, 1.0) * 1.0; }",
+            None,
+        );
+        filled(&mut scene, &shader);
         let (pixel, awaited) = frame(&mut gpu, &mut scene);
         drop(held);
         assert_eq!(pixel, [255, 0, 0, 255], "the box's colour meanwhile");
