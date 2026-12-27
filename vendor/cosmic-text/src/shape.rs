@@ -142,7 +142,7 @@ pub struct ShapeBuffer {
     /// zgx patch: while `ShapeLine::build` shapes a line, its CJK region
     /// (`cjk_region`) once a run needed it, by the line's address and
     /// length: worked out once a line, not for each of its words.
-    line_cjk: Option<(usize, usize, &'static str)>,
+    line_cjk: Option<(usize, usize, crate::fallback::LineCjk)>,
     /// zgx patch: whether a `ShapeLine::build` is under way (`line_cjk` is
     /// kept only then).
     in_line: bool,
@@ -494,17 +494,18 @@ fn run_cjk_region(
     line: &str,
     run: Range<usize>,
     attrs_list: &AttrsList,
-) -> Option<&'static str> {
+) -> Option<crate::fallback::LineCjk> {
     let text = &line[run.clone()];
     if text.is_ascii() || !text.chars().any(crate::fallback::is_cjk) {
         return None;
     }
+    use crate::fallback::LineCjk;
     match attrs_list.get_span(run.start).font_features.said_language() {
-        1 => return Some("ja"),
-        2 => return Some("ko"),
-        4 => return Some("zh-CN"),
-        5 => return Some("zh-TW"),
-        6 => return Some("zh-HK"),
+        1 => return Some(LineCjk::said("ja")),
+        2 => return Some(LineCjk::said("ko")),
+        4 => return Some(LineCjk::said("zh-CN")),
+        5 => return Some(LineCjk::said("zh-TW")),
+        6 => return Some(LineCjk::said("zh-HK")),
         // None, or a language whose text says nothing of CJK's forms.
         _ => (),
     }

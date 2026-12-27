@@ -826,20 +826,24 @@ three families at three weights, and a Japanese face chosen for a line lacked
 simplified forms (哔), which came from another face within the word. A run
 with CJK text (`fallback::is_cjk`) now falls back to one region's faces:
 `cjk_region` picks, once per line while `ShapeLine::build` shapes it, the
-first region whose face has every CJK letter of the line (Hangul's, the
+first region with a face that has every CJK letter of the line (Hangul's, the
 locale's, kana's, then Chinese), passing by a face that is listed but can't
-be drawn. A text that says its language (`FontFeatures::said_language`) has
-that region without a look at its letters. `FontFallbackIter::set_cjk` orders
-the region's families by the face nearest the text's weight as CSS matches
-weights (Hiragino Sans GB has 300 and 600: 500 text took its Han at 600). The
-region is in the shape run cache's key, as the same word takes another face
-in a line of another language.
+be drawn. Any of the region's families counts, and those that have them all go
+first: macOS 26's PingFang has no kana, Heiti after it has. A text that says
+its language (`FontFeatures::said_language`) has that region without a look at
+its letters. `FontFallbackIter::set_cjk` orders the region's families by the
+face nearest the text's weight as CSS matches weights (Hiragino Sans GB has
+300 and 600: 500 text took its Han at 600); a face variable in weight has
+every weight of its axis. The choice is in the shape run cache's key, as the
+same word takes another face in a line of another language.
 
 On macOS Core Text is asked first where zgx-gpu installs it, so there this
 draws what Core Text has no face for, and text in a font system without a
-platform fallback. On Windows it goes first: the platform's table goes by a
-character's script, and gave a Chinese line's Han from YaHei and its kana
-from Meiryo. zgx-gpu's `cjk_fallback` test checks a Chinese and a Japanese
+platform fallback. A word of common characters alone (`。`) waits for its
+family's first face as the platform's stage does (`platform_waits`), or it
+would take this face before Core Text was asked. On Windows it goes first: the
+platform's table goes by a character's script, and gave a Chinese line's Han
+from YaHei and its kana from Meiryo. zgx-gpu's `cjk_fallback` test checks a Chinese and a Japanese
 line each take one face. `check/` compares with upstream's 0.19.0, which has
 no such rule: a text with CJK may lay out differently there on purpose.
 

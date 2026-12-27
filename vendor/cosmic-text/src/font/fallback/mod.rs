@@ -139,15 +139,33 @@ pub(crate) fn is_cjk(c: char) -> bool {
     ) || (!c.is_ascii() && is_cjk_letter(c))
 }
 
+/// zgx patch: the faces a line's CJK text falls back to (`cjk_region`).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LineCjk {
+    /// Whose forms: "zh-CN", "zh-TW", "zh-HK", "ja" or "ko".
+    region: &'static str,
+    /// Which of the region's families have every CJK letter of the line, a
+    /// bit each in their list's order: those go first. macOS 26's PingFang
+    /// has no kana, which Heiti beside it has.
+    whole: u8,
+}
+
+impl LineCjk {
+    /// `region`'s faces, for text whose letters weren't looked at.
+    pub(crate) fn said(region: &'static str) -> Self {
+        Self { region, whole: 0 }
+    }
+}
+
 /// zgx patch: the region ("zh-CN", "zh-TW", "zh-HK", "ja", "ko") whose CJK
 /// face draws a line's CJK text, as one face: each script fell back to its own
 /// family, so a Chinese title with a kaomoji took its Han from Hiragino Sans GB,
 /// its kana from Hiragino Sans and its ゜ from Arial Unicode, at different
-/// weights. The first of these whose face has every CJK letter of the line:
+/// weights. The first of these with a face that has every CJK letter of the line:
 /// Hangul's (Korean), the interface language's, kana's (Japanese), then
 /// Chinese. A Japanese face lacks simplified forms (哔), which then came from
 /// another face within the word.
-pub(crate) fn cjk_region(font_system: &mut FontSystem, line: &str) -> &'static str {
+pub(crate) fn cjk_region(font_system: &mut FontSystem, line: &str) -> LineCjk {
     font_system.ensure_family_index();
     // Enough of a long line to judge it by; the faces' coverage is checked
     // against these.
@@ -184,23 +202,28 @@ pub(crate) fn cjk_region(font_system: &mut FontSystem, line: &str) -> &'static s
             continue;
         }
         tried.push(region);
-        let faces: Vec<fontdb::ID> = font_system
+        let faces: Vec<Option<fontdb::ID>> = font_system
             .dyn_fallback
             .script_fallback(Script::Han, region)
             .iter()
-            .filter_map(|family| font_system.faces_in_family(family).first().copied())
+            .map(|family| font_system.faces_in_family(family).first().copied())
             .collect();
-        // The first of its families that can be drawn: macOS's PingFang is
-        // listed, but has outlines only Core Text reads.
-        let Some(covered) = faces.into_iter().find_map(|id| covers(font_system, id, &letters)) else {
-            continue;
-        };
-        first.get_or_insert(region);
-        if covered {
-            return region;
+        // Each of its families that is installed and can be drawn (without
+        // Core Text macOS's PingFang may have no outlines to read).
+        let (mut drawn, mut whole) = (false, 0);
+        for (i, id) in faces.into_iter().enumerate().take(8) {
+            let covered = id.and_then(|id| covers(font_system, id, &letters));
+            drawn |= covered.is_some();
+            whole |= u8::from(covered == Some(true)) << i;
+        }
+        if whole != 0 {
+            return LineCjk { region, whole };
+        }
+        if drawn {
+            first.get_or_insert(region);
         }
     }
-    first.unwrap_or_else(|| han_region(&locale))
+    LineCjk::said(first.unwrap_or_else(|| han_region(&locale)))
 }
 
 /// zgx patch: whether face `id` has every one of `letters`; `None` if it can't
@@ -488,30 +511,39 @@ impl<'a> FontFallbackIter<'a> {
             && !self.end
     }
 
-    /// zgx patch: CJK text falls back to `region`'s faces (`cjk_region`),
+    /// zgx patch: CJK text falls back to its line's faces (`cjk_region`),
     /// before any script's: one family for all of a run's Han, kana,
     /// Hangul and CJK symbols, in the face of each family nearest the
-    /// text's weight, the family nearest it first.
-    pub(crate) fn set_cjk(&mut self, region: &'static str) {
+    /// text's weight. A family with all the line's letters first, of those
+    /// the one nearest the weight.
+    pub(crate) fn set_cjk(&mut self, cjk: LineCjk) {
         let ideal = self.ideal_weight.0;
-        let db = self.font_system.db();
-        let mut faces: Vec<((u8, (u8, u16)), fontdb::ID)> = self
+        let families = self
             .font_system
             .dyn_fallback
-            .script_fallback(Script::Han, region)
-            .iter()
-            .filter_map(|family| {
-                self.font_system
-                    .faces_in_family(family)
-                    .iter()
-                    .filter_map(|id| {
-                        let face = db.face(*id)?;
-                        let upright = face.style == fontdb::Style::Normal;
-                        Some(((u8::from(!upright), weight_rank(face.weight.0, ideal)), *id))
-                    })
-                    .min_by_key(|(rank, _)| *rank)
-            })
-            .collect();
+            .script_fallback(Script::Han, cjk.region)
+            .to_vec();
+        let mut faces = Vec::with_capacity(families.len());
+        for (i, family) in families.iter().enumerate() {
+            let ids = self.font_system.faces_in_family(family).to_vec();
+            let nearest = ids
+                .into_iter()
+                .filter_map(|id| {
+                    let face = self.font_system.db().face(id)?;
+                    let (weight, upright) = (face.weight.0, face.style == fontdb::Style::Normal);
+                    // A variable face is drawn at any weight its axis has.
+                    let weight = match self.font_system.weight_axis(id) {
+                        Some((least, most)) => f32::from(ideal).clamp(least, most.max(least)) as u16,
+                        None => weight,
+                    };
+                    Some(((u8::from(!upright), weight_rank(weight, ideal)), id))
+                })
+                .min_by_key(|(rank, _)| *rank);
+            if let Some((rank, id)) = nearest {
+                let whole = i < 8 && cjk.whole & (1 << i) != 0;
+                faces.push(((!whole, rank), id));
+            }
+        }
         // Stable: of families as near, the list's order.
         faces.sort_by_key(|(rank, _)| *rank);
         self.cjk_faces = faces.into_iter().map(|(_, id)| id).collect();
@@ -992,8 +1024,12 @@ impl<'a> FontFallbackIter<'a> {
                 return Some(font);
             }
         }
-        if let Some(font) = self.next_cjk() {
-            return Some(font);
+        // (Waiting as the platform does (`platform_waits`): `。` alone took
+        // this face first, and never the platform's.)
+        if self.given || !self.platform_waits() || !self.has_platform() {
+            if let Some(font) = self.next_cjk() {
+                return Some(font);
+            }
         }
 
         while self.script_i.0 < self.scripts.len() {

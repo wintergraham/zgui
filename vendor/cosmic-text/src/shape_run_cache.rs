@@ -29,7 +29,7 @@ pub struct ShapeRunKey {
     pub rtl: bool,
     /// zgx patch: the CJK region its CJK text was shaped for (`cjk_region`):
     /// the same word takes another face in a line of another language.
-    pub cjk: Option<&'static str>,
+    pub cjk: Option<crate::fallback::LineCjk>,
     /// zgx patch: the cache (`ShapeRunCache::generation`) whose table
     /// `default_attrs_id` is from. A key kept across a cache replaced (a
     /// renderer at rest drops its words) held an id the new table could give
