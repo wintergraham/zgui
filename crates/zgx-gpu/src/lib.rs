@@ -9455,7 +9455,7 @@ impl GpuRenderer {
         }
         self.content_scale = content_scale;
         if self.fonts.borrow_mut().set_device_scale(content_scale) {
-            self.text_rescaled();
+            self.text_rescaled(content_scale);
         }
         let effective = self.effective_render_scale();
         self.apply_render_scale(effective);
@@ -9463,11 +9463,12 @@ impl GpuRenderer {
     /// Text is laid out at its new scale (a line's runs are whole 64ths of a
     /// device pixel wide) and on macOS falls back to other faces (Core Text
     /// picks Han's by the size in device pixels, as Chrome asks it:
-    /// `FontSystem::set_device_scale`): what was shaped is given up.
+    /// `FontSystem::set_device_scale`): what was shaped is put aside, for
+    /// when that scale comes back (`TextCache::rescale`).
     #[cold]
     #[inline(never)]
-    fn text_rescaled(&mut self) {
-        self.text_cache.borrow_mut().clear();
+    fn text_rescaled(&mut self, scale: f32) {
+        self.text_cache.borrow_mut().rescale(scale);
         self.fonts_replaced();
         self.text_rescaled = true;
     }

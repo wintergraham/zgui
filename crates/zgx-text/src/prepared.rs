@@ -1451,7 +1451,15 @@ pub struct TextCache {
     /// shaped (`clamped_measure`); a list of them moving by a row (a mail
     /// archived) measures every row again.
     clamped: Hashed<Clamped>,
+    /// The device scale its texts were prepared at (`rescale`), as bits; 0
+    /// at 1x, where a font system starts.
+    scale: u32,
+    /// The texts of the scales before it, oldest first (`rescale`).
+    parked: Vec<TextCache>,
 }
+/// Scales whose texts are kept beside the current one's: zooming back
+/// through the last few steps shapes nothing.
+const PARKED: usize = 3;
 /// A clamped or ellipsized text's sizes (`TextCache::clamped`).
 struct Clamped {
     key: Key,
@@ -1464,9 +1472,54 @@ impl TextCache {
     /// Forget every prepared text (a font changed): each shapes again when
     /// next asked. Its counts are kept.
     pub fn clear(&mut self) {
-        let (shaped, hits) = (self.shaped, self.hits);
-        *self = Self::default();
-        (self.shaped, self.hits) = (shaped, hits);
+        *self = Self {
+            shaped: self.shaped,
+            hits: self.hits,
+            scale: self.scale,
+            ..Self::default()
+        };
+    }
+    /// Text is prepared at `scale` device pixels a pixel from now on
+    /// (`FontSystem::set_device_scale`), which can change its faces and
+    /// advances: what was prepared at another is not used. It is put aside,
+    /// for the last few scales, and used again if one of them comes back
+    /// (a window zoomed in and out). Its counts go on.
+    pub fn rescale(&mut self, scale: f32) {
+        if self.busy {
+            self.recover();
+        }
+        let scale = if scale == 1. { 0 } else { scale.to_bits() };
+        if scale == self.scale {
+            return;
+        }
+        let mut parked = std::mem::take(&mut self.parked);
+        let mut next = match parked.iter().position(|cache| cache.scale == scale) {
+            Some(at) => parked.remove(at),
+            None => Self {
+                scale,
+                ..Self::default()
+            },
+        };
+        // (Both only grow, so its entries' marks and uses stay in the past.)
+        (next.clock, next.trims) = (self.clock, self.trims);
+        (next.shaped, next.hits) = (self.shaped, self.hits);
+        let mut last = std::mem::replace(self, next);
+        if !last.entries.is_empty() {
+            last.drop_spares();
+            parked.push(last);
+            if parked.len() > PARKED {
+                parked.remove(0);
+            }
+        }
+        self.parked = parked;
+    }
+    /// What is kept only to make the next text quicker.
+    fn drop_spares(&mut self) {
+        self.spare = Vec::new();
+        self.spare_long = Vec::new();
+        self.spare_lists = Vec::new();
+        self.spare_words = Vec::new();
+        self.stream = StreamHash::default();
     }
     /// The last call stopped half way by a panic a host contained: every
     /// prepared text goes, to be shaped again as it is next asked for (a
@@ -1484,6 +1537,7 @@ impl TextCache {
             trims: self.trims,
             shaped: self.shaped,
             hits: self.hits,
+            scale: self.scale,
             ..Self::default()
         };
     }
@@ -2067,12 +2121,10 @@ impl TextCache {
     pub fn rest(&mut self, drawn: impl IntoIterator<Item = u64>) {
         self.trim(drawn);
         self.words.sweep();
-        self.spare = Vec::new();
-        self.spare_long = Vec::new();
-        self.spare_lists = Vec::new();
-        self.spare_words = Vec::new();
+        self.drop_spares();
         self.clamped = Hashed::default();
-        self.stream = StreamHash::default();
+        // Other scales' texts are none on screen.
+        self.parked = Vec::new();
     }
     /// cosmic-text's run cache swept of words unused lately, once it has
     /// grown a quarter past what the last sweep left (and `WORDS_FLOOR` at
@@ -2090,9 +2142,12 @@ impl TextCache {
             self.words_kept = fonts.shape_run_cache.len();
         }
     }
-    /// Estimated bytes held: shaped lines, and compact measurements.
+    /// Estimated bytes held: shaped lines, and compact measurements, those
+    /// put aside for other scales (`rescale`) too.
     pub fn bytes(&self) -> (usize, usize) {
-        (self.shaped_bytes, self.compact_bytes)
+        (self.parked.iter()).fold((self.shaped_bytes, self.compact_bytes), |sum, cache| {
+            (sum.0 + cache.shaped_bytes, sum.1 + cache.compact_bytes)
+        })
     }
     /// Plain text's words shaped and kept (`words::WordCache`): how many,
     /// and their estimated bytes.
@@ -5303,6 +5358,71 @@ mod tests {
                 .words(&mut fonts, text, &runs, &font, 10., &mut Vec::new(), None)
                 .expect("a paragraph laid out from its words");
             assert_eq!(fonts.broken(), kerned, "{family}");
+        }
+    }
+
+    /// Text prepared at a device scale is used again when that scale comes
+    /// back (`rescale`), as a window zoomed in and out asks for it, and never
+    /// at another; the last few scales alone are kept.
+    #[test]
+    fn a_scale_come_back_to_shapes_nothing() {
+        let mut fonts = FontSystem::new();
+        let mut cache = TextCache::default();
+        let font = FontStyle::default();
+        let texts: Vec<zgx::TextStr> = ["A tab's title", "Another one", "Words that wrap here"]
+            .map(Into::into)
+            .into();
+        // How many texts showing them all at `scale` shapes, and their sizes.
+        let mut show = |cache: &mut TextCache, scale: f32| {
+            fonts.set_device_scale(scale);
+            cache.rescale(scale);
+            let shaped = cache.shaped;
+            let sizes: Vec<_> = texts
+                .iter()
+                .map(|text| cache.measure_plain(&mut fonts, text, 14., &font, Some(90.)))
+                .collect();
+            (cache.shaped - shaped, sizes)
+        };
+        // (1x is where a font system starts, no scale said yet.)
+        let (shaped, at_1x) = show(&mut cache, 1.);
+        assert_eq!(shaped, 3);
+        let (shaped, at_2x) = show(&mut cache, 2.);
+        assert_eq!(shaped, 3, "another scale's are not used");
+        assert_eq!(show(&mut cache, 2.), (0, at_2x.clone()));
+        assert_eq!(show(&mut cache, 1.), (0, at_1x.clone()));
+        assert_eq!(show(&mut cache, 2.), (0, at_2x));
+        // 1x is put aside before 2x: the first to go once `PARKED` others
+        // have come after it.
+        for step in 0..PARKED {
+            assert_eq!(show(&mut cache, 3. + step as f32).0, 3);
+        }
+        assert_eq!(cache.parked.len(), PARKED);
+        assert_eq!(show(&mut cache, 2.).0, 0);
+        assert_eq!(show(&mut cache, 1.), (3, at_1x));
+    }
+
+    /// The texts put aside for other scales go where those prepared for this
+    /// one do: a font changed (`clear`), a window come to rest (`rest`); and
+    /// they count in what the cache holds.
+    #[test]
+    fn texts_put_aside_go_with_the_rest() {
+        let mut fonts = FontSystem::new();
+        let font = FontStyle::default();
+        let text: zgx::TextStr = "A tab's title".into();
+        for clear in [true, false] {
+            let mut cache = TextCache::default();
+            cache.measure_plain(&mut fonts, &text, 14., &font, None);
+            let held = cache.bytes();
+            assert!(held.0 + held.1 > 0);
+            cache.rescale(2.);
+            assert_eq!(cache.bytes(), held);
+            if clear {
+                cache.clear();
+            } else {
+                cache.rest([]);
+            }
+            assert!(cache.parked.is_empty());
+            assert_eq!(cache.bytes(), (0, 0));
         }
     }
 }
