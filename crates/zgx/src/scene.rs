@@ -19091,12 +19091,12 @@ impl Scene {
     }
     /// Whether layout has pending dirty work (`prepare_layout` would do work).
     pub fn needs_layout(&self) -> bool {
-        self.node(self.root).dirty & LAYOUT != 0 || !self.layout_roots.is_empty()
+        self.layout_stale()
     }
     /// Whether the scene has pending layout, paint, or damage changes since the
     /// last `flush`.
     pub fn has_pending_changes(&self) -> bool {
-        !self.dirty.is_empty() || self.node(self.root).dirty != 0 || !self.layout_roots.is_empty()
+        !self.dirty.is_empty() || self.node(self.root).dirty != 0 || self.layout_stale()
     }
     pub(crate) fn geometry_revision(&self) -> u64 {
         self.geometry_revision.wrapping_add(self.unmoved)
