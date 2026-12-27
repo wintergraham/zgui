@@ -1943,21 +1943,6 @@ fn answers_input(acted_at: Option<std::time::Instant>, now: std::time::Instant) 
 fn acted_since(acted_at: Option<std::time::Instant>, shown: Option<std::time::Instant>) -> bool {
     acted_at.is_some_and(|at| shown.is_none_or(|shown| at > shown))
 }
-/// Sleep until `at`: a long sleep ends up to a millisecond or two late (the
-/// kernel coalesces timers in proportion to their length), so the last
-/// stretch is a short one of its own.
-#[cfg(target_os = "macos")]
-fn sleep_until(at: std::time::Instant) {
-    const SHORT: std::time::Duration = std::time::Duration::from_micros(1500);
-    let now = std::time::Instant::now();
-    if at > now + SHORT {
-        std::thread::sleep(at - now - SHORT);
-    }
-    let now = std::time::Instant::now();
-    if at > now {
-        std::thread::sleep(at - now);
-    }
-}
 /// Frames the display link paces at a fast refresh (120 Hz) are ready about
 /// 1.5 ms before a refresh point, the link firing about 2.5 ms before it:
 /// the window server shows them on the refresh after it. A few are ready
@@ -5350,60 +5335,6 @@ impl Host {
             }
         }
     }
-    /// Update the native window cursor from the hovered/captured node, reusing
-    /// `InputDispatcher`'s cached hit test for `(cursor, interaction_revision)`.
-    fn sync_cursor(&mut self, window: &Window) {
-        let ui = &self.context.ui;
-        let scene = ui.scene.borrow();
-        let pointer = ui
-            .input
-            .cursor_role_node(&scene)
-            .filter(|id| ui.input.is_enabled(&scene, *id));
-        let role = pointer.and_then(|id| ui.semantics.borrow().get(id).map(|node| node.role));
-        let revision = scene.interaction_revision();
-        if self.pointer_inside
-            && self
-                .cursor_query
-                .as_ref()
-                .is_none_or(|(point, version, _)| *point != self.cursor || *version != revision)
-        {
-            self.cursor_query = Some((
-                self.cursor,
-                revision,
-                ui.input
-                    .hover_cursor_at(&scene, self.cursor.0, self.cursor.1),
-            ));
-        }
-        let explicit = if ui.input.captured().is_some_and(|id| scene.contains(id)) {
-            ui.input.cursor_at(&scene, self.cursor.0, self.cursor.1)
-        } else {
-            self.cursor_query.and_then(|(_, _, cursor)| cursor)
-        };
-        drop(scene);
-        let cursor = explicit
-            .map(native_cursor)
-            .unwrap_or_else(|| cursor_for_role(role));
-        let over_native = self.native.pointer_over_native()
-            || ui
-                .input
-                .hovered()
-                .is_some_and(|node| self.native.is_native(node));
-        #[cfg(target_os = "linux")]
-        let over_native = over_native || self.resize_edge.is_some();
-        #[cfg(target_os = "macos")]
-        if !std::mem::replace(&mut self.cursor_rects_off, true) {
-            crate::native_host::disable_cursor_rects(window);
-        }
-        if over_native {
-            self.native_cursor = None;
-        } else if Some(cursor) != self.native_cursor {
-            #[cfg(target_os = "macos")]
-            crate::native_host::set_cursor(window, cursor);
-            #[cfg(not(target_os = "macos"))]
-            window.set_cursor(cursor);
-            self.native_cursor = Some(cursor);
-        }
-    }
     /// X11's and Wayland's primary selection follows what is selected in
     /// the focused editor, published as each selection settles (a pointer
     /// gesture ends, a key changes it). A password field publishes nothing.
@@ -7736,7 +7667,7 @@ impl Host {
                     #[cfg(target_os = "macos")]
                     let momentum = if phase == winit::event::TouchPhase::Started
                         && matches!(self.trackpad, Trackpad::Lifted(_))
-                        && self.wheel_tape.borrow().happened.is_none()
+                        && self.replaying_tape.is_none()
                     {
                         momentum_start(self.window_number, delta, self.scale_factor)
                     } else {
@@ -7888,7 +7819,7 @@ impl Host {
                         None => now,
                     };
                     // A tape's event happened when the tape says.
-                    let now = self.wheel_tape.borrow().happened.unwrap_or(now);
+                    let now = self.replaying_tape.unwrap_or(now);
                     #[cfg(target_os = "macos")]
                     if continuing_touch {
                         if let Some((last, (delta_x, delta_y))) = self.scroll.drain_stalled_touch(now) {
