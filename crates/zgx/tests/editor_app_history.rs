@@ -148,3 +148,30 @@ fn undo_keys_tell_the_app_of_its_steps() {
     assert_eq!(value.get(), "a");
     assert_eq!(told.borrow().len(), 2);
 }
+
+/// Undone from outside the field (an Edit menu, a script), an app's step is
+/// told as its key tells it: taken off the history without, it was lost.
+#[test]
+fn undo_from_the_handle_tells_the_app_of_its_steps() {
+    let mut ui = Ui::new(400., 200.);
+    let value = ui.signal(String::from("a"));
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let log = told.clone();
+    let view = ui.mount(
+        text_area("Message", value.clone())
+            .size(300., 120.)
+            .on_history(move |token, how| log.borrow_mut().push((token, how))),
+    );
+    ui.prepare_frame();
+    ui.input.focus(&ui.scene, Some(view.node()));
+    let editor = ui.focused_editor().unwrap();
+    editor.push_history(9);
+    assert!(editor.undo());
+    assert_eq!(*told.borrow(), [(9, HistoryDirection::Undo)]);
+    assert!(editor.redo());
+    assert_eq!(
+        *told.borrow(),
+        [(9, HistoryDirection::Undo), (9, HistoryDirection::Redo)]
+    );
+    assert_eq!(value.get(), "a", "its text is as it was");
+}

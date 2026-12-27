@@ -6,13 +6,7 @@ use crate::{
     scene::{Color, Insets, Layout, NodeId, NodeKind, Rect, Scene, Style, Transform},
     semantics::{Role, SemanticNode, Semantics},
     text::{Text, TextValue},
-<<<<<<< HEAD
-    text_edit::{HistoryStep, TextEditor},
-||||||| d919995ea
-    text_edit::TextEditor,
-=======
-    text_edit::{ClauseStyle, TextEditor},
->>>>>>> v0.4.1
+    text_edit::{ClauseStyle, HistoryStep, TextEditor},
     text_layout::{FontStyle, TextAffinity, TextLayout, TextPosition},
     theme::{ColorToken, ThemeScope, Themes, tok},
 };
@@ -556,13 +550,8 @@ const THEMED_ACCENT: u8 = 4;
 const THEMED_DANGER: u8 = 8;
 /// What a code editor adds to an editor's hint: its long text's lines,
 /// marks behind its selection, its current line, Tab's indent, and who is
-<<<<<<< HEAD
 /// told where its caret is (and, an app keeping steps of its own in the
 /// editor's undo, when one is undone or redone).
-||||||| d919995ea
-/// told where its caret is.
-=======
-/// told where its caret is.
 /// What an underline's node shows: its width in quarter points, its colour
 /// and how it is drawn.
 type UnderlineDrawn = (u32, Color, crate::rich_text::LineStyle);
@@ -730,7 +719,6 @@ impl<'a> AtomEvent<'a> {
             .map_or(self.text.len(), |(at, _)| at)
     }
 }
->>>>>>> v0.4.1
 #[derive(Default)]
 struct CodeHint {
     /// Ranges of the text marked with a colour behind them (a search's
@@ -778,12 +766,9 @@ struct CodeHint {
     /// Where it was last drawn, and last told.
     caret_drawn: Cell<Option<Caret>>,
     caret_told: Cell<Option<Caret>>,
-<<<<<<< HEAD
     /// Told when undo or redo reaches an app's step
     /// (`EditorHandle::on_history`).
     on_history: RefCell<Option<HistoryListener>>,
-||||||| d919995ea
-=======
     /// What its atoms need (`CodeAtoms`): made as the first is set or listened to; most text areas never do.
     atoms: std::cell::OnceCell<Box<CodeAtoms>>,
     /// Told the first line in view when it changes
@@ -864,9 +849,24 @@ pub(crate) struct EditorScroll {
     pub(crate) limit: (f32, f32),
     /// It scrolls across: it doesn't wrap.
     pub(crate) across: bool,
->>>>>>> v0.4.1
 }
 impl EditorHint {
+    /// Tell the app its step `token` was undone or redone
+    /// (`EditorHandle::on_history`), nothing borrowed.
+    fn tell_history(&self, token: u64, how: HistoryDirection) {
+        let Some(code) = self.code() else {
+            return;
+        };
+        // The callback is out while it runs (it may set another).
+        let callback = code.on_history.borrow_mut().take();
+        if let Some(mut callback) = callback {
+            callback(token, how);
+            let mut slot = code.on_history.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(callback);
+            }
+        }
+    }
     fn new(value: EditorValue, lines: bool, scrolled: Scrolled) -> Self {
         Self {
             value,
@@ -2314,7 +2314,6 @@ impl EditorHandle {
         code.caret_told.set(None);
         self.refresh();
     }
-<<<<<<< HEAD
     /// Record an app's own step in the editor's undo history, between the
     /// edits of its text (an attachment added beside a message being
     /// typed): see `TextEditor::push_app_step`. When the editor's undo or
@@ -2327,8 +2326,7 @@ impl EditorHandle {
     /// handled (nothing borrowed): the app undoes or redoes its change.
     pub fn on_history(&self, told: impl FnMut(u64, HistoryDirection) + 'static) {
         *self.hint.code_made().on_history.borrow_mut() = Some(Box::new(told));
-||||||| d919995ea
-=======
+    }
     /// Its atoms (`TextEditor::atoms`), by start.
     pub fn atoms(&self) -> Vec<crate::text_edit::Atom> {
         self.editor.borrow().atoms().to_vec()
@@ -2528,7 +2526,6 @@ impl EditorHandle {
         let at = self.editor.borrow().line_start(line);
         self.hint.reveal_at.set(Some((at, align)));
         self.refresh();
->>>>>>> v0.4.1
     }
     /// A colour behind the caret's row (a code editor's current line).
     pub fn set_current_line(&self, color: Option<Color>) {
@@ -2674,7 +2671,6 @@ impl EditorHandle {
         }
         text
     }
-<<<<<<< HEAD
     /// Keep what an input method is composing in it, committed to its value
     /// (focus leaving it does this); the host resets the input method.
     /// Whether the text changed.
@@ -2685,8 +2681,7 @@ impl EditorHandle {
         self.hint.value.write(&self.editor);
         self.refresh();
         true
-||||||| d919995ea
-=======
+    }
     /// Copy the selection to `platform`'s clipboard as the person would
     /// (`Ui::copy_from`): what `View::on_copy` gives, else its text.
     /// Whether the clipboard took it. (Pin line.)
@@ -2794,7 +2789,6 @@ impl EditorHandle {
     pub fn cancel_composition(&self) {
         self.editor.borrow_mut().cancel_preedit();
         self.refresh();
->>>>>>> v0.4.1
     }
     /// Replace the selection with `text`, as the person pasting it would. A
     /// single-line editor joins its lines; a read-only one ignores it.
@@ -2821,11 +2815,30 @@ impl EditorHandle {
     }
     /// Undo its last step, as ⌘Z does; whether there was one to undo.
     pub fn undo(&self) -> bool {
-        self.step(TextEditor::undo)
+        self.history_step(HistoryDirection::Undo)
     }
     /// Redo the last step undone, as ⌘⇧Z does; whether there was one.
     pub fn redo(&self) -> bool {
-        self.step(TextEditor::redo)
+        self.history_step(HistoryDirection::Redo)
+    }
+    /// Undo or redo a step; an app's (`push_history`) is told to it, as the
+    /// key does.
+    fn history_step(&self, how: HistoryDirection) -> bool {
+        let mut app = None;
+        let stepped = self.step(|editor| {
+            let step = match how {
+                HistoryDirection::Undo => editor.undo_step(),
+                HistoryDirection::Redo => editor.redo_step(),
+            };
+            if let Some(HistoryStep::App(token)) = step {
+                app = Some(token);
+            }
+            step.is_some()
+        });
+        if let Some(token) = app {
+            self.hint.tell_history(token, how);
+        }
+        stepped
     }
     /// Run `edit` as its key would, a move extending the selection with
     /// `extend` (a read-only field moves, never changes): whether the
@@ -2853,7 +2866,7 @@ impl EditorHandle {
         self.refresh();
         true
     }
-    fn step(&self, step: fn(&mut TextEditor) -> bool) -> bool {
+    fn step(&self, step: impl FnOnce(&mut TextEditor) -> bool) -> bool {
         if self.is_read_only() || !step(&mut self.editor.borrow_mut()) {
             return false;
         }
@@ -2869,10 +2882,9 @@ impl EditorHandle {
         self.hint.point.get().map(|point| point(x, y))
     }
 }
-<<<<<<< HEAD
-/// How many layout passes run before sizes within [`SETTLED`] of what was published count as settled.
+/// How many layout passes run before what is within `SETTLED` of what was published isn't told.
 const SETTLE_PASSES: usize = 8;
-/// Points: less than any display shows, and more than the float noise of a flex allocation.
+/// Points: less than any display shows, and more than the float noise of a flex allocation, however long the list.
 const SETTLED: f32 = 1. / 64.;
 /// Whether a size hasn't really moved. Equal first: an unbounded allocation stays infinite, and infinity less itself is
 /// NaN, which is near nothing.
@@ -2882,8 +2894,6 @@ fn settled(was: f32, now: f32) -> bool {
 /// How a [`LayoutFeedbackError`] reads: hosts recognise it by this start and carry on with the last allocation rather
 /// than treating it as fatal.
 pub const LAYOUT_FEEDBACK: &str = "layout allocation did not settle";
-||||||| d919995ea
-=======
 /// What `View::on_paste` gives an editor: handed what the person pasted
 /// (none where the clipboard holds no text: an image, say), true if it took
 /// the paste.
@@ -3055,12 +3065,12 @@ const LAYOUT_PASSES: usize = 64;
 const SIZE_NOISE: f32 = 1. / 1024.;
 /// The passes it takes once layout has failed to settle
 /// (`Ui::contain_layout_feedback`): each change is tried again, cheaply.
+/// Past `SETTLE_PASSES`, so rounding noise still settles.
 const RETRY_LAYOUT_PASSES: usize = 16;
 /// Marks a geometry revision (`UiStorage::bounds_geometry_revision`) that a
 /// preparation ahead of the frame's settled on but left its observations
 /// of to the frame's. Revisions count from zero by one: none reaches it.
 const SEEN_AHEAD: u64 = 1 << 63;
->>>>>>> v0.4.1
 /// Layout notifications repeatedly changed their own allocation without settling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayoutFeedbackError {
@@ -3079,37 +3089,17 @@ impl std::fmt::Display for LayoutFeedbackError {
 impl std::error::Error for LayoutFeedbackError {}
 thread_local! {
     static KEEP_UNSETTLED: Cell<bool> = const { Cell::new(false) };
-    /// Whether the last frame preparation was kept unsettled: the next gives up sooner (`UNSETTLED_PASSES`), so a
-    /// view that feeds back on every frame costs a quarter of the passes while it does.
-    static WAS_UNSETTLED: Cell<bool> = const { Cell::new(false) };
 }
-/// How many passes a preparation gets after one kept unsettled: past `SETTLE_PASSES`, so rounding noise still settles.
-const UNSETTLED_PASSES: usize = 16;
-/// Whether a layout that does not settle is carried on from rather than reported: frame preparation keeps the last
-/// pass's allocation, says so on stderr (at most every few seconds, naming what was still changing) and returns `Ok`,
-/// so frames are drawn, input is delivered and [`Ui::prepare_frame`] does not panic. Off by default, so tests and
-/// development see the error; `zgx-desktop` turns it on in release builds, where one view's feedback loop must not
-/// take the app down. For every `Ui` of the calling thread (the UI thread).
+/// Whether a layout that does not settle is carried on from in every `Ui` of the calling thread (the UI thread), as
+/// [`Ui::contain_layout_feedback`] has one `Ui` do: frame preparation keeps the last pass's allocation, reports it
+/// once and returns `Ok`, so frames are drawn, input is delivered and [`Ui::prepare_frame`] does not panic. Off by
+/// default, so tests and development see the error; `zgx-desktop` turns it on in release builds, where one view's
+/// feedback loop must not take the app down, whichever `Ui` it is in.
 pub fn keep_unsettled_layouts(keep: bool) {
     KEEP_UNSETTLED.with(|k| k.set(keep));
 }
 fn keeps_unsettled() -> bool {
     KEEP_UNSETTLED.with(|k| k.get())
-}
-/// Say that a layout did not settle and what was still changing, at most every five seconds.
-fn report_unsettled(error: &LayoutFeedbackError, changing: &str) {
-    thread_local! {
-        static SAID: Cell<Option<Instant>> = const { Cell::new(None) };
-    }
-    let now = Instant::now();
-    let due = SAID.with(|said| {
-        said.get()
-            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5))
-    });
-    if due {
-        SAID.with(|said| said.set(Some(now)));
-        eprintln!("zgx: {error}; keeping the last allocation{changing}");
-    }
 }
 struct FramePreparationGuard<'a>(&'a Cell<bool>);
 impl Drop for FramePreparationGuard<'_> {
@@ -3777,14 +3767,6 @@ pub(crate) struct UiStorage {
     content_revision: RefCell<Option<Signal<u64>>>,
     /// Nodes' laid-out sizes (`observe_size`): read only when layout runs.
     observed_sizes: RefCell<crate::scene::NodeMap<Signal<(f32, f32)>>>,
-<<<<<<< HEAD
-    observed_bounds: RefCell<crate::scene::NodeMap<Signal<Rect>>>,
-    observed_visibility: RefCell<crate::scene::NodeMap<Signal<bool>>>,
-    moved_above: RefCell<MovedAbove>,
-||||||| d919995ea
-    observed_bounds: RefCell<crate::scene::NodeMap<Signal<Rect>>>,
-    observed_visibility: RefCell<crate::scene::NodeMap<Signal<bool>>>,
-=======
     observed_bounds: RefCell<crate::scene::NodeMap<Observed<Rect, crate::scene::ScrollAnchor>>>,
     observed_visibility: RefCell<crate::scene::NodeMap<Observed<bool, crate::scene::ShownAnchor>>>,
     /// Of those, the ones observed since the frame last told them: a
@@ -3801,17 +3783,12 @@ pub(crate) struct UiStorage {
     /// Scroll views' insets kept clear scrolling into view
     /// (`set_scroll_padding`).
     scroll_padding: RefCell<crate::scene::NodeMap<crate::scene::Insets>>,
->>>>>>> v0.4.1
     /// Run once after the next frame preparation's layout.
     after_layout: RefCell<Vec<Box<dyn FnOnce()>>>,
-<<<<<<< HEAD
     after_settled: RefCell<Vec<Box<dyn FnOnce()>>>,
-||||||| d919995ea
-=======
     /// The open popups' windows, once something observes them
     /// (`Ui::observe_popups`).
     popups_observed: RefCell<Option<Signal<Vec<PopupInfo>>>>,
->>>>>>> v0.4.1
     /// Run after every layout pass that changes the layout, by owning node.
     layout_listeners: RefCell<crate::scene::NodeMap<Vec<LayoutListener>>>,
     /// Boxes views' container queries read (`View::container`).
@@ -3862,12 +3839,9 @@ pub(crate) struct UiStorage {
     caret_glide: Rc<crate::caret_glide::Glide>,
     /// Assistive technology reads the semantics (`Ui::set_assistive_technology`).
     assistive: Signal<bool>,
-<<<<<<< HEAD
     /// What the trackpad is doing (`Ui::trackpad`): the runtime's, shared
     /// with its other windows.
     trackpad: Signal<Option<crate::input::Trackpad>>,
-||||||| d919995ea
-=======
     /// The scene's pixel scale as frames last found it (`Ui::pixel_scale`),
     /// and the same in a cell: what a frame compares, borrowing nothing.
     pixel_scale: Signal<f32>,
@@ -3880,7 +3854,6 @@ pub(crate) struct UiStorage {
     pending_prune: Cell<usize>,
     /// `assistive`'s value, read where a text changes (`defer_label`).
     listening: Cell<bool>,
->>>>>>> v0.4.1
     /// Overlay scrollbars shown, to fade once their view stops scrolling.
     scrollbar_fades: RefCell<Vec<std::rc::Weak<crate::compose_scrollbar::Fade>>>,
     /// Scroll views' and lists' own scrollbar styles, by the node their bar
@@ -3892,15 +3865,11 @@ pub(crate) struct UiStorage {
     held_scrollbar_style: RefCell<Option<Rc<crate::compose_scrollbar::ScrollbarStyle>>>,
     /// Input is being dispatched: what scrolls now, the user scrolled.
     dispatching: Cell<bool>,
-<<<<<<< HEAD
     /// When the input a coming frame answers last arrived, and whether it
     /// asks to draw at once (`input_stamp_of`, `Ui::last_input_stamp`).
     input_stamp: Cell<Option<(Instant, bool)>>,
-||||||| d919995ea
-=======
     /// A platform's wheel is being dispatched (`Ui::wheel_in_window`).
     wheel_in_window: Cell<bool>,
->>>>>>> v0.4.1
     /// What hears every event the document gets (`Ui::on_document_event`):
     /// usually nothing.
     document_listeners: RefCell<Vec<(u64, DocumentListener)>>,
@@ -4187,20 +4156,14 @@ impl Ui {
             overlay_scrollbars: runtime.signal(false),
             caret_width: Rc::new(Cell::new(1.)),
             caret_blink: Rc::default(),
-<<<<<<< HEAD
             caret_glide: Rc::default(),
-            assistive: runtime.signal(true),
             trackpad: crate::input::Trackpad::signal(&runtime),
-||||||| d919995ea
-            assistive: runtime.signal(true),
-=======
             assistive: runtime.signal(listening),
             pixel_scale: runtime.signal(0.),
             pixel_scale_seen: Cell::new(0.),
             pending_labels: RefCell::default(),
             pending_prune: Cell::new(1024),
             listening: Cell::new(listening),
->>>>>>> v0.4.1
             popup_screens: runtime.signal(Vec::new()),
             popup_limits: runtime.signal(Vec::new()),
             popup_flips: runtime.signal(Vec::new()),
@@ -4250,22 +4213,13 @@ impl Ui {
             observed_sizes: RefCell::default(),
             observed_bounds: RefCell::default(),
             observed_visibility: RefCell::default(),
-<<<<<<< HEAD
-            moved_above: RefCell::default(),
-||||||| d919995ea
-=======
             fresh_visibility: RefCell::default(),
             visibility_margins: RefCell::default(),
             margins_checked: Cell::new(0),
             scroll_padding: RefCell::default(),
->>>>>>> v0.4.1
             after_layout: RefCell::new(Vec::new()),
-<<<<<<< HEAD
             after_settled: RefCell::new(Vec::new()),
-||||||| d919995ea
-=======
             popups_observed: RefCell::default(),
->>>>>>> v0.4.1
             layout_listeners: RefCell::default(),
             containers: RefCell::default(),
             mount_initialization: RefCell::new(None),
@@ -5176,7 +5130,6 @@ impl Ui {
             .or_default()
             .push(Rc::new(RefCell::new(f)));
     }
-<<<<<<< HEAD
     /// Whether any after-settled work ran.
     fn run_after_settled(&self) -> bool {
         let pending = std::mem::take(&mut *self.storage.after_settled.borrow_mut());
@@ -5189,8 +5142,7 @@ impl Ui {
             }
         });
         true
-||||||| d919995ea
-=======
+    }
     /// `(offset, range)` of the first scroll view in `root`'s subtree (itself
     /// included), depth first, if any.
     #[doc(hidden)]
@@ -5263,7 +5215,6 @@ impl Ui {
         }) {
             signal.set(now);
         }
->>>>>>> v0.4.1
     }
     /// Whether any after-layout work ran.
     fn run_after_layout(&self) -> bool {
@@ -5367,22 +5318,21 @@ impl Ui {
     pub fn set_assistive_technology(&self, listening: bool) {
         if listening {
             // Before the tree is read: what text changed while none listened.
-            let pending = std::mem::take(&mut *self.storage.pending_labels.borrow_mut());
-            for (id, ()) in pending {
-                crate::compose::label_from_text(self, id);
-            }
+            self.refresh_names();
         }
         self.storage.listening.set(listening);
         self.storage.assistive.set(listening);
-        if listening {
-            self.refresh_names();
-        }
     }
-    /// Work out the names that wait for a reader: an element named by its
-    /// content (a button) that holds a lot is named again once a frame, and
-    /// only while assistive technology reads. Call it before reading
+    /// Work out the names that wait for a reader: texts that changed while
+    /// none listened (`defer_label`), and an element named by its content (a
+    /// button) that holds a lot, named again once a frame and only while
+    /// assistive technology reads. Call it before reading
     /// `SemanticNode::label` at any other time.
     pub fn refresh_names(&self) {
+        let pending = std::mem::take(&mut *self.storage.pending_labels.borrow_mut());
+        for (id, ()) in pending {
+            crate::compose::label_from_text(self, id);
+        }
         crate::compose::name_deferred(self);
     }
     /// Whether text node `id`'s label waits for assistive technology: none
@@ -5544,7 +5494,6 @@ impl Ui {
     pub fn set_elastic_scrolling(&self, elastic: bool) {
         self.storage.elastic.borrow_mut().enabled = elastic;
     }
-<<<<<<< HEAD
     /// What the trackpad is doing in a scroll gesture: its fingers on it,
     /// its momentum after they lift, or nothing. Followed: read in an
     /// effect, it runs again as the phase changes, so a scroll can come to
@@ -5554,8 +5503,7 @@ impl Ui {
     /// runtime's windows share it (`Trackpad::of`).
     pub fn trackpad(&self) -> Option<crate::input::Trackpad> {
         self.storage.trackpad.get()
-||||||| d919995ea
-=======
+    }
     /// For devtools (`zgx inspect`): `id`'s scroll view's offset, how far
     /// it can scroll, and its elastic stretch (0 unless a trackpad pushed it
     /// past an edge), when `id` is a scroll view (its root, or the viewport
@@ -5654,7 +5602,6 @@ impl Ui {
     }
     pub(crate) fn drag_scroll_state(&self) -> &RefCell<crate::drag_scroll::State> {
         &self.storage.drag_scroll
->>>>>>> v0.4.1
     }
     pub(crate) fn elastic_state(&self) -> &RefCell<crate::elastic::State> {
         &self.storage.elastic
@@ -6128,7 +6075,6 @@ impl Ui {
         self.storage.bounds_geometry_revision.set(None);
         signal
     }
-<<<<<<< HEAD
     /// Whether anything in this UI (reclaiming removals, dirty scene nodes,
     /// or deferred layout callbacks) needs a frame pass.
     pub fn has_pending_frame_work(&self) -> bool {
@@ -6143,11 +6089,19 @@ impl Ui {
         let scene = self.scene.borrow();
         !scene.needs_layout()
             && self.storage.editor_layout_revision.get() == Some(scene.layout_revision())
-            && self.storage.bounds_geometry_revision.get() == Some(scene.geometry_revision())
+            && self
+                .storage
+                .bounds_geometry_revision
+                .get()
+                .is_some_and(|seen| {
+                    // Seen by the frame, or by a preparation ahead of it.
+                    seen & !SEEN_AHEAD == scene.geometry_revision()
+                })
+            && !self.storage.portables.any_parked.get()
+            && self.storage.pixel_scale_seen.get() == scene.pixel_scale()
             && self.storage.after_layout.borrow().is_empty()
             && self.storage.after_settled.borrow().is_empty()
-||||||| d919995ea
-=======
+    }
     #[cold]
     #[inline(never)]
     fn take_paste_hooks(&self, ids: &[NodeId]) -> Vec<PasteHook> {
@@ -6372,7 +6326,6 @@ impl Ui {
             editor.select(anchor, focus, false);
         }
         true
->>>>>>> v0.4.1
     }
     /// Prepare allocated control geometry before rendering a frame or dispatching input.
     /// Native hosts call this automatically. Headless hosts should call it before `Scene::flush`.
@@ -6382,12 +6335,11 @@ impl Ui {
     }
     /// Settle geometry, reporting cyclic or unbounded allocation feedback instead
     /// of hanging the UI thread. At most 64 layout/notification passes are allowed.
-    /// Under [`keep_unsettled_layouts`] feedback is logged instead and this returns
-    /// `Ok` with the last pass's allocation.
     /// Reentrant calls defer notifications to the active outer preparation.
     /// An error does not roll back application mutations; correct the dependency
     /// and call again. Under [`contain_layout_feedback`](Self::contain_layout_feedback),
-    /// as in a window, this is reported and the frame goes on instead.
+    /// as in a window, or [`keep_unsettled_layouts`], this is reported and the
+    /// frame goes on instead.
     pub fn try_prepare_frame(&self) -> Result<(), LayoutFeedbackError> {
         self.prepare_for::<false>()
     }
@@ -6974,22 +6926,18 @@ impl Ui {
         } else {
             self.reclaim(RECLAIM_BUDGET);
         }
-<<<<<<< HEAD
-        // What the last pass still changed, for `report_unsettled`.
-        let mut changing = String::new();
-        let passes = if keeps_unsettled() && WAS_UNSETTLED.with(|was| was.get()) {
-            UNSETTLED_PASSES
-        } else {
-            64
-        };
-        for pass in 0..passes {
-||||||| d919995ea
-        for _ in 0..64 {
-=======
         let held = self.storage.unsettled.get();
         if let Some(held) = held
             && self.layout_still_held(held)
         {
+            // What waited for a settled layout runs against this one: it is
+            // as settled as it gets, and waiting on it asks for frames
+            // (`has_pending_frame_work`).
+            // What they change is laid out for this frame; the next settles it.
+            if self.run_after_layout() | self.run_after_settled() {
+                self.scene.borrow_mut().prepare_layout();
+                self.input.validate_drag(&self.scene);
+            }
             return Ok(());
         }
         let passes = if held.is_some() {
@@ -7002,8 +6950,7 @@ impl Ui {
         // geometry, it walked the scene each time for what the next pass
         // moved again (a scrolled list's rows mounting).
         let mut hover_due = false;
-        for _ in 0..passes {
->>>>>>> v0.4.1
+        for pass in 0..passes {
             self.scene.borrow_mut().prepare_layout();
             self.input.validate_drag(&self.scene);
             let (layout_revision, geometry_revision) = {
@@ -7020,45 +6967,15 @@ impl Ui {
                     || self.storage.bounds_geometry_revision.get()
                         != Some(geometry_revision | SEEN_AHEAD));
             if !layout_changed && !geometry_changed {
-<<<<<<< HEAD
-                if !self.run_after_layout() && !self.run_after_settled() {
-                    WAS_UNSETTLED.with(|was| was.set(false));
-                    self.finish_settling();
-||||||| d919995ea
-                if !self.run_after_layout() {
-                    // Settled: a removed focused node's focus falls to its
-                    // ancestor, unless something (a list revealing a row)
-                    // focused since.
-                    if let Some(id) = self.storage.refocus.take()
-                        && self.input.focused().is_none()
-                        && self.scene.borrow().contains(id)
-                    {
-                        self.input.focus(&self.scene, Some(id));
-                    }
-                    self.sync_selection();
-=======
                 // Settled: hover found once, where things came to rest. A new
                 // hover's style can move layout: one more pass lays that out,
                 // hover not asked again for it.
                 if std::mem::take(&mut hover_due) && self.refresh_hover_moved() {
                     continue;
                 }
-                if !self.run_after_layout() {
-                    // Settled: a removed focused node's focus falls to its
-                    // ancestor, unless something (a list revealing a row)
-                    // focused since.
-                    if self.storage.refocus_trail.borrow().is_some() {
-                        self.follow_focus_trail();
-                    }
-                    if let Some(id) = self.storage.refocus.take()
-                        && self.input.focused().is_none()
-                        && self.scene.borrow().contains(id)
-                    {
-                        self.input.focus(&self.scene, Some(id));
-                    }
-                    self.sync_selection();
+                if !self.run_after_layout() && !self.run_after_settled() {
+                    self.finish_settling();
                     self.storage.unsettled.set(None);
->>>>>>> v0.4.1
                     return Ok(());
                 }
                 continue;
@@ -7080,42 +6997,9 @@ impl Ui {
                 }
                 hover_due = true;
             }
-<<<<<<< HEAD
-            let hovered_gone = self
-                .input
-                .hovered()
-                .is_some_and(|id| !self.scene.borrow().contains(id));
-            let refresh = match self.input.pointer() {
-                Some((x, y)) => {
-                    let touched = self.scene.borrow_mut().hover_touched(x, y);
-                    hovered_gone || touched
-                }
-                None => {
-                    self.scene.borrow_mut().clear_hover_touched();
-                    hovered_gone
-                }
-            };
-            if refresh {
-                self.input.refresh_hover(&self.scene);
-            }
-||||||| d919995ea
-            self.input.refresh_hover(&self.scene);
-=======
->>>>>>> v0.4.1
             self.storage
                 .editor_layout_revision
                 .set(Some(layout_revision));
-<<<<<<< HEAD
-            self.storage
-                .bounds_geometry_revision
-                .set(Some(geometry_revision));
-            // What each observer is told, if it isn't what it was told last: a scroll moves a few of the hundreds a long
-            // list keeps, and the rest need no copy of their signal nor a write that changes nothing.
-||||||| d919995ea
-            self.storage
-                .bounds_geometry_revision
-                .set(Some(geometry_revision));
-=======
             match AHEAD {
                 false => self
                     .storage
@@ -7128,8 +7012,7 @@ impl Ui {
                 true => {}
             }
             let gather = geometry_changed && !AHEAD;
->>>>>>> v0.4.1
-            let (sizes, bounds): (Vec<_>, Vec<_>) = {
+            let (mut sizes, mut bounds): (Vec<_>, Vec<_>) = {
                 let scene = self.scene.borrow();
                 // Only those resized, as the bounds below: most observed
                 // nodes keep their size as something else lays out (each of
@@ -7138,61 +7021,6 @@ impl Ui {
                 let sizes = if layout_changed {
                     let content = self.storage.content_sizes.borrow();
                     let own = self.storage.observed_sizes.borrow();
-<<<<<<< HEAD
-                    content
-                        .iter()
-                        .filter(|(node, _)| scene.contains(**node))
-                        .map(|(node, signal)| (node, signal, allocated_content_size(&scene, *node)))
-                        .chain(own.iter().filter(|(node, _)| scene.contains(**node)).map(
-                            |(node, signal)| {
-                                let b = scene.layout_bounds(*node);
-                                (node, signal, (b.width, b.height))
-                            },
-                        ))
-                        .filter(|(_, signal, now)| signal.with_untracked(|was| was != now))
-                        .map(|(node, signal, now)| (*node, signal.clone(), now))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let bounds = if geometry_changed {
-                    let mut moved = self.storage.moved_above.borrow_mut();
-                    moved.start();
-                    self.storage
-                        .observed_bounds
-                        .borrow()
-                        .iter()
-                        .filter(|(node, _)| scene.contains(**node))
-                        .map(|(node, signal)| (node, signal, moved.bounds(&scene, *node)))
-                        .filter(|(_, signal, now)| signal.with_untracked(|was| was != now))
-                        .map(|(node, signal, now)| (*node, signal.clone(), now))
-                        .collect()
-||||||| d919995ea
-                    content
-                        .iter()
-                        .filter(|(node, _)| scene.contains(**node))
-                        .map(|(node, signal)| {
-                            (*node, signal.clone(), allocated_content_size(&scene, *node))
-                        })
-                        .chain(own.iter().filter(|(node, _)| scene.contains(**node)).map(
-                            |(node, signal)| {
-                                let b = scene.layout_bounds(*node);
-                                (*node, signal.clone(), (b.width, b.height))
-                            },
-                        ))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let bounds = if geometry_changed {
-                    self.storage
-                        .observed_bounds
-                        .borrow()
-                        .iter()
-                        .filter(|(node, _)| scene.contains(**node))
-                        .map(|(node, signal)| (*node, signal.clone(), scene.bounds(*node)))
-                        .collect()
-=======
                     let mut sizes = Vec::new();
                     for (node, signal) in content.iter() {
                         if scene.contains(*node) {
@@ -7212,7 +7040,6 @@ impl Ui {
                         }
                     }
                     sizes
->>>>>>> v0.4.1
                 } else {
                     Vec::new()
                 };
@@ -7241,61 +7068,22 @@ impl Ui {
                 }
                 (sizes, bounds)
             };
-<<<<<<< HEAD
             // Past the passes real feedback needs, what only rounds differently isn't a change: flex fractions can flip
-            // between two neighbouring floats forever, and telling anyone would lay out again.
-            if pass >= SETTLE_PASSES
-                && sizes.iter().all(|(_, signal, size)| {
-                    signal.with_untracked(|was| settled(was.0, size.0) && settled(was.1, size.1))
-                })
-                && bounds.iter().all(|(_, signal, b)| {
+            // between two neighbouring floats forever, and telling anyone would lay out again. A thousandth of a point
+            // (`resized`) is less than neighbouring floats are apart sixteen thousand points down a long list.
+            if pass >= SETTLE_PASSES {
+                sizes.retain(|(_, signal, size)| {
+                    signal.with_untracked(|was| !(settled(was.0, size.0) && settled(was.1, size.1)))
+                });
+                bounds.retain(|(_, signal, b)| {
                     signal.with_untracked(|was| {
-                        settled(was.x, b.x)
+                        !(settled(was.x, b.x)
                             && settled(was.y, b.y)
                             && settled(was.width, b.width)
-                            && settled(was.height, b.height)
+                            && settled(was.height, b.height))
                     })
-                })
-            {
-                self.storage
-                    .editor_layout_revision
-                    .set(Some(layout_revision));
-                self.storage
-                    .bounds_geometry_revision
-                    .set(Some(geometry_revision));
-                WAS_UNSETTLED.with(|was| was.set(false));
-                self.finish_settling();
-                return Ok(());
+                });
             }
-            if pass + 1 == passes && keeps_unsettled() {
-                use std::fmt::Write;
-                let scene = self.scene.borrow();
-                for (node, signal, now) in sizes.iter().take(256) {
-                    let was = signal.with_untracked(|was| *was);
-                    if was == *now {
-                        continue;
-                    }
-                    let at = scene.bounds(*node);
-                    let _ = write!(
-                        changing,
-                        "; @{} at ({:.0}, {:.0}) went {}x{} -> {}x{}",
-                        node.number(),
-                        at.x,
-                        at.y,
-                        was.0,
-                        was.1,
-                        now.0,
-                        now.1
-                    );
-                    if changing.len() > 400 {
-                        break;
-                    }
-                }
-            }
-            let visibility: Vec<_> = if geometry_changed {
-||||||| d919995ea
-            let visibility: Vec<_> = if geometry_changed {
-=======
             let mut visibility = Vec::new();
             if gather {
                 // Margins of nodes no longer observed go here, not as each
@@ -7303,38 +7091,7 @@ impl Ui {
                 if !self.storage.visibility_margins.borrow().is_empty() {
                     self.forget_unobserved_margins();
                 }
->>>>>>> v0.4.1
                 let scene = self.scene.borrow();
-<<<<<<< HEAD
-                self.storage
-                    .observed_visibility
-                    .borrow()
-                    .iter()
-                    .filter(|(node, _)| scene.contains(**node))
-                    .filter_map(|(node, signal)| {
-                        let shown = scene.visible_bounds(*node).is_some();
-                        signal
-                            .with_untracked(|old| *old != shown)
-                            .then(|| (*node, signal.clone(), shown))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-||||||| d919995ea
-                self.storage
-                    .observed_visibility
-                    .borrow()
-                    .iter()
-                    .filter(|(node, _)| scene.contains(**node))
-                    .map(|(node, signal)| {
-                        (*node, signal.clone(), scene.visible_bounds(*node).is_some())
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-=======
                 let margins = self.storage.visibility_margins.borrow();
                 let mut pass = crate::scene::ShownPass::default();
                 for (node, observed) in self.storage.observed_visibility.borrow().iter() {
@@ -7358,7 +7115,6 @@ impl Ui {
                     fresh.clear();
                 }
             }
->>>>>>> v0.4.1
             // Publish outside every storage/scene borrow: geometry subscribers can
             // mount, dispose, translate, or reenter frame preparation.
             self.runtime.batch(|| {
@@ -7418,20 +7174,23 @@ impl Ui {
             // Internal geometry bindings are constrained by their viewport.
             // A second pass also prepares editors mounted by virtual rows.
         }
-<<<<<<< HEAD
-        let error = LayoutFeedbackError { passes };
-        if keeps_unsettled() {
-            WAS_UNSETTLED.with(|was| was.set(true));
-            // The scene is laid out as of the last pass: frames draw and input routes with that.
-            report_unsettled(&error, &changing);
-            self.finish_settling();
+        // Unsettled: hover where it came to, all the same.
+        if hover_due {
+            self.input.refresh_hover(&self.scene);
+        }
+        if self.storage.contains_layout.get() || keeps_unsettled() {
+            self.hold_layout(passes, held.is_some());
             return Ok(());
         }
-        Err(error)
+        Err(LayoutFeedbackError { passes })
     }
-    /// Settled: a removed focused node's focus falls to its ancestor, unless something (a list revealing a row) focused
-    /// since.
+    /// Settled: a removed focused node's focus falls to its ancestor, unless
+    /// something (a list revealing a row) focused since, and names that wait
+    /// for a reader are worked out while one listens.
     fn finish_settling(&self) {
+        if self.storage.refocus_trail.borrow().is_some() {
+            self.follow_focus_trail();
+        }
         if let Some(id) = self.storage.refocus.take()
             && self.input.focused().is_none()
             && self.scene.borrow().contains(id)
@@ -7442,18 +7201,6 @@ impl Ui {
             self.refresh_names();
         }
         self.sync_selection();
-||||||| d919995ea
-        Err(LayoutFeedbackError { passes: 64 })
-=======
-        // Unsettled: hover where it came to, all the same.
-        if hover_due {
-            self.input.refresh_hover(&self.scene);
-        }
-        if self.storage.contains_layout.get() {
-            self.hold_layout(passes, held.is_some());
-            return Ok(());
-        }
-        Err(LayoutFeedbackError { passes })
     }
     /// Hover what the resting pointer is over now (`refresh_hover`): whether
     /// that changed layout, a hover style's restyle, which another pass lays
@@ -7490,6 +7237,10 @@ impl Ui {
     #[inline(never)]
     fn hold_layout(&self, passes: usize, retry: bool) {
         self.scene.borrow_mut().prepare_layout();
+        self.finish_settling();
+        // What that moved is laid out before what is held is noted: noted
+        // earlier, the next frame would take it for something new to settle.
+        self.scene.borrow_mut().prepare_layout();
         self.input.validate_drag(&self.scene);
         let moved = self.nodes_still_moving();
         let held = {
@@ -7497,7 +7248,6 @@ impl Ui {
             (scene.layout_revision(), scene.geometry_revision())
         };
         self.storage.unsettled.set(Some(held));
-        self.sync_selection();
         if retry {
             return;
         }
@@ -7505,8 +7255,27 @@ impl Ui {
         let what = if moved.is_empty() {
             "layout callbacks kept asking for another pass".to_string()
         } else {
-            let nodes: Vec<String> = moved.iter().map(|n| format!("@{}", n.number())).collect();
-            format!("still moving: {}", nodes.join(" "))
+            let scene = self.scene.borrow();
+            let nodes: Vec<String> = moved
+                .iter()
+                .map(|n| {
+                    // Where it is, and the size it was told and has: what
+                    // finds the view in a released app's log.
+                    let at = scene.world_bounds(*n);
+                    let told = self.told_size(*n).map_or(String::new(), |told| {
+                        format!(", told {}x{}", told.0, told.1)
+                    });
+                    format!(
+                        "@{} at ({:.0}, {:.0}) {}x{}{told}",
+                        n.number(),
+                        at.x,
+                        at.y,
+                        at.width,
+                        at.height
+                    )
+                })
+                .collect();
+            format!("still moving: {}", nodes.join("; "))
         };
         // The app goes on, and the cause can be the engine's (#1027): a
         // developer's to see, not an end user's.
@@ -7515,6 +7284,13 @@ impl Ui {
             crate::issues::IssueKind::Degraded,
             &format!("{error} ({what}); the layout stays as it is until something changes it"),
         );
+    }
+    /// The size last told of `node` (its content's, else its own), if one is.
+    fn told_size(&self, node: NodeId) -> Option<(f32, f32)> {
+        let content = self.storage.content_sizes.borrow();
+        let own = self.storage.observed_sizes.borrow();
+        let told = content.get(&node).or_else(|| own.get(&node))?;
+        Some(told.with_untracked(|told| *told))
     }
     /// The nodes whose geometry differs from what was last told of it, at
     /// most eight: those the last pass moved, and what reads them moved it.
@@ -7554,7 +7330,6 @@ impl Ui {
         moving.dedup();
         moving.truncate(8);
         moving
->>>>>>> v0.4.1
     }
     /// Recompute editor geometry after changing the font backend or display scale.
     pub(crate) fn observe_text_geometry_revision(&self) -> Signal<u64> {
@@ -7664,27 +7439,17 @@ impl Ui {
         &mut self,
         event: InputEvent,
     ) -> Result<crate::input::DispatchResult, LayoutFeedbackError> {
-<<<<<<< HEAD
         if !matches!(event, InputEvent::PointerMove { .. }) || !self.layout_clean_for_pointer_move()
         {
-            self.try_prepare_frame()?;
+            self.prepare_for::<true>()?;
         }
-||||||| d919995ea
-        self.try_prepare_frame()?;
-=======
-        self.prepare_for::<true>()?;
->>>>>>> v0.4.1
         let _span = crate::profile::span(crate::profile::Phase::Input);
-<<<<<<< HEAD
         if let Some(immediate) = input_stamp_of(&event) {
             self.storage
                 .input_stamp
                 .set(Some((Instant::now(), immediate)));
         }
-||||||| d919995ea
-=======
         crate::profile::input_event();
->>>>>>> v0.4.1
         let after = (
             crate::selection::SelectionEvent::of(&event, Default::default()),
             crate::scroll_keys::ScrollKey::of(&event),
@@ -7740,27 +7505,17 @@ impl Ui {
         event: InputEvent,
         modifiers: crate::input::Modifiers,
     ) -> Result<crate::input::DispatchResult, LayoutFeedbackError> {
-<<<<<<< HEAD
         if !matches!(event, InputEvent::PointerMove { .. }) || !self.layout_clean_for_pointer_move()
         {
-            self.try_prepare_frame()?;
+            self.prepare_for::<true>()?;
         }
-||||||| d919995ea
-        self.try_prepare_frame()?;
-=======
-        self.prepare_for::<true>()?;
->>>>>>> v0.4.1
         let _span = crate::profile::span(crate::profile::Phase::Input);
-<<<<<<< HEAD
         if let Some(immediate) = input_stamp_of(&event) {
             self.storage
                 .input_stamp
                 .set(Some((Instant::now(), immediate)));
         }
-||||||| d919995ea
-=======
         crate::profile::input_event();
->>>>>>> v0.4.1
         let after = (
             crate::selection::SelectionEvent::of(&event, modifiers),
             crate::scroll_keys::ScrollKey::of(&event),
@@ -7847,15 +7602,8 @@ impl Ui {
         let elastic = self.storage.elastic.borrow().enabled;
         let event = match event {
             InputEvent::ScrollGesture(phase) => {
-<<<<<<< HEAD
-                if phase == crate::input::ScrollGesture::Began {
-                    self.input.end_scroll_latch();
-                }
-||||||| d919995ea
-=======
                 self.input.scroll_gesture(phase);
                 crate::paging::gesture(self, phase);
->>>>>>> v0.4.1
                 if elastic {
                     crate::elastic::gesture(self, phase);
                 }
@@ -8720,47 +8468,8 @@ impl Ui {
         let window_blurred = Rc::new(Cell::new(AWAY_NOT));
         let draw_window_blurred = window_blurred.clone();
         let scroll = Rc::new(RefCell::new((0f32, 0f32)));
-<<<<<<< HEAD
-        let selection_nodes = Rc::new(RefCell::new(Vec::new()));
-        // A selection showing when the theme (or the system's accent)
-        // changes takes the new colour and radius, as one drawn after it would.
-        {
-            let (nodes, scene, theme) =
-                (selection_nodes.clone(), self.scene.clone(), theme.clone());
-            self.bind(root, move || {
-                let mark = selection_mark(
-                    theme.color(tok::SELECTION),
-                    theme.number(tok::SELECTION_RADIUS),
-                );
-                let mut s = scene.borrow_mut();
-                for id in nodes.borrow().iter() {
-                    if s.contains(*id) {
-                        s.set_kind(*id, mark.clone());
-                    }
-                }
-            });
-        }
-||||||| d919995ea
-        let selection_nodes = Rc::new(RefCell::new(Vec::new()));
-        // A selection showing when the theme (or the system's accent)
-        // changes takes the new colour, as one drawn after it would.
-        {
-            let (nodes, scene, theme) =
-                (selection_nodes.clone(), self.scene.clone(), theme.clone());
-            self.bind(root, move || {
-                let color = theme.color(tok::SELECTION);
-                let mut s = scene.borrow_mut();
-                for id in nodes.borrow().iter() {
-                    if s.contains(*id) {
-                        s.set_kind(*id, NodeKind::Rect(color));
-                    }
-                }
-            });
-        }
-=======
         // Carries the selection's highlight, made when one first shows.
         let selection_node: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
->>>>>>> v0.4.1
         self.semantics.borrow_mut().set(
             root,
             SemanticNode::new(
@@ -8781,15 +8490,11 @@ impl Ui {
         let focus = focused.clone();
         let draw_caret_width = self.storage.caret_width.clone();
         let draw_blink = self.storage.caret_blink.clone();
-<<<<<<< HEAD
         let draw_glide = self.storage.caret_glide.clone();
         // The text's revision the caret was last drawn for: a new one is an
         // edit, which may glide it (`EditorHandle::set_caret_glide`).
         let draw_glide_revision: Cell<Option<u64>> = Cell::new(None);
-||||||| d919995ea
-=======
         let draw_window = Rc::downgrade(&self.storage);
->>>>>>> v0.4.1
         let scroll_for_draw = scroll.clone();
         let scroll_limit = Rc::new(Cell::new((0f32, 0f32)));
         let draw_scroll_limit = scroll_limit.clone();
@@ -8838,6 +8543,8 @@ impl Ui {
             let hint = hint.clone();
             self.bind_marked(root, true, move || {
                 let color = theme.color(tok::SELECTION);
+                // Followed as the colour is: a theme can change it alone.
+                let radius = theme.number(tok::SELECTION_RADIUS);
                 let own = hint.selection.get();
                 let mut s = scene.borrow_mut();
                 if let Some(id) = node.get()
@@ -8845,10 +8552,7 @@ impl Ui {
                 {
                     let look = crate::scene::TextHighlight {
                         color: own.background.unwrap_or(color),
-                        radius: own
-                            .radius
-                            .unwrap_or_else(|| theme.number_untracked(tok::SELECTION_RADIUS))
-                            .max(0.),
+                        radius: own.radius.unwrap_or(radius).max(0.),
                         ..shown
                     };
                     s.set_text_highlight(id, Some(look));
@@ -9454,23 +9158,6 @@ impl Ui {
                 }
                 drop(pool);
             }
-<<<<<<< HEAD
-            let caret_at = (
-                if draw_wrap.get() {
-                    cx.min((inner_width - caret_width).max(0.))
-                } else {
-                    cx - scroll.0
-||||||| d919995ea
-            s.set_transform(
-                caret,
-                Transform {
-                    x: if draw_wrap.get() {
-                        cx.min((inner_width - caret_width).max(0.))
-                    } else {
-                        cx - scroll.0
-                    },
-                    y: cy - scroll.1,
-=======
             // Only a focused field shows a caret (`caret_shown`), and focus
             // draws again: its bar is placed as Blink's (`place_caret`), every
             // other field's where it was.
@@ -9492,31 +9179,22 @@ impl Ui {
                         cx - scroll.0
                     },
                     y: cy - scroll.1,
->>>>>>> v0.4.1
                 },
-<<<<<<< HEAD
-                cy - scroll.1,
-            );
+            };
             let edited = draw_glide_revision.replace(Some(e.revision())) != Some(e.revision());
             let glide = draw_hint
                 .code()
                 .and_then(|code| code.caret_glide.get())
-                .filter(|_| *focus.borrow() && e.preedit().is_none());
+                .filter(|_| focused && e.preedit().is_none());
             let (x, y) = draw_glide.place(
                 caret,
-                caret_at,
+                (placed.x, placed.y),
                 glide,
                 edited,
                 (inner_width - caret_width).max(0.),
-                Instant::now(),
+                crate::clock::now(),
             );
             s.set_transform(caret, Transform { x, y });
-||||||| d919995ea
-            );
-=======
-            };
-            s.set_transform(caret, placed);
->>>>>>> v0.4.1
             let mut effects = s.effects(caret);
             // Read-only text shows a selection but no caret, and a selection
             // shows no caret beside it, as AppKit's (`shouldDrawInsertionPoint`),
@@ -9977,40 +9655,6 @@ impl Ui {
                     );
                 }
             }
-<<<<<<< HEAD
-            let mut nodes = selection_nodes.borrow_mut();
-            while nodes.len() > rects.len() {
-                s.remove(nodes.pop().unwrap());
-            }
-            while nodes.len() < rects.len() {
-                nodes.push(s.append(
-                    selection_layer,
-                    selection_mark(
-                        theme.color_untracked(tok::SELECTION),
-                        theme.number_untracked(tok::SELECTION_RADIUS),
-                    ),
-                    Style::default(),
-                ));
-            }
-            for (id, (x, y, w, h)) in nodes.iter().zip(rects) {
-                s.set_style(*id, fixed(w, h));
-                s.set_transform(*id, Transform { x, y });
-||||||| d919995ea
-            let mut nodes = selection_nodes.borrow_mut();
-            while nodes.len() > rects.len() {
-                s.remove(nodes.pop().unwrap());
-            }
-            while nodes.len() < rects.len() {
-                nodes.push(s.append(
-                    selection_layer,
-                    NodeKind::Rect(theme.color_untracked(tok::SELECTION)),
-                    Style::default(),
-                ));
-            }
-            for (id, (x, y, w, h)) in nodes.iter().zip(rects) {
-                s.set_style(*id, fixed(w, h));
-                s.set_transform(*id, Transform { x, y });
-=======
             // The selection, one shape over the view: its node shows no text
             // of its own, a long document's lines being nodes apart.
             if rects.is_empty() {
@@ -10057,7 +9701,6 @@ impl Ui {
                         .max(0.),
                 };
                 s.set_text_highlight(id, Some(highlight));
->>>>>>> v0.4.1
             }
             // The numbers of the lines in view: found by where each line
             // starts (rows are in order, so the first is a binary search),
@@ -11711,10 +11354,17 @@ impl Ui {
                             Key::Character(ref k) if command && k.eq_ignore_ascii_case("a") => {
                                 e.select_all()
                             }
-<<<<<<< HEAD
+                            // With nothing to undo or redo, the key goes on to
+                            // the app's commands (its own undo), as AppKit's
+                            // responder chain hands it to the window's.
                             Key::Character(ref k)
                                 if command
-                                    && (k.eq_ignore_ascii_case("z") || k.eq_ignore_ascii_case("y")) =>
+                                    && (k.eq_ignore_ascii_case("z") || k.eq_ignore_ascii_case("y"))
+                                    && (if modifiers.shift || k.eq_ignore_ascii_case("y") {
+                                        e.can_redo()
+                                    } else {
+                                        e.can_undo()
+                                    }) =>
                             {
                                 let how = if modifiers.shift || k.eq_ignore_ascii_case("y") {
                                     HistoryDirection::Redo
@@ -11729,28 +11379,6 @@ impl Ui {
                                 if let Some(HistoryStep::App(token)) = step {
                                     app_step = Some((token, how));
                                 }
-||||||| d919995ea
-                            Key::Character(ref k) if command && k.eq_ignore_ascii_case("z") => {
-                                changed = if modifiers.shift { e.redo() } else { e.undo() };
-                            }
-                            Key::Character(ref k) if command && k.eq_ignore_ascii_case("y") => {
-                                changed = e.redo();
-=======
-                            // With nothing to undo or redo, the key goes on to
-                            // the app's commands (its own undo), as AppKit's
-                            // responder chain hands it to the window's.
-                            Key::Character(ref k)
-                                if command
-                                    && k.eq_ignore_ascii_case("z")
-                                    && (if modifiers.shift { e.can_redo() } else { e.can_undo() }) =>
-                            {
-                                changed = if modifiers.shift { e.redo() } else { e.undo() };
-                            }
-                            Key::Character(ref k)
-                                if command && k.eq_ignore_ascii_case("y") && e.can_redo() =>
-                            {
-                                changed = e.redo();
->>>>>>> v0.4.1
                             }
                             // A composition to cancel takes it; otherwise it goes
                             // on (a dialog around the field closes).
@@ -11777,18 +11405,8 @@ impl Ui {
                 });
                 tab_indent.value.write(&editor);
             }
-            if let Some((token, how)) = app_step
-                && let Some(code) = tab_indent.code()
-            {
-                // The callback is out while it runs (it may set another).
-                let callback = code.on_history.borrow_mut().take();
-                if let Some(mut callback) = callback {
-                    callback(token, how);
-                    let mut slot = code.on_history.borrow_mut();
-                    if slot.is_none() {
-                        *slot = Some(callback);
-                    }
-                }
+            if let Some((token, how)) = app_step {
+                tab_indent.tell_history(token, how);
             }
             draw();
             arm();
@@ -12064,25 +11682,6 @@ pub(crate) fn editor_pointer_unit(
 }
 
 fn editor_word_segment(text: &str, index: usize) -> (usize, usize) {
-<<<<<<< HEAD
-    let (start, segment) = text
-        .split_word_bound_indices()
-        .find(|(start, segment)| index < start + segment.len())
-        .or_else(|| text.split_word_bound_indices().next_back())
-        .unwrap_or((0, ""));
-    let (start, segment) = crate::text_edit::word_parts(segment, crate::text_edit::DOTS_END_WORDS)
-        .map(|(at, part)| (start + at, part))
-        .find(|(at, part)| (*at..at + part.len()).contains(&index))
-        .unwrap_or((start, segment));
-    let end = start + segment.len();
-||||||| d919995ea
-    let (start, segment) = text
-        .split_word_bound_indices()
-        .find(|(start, segment)| index < start + segment.len())
-        .or_else(|| text.split_word_bound_indices().next_back())
-        .unwrap_or((0, ""));
-    let end = start + segment.len();
-=======
     // Chinese, Japanese and Thai by dictionary; else Unicode's boundaries.
     let (start, end) = crate::words::dictionary_word(text, index).unwrap_or_else(|| {
         let (start, segment) = text
@@ -12090,9 +11689,14 @@ fn editor_word_segment(text: &str, index: usize) -> (usize, usize) {
             .find(|(start, segment)| index < start + segment.len())
             .or_else(|| text.split_word_bound_indices().next_back())
             .unwrap_or((0, ""));
+        // Where a full stop or a colon ends a word (Windows), the part.
+        let (start, segment) =
+            crate::text_edit::word_parts(segment, crate::text_edit::DOTS_END_WORDS)
+                .map(|(at, part)| (start + at, part))
+                .find(|(at, part)| (*at..at + part.len()).contains(&index))
+                .unwrap_or((start, segment));
         (start, start + segment.len())
     });
->>>>>>> v0.4.1
     let start = text
         .grapheme_indices(true)
         .map(|(i, _)| i)
@@ -12178,28 +11782,12 @@ impl Ui {
         });
     }
 }
-<<<<<<< HEAD
-/// One line of an input's selection: rounded by `$selection.radius`, each
-/// line apart, as selectable text's highlight is; square at 0.
-fn selection_mark(color: Color, radius: f32) -> NodeKind {
-    if radius > 0. {
-        NodeKind::Quad(crate::scene::QuadStyle {
-            fill: color,
-            radius,
-            ..Default::default()
-        })
-    } else {
-        NodeKind::Rect(color)
-    }
-||||||| d919995ea
-=======
 /// Whether `range` overlaps one of `atoms`: a misspelling there is not
 /// marked, as a chip's label (`contentEditable=false`) is not on the web.
 fn in_an_atom(atoms: &[crate::text_edit::Atom], range: &std::ops::Range<usize>) -> bool {
     atoms
         .iter()
         .any(|atom| atom.range.start < range.end && range.start < atom.range.end)
->>>>>>> v0.4.1
 }
 /// A misspelled word's mark: a dotted line, as macOS draws one.
 fn spelling_mark(color: Color) -> NodeKind {
@@ -13580,67 +13168,6 @@ mod ownership_tests {
     }
 }
 
-<<<<<<< HEAD
-/// `Scene::bounds` of many nodes in one pass: each node above them is looked
-/// at once, not once for every observed node under it. Few nodes are
-/// translated, so what is kept of one is the nearest translated node from it
-/// up: the same sum, in the same order, as `Scene::bounds` works out (the
-/// rest add zero).
-#[derive(Default)]
-struct MovedAbove {
-    /// By slot: the pass that looked at the node, and the node it found.
-    nearest: Vec<(u32, Option<NodeId>)>,
-    pass: u32,
-    path: Vec<usize>,
-}
-impl MovedAbove {
-    /// A new pass over the scene as it is now.
-    fn start(&mut self) {
-        self.pass = self.pass.wrapping_add(1);
-        if self.pass == 0 {
-            self.nearest.clear();
-            self.pass = 1;
-        }
-    }
-    /// The nearest translated node from `id` up.
-    fn from(&mut self, scene: &Scene, id: Option<NodeId>) -> Option<NodeId> {
-        let mut at = id;
-        let found = loop {
-            let Some(id) = at else { break None };
-            let slot = id.slot();
-            if slot >= self.nearest.len() {
-                self.nearest.resize(slot + 1, (0, None));
-            }
-            let (pass, nearest) = self.nearest[slot];
-            if pass == self.pass {
-                break nearest;
-            }
-            self.path.push(slot);
-            let t = scene.transform(id);
-            if t.x != 0. || t.y != 0. {
-                break Some(id);
-            }
-            at = scene.parent(id);
-        };
-        for slot in self.path.drain(..) {
-            self.nearest[slot] = (self.pass, found);
-        }
-        found
-    }
-    fn bounds(&mut self, scene: &Scene, node: NodeId) -> Rect {
-        let mut moved = scene.transform(node);
-        let mut at = self.from(scene, scene.parent(node));
-        while let Some(id) = at {
-            let t = scene.transform(id);
-            moved.x += t.x;
-            moved.y += t.y;
-            at = self.from(scene, scene.parent(id));
-        }
-        let b = scene.layout_bounds(node);
-        Rect::new(b.x + moved.x, b.y + moved.y, b.width, b.height)
-    }
-||||||| d919995ea
-=======
 /// Whether a size has changed from what was told of it: by a 1024th of a
 /// point or more. Less is rounding, not movement. Sums at a column's scale
 /// land on neighbouring floats (a list's 29.2342 and 29.234184) depending on
@@ -13673,7 +13200,6 @@ fn moved(told: Rect, now: Rect) -> bool {
 #[inline]
 pub(crate) fn same_length(told: f32, now: f32) -> bool {
     (told - now).abs() < SIZE_NOISE || told == now
->>>>>>> v0.4.1
 }
 
 fn allocated_content_size(scene: &Scene, node: NodeId) -> (f32, f32) {
@@ -13689,36 +13215,6 @@ fn allocated_content_size(scene: &Scene, node: NodeId) -> (f32, f32) {
 #[cfg(test)]
 mod content_size_observer_tests {
     use super::*;
-
-    #[test]
-    fn bounds_worked_out_together_are_those_worked_out_apart() {
-        let mut scene = Scene::new(400., 300.);
-        let mut nodes = vec![scene.root()];
-        let mut moved = MovedAbove::default();
-        for i in 1..200_usize {
-            let parent = nodes[(i * 7919) % nodes.len()];
-            nodes.push(scene.append(
-                parent,
-                NodeKind::Container(Layout::Overlay),
-                fixed(50., 20.),
-            ));
-        }
-        for pass in 0..4 {
-            for (i, node) in nodes.iter().enumerate().skip(1) {
-                let (x, y) = match (i + pass) % 5 {
-                    0 => (0.1 * i as f32, 0.),
-                    1 => (0., 1. / 3. - i as f32),
-                    _ => (0., 0.),
-                };
-                scene.set_transform(*node, crate::scene::Transform { x, y });
-            }
-            scene.prepare_layout();
-            moved.start();
-            for node in &nodes {
-                assert_eq!(moved.bounds(&scene, *node), scene.bounds(*node));
-            }
-        }
-    }
 
     #[test]
     fn resize_subscriber_can_remove_itself_and_another_observed_subtree() {
@@ -13817,9 +13313,8 @@ mod layout_feedback_tests {
         let before = updates.get();
         ui.prepare_frame();
         keep_unsettled_layouts(false);
-        WAS_UNSETTLED.with(|was| was.set(false));
         assert!(kept.is_ok());
-        assert!(updates.get() - before <= UNSETTLED_PASSES);
+        assert!(updates.get() - before <= RETRY_LAYOUT_PASSES);
         enabled.set(false);
         ui.scene.borrow_mut().set_style(node, fixed(150., 40.));
         ui.try_prepare_frame().unwrap();
@@ -13837,7 +13332,11 @@ mod layout_feedback_tests {
         let scene = ui.scene.clone();
         ui.bind(node, move || {
             let width = size.get().0;
-            let next = if width == 100.0001 { 100.0002 } else { 100.0001 };
+            let next = if width == 100.0001 {
+                100.0002
+            } else {
+                100.0001
+            };
             scene.borrow_mut().set_style(node, fixed(next, 40.));
         });
         assert!(ui.try_prepare_frame().is_ok());
