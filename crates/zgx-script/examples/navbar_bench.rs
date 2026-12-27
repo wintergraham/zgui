@@ -6,7 +6,7 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use zgx::input::{InputEvent, Key, Modifiers};
 use zgx_gpu::GpuRenderer;
@@ -124,7 +124,7 @@ impl Bench {
         if let Some(name) = name {
             self.results.entry(name.into()).or_default().0.push(sample);
         }
-        std::thread::sleep(Duration::from_millis(30));
+        self.h.skip_frames(2); // 30 ms of the test's time
         self.h.settle();
         self.frame();
     }
@@ -174,7 +174,7 @@ fn main() {
     b.h.ui.prepare_frame();
     b.h.settle();
     b.rest(None);
-    std::thread::sleep(Duration::from_millis(130));
+    b.h.skip_frames(8); // 130 ms of the test's time
     b.h.settle();
     b.rest(None);
     b.failed();
@@ -207,7 +207,7 @@ fn main() {
         b.phase("build navbar (modules loaded)", |b| { b.h.host.run_command("bench_rebuild"); });
         // What it builds after its first frame, if anything, is part of the bill.
         b.rest(Some("build navbar, then to rest"));
-        std::thread::sleep(Duration::from_millis(130));
+        b.h.skip_frames(8); // 130 ms of the test's time
         b.phase("omnibox prebuild, idle after first frame", |_| {});
         b.rest(None);
         b.failed();
@@ -226,12 +226,12 @@ fn main() {
         // Select all and delete: the list empties back to its first rows.
         b.phase("close (Esc)", |b| b.press(Key::Escape));
         b.rest(Some("close, animation and tidying"));
-        std::thread::sleep(Duration::from_millis(30));
+        b.h.skip_frames(2); // 30 ms of the test's time
         b.phase("open ⌘L", |b| b.shortcut());
         b.rest(None);
         b.phase("Tab to Ask", |b| b.press(Key::Tab));
         b.rest(Some("Tab to Ask, animation to rest"));
-        std::thread::sleep(Duration::from_millis(150));
+        b.h.skip_frames(9); // 150 ms of the test's time
         b.h.settle();
         b.rest(None);
         b.phase("Esc, Ask back to Search", |b| b.press(Key::Escape));
