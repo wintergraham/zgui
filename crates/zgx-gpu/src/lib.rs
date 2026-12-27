@@ -15771,13 +15771,8 @@ impl GpuRenderer {
         if ranges.iter().any(Option::is_some) {
             pad_blur_records(bytes.len(), &mut records, &mut ranges);
         }
-        let needed = bytes.len() + records.len();
         #[cfg(target_os = "macos")]
-        if self
-            .mapped
-            .as_ref()
-            .is_some_and(|mapped| !mapped.borrow().has_ready(needed as u64))
-        {
+        if (self.mapped.as_mut()).is_some_and(|mapped| !mapped.get_mut().make_room()) {
             self.finish_all_direct();
         }
         let vertices = if let Some(mapped) = &mut self.mapped {
@@ -16134,13 +16129,9 @@ impl GpuRenderer {
         let _span = zgx::profile::span(zgx::profile::Phase::Encode);
         // A drawable frame is not waited for as it presents (Metal presents
         // it); its ring buffers release asynchronously once the GPU completes,
-        // so only wait when the mapped ring has no ready slot for this frame.
-        let needed = (quads.len() * size_of::<Quad>() + points.map_or(0, size_of_val)) as u64;
-        if self
-            .mapped
-            .as_ref()
-            .is_some_and(|mapped| !mapped.borrow().has_ready(needed))
-        {
+        // so only wait when the mapped ring has no slot for this frame, and
+        // then for the frame that gives one back first (`make_room`).
+        if (self.mapped.as_mut()).is_some_and(|mapped| !mapped.get_mut().make_room()) {
             // (All of them: a tile's frame is handed on before it is done,
             // so the last one may not be `metal_inflight`'s.)
             self.finish_all_direct();
@@ -16447,6 +16438,9 @@ impl GpuRenderer {
                 gpu_nanos,
             )
         };
+        if let Some(mapped) = self.mapped.as_mut() {
+            mapped.get_mut().submitted_metal(&committed);
+        }
         *self.metal_inflight.get_mut() = Some(committed);
         present_log::log(|| "gpu committed".into());
         self.blur_writes += blurs_written;

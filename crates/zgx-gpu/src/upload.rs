@@ -39,6 +39,14 @@ struct Slot {
     /// macOS: the buffer itself, for frames encoded with Metal directly.
     #[cfg(target_os = "macos")]
     metal: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>,
+    /// macOS: written for the direct frame about to be committed
+    /// (`take_remap`), until `submitted_metal` says which that is.
+    #[cfg(target_os = "macos")]
+    taken: bool,
+    /// macOS: the direct frame last committed reading it, numbered in the
+    /// order they were, until it is written again.
+    #[cfg(target_os = "macos")]
+    reader: Option<(u64, crate::metal_frame::CommandBuffer)>,
     /// Windows: the buffer's upload-heap memory, mapped for good and written
     /// in place; None off Direct3D 12, mapped through wgpu each frame.
     #[cfg(windows)]
@@ -62,6 +70,9 @@ pub(crate) struct MappedRing {
     slots: Vec<Slot>,
     /// The slot `write` filled last.
     last: usize,
+    /// Direct frames committed so far (`Slot::reader`).
+    #[cfg(target_os = "macos")]
+    committed: u64,
 }
 /// Kept frames told apart (`KeptQuads::generation`); 0 is none.
 static GENERATIONS: AtomicU64 = AtomicU64::new(1);
@@ -264,6 +275,8 @@ impl MappedRing {
             queue: queue.clone(),
             slots: Vec::new(),
             last: 0,
+            #[cfg(target_os = "macos")]
+            committed: 0,
         }
     }
     /// Copy `parts`, one after another, into a CPU-written vertex buffer
@@ -277,7 +290,7 @@ impl MappedRing {
             let _ = self.device.poll(wgpu::PollType::Poll);
             index = self.ready(len);
         }
-        if index.is_none() && self.slots.len() >= RING {
+        if index.is_none() && !self.has_room() {
             // Every buffer is in flight: wait for the GPU rather than grow.
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
             index = self.ready(len);
@@ -331,6 +344,10 @@ impl MappedRing {
         }
         slot.mapped.store(false, Ordering::Release);
         slot.remap = true;
+        #[cfg(target_os = "macos")]
+        {
+            slot.reader = None;
+        }
         slot.holds = None;
         self.last = index;
         (slot.buffer.clone(), allocated)
@@ -402,6 +419,10 @@ impl MappedRing {
         }
         slot.mapped.store(false, Ordering::Release);
         slot.remap = true;
+        #[cfg(target_os = "macos")]
+        {
+            slot.reader = None;
+        }
         slot.holds = Some((kept.generation, kept.version, kept_bytes));
         self.last = index;
         (slot.buffer.clone(), false)
@@ -411,11 +432,50 @@ impl MappedRing {
     pub(crate) fn last_metal(&self) -> &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer> {
         &self.slots[self.last].metal
     }
-    /// Whether writing `len` bytes can proceed without waiting for an in-flight
-    /// direct-Metal submission (either a ready slot fits or the ring can grow).
+    /// Whether a frame can be written without waiting for one in flight: the
+    /// ring can grow, or a buffer is idle (one too small is replaced).
+    fn has_room(&self) -> bool {
+        self.slots.len() < RING
+            || (self.slots.iter()).any(|slot| slot.mapped.load(Ordering::Acquire))
+    }
+    /// Before writing a frame: with every buffer in flight, wait for the
+    /// direct frame committed first of those reading them, and only that one.
+    /// Frames after it, one the window server has yet to give a surface for
+    /// among them, go on. Whether there is room now: not when no direct frame
+    /// reads any (`write_parts` waits for wgpu's own).
     #[cfg(target_os = "macos")]
-    pub(crate) fn has_ready(&self, len: u64) -> bool {
-        self.slots.len() < RING || self.ready(len).is_some()
+    pub(crate) fn make_room(&mut self) -> bool {
+        use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
+        if self.has_room() {
+            return true;
+        }
+        let oldest = (self.slots.iter())
+            .filter_map(|slot| slot.reader.as_ref())
+            .min_by_key(|(number, _)| *number);
+        let Some((number, buffer)) = oldest.cloned() else {
+            return false;
+        };
+        // (Its completion handler, on a thread of Metal's, may come later.)
+        if !matches!(
+            buffer.status(),
+            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+        ) {
+            let started = std::time::Instant::now();
+            buffer.waitUntilCompleted();
+            zgx::profile::note(|| {
+                format!(
+                    "waited {:.1} ms for the GPU: every upload buffer in flight",
+                    started.elapsed().as_secs_f64() * 1e3
+                )
+            });
+        }
+        for slot in &mut self.slots {
+            if slot.reader.as_ref().is_some_and(|(n, _)| *n == number) {
+                slot.reader = None;
+                slot.mapped.store(true, Ordering::Release);
+            }
+        }
+        true
     }
     /// Take the readiness flags of every slot written for the direct-Metal
     /// submission about to commit, so its completion handler releases them
@@ -425,9 +485,19 @@ impl MappedRing {
         let mut written = Vec::new();
         for slot in self.slots.iter_mut().filter(|slot| slot.remap) {
             slot.remap = false;
+            slot.taken = true;
             written.push(slot.mapped.clone());
         }
         written
+    }
+    /// The direct frame reading the slots `take_remap` took is committed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn submitted_metal(&mut self, buffer: &crate::metal_frame::CommandBuffer) {
+        self.committed += 1;
+        for slot in self.slots.iter_mut().filter(|slot| slot.taken) {
+            slot.taken = false;
+            slot.reader = Some((self.committed, buffer.clone()));
+        }
     }
     /// The GPU has finished every frame written so far (one encoded with
     /// Metal directly, waited for): their buffers are writable again.
@@ -478,6 +548,8 @@ impl MappedRing {
             holds: None,
             contents,
             metal,
+            taken: false,
+            reader: None,
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -1037,5 +1109,67 @@ impl TextureUploads {
             self.pixels.clear();
         }
         written
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use objc2_metal::MTLCommandBuffer;
+
+    /// A ring, and as many direct frames as it has buffers, each reading one,
+    /// none committed to Metal yet.
+    fn full() -> Option<(MappedRing, Vec<crate::metal_frame::CommandBuffer>)> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        let mut ring = MappedRing::new(&device, &queue);
+        let frames = (0..RING)
+            .map(|_| {
+                use objc2_metal::MTLCommandQueue;
+                assert!(ring.make_room());
+                ring.write_parts(&[&[1; 64]]);
+                assert_eq!(ring.take_remap().len(), 1);
+                // SAFETY: The raw queue only makes a command buffer.
+                let hal = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }.expect("Metal");
+                let buffer = hal.as_raw().commandBuffer().expect("a command buffer");
+                ring.submitted_metal(&buffer);
+                buffer
+            })
+            .collect();
+        Some((ring, frames))
+    }
+
+    /// Only the first frame is ever committed: waiting for any other, as for
+    /// all of them, would never end.
+    #[test]
+    fn a_full_ring_waits_for_its_oldest_frame_alone() {
+        let Some((mut ring, frames)) = full() else {
+            return;
+        };
+        assert!(!ring.has_room());
+        frames[0].commit();
+        assert!(ring.make_room());
+        let first = ring.slots[0].buffer.clone();
+        let (buffer, allocated) = ring.write_parts(&[&[2; 64]]);
+        assert!(!allocated && buffer == first, "the first frame's buffer");
+        assert!(!ring.has_room(), "the others are still read");
+    }
+
+    /// A buffer let go but too small for the next frame is replaced, with no
+    /// wait for those still read.
+    #[test]
+    fn an_idle_buffer_too_small_is_replaced_without_a_wait() {
+        let Some((mut ring, frames)) = full() else {
+            return;
+        };
+        frames[0].commit();
+        assert!(ring.make_room());
+        let large = vec![3; ring.slots[0].capacity as usize + 1];
+        assert!(ring.make_room());
+        let (_, allocated) = ring.write_parts(&[&large]);
+        assert!(allocated);
+        assert_eq!(ring.slots.len(), RING);
     }
 }
