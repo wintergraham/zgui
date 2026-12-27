@@ -1,9 +1,9 @@
 //! Layer effects: content blur (`Effects::filter_blur`) and masks
 //! (`Scene::set_mask`). A layer with either composites from its slot of the
 //! effect atlas, which effects.wgsl fills from the layer's cached texture: a
-//! blur across into a scratch atlas, then down into the effect atlas,
-//! masking as it goes. Every layer blurred or masked anew in a frame shares
-//! those two passes, and a slot whose inputs did not change composites as
+//! wide blur's average down into the effect atlas, the blur across into a
+//! scratch atlas, then down into the effect atlas, masking as it goes. Every
+//! layer blurred or masked anew in a frame shares those passes, and a slot whose inputs did not change composites as
 //! it is: an animated sigma or mask offset costs the passes and the
 //! composite, never the layer's content.
 //!
@@ -186,12 +186,6 @@ pub(crate) struct EffectAtlas {
 impl EffectAtlas {
     pub(crate) fn size(&self) -> (u32, u32) {
         (self.output.width(), self.output.height())
-    }
-    /// Drop cached mask bind groups whose images are no longer live in the scene.
-    pub(crate) fn retain_masks(&mut self, live: &std::collections::HashSet<u64>) {
-        if !self.masks.is_empty() {
-            self.masks.retain(|id, _| live.contains(id));
-        }
     }
     /// Room for `room` texels, if a shelf or the space below them has it.
     fn place(&mut self, room: (u32, u32)) -> Option<(u32, u32)> {
@@ -435,30 +429,6 @@ impl GpuRenderer {
         if wanted.is_empty() {
             return Ok(());
         }
-<<<<<<< HEAD
-        for want in &wanted {
-            // A mask that can't be made draws as none (`blank_bind`). Masks are read by their own pixel positions, so
-            // one too large for a texture isn't downscaled (`fit_texture`) but left out.
-            if let Some((image, _)) = &want.mask {
-                let limit = self.device.limits().max_texture_dimension_2d;
-                if image.width() <= limit
-                    && image.height() <= limit
-                    && image.width() as usize * image.height() as usize <= crate::MAX_IMAGE_TEXELS
-                {
-                    self.ensure_image(image, &mut crate::GpuStats::default());
-                }
-            }
-        }
-||||||| d919995ea
-        for want in &wanted {
-            if let Some((image, _)) = &want.mask
-                && !self.images.contains_key(&image.id())
-            {
-                self.upload_image(image)?;
-            }
-        }
-=======
->>>>>>> v0.4.1
         let frame = self.layer_frame;
         // Unchanged slots composite as they are; the rest go where they fit.
         let mut fresh = Vec::new();
@@ -544,6 +514,12 @@ impl GpuRenderer {
                 }
             }
         }
+        // Direct3D 11 averages as it blurs across (effects_d3d11.wgsl), with
+        // no reduce pass of its own.
+        #[cfg(d3d11)]
+        let separate = self.d3d11.is_none();
+        #[cfg(not(d3d11))]
+        let separate = true;
         let atlas = self.effects.as_mut().expect("made above");
         let size = atlas.size();
         let size = [size.0 as f32, size.1 as f32, 0., 0.];
@@ -589,31 +565,25 @@ impl GpuRenderer {
                 mask: crate::NO_MASK,
             };
             let blurred = want.sigma > 0.;
-            let reduced = blurred && want.factor > 1.5;
+            let reduced = blurred && separate && want.factor > 1.5;
             let start = -(want.pad as f32) - want.factor;
             let content_range = [0., 0., want.content.0 as f32, want.content.1 as f32];
             atlas_jobs_push(
                 &mut self.effect_jobs,
                 Job {
                     node: want.node,
-<<<<<<< HEAD
-                    mask: want.mask.as_ref().map(|(image, _)| image.id()),
+                    purpose: want.purpose,
+                    mask: want.mask.as_ref().map(|(image, ..)| image.id()),
                     reduce: reduced.then(|| quad([start, start, want.factor, 0.], content_range)),
                     across: blurred.then(|| {
                         if reduced {
                             quad([x, y, 1., want.sigma], inside)
-                        } else {
+                        } else if separate {
                             quad([start, start, 1., want.sigma], content_range)
+                        } else {
+                            quad([start, start, want.factor, want.sigma], [0.; 4])
                         }
                     }),
-||||||| d919995ea
-                    mask: want.mask.as_ref().map(|(image, _)| image.id()),
-                    across: blurred.then(|| quad([start, start, want.factor, want.sigma], [0.; 4])),
-=======
-                    purpose: want.purpose,
-                    mask: want.mask.as_ref().map(|(image, ..)| image.id()),
-                    across: blurred.then(|| quad([start, start, want.factor, want.sigma], [0.; 4])),
->>>>>>> v0.4.1
                     down: match blurred {
                         true => quad([x, y, 0., want.sigma], inside),
                         false => quad([-1., -1., 0., 0.], content_range),
@@ -625,9 +595,9 @@ impl GpuRenderer {
     }
     /// A new effect atlas of `width` × `height`, bound for composites.
     fn effect_atlas(&mut self, width: u32, height: u32) -> EffectAtlas {
-        let output = crate::texture(&self.device, width, height, 1, "effect atlas");
-        let scratch = crate::texture(&self.device, width, height, 1, "effect scratch");
-        let blank = crate::texture(&self.device, 1, 1, 1, "effect blank mask");
+        let output = crate::texture(&self.device, width, height, "effect atlas");
+        let scratch = crate::texture(&self.device, width, height, "effect scratch");
+        let blank = crate::texture(&self.device, 1, 1, "effect blank mask");
         let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
         // Frames drawn with Metal directly write these behind wgpu's back.
         #[cfg(target_os = "macos")]
@@ -722,6 +692,16 @@ impl GpuRenderer {
             return;
         }
         self.effect_pipelines();
+        // Masks whose images' textures went let go of them: a bind group
+        // keeps its texture.
+        if let Some(atlas) = &mut self.effects {
+            let images = &self.images;
+            atlas.masks.retain(|image, (_, made_for)| {
+                images
+                    .get(image)
+                    .is_some_and(|entry| entry.2.as_ref() == Some(&*made_for))
+            });
+        }
         // Mask bind groups for images new to the atlas.
         let mask_layout = self
             .effect_pipelines
@@ -810,7 +790,6 @@ impl GpuRenderer {
                     instance += 1;
                     continue;
                 };
-<<<<<<< HEAD
                 let source = match pass {
                     0 => &layer.bind,
                     1 => {
@@ -829,17 +808,10 @@ impl GpuRenderer {
                     }
                 };
                 let mask = match (pass == 2, job.mask) {
-                    (true, Some(image)) => atlas.masks.get(&image).unwrap_or(&atlas.blank_bind),
-||||||| d919995ea
-                let mask = match (down, job.mask) {
-                    (true, Some(image)) => atlas.masks.get(&image).unwrap_or(&atlas.blank_bind),
-=======
-                let mask = match (down, job.mask) {
                     (true, Some(image)) => atlas
                         .masks
                         .get(&image)
                         .map_or(&atlas.blank_bind, |(bind, _)| bind),
->>>>>>> v0.4.1
                     _ => &atlas.blank_bind,
                 };
                 encoded.set_bind_group(0, source, &[]);
