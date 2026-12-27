@@ -4001,16 +4001,8 @@ impl Host {
         result
     }
     fn draw_inner(&mut self) -> Result<(), Box<dyn Error>> {
-        // A scale that changed the faces text falls back to (Core Text's
-        // Han by device pixels): its text laid out again before it draws.
         #[cfg(target_os = "macos")]
-        if self
-            .renderer
-            .as_mut()
-            .is_some_and(GpuRenderer::take_text_rescaled)
-        {
-            self.text_rescaled();
-        }
+        self.take_rescaled_text();
         if self
             .renderer_retry
             .is_some_and(|at| at <= std::time::Instant::now())
@@ -4096,6 +4088,20 @@ impl Host {
             self.spend_spare_time()?;
         }
         result
+    }
+    /// A scale that changed the faces text falls back to (Core Text's Han
+    /// by device pixels): its text laid out again before it draws, and before
+    /// a layout that comes first (a zoom's), which would otherwise be done
+    /// twice.
+    #[cfg(target_os = "macos")]
+    fn take_rescaled_text(&mut self) {
+        if self
+            .renderer
+            .as_mut()
+            .is_some_and(GpuRenderer::take_text_rescaled)
+        {
+            self.text_rescaled();
+        }
     }
     /// Its text laid out again, in the faces its renderer's new scale falls
     /// back to (`GpuRenderer::take_text_rescaled`).
@@ -8598,6 +8604,8 @@ impl Host {
                 .refresh(&window, self.options.titlebar);
             window.request_redraw();
         }
+        #[cfg(target_os = "macos")]
+        self.take_rescaled_text();
         self.context.ui.refresh_text_geometry();
         self.ime_geometry = None;
         self.force = true;
