@@ -257,52 +257,18 @@ pub(crate) fn link(engine: &Rc<Engine>, clip: Rc<Clip>, params: Rc<ScrollParams>
         shown: Cell::new(0.),
         smoothing: Cell::new(false),
     });
-<<<<<<< HEAD
-    let (weak_lua, weak_engine, linked) = (
-        lua.weak(),
-        Rc::downgrade(engine),
-        Rc::new(RefCell::new(None)),
-    );
-||||||| d919995ea
-    let (lua, weak_engine, linked) = (
-        lua.clone(),
-        Rc::downgrade(engine),
-        Rc::new(RefCell::new(None)),
-    );
-=======
     let (weak_engine, linked) = (Rc::downgrade(engine), Rc::new(RefCell::new(None)));
->>>>>>> v0.4.1
     let keep = linked.clone();
     engine.defer(Rc::new(move || {
-<<<<<<< HEAD
-        let (Some(engine), Some(vm), Some(lua)) = (
-            weak_engine.upgrade(),
-            observer.owner.upgrade(),
-            weak_lua.try_upgrade(),
-        ) else {
-||||||| d919995ea
-        let (Some(engine), Some(vm)) = (weak_engine.upgrade(), observer.owner.upgrade()) else {
-=======
         let Some(engine) = weak_engine.upgrade() else {
->>>>>>> v0.4.1
             return true;
         };
         let owner = &observer.clip.owner;
         if keep.borrow().is_some() || !owner.alive() {
             return true;
         }
-<<<<<<< HEAD
-        let ctx = super::build::Ctx {
-            lua,
-            vm,
-||||||| d919995ea
-        let ctx = super::build::Ctx {
-            lua: lua.clone(),
-            vm,
-=======
         let ctx = Ctx {
             script: owner.vm(),
->>>>>>> v0.4.1
             engine: engine.clone(),
         };
         let element_of = |targets: &Targets| -> Option<Rc<Element>> {

@@ -339,7 +339,12 @@ fn placed(scene: &Scene, node: zgx::scene::NodeId, origin: Rect) -> Option<(f32,
 /// script gives it (a tab following the pointer along its strip), a move's
 /// hold left out. A row whose script moves it to make up for the move (the
 /// dragged tab, still under the pointer) has nowhere to slide from.
-fn shown_at(scene: &Scene, element: &Element, node: zgx::scene::NodeId, origin: Rect) -> Option<(f32, f32)> {
+fn shown_at(
+    scene: &Scene,
+    element: &Element,
+    node: zgx::scene::NodeId,
+    origin: Rect,
+) -> Option<(f32, f32)> {
     let (x, y) = placed(scene, node, origin)?;
     let (tx, ty) = element.translate();
     Some((x + tx, y + ty))
@@ -419,27 +424,6 @@ pub(crate) fn each(
                             return None;
                         }
                         let origin = scene.layout_bounds(region.node());
-<<<<<<< HEAD
-                        let before = st
-                            .elements
-                            .iter()
-                            .filter(|(k, _)| !st.exiting.contains(k))
-                            .filter_map(|(k, e)| {
-                                let node = e.node().filter(|n| scene.contains(*n))?;
-                                Some((k.clone(), shown_at(&scene, e, node, origin)?))
-                            })
-                            .collect();
-||||||| d919995ea
-                        let before = st
-                            .elements
-                            .iter()
-                            .filter(|(k, _)| !st.exiting.contains(k))
-                            .filter_map(|(k, e)| {
-                                let node = e.node().filter(|n| scene.contains(*n))?;
-                                Some((k.clone(), placed(&scene, node, origin)?))
-                            })
-                            .collect();
-=======
                         // Sized for the rows: grown otherwise, rehashing.
                         let mut before =
                             KeyMap::with_capacity_and_hasher(st.elements.len(), Keyed::default());
@@ -449,10 +433,9 @@ pub(crate) fn each(
                                 .filter(|(k, _)| !st.exiting.contains(k))
                                 .filter_map(|(k, e)| {
                                     let node = e.node().filter(|n| scene.contains(*n))?;
-                                    Some((k.clone(), placed(&scene, node, origin)?))
+                                    Some((k.clone(), shown_at(&scene, e, node, origin)?))
                                 }),
                         );
->>>>>>> v0.4.1
                         st.before = Some(before);
                         Some(region)
                     });

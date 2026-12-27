@@ -1070,7 +1070,11 @@ impl Live {
                         .map(|(a, b)| (a as f32, b as f32)),
                     _ => None,
                 };
-                Self::Driven(crate::anim::drive(cx, anim), range)
+                // Drawn on no one node's prop, so there is none to wait on.
+                Self::Driven(
+                    crate::anim::drive(cx, anim, crate::node::Prop::Opacity, None),
+                    range,
+                )
             }
         }
     }

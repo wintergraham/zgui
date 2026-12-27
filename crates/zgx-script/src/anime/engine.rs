@@ -350,7 +350,6 @@ pub(crate) struct Site {
 /// Replacements in a row before a site's restarts are reported.
 const RESTARTS: u32 = 20;
 
-<<<<<<< HEAD
 /// Keys that only change how an element paints — a shader's clock and
 /// parameters, filters, its mask — never where its box is or whether it
 /// has one. On an element nothing of which is drawn they still draw
@@ -368,8 +367,7 @@ fn paint_only(key: &Key) -> bool {
             | Key::Shader(_)
             | Key::Layer(_)
     )
-||||||| d919995ea
-=======
+}
 /// The most frames a loop bakes.
 #[cfg(target_os = "macos")]
 const MOST_BAKED: usize = 300;
@@ -386,7 +384,6 @@ enum Baking {
     /// A loop that can bake, from this moment.
     From(crate::time::Instant),
     Never,
->>>>>>> v0.4.1
 }
 
 impl Clip {
@@ -663,8 +660,9 @@ impl Clip {
         }
         self.is_playing()
     }
-    /// Advances by `dt` ms of engine time and renders.
-    fn advance(self: &Rc<Self>, dt: f64, engine: &Engine) {
+    /// Advances by `dt` ms of engine time and renders. `slept`: the engine
+    /// slept through them with this clip playing (`Engine::sleep_passive`).
+    fn advance(self: &Rc<Self>, dt: f64, slept: bool, engine: &Engine) {
         #[cfg(target_os = "macos")]
         {
             let refused = self.baked.borrow().as_ref().map(|baked| baked.refused());
@@ -683,8 +681,13 @@ impl Clip {
             !std::mem::replace(&mut s.advanced, true)
         };
         // A clip's first frame moves it a frame at most, however long the
-        // engine waited before it (a long frame, a slowed engine).
-        let dt = if first { dt.min(FIRST_STEP) } else { dt };
+        // engine waited before it (a long frame, a slowed engine). Not a
+        // timer the engine slept on: the time slept was its own.
+        let dt = if first && !slept {
+            dt.min(FIRST_STEP)
+        } else {
+            dt
+        };
         self.ensure_built();
         #[cfg(target_os = "macos")]
         self.consider_baking();
@@ -1182,8 +1185,7 @@ impl Clip {
                         // clipped away — and the track only changes how it
                         // paints, so its time still draws nothing.
                         paint_only(&t.key)
-                            && e
-                                .animated
+                            && e.animated
                                 .borrow()
                                 .opacity
                                 .unwrap_or_else(|| scene.effects(id).opacity)
@@ -1259,7 +1261,10 @@ impl Clip {
     }
     pub fn set_speed(&self, speed: f64) {
         self.timing.borrow_mut().speed = speed.max(0.);
-<<<<<<< HEAD
+        #[cfg(target_os = "macos")]
+        if let Some(baked) = &*self.baked.borrow() {
+            baked.refuse();
+        }
         if let Some(engine) = self.engine() {
             engine.wake();
         }
@@ -1328,13 +1333,6 @@ impl Clip {
             wall_ms = wall_ms.max(min_step);
         }
         Some(wall_ms)
-||||||| d919995ea
-=======
-        #[cfg(target_os = "macos")]
-        if let Some(baked) = &*self.baked.borrow() {
-            baked.refuse();
-        }
->>>>>>> v0.4.1
     }
 
     /// Hands the clip to the engine's playing list.
@@ -1397,20 +1395,12 @@ impl Notify {
     }
 }
 
-<<<<<<< HEAD
 /// A frame later than this (or than two frames at a lower requested rate) counts as a stall: see `Engine::run`.
 const LAG_MS: f64 = 50.;
 /// What a stalled frame advances animations by: one 60 Hz frame.
 const LAG_STEP_MS: f64 = 1000. / 60.;
-||||||| d919995ea
-/// How often an engine whose loops all sit unseen looks again (Hz).
-const UNSEEN_RATE: f64 = 4.;
-=======
-/// How often an engine whose loops all sit unseen looks again (Hz).
-const UNSEEN_RATE: f64 = 4.;
 /// The most a clip's first frame advances it (ms): one 60 Hz frame.
 const FIRST_STEP: f64 = 1000. / 60.;
->>>>>>> v0.4.1
 
 pub(crate) struct Engine {
     pub runtime: Runtime,
@@ -1451,6 +1441,8 @@ pub(crate) struct Engine {
     held: RefCell<Vec<Rc<Clip>>>,
     /// Scopes being added to (`createScope():add(fn)`), innermost last.
     pub(crate) scopes: RefCell<Vec<(Option<super::param::Tbl>, Weak<super::api::Scope>)>>,
+    /// A test's time, which its sleeps on a timer keep (`use_test_clock`).
+    test_clock: RefCell<Option<Rc<crate::timers::TestClock>>>,
 }
 
 impl Engine {
@@ -1480,7 +1472,13 @@ impl Engine {
             pending: RefCell::default(),
             held: RefCell::default(),
             scopes: RefCell::default(),
+            test_clock: RefCell::default(),
         })
+    }
+    /// Sleep on a test's time from now on, as `ui.after` does: its frames
+    /// advance the timers the engine sleeps on, never the wall clock.
+    pub(crate) fn use_test_clock(&self, clock: Option<Rc<crate::timers::TestClock>>) {
+        *self.test_clock.borrow_mut() = clock;
     }
     /// Script time to ms (`engine.timeUnit`).
     pub fn ms(&self, value: f64) -> f64 {
@@ -1630,13 +1628,8 @@ impl Engine {
         for clip in orphans {
             clip.cancel();
         }
-<<<<<<< HEAD
-        self.clips
-            .borrow_mut()
-            .retain(|c| c.owner.strong_count() > 0);
-        self.held
-            .borrow_mut()
-            .retain(|c| c.owner.strong_count() > 0);
+        self.clips.borrow_mut().retain(|c| c.owner.alive());
+        self.held.borrow_mut().retain(|c| c.owner.alive());
         // Drop ownership, additive slots, and restart-warning sites that belong
         // only to orphaned/dropped clips so replaced scripts leave nothing behind.
         let clips = self.clips.borrow();
@@ -1658,8 +1651,9 @@ impl Engine {
             .borrow_mut()
             .retain(|_, site| Rc::strong_count(site) > 1);
     }
-    /// Whether every live playing clip is currently an unseen endless loop
-    /// and no Rust tickers are running.
+    /// Whether every live clip the engine ticks (`Clip::ticks`: not one the
+    /// compositor plays) is currently an unseen endless loop, and no Rust
+    /// tickers are running.
     fn all_unseen(&self) -> bool {
         if !self.tickers.borrow().is_empty() {
             return false;
@@ -1667,7 +1661,7 @@ impl Engine {
         let clips = self.clips.borrow();
         let mut any = false;
         for clip in clips.iter() {
-            if clip.is_playing() && clip.owner.strong_count() > 0 {
+            if clip.ticks() && clip.owner.alive() {
                 any = true;
                 if !clip.unseen_loop() {
                     return false;
@@ -1691,7 +1685,7 @@ impl Engine {
         })
         .await
     }
-    /// If every live non-unseen playing clip is a passive timer (e.g.
+    /// If every live clip it ticks that may show is a passive timer (e.g.
     /// `anime.createTimer { duration, onComplete }` / `B.after` / `K.after`)
     /// and no Rust tickers are running, returns the sleep duration until the
     /// earliest milestone plus whether any unseen loops are also parked.
@@ -1706,7 +1700,7 @@ impl Engine {
         let mut earliest_ms: Option<f64> = None;
         let mut has_unseen = false;
         for clip in clips.iter() {
-            if !clip.is_playing() || clip.owner.strong_count() == 0 {
+            if !clip.ticks() || !clip.owner.alive() {
                 continue;
             }
             if clip.unseen_loop() {
@@ -1726,16 +1720,28 @@ impl Engine {
         };
         Some((dur, has_unseen))
     }
-    async fn sleep_passive(&self, wait: std::time::Duration, watch_scene: bool) {
+    /// Sleeps `wait`, or until something starts (or, with `watch_scene`, a
+    /// scene changes what it shows): the ms it slept, on the time timers keep
+    /// (a test's own: `use_test_clock`).
+    async fn sleep_passive(&self, wait: std::time::Duration, watch_scene: bool) -> f64 {
         for clip in self.clips.borrow().iter() {
-            let playing = clip.is_playing();
+            // (One the compositor plays counts its own time: `unbake`.)
+            let playing = clip.ticks();
             clip.state.borrow_mut().slept = playing;
         }
         if wait.is_zero() {
-            return;
+            return 0.;
         }
+        let test = self.test_clock.borrow().clone();
+        let test_from = test.as_ref().map(|test| test.now());
+        let started = zgx::clock::now();
         let since = zgx::scene::changes();
-        let mut timer = std::pin::pin!(zgx::timer::sleep(wait));
+        let mut timer = std::pin::pin!(async {
+            match &test {
+                Some(test) => test.sleep(wait).await,
+                None => zgx::timer::sleep(wait).await,
+            }
+        });
         let mut woken = std::pin::pin!(self.wake.wait());
         let mut changed = std::pin::pin!(zgx::scene::changed_since(since));
         poll_fn(|cx| {
@@ -1748,18 +1754,12 @@ impl Engine {
                 Poll::Pending
             }
         })
-        .await
-||||||| d919995ea
-        self.clips
-            .borrow_mut()
-            .retain(|c| c.owner.strong_count() > 0);
-        self.held
-            .borrow_mut()
-            .retain(|c| c.owner.strong_count() > 0);
-=======
-        self.clips.borrow_mut().retain(|c| c.owner.alive());
-        self.held.borrow_mut().retain(|c| c.owner.alive());
->>>>>>> v0.4.1
+        .await;
+        let slept = match (&test, test_from) {
+            (Some(test), Some(from)) => test.now() - from,
+            _ => zgx::clock::since(started),
+        };
+        slept.as_secs_f64() * 1000.
     }
     /// Ticks once per display frame while anything plays.
     pub async fn run(self: Rc<Self>, frames: FrameClock) {
@@ -1770,6 +1770,8 @@ impl Engine {
                     self.attach_pending();
                 }
             }
+            // What ended the wait plays seen until a frame says otherwise.
+            self.unseen.set(false);
             let mut last: Option<Instant> = None;
             let mut stalled = false;
             while self.is_active() {
@@ -1790,9 +1792,7 @@ impl Engine {
                     continue;
                 }
                 if let Some((wait, has_unseen)) = self.passive_timer_wait() {
-                    let started = Instant::now();
-                    self.sleep_passive(wait, has_unseen).await;
-                    let dt = started.elapsed().as_secs_f64() * 1000.;
+                    let dt = self.sleep_passive(wait, has_unseen).await;
                     last = None;
                     stalled = false;
                     // What started during the sleep (and ended it) starts
@@ -1807,30 +1807,6 @@ impl Engine {
                     (a, b) => a.or(b),
                 };
                 let frame = match rate {
-                    // Only unseen loops play: a clip starting ends the wait,
-                    // and runs from the next frame.
-                    Some(hz) if self.unseen.get() => {
-                        let mut next = std::pin::pin!(frames.next().max_rate(hz));
-                        let woke = poll_fn(|cx| {
-                            if let Poll::Ready(frame) = next.as_mut().poll(cx) {
-                                return Poll::Ready(Some(frame));
-                            }
-                            if self.wake.pending.replace(false) {
-                                return Poll::Ready(None);
-                            }
-                            *self.wake.waker.borrow_mut() = Some(cx.waker().clone());
-                            Poll::Pending
-                        })
-                        .await;
-                        match woke {
-                            Some(frame) => frame,
-                            None => {
-                                // Nothing advanced meanwhile: no time to make up.
-                                last = None;
-                                continue;
-                            }
-                        }
-                    }
                     Some(hz) => frames.next().max_rate(hz).await,
                     None => frames.next().await,
                 };
@@ -1890,11 +1866,13 @@ impl Engine {
         // Loops no one can see wait (their time stands still) until they show.
         playing.retain(|clip| !clip.unseen_loop());
         let tickers = self.tickers.borrow().clone();
-        self.unseen.set(playing.is_empty() && tickers.is_empty());
+        // (One the compositor plays needs no frame of ours either.)
+        self.unseen
+            .set(tickers.is_empty() && !playing.iter().any(|clip| clip.ticks()));
         self.runtime.clone().batch(|| {
             for clip in &playing {
-                let began_since = slept && !clip.state.borrow().slept;
-                clip.advance(if began_since { 0. } else { dt }, self);
+                let through = slept && clip.state.borrow().slept;
+                clip.advance(if slept && !through { 0. } else { dt }, through, self);
             }
             if !tickers.is_empty() {
                 let dt = if slept { 0. } else { dt };

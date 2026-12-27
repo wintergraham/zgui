@@ -1,6 +1,6 @@
 //! Ask's agents dropdown, driven: `ui/scratch/agents_flow.luau` on the mock host, each click and key followed by what's
 //! listed and what went to the host. Run: sh ui/scratch/agents_flow.sh
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 use zgx::input::{InputEvent, Key, Modifiers};
 use zgx_script::{ScriptHost, testing::TestApp};
 
@@ -14,7 +14,7 @@ impl Flow {
             self.h.settle();
             self.h.frame();
         }
-        std::thread::sleep(Duration::from_millis(220));
+        self.h.skip_frames(14); // 220 ms of the test's time
         self.h.settle();
         self.h.frame();
     }

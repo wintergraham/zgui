@@ -17,13 +17,7 @@ use crate::{
     element::Element,
     node::{Lit, Prop},
 };
-<<<<<<< HEAD
-use mlua::{Function, Lua, MetaMethod, Table, UserData, UserDataMethods, WeakLua};
-||||||| d919995ea
-use mlua::{Function, Lua, MetaMethod, Table, UserData, UserDataMethods};
-=======
 use mlua::{Lua, MetaMethod, Table, UserData, UserDataMethods};
->>>>>>> v0.4.1
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -83,18 +77,9 @@ struct DragState {
 
 pub(crate) struct Draggable {
     engine: Rc<Engine>,
-<<<<<<< HEAD
-    owner: Weak<Vm>,
-    /// Weak: the script holds the draggable.
-    lua: WeakLua,
-||||||| d919995ea
-    owner: Weak<Vm>,
-    lua: Lua,
-=======
     /// Whose it is, a script's or an app's: weakly, so it keeps neither
     /// from going.
     owner: ClipOwner,
->>>>>>> v0.4.1
     x: Axis,
     y: Axis,
     container: Container,
@@ -165,37 +150,11 @@ impl Draggable {
         match &self.container {
             Container::None => unbounded,
             Container::Bounds(b) => *b,
-<<<<<<< HEAD
-            Container::Target(v) => {
-                let (Some(vm), Some(lua)) = (self.owner.upgrade(), self.lua.try_upgrade()) else {
-||||||| d919995ea
-            Container::Target(v) => {
-                let Some(vm) = self.owner.upgrade() else {
-=======
             Container::Target(targets) => {
                 if !self.owner.alive() {
->>>>>>> v0.4.1
                     return unbounded;
-<<<<<<< HEAD
-                };
-                let ctx = super::build::Ctx {
-                    lua,
-                    vm,
-                    engine: self.engine.clone(),
-                };
-                let Ok(targets) = super::api::targets(&ctx, v.clone()) else {
-||||||| d919995ea
-                };
-                let ctx = super::build::Ctx {
-                    lua: self.lua.clone(),
-                    vm,
-                    engine: self.engine.clone(),
-                };
-                let Ok(targets) = super::api::targets(&ctx, v.clone()) else {
-=======
                 }
                 let Ok(targets) = build::targets(&self.ctx(), targets) else {
->>>>>>> v0.4.1
                     return unbounded;
                 };
                 let Some(Target::Element(container)) = targets.into_iter().next() else {
@@ -367,14 +326,6 @@ impl Draggable {
         }
         let settle = self.callbacks[SETTLE].as_ref().map(|_| {
             let this = Rc::downgrade(self);
-<<<<<<< HEAD
-            let Some(lua) = self.lua.try_upgrade() else {
-                return f;
-            };
-||||||| d919995ea
-            let lua = self.lua.clone();
-=======
->>>>>>> v0.4.1
             // The settle callback receives the draggable, not the clip.
             Func::App(Rc::new(AppFn::Clip(Box::new(move |_| {
                 if let Some(this) = this.upgrade() {
@@ -619,12 +570,6 @@ fn new(
     let draggable = Rc::new(Draggable {
         engine,
         owner,
-<<<<<<< HEAD
-        lua: lua.weak(),
-||||||| d919995ea
-        lua: lua.clone(),
-=======
->>>>>>> v0.4.1
         x,
         y,
         container,
@@ -655,17 +600,6 @@ fn new(
         this: RefCell::default(),
     });
     *draggable.this.borrow_mut() = Rc::downgrade(&draggable);
-<<<<<<< HEAD
-    // The target may not be mounted yet: attach once it is. Until then the
-    // pending attachment keeps the draggable.
-    let (this, attached) = (draggable.clone(), Rc::new(Cell::new(false)));
-    engine.defer(Rc::new(move || {
-||||||| d919995ea
-    // The target may not be mounted yet: attach once it is. Until then the
-    // pending attachment keeps the draggable.
-    let (this, lua2, attached) = (draggable.clone(), lua.clone(), Rc::new(Cell::new(false)));
-    engine.defer(Rc::new(move || {
-=======
     Ok(draggable)
 }
 
@@ -674,38 +608,13 @@ fn new(
 fn attach_when_mounted(draggable: &Rc<Draggable>, target: Targets) {
     let (this, attached) = (draggable.clone(), Rc::new(Cell::new(false)));
     draggable.engine.defer(Rc::new(move || {
->>>>>>> v0.4.1
         if attached.get() {
             return true;
         }
-<<<<<<< HEAD
-        let (Some(vm), Some(lua)) = (this.owner.upgrade(), this.lua.try_upgrade()) else {
-||||||| d919995ea
-        let Some(vm) = this.owner.upgrade() else {
-=======
         if !this.owner.alive() {
->>>>>>> v0.4.1
             return true;
-<<<<<<< HEAD
-        };
-        let ctx = super::build::Ctx {
-            lua,
-            vm,
-            engine: this.engine.clone(),
-        };
-        let Ok(targets) = super::api::targets(&ctx, target.clone()) else {
-||||||| d919995ea
-        };
-        let ctx = super::build::Ctx {
-            lua: lua2.clone(),
-            vm,
-            engine: this.engine.clone(),
-        };
-        let Ok(targets) = super::api::targets(&ctx, target.clone()) else {
-=======
         }
         let Ok(targets) = build::targets(&this.ctx(), &target) else {
->>>>>>> v0.4.1
             return true;
         };
         match targets.into_iter().find_map(|t| match t {

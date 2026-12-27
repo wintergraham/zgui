@@ -1223,11 +1223,6 @@ export type Resource<T> = {
 	reload: () -> (),
 }
 
-<<<<<<< HEAD
--- A mounted node a script reaches: through `on_mount`, `on_resize`, a ref (two handles on one node compare `==`)
-||||||| d919995ea
--- A mounted node a script reaches: through `on_mount`, `on_resize`, a ref
-=======
 -- A list loaded a page at a time (`ui.paged`): `items` grows by a page on
 -- each `more()`.
 export type Paged<T> = {
@@ -1331,8 +1326,7 @@ export type EditName =
 	| "delete_to_line_end"
 	| "transpose"
 
--- A mounted node a script reaches: through `on_mount`, `on_resize`, a ref
->>>>>>> v0.4.1
+-- A mounted node a script reaches: through `on_mount`, `on_resize`, a ref (two handles on one node compare `==`)
 -- or an animation's function values.
 declare extern type Element with
 	id: string?
@@ -1379,17 +1373,18 @@ declare extern type Element with
 	-- scrolls into view, focused or not.
 	function set_selection_bytes(self, a: number, b: number?): boolean
 	function selection_bytes(self): (number?, number?)
+	-- Whether an input method is composing in it (a Korean syllable, Japanese
+	-- before conversion): text it shows that the value does not hold yet.
+	-- Leave its text and selection alone meanwhile.
+	function composing(self): boolean
 	-- The selection replaced by `text`, as typing it would (one step of
 	-- undo): a search's Replace.
 	function replace_selection(self, text: string): boolean
-<<<<<<< HEAD
 	-- A step of the script's own in an input's undo history, between the
 	-- edits of its text (an attachment added beside a message): undo and
 	-- redo reaching it call the input's `on_history(token, how)`. `token`
 	-- is a whole number from 0 the script maps to its change.
 	function push_history(self, token: number): boolean
-||||||| d919995ea
-=======
 	-- A caret move or a deletion, as its key does it, a move extending the
 	-- selection with `extend`: whether the selection or the text changed.
 	function edit(self, edit: EditName, extend: boolean?): boolean
@@ -1419,7 +1414,6 @@ declare extern type Element with
 		revision: number,
 		exact: boolean,
 	}?
->>>>>>> v0.4.1
 	-- A picture of it as the window last showed it, at most `max_width`
 	-- pixels wide (480 if not given): the `src` of an image showing it,
 	-- replaced on each call. Nil if it is not laid out or the host takes
@@ -1436,6 +1430,11 @@ declare extern type Element with
 	function lock_pointer(self): boolean
 	-- Let the pointer go, if the element holds its lock.
 	function unlock_pointer(self): ()
+	-- Composite its subtree through a layer shader from now on, or as it is
+	-- again with nil, without restyling or remounting it (an effect only
+	-- while something runs); its `layer_params` and `layerParam` animations
+	-- carry on. For an element whose props set no `layer_shader` of their own.
+	function set_layer_shader(self, shader: LayerShader?): ()
 end
 
 -- `ref = r` on a node. Reading it in an effect or computed follows it: the
@@ -2190,6 +2189,10 @@ export type Handler = () -> ...unknown
 -- mouse's own motion, `x` and `y` staying where it locked.
 -- `shift`, `ctrl`, `alt`, `meta`: the keys held; `cmd`: the platform's
 -- command key (Command on macOS, Ctrl elsewhere), as `cmd` in keys.
+-- `cancelled` (on_release): the platform took the press away (its release
+-- went to another window); it ends all the same, at the pointer's last place.
+-- `pressed` (on_pointer_move): a press the node heard still holds; without
+-- one the move only hovers.
 export type PointerEvent = {
 	x: number,
 	y: number,
@@ -2199,6 +2202,8 @@ export type PointerEvent = {
 	dx: number?,
 	dy: number?,
 	locked: boolean?,
+	cancelled: boolean?,
+	pressed: boolean?,
 	shift: boolean,
 	ctrl: boolean,
 	alt: boolean,
@@ -2207,6 +2212,16 @@ export type PointerEvent = {
 }
 -- What `on_click` is told: the keys held as it was clicked (a ⌘-click).
 export type ClickEvent = { shift: boolean, ctrl: boolean, alt: boolean, meta: boolean, cmd: boolean }
+-- What a run's `on_click` is told: the keys held and, where they are known,
+-- its words' box in the window (a menu opens under them).
+export type SpanClickEvent = {
+	shift: boolean,
+	ctrl: boolean,
+	alt: boolean,
+	meta: boolean,
+	cmd: boolean,
+	at: { x: number, y: number, w: number, h: number }?,
+}
 -- A node's click: told the keys held, which it may ignore.
 export type ClickHandler = (e: ClickEvent) -> ...unknown
 -- `code`: the physical key, as the DOM's `KeyboardEvent.code` (`"KeyA"`,
@@ -2227,7 +2242,9 @@ export type KeyEvent = {
 }
 -- Points scrolled (`dy` positive: content moves up), where the pointer is,
 -- and the keys held: ⌘ or Ctrl with the wheel zooms, by convention.
-export type WheelEvent = Merge<PointerEvent, { dx: number, dy: number }>
+-- `age_ms`: how long ago the fingers made the movement, where a trackpad's was
+-- held to be told in step with frames (macOS); nil otherwise.
+export type WheelEvent = Merge<PointerEvent, { dx: number, dy: number, age_ms: number? }>
 -- A middle (or other extra) button's click, as the DOM's `auxclick`:
 -- `button` is "middle", or the platform's number for another button.
 export type AuxClickEvent = Merge<PointerEvent, { button: "middle" | number }>
@@ -2845,7 +2862,6 @@ export type NodeProps = {
 	variants: (Variants | ((choice: any) -> Variants))?,
 	ref: (Ref | { Ref })?,
 	focusable: boolean?,
-<<<<<<< HEAD
 	-- Pressing it (or what inside takes no focus) leaves keyboard focus
 	-- where it is, as a web page's `mousedown` with `preventDefault`: a
 	-- suggestion row under a search field keeps the caret in the field.
@@ -2854,8 +2870,6 @@ export type NodeProps = {
 	-- under it: a scrim that closes an open menu, so a right-click on a row
 	-- opens that row's menu instead.
 	secondary_passes: boolean?,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -2865,7 +2879,6 @@ export type NodeProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: boolean?,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -2901,8 +2914,9 @@ export type NodeProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: (string | Readable<string?> | (() -> string?))?,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
-	aria_hidden: boolean?,
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
+	aria_hidden: (boolean | Readable<boolean> | (() -> boolean))?,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
 	aria_modal: boolean?,
@@ -2917,20 +2931,16 @@ export type NodeProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: (PointerEvents | Readable<PointerEvents> | (() -> PointerEvents))?,
-<<<<<<< HEAD
 	-- HTML's inert: the node and everything in it, handlers included, are
 	-- absent for input. The pointer reaches what is under it and nothing in
 	-- it takes focus: a closed panel left mounted while it fades out. A state
 	-- or function follows.
 	inert: Reactive<boolean>?,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: ("target" | "shown")?,
->>>>>>> v0.4.1
 	window_drag: boolean?,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -3041,6 +3051,10 @@ export type NodeProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: ((over: boolean) -> ...unknown)?,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: ((path: string?) -> ...unknown)?,
+	on_files_drop: ((paths: { string }) -> ...unknown)?,
 	on_hover: (((inside: boolean) -> ...unknown) | Action)?,
 	on_pointer_move: (((e: PointerEvent) -> ...unknown) | Action)?,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -3049,6 +3063,9 @@ export type NodeProps = {
 	-- Return true to consume the key.
 	on_key: (((e: KeyEvent) -> ...boolean?) | Action)?,
 	on_key_up: (((key: string) -> ...unknown) | Action)?,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: (((composing: boolean) -> ...unknown) | Action)?,
 	on_focus: (Handler | Action)?,
 	on_blur: (Handler | Action)?,
 	-- Return true to take the gesture from the scroll views around it.
@@ -3176,6 +3193,9 @@ export type GlassProps = Merge<ContainerProps, {
 export type ScrollProps = Merge<ContainerProps, {
 	-- The scroll position in points, both ways.
 	offset: State<number>?,
+	-- Told, in points, how far a trackpad stretches it past an edge (below 0
+	-- past the start); setting it moves nothing.
+	stretch: State<number>?,
 	-- Stays at the end while the content grows, until scrolled away.
 	-- An interactive scrollbar over the trailing edge (none by default):
 	-- the platform's (`true`), or drawn and timed as `Scrollbar` says.
@@ -3239,8 +3259,9 @@ export type SpanProps = {
 	bold: Reactive<boolean>?,
 	italic: Reactive<boolean>?,
 	-- `false` leaves even a link (`on_click`, `href`) not underlined at
-	-- rest: a chip that is clicked.
-	underline: Reactive<boolean>?,
+	-- rest: a chip that is clicked. `"dashed"`: `true` and
+	-- `underline_style = "dashed"` at once.
+	underline: (Reactive<boolean> | "dashed")?,
 	strike: Reactive<boolean>?,
 	-- As `ui.text`'s: "mono", "sans", "serif" or a family's name.
 	font: Reactive<string>?,
@@ -3291,9 +3312,12 @@ export type SpanProps = {
 		pad: number?,
 	}?,
 	-- A click (and a middle click, which passes as a ⌘-click) on the run,
-	-- a link: told the keys held. Returning `true` handled it: its `href`
-	-- doesn't open.
-	on_click: (ClickHandler | Handler | Action)?,
+	-- a link: told the keys held and where its words are (`at`). Returning
+	-- `true` handled it: its `href` doesn't open.
+	on_click: (((e: SpanClickEvent) -> ...unknown) | Handler | Action)?,
+	-- A link shown as chosen (the menu it opens is open): the rounded fill
+	-- it has under the pointer, deeper, kept there.
+	active: boolean?,
 	-- Where it links (`"https://…"`): a link, underlined, whose click opens
 	-- it with the system's handler (after `on_click`'s), and whose context
 	-- menu opens or copies it.
@@ -3694,13 +3718,10 @@ export type InputProps = Merge<Props, {
 	-- column in characters) and the selection's anchor and focus in bytes
 	-- from 0 (as `selection_bytes`).
 	on_caret: ((line: number, column: number, anchor: number, focus: number) -> ())?,
-<<<<<<< HEAD
 	-- Undo or redo reached a step recorded with `el:push_history(token)`:
 	-- the script undoes (`how` is "undo") or redoes ("redo") its change;
 	-- the text is left as it is.
 	on_history: ((token: number, how: "undo" | "redo") -> ())?,
-||||||| d919995ea
-=======
 	-- The first line in view, from 1, whenever it changes: an outline following
 	-- the text.
 	on_top_line: ((line: number) -> ())?,
@@ -3730,7 +3751,6 @@ export type InputProps = Merge<Props, {
 	-- Internal, subject to change: and how they show beyond it, as a
 	-- mention does (an atom's own `style` wins field by field).
 	atom_style: AtomLook?,
->>>>>>> v0.4.1
 }>
 -- Internal, subject to change: how an atom shows. Its text's colour and
 -- weight, a line under it (the font's thickness, `offset` points below the
@@ -4905,23 +4925,6 @@ declare ui: {
 	open_files: (opts: FilePickerOptions?) -> Promise<{ File }>,
 	-- Where the user chooses to save: a promise of a `File`, or nil.
 	save_file: (opts: FilePickerOptions?) -> Promise<File?>,
-<<<<<<< HEAD
-	-- A file the user picked, read as text off the main thread: a promise.
-	read_file: (file: File | string) -> Promise<string>,
-	-- Write `text` to a file the user picked (beside it, then over it).
-	write_file: (file: File | string, text: string) -> Promise<nil>,
-	-- The window as the user sees it, native views (web pages) included,
-	-- as a `Bitmap` in device pixels (nil where the platform can't take
-	-- one): a promise, as the window server composites it and its pixels
-	-- are read off the main thread (about 40 ms on macOS). Show it with a
-	-- shader fill (`bg_shader` with `bg_image` a state holding it).
-	window_snapshot: () -> Promise<Bitmap?>,
-||||||| d919995ea
-	-- A file the user picked, read as text off the main thread: a promise.
-	read_file: (file: File | string) -> Promise<string>,
-	-- Write `text` to a file the user picked (beside it, then over it).
-	write_file: (file: File | string, text: string) -> Promise<nil>,
-=======
 	-- A folder the user picks: a promise of its handle, or nil if they cancel.
 	-- Only this makes a `Folder`, and it reaches nothing outside what was picked.
 	-- `remember` asks the host to keep it past the run under that key.
@@ -4956,7 +4959,12 @@ declare ui: {
 	-- A .zip into a file the user picked (`ui.save_file`), one entry at a
 	-- time, so the whole archive is never held: see `Zip`.
 	zip: (file: File | string) -> Zip,
->>>>>>> v0.4.1
+	-- The window as the user sees it, native views (web pages) included,
+	-- as a `Bitmap` in device pixels (nil where the platform can't take
+	-- one): a promise, as the window server composites it and its pixels
+	-- are read off the main thread (about 40 ms on macOS). Show it with a
+	-- shader fill (`bg_shader` with `bg_image` a state holding it).
+	window_snapshot: () -> Promise<Bitmap?>,
 	-- What the app was launched with after its script (`zgx-run app/
 	-- notes.txt` gives `{ "notes.txt" }`).
 	args: { string },

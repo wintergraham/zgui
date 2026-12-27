@@ -24,10 +24,7 @@
 //!
 //! The `ui` and `anime` libraries are documented in `docs/scripting.md`.
 #![warn(missing_docs)]
-<<<<<<< HEAD
 mod ahead;
-||||||| d919995ea
-=======
 
 /// The commit this crate was built from: its full 40-hex id, or `"unknown"`
 /// when it was built from no git checkout and no packaged crate saying one
@@ -49,7 +46,6 @@ mod script_only;
 pub use composition::{ComposeError, Composition, Owner, Ranked, StyleValue};
 pub use gc_paths::{GcFound, GcHolder, GcQuery};
 #[doc(hidden)]
->>>>>>> v0.4.1
 mod anim;
 mod anime;
 pub mod app_config;
@@ -62,13 +58,9 @@ mod calls;
 mod canvas;
 pub mod check;
 mod command;
-<<<<<<< HEAD
-mod ctype;
-||||||| d919995ea
-=======
 mod controls;
 mod counted;
->>>>>>> v0.4.1
+mod ctype;
 mod data;
 mod derived;
 mod design;
@@ -209,14 +201,8 @@ mod windows;
 mod work;
 mod zip;
 
-<<<<<<< HEAD
 pub use ahead::precompile;
-pub use bundle::{Bundle, BundleFile, build};
-||||||| d919995ea
-pub use bundle::{Bundle, BundleFile, build};
-=======
 pub use bundle::{Bundle, BundleFile, MemoryFiles, build};
->>>>>>> v0.4.1
 pub use calls::{Body, Request, Response};
 #[doc(hidden)]
 pub use calls::{Part, Upload, with_upload};
@@ -252,7 +238,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use zgx::{
     compose::{NodeHandle, View, prelude::*, switch},
@@ -351,67 +337,6 @@ pub(crate) fn within(root: &std::path::Path, path: &std::path::Path) -> bool {
             real.starts_with(root) || root.canonicalize().is_ok_and(|root| real.starts_with(root))
         })
 }
-/// Per-load-pass cache of `canonicalize()` results for script roots, module
-/// parent directories, and checked module files so `require()` does not repeat
-/// full path canonicalization across hundreds of modules.
-#[derive(Default)]
-struct CanonicalCache {
-    dirs: HashMap<PathBuf, Option<PathBuf>>,
-    within_files: HashMap<(PathBuf, PathBuf), bool>,
-}
-impl CanonicalCache {
-    fn canonical_dir(&mut self, dir: &std::path::Path) -> PathBuf {
-        if let Some(cached) = self.dirs.get(dir) {
-            return cached.clone().unwrap_or_else(|| dir.to_path_buf());
-        }
-        let real = dir.canonicalize().ok();
-        let resolved = real.clone().unwrap_or_else(|| dir.to_path_buf());
-        self.dirs.insert(dir.to_path_buf(), real.clone());
-        if let Some(real) = real {
-            self.dirs.entry(real.clone()).or_insert(Some(real));
-        }
-        resolved
-    }
-    fn within(&mut self, root: &std::path::Path, path: &std::path::Path, files: Files) -> bool {
-        if !path.starts_with(root) {
-            return false;
-        }
-        if matches!(files, Files::Bundle(_)) {
-            return true;
-        }
-        let key = (root.to_path_buf(), path.to_path_buf());
-        if let Some(&allowed) = self.within_files.get(&key) {
-            return allowed;
-        }
-        let Some(parent) = path.parent() else {
-            return within(root, path);
-        };
-        let real_parent = if let Some(cached) = self.dirs.get(parent) {
-            cached.clone()
-        } else {
-            let real = parent.canonicalize().ok();
-            self.dirs.insert(parent.to_path_buf(), real.clone());
-            real
-        };
-        let Some(real_parent) = real_parent else {
-            return true;
-        };
-        if !real_parent.starts_with(root) {
-            self.within_files.insert(key, false);
-            return false;
-        }
-        let allowed = match std::fs::symlink_metadata(path) {
-            Ok(meta) if !meta.file_type().is_symlink() => true,
-            Ok(_) => path.canonicalize().map_or(true, |real| real.starts_with(root)),
-            Err(_) => return true,
-        };
-        self.within_files.insert(key, allowed);
-        allowed
-    }
-}
-/// Timestamps captured from `File::metadata()` while reading scripts during a
-/// load pass (`None` once the load pass finishes).
-type StampCache = Rc<RefCell<Option<HashMap<PathBuf, Option<SystemTime>>>>>;
 /// `path` with `.` and `..` resolved in place, without touching the disk.
 pub(crate) fn normalize(path: &std::path::Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -766,17 +691,13 @@ pub(crate) struct Vm {
     pub(crate) locate: Rc<Cell<bool>>,
     /// The host's live lint mode, warnings and script call count.
     pub(crate) warnings: SharedWarnings,
-<<<<<<< HEAD
     /// What the running call spent on state writes that stay on its clock
     /// (a batch's or a flush's), for the budget error to say.
     stats: Cell<CallStats>,
-||||||| d919995ea
-=======
     /// Makes a pointer event's table (`point_table`), compiled once.
     pub(crate) point: std::cell::OnceCell<mlua::Function>,
     /// The objects at the last `zgx inspect gc --mark` (their heap addresses).
     gc_mark: RefCell<Option<std::collections::HashSet<String>>>,
->>>>>>> v0.4.1
 }
 /// State writes on one call's clock: in a batch or a flush they run no
 /// updates, so they stay on the script's budget, and a long list written
@@ -841,38 +762,40 @@ impl Vm {
     ) -> mlua::Result<R> {
         let _span = zgx::profile::span(zgx::profile::Phase::Script);
         self.warnings.calls.set(self.warnings.calls.get() + 1);
-<<<<<<< HEAD
-        // Outermost, nothing shifts by this start: a recent reading will do.
-        let started = match self.deadline.get() {
-            None => Deadline::start_recent(budget),
-            Some(_) => Deadline::start(budget),
-        };
-        let outer = self.deadline.replace(Some(started));
-        let outer_stats = self.stats.replace(CallStats::default());
-        // The watchdog hears of outermost calls alone: nested calls (and
-        // work off the clock) only move the budget's end later, and an
-        // interrupt set early just checks it sooner.
-        if outer.is_none() {
-            self.interrupt.publish(Some(started));
-||||||| d919995ea
-        // Outermost, nothing shifts by this start: a recent reading will do.
-        let started = match self.deadline.get() {
-            None => Deadline::start_recent(budget),
-            Some(_) => Deadline::start(budget),
-        };
-        let outer = self.deadline.replace(Some(started));
-        // The watchdog hears of outermost calls alone: nested calls (and
-        // work off the clock) only move the budget's end later, and an
-        // interrupt set early just checks it sooner.
-        if outer.is_none() {
-            self.interrupt.publish(Some(started));
-=======
         if budget.is_none() && self.interrupt.is_none() && self.deadline.is_none() {
             return f();
->>>>>>> v0.4.1
         }
         let _end = self.enter_guard(budget);
-        f()
+        match (f(), budget) {
+            (Err(error), Some(budget)) => Err(self.explain_budget(error, budget)),
+            (done, _) => done,
+        }
+    }
+    /// The budget's error with what this call's time went on, said once (by
+    /// the call that ran out; the calls around it pass it on as it is): the
+    /// traceback shows where the clock stopped, not what spent it.
+    #[cold]
+    fn explain_budget(&self, error: mlua::Error, budget: Duration) -> mlua::Error {
+        let text = error.to_string();
+        if !text.contains(OUT_OF_TIME) || text.contains(&format!("{OUT_OF_TIME} (")) {
+            return error;
+        }
+        let stats = self.stats.get();
+        let spent = if stats.writes == 0 {
+            "all of it in the script itself".to_owned()
+        } else {
+            format!(
+                "{} state writes in a batch or flush took {} ms of it",
+                stats.writes,
+                stats.write_time.as_millis()
+            )
+        };
+        let detail = format!(
+            "{OUT_OF_TIME} ({} ms in one call; {spent})",
+            budget.as_millis()
+        );
+        let text = text.strip_prefix("runtime error: ").unwrap_or(&text);
+        mlua::Error::RuntimeError(text.replacen(OUT_OF_TIME, &detail, 1))
     }
     /// Non-generic setup for [`guard`] when a time budget, outer deadline, or
     /// memory watch (`large_heap_goal`) is active on this VM.
@@ -880,6 +803,7 @@ impl Vm {
         if let Some(interrupt) = &self.interrupt {
             interrupt.enter_call();
         }
+        let outer_stats = self.stats.replace(CallStats::default());
         let outer = self.deadline.as_ref().and_then(|d| d.get());
         let kind = match (outer, budget) {
             (None, None) => CallEndKind::Unbudgeted,
@@ -951,52 +875,11 @@ impl Vm {
         // Ended as the call returns or a host function's panic unwinds out
         // of it (caught by the app's turn or an effect): no call is left
         // running, with its budget passing for good.
-<<<<<<< HEAD
-        let _end = CallEnd {
+        CallEnd {
             vm: self,
-            outer,
+            kind,
             outer_stats,
-            started,
-        };
-        match f() {
-            Err(error) => Err(self.explain_budget(error, budget)),
-            ok => ok,
         }
-    }
-    /// The budget's error with what this call's time went on, said once (by
-    /// the call that ran out; the calls around it pass it on as it is): the
-    /// traceback shows where the clock stopped, not what spent it.
-    fn explain_budget(&self, error: mlua::Error, budget: Duration) -> mlua::Error {
-        let text = error.to_string();
-        if !text.contains(OUT_OF_TIME) || text.contains(&format!("{OUT_OF_TIME} (")) {
-            return error;
-        }
-        let stats = self.stats.get();
-        let spent = if stats.writes == 0 {
-            "all of it in the script itself".to_owned()
-        } else {
-            format!(
-                "{} state writes in a batch or flush took {} ms of it",
-                stats.writes,
-                stats.write_time.as_millis()
-            )
-        };
-        let detail = format!(
-            "{OUT_OF_TIME} ({} ms in one call; {spent})",
-            budget.as_millis()
-        );
-        let text = text.strip_prefix("runtime error: ").unwrap_or(&text);
-        mlua::Error::RuntimeError(text.replacen(OUT_OF_TIME, &detail, 1))
-||||||| d919995ea
-        let _end = CallEnd {
-            vm: self,
-            outer,
-            started,
-        };
-        f()
-=======
-        CallEnd { vm: self, kind }
->>>>>>> v0.4.1
     }
     /// Runs Rust work a script asked for (a state write and the interface
     /// it rebuilds) off the script's clock: the budget stops runaway
@@ -1025,7 +908,9 @@ impl Vm {
     /// then nothing is taken off, and the thread's CPU time (read twice,
     /// which costs more than the write) is not read.
     pub(crate) fn write_off_clock<R>(&self, write: impl FnOnce() -> R) -> R {
-<<<<<<< HEAD
+        if self.deadline.is_none() {
+            return write();
+        }
         if self.runtime.deferring() {
             // Wall time: the CPU clock costs more than the write.
             let started = Instant::now();
@@ -1035,13 +920,6 @@ impl Vm {
             stats.write_time += started.elapsed();
             self.stats.set(stats);
             return result;
-||||||| d919995ea
-        if self.runtime.deferring() {
-            return write();
-=======
-        if self.deadline.is_none() || self.runtime.deferring() {
-            return write();
->>>>>>> v0.4.1
         }
         self.off_clock(write)
     }
@@ -1052,7 +930,6 @@ impl Vm {
     ) -> mlua::Result<R> {
         self.guard(self.budget, || f.call(args))
     }
-<<<<<<< HEAD
     /// What `f` (a computed, a function a prop follows) returned, as a
     /// state value against `old`, with the script value it was made from. A
     /// function in it, which a state can't hold, is left out with a warning
@@ -1085,8 +962,7 @@ impl Vm {
             ),
         );
         Ok((value::convert(kept.clone(), old)?, kept))
-||||||| d919995ea
-=======
+    }
     /// `call`, for `f` as `role` ("the row function of ui.each"): an error
     /// it raises, or one in what it returned, says which function it was
     /// and where it is defined (`in_role`). Always inlined: its caller
@@ -1110,7 +986,6 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn report_as(&self, error: mlua::Error, role: &str, f: &mlua::Function) {
         self.report(in_role(error, role, f));
->>>>>>> v0.4.1
     }
     pub(crate) fn report(&self, error: mlua::Error) {
         let message = describe(&self.name, &error);
@@ -1276,34 +1151,14 @@ enum CallEndKind {
 /// or a large-heap goal tightens if the heap crossed its threshold.
 struct CallEnd<'a> {
     vm: &'a Vm,
-<<<<<<< HEAD
-    outer: Option<Deadline>,
-    outer_stats: CallStats,
-    started: Deadline,
-||||||| d919995ea
-    outer: Option<Deadline>,
-    started: Deadline,
-=======
     kind: CallEndKind,
->>>>>>> v0.4.1
+    /// What the call around it had spent on state writes (`Vm::stats`).
+    outer_stats: CallStats,
 }
 impl Drop for CallEnd<'_> {
     #[inline]
     fn drop(&mut self) {
-<<<<<<< HEAD
-        self.vm
-            .deadline
-            .set(self.outer.map(|d| d.shifted(&self.started)));
         self.vm.stats.set(self.outer_stats);
-        if self.outer.is_none() {
-            self.vm.interrupt.publish(None);
-||||||| d919995ea
-        self.vm
-            .deadline
-            .set(self.outer.map(|d| d.shifted(&self.started)));
-        if self.outer.is_none() {
-            self.vm.interrupt.publish(None);
-=======
         match self.kind {
             CallEndKind::Unbudgeted => {
                 if let Some(interrupt) = &self.vm.interrupt
@@ -1350,7 +1205,6 @@ impl Drop for CallEnd<'_> {
                     }
                 }
             }
->>>>>>> v0.4.1
         }
     }
 }
@@ -2005,11 +1859,13 @@ impl Files {
             }),
         }
     }
-<<<<<<< HEAD
     /// Read `path` and, for disk files, capture its modification time from the
     /// same open file descriptor (`fstat`) so the load pass needs no extra
     /// `fs::metadata` pass over every loaded file.
-    fn read_stamped(self, path: &std::path::Path) -> std::io::Result<(Vec<u8>, Option<SystemTime>)> {
+    fn read_stamped(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<(Vec<u8>, Option<SystemTime>)> {
         match self {
             Files::Disk => {
                 use std::io::Read as _;
@@ -2021,13 +1877,11 @@ impl Files {
                 file.read_to_end(&mut bytes)?;
                 Ok((bytes, modified))
             }
-            Files::Bundle(_) => self.read(path).map(|bytes| (bytes, None)),
+            Files::Bundle(..) | Files::Memory(..) | Files::Folder(..) => {
+                self.read(path).map(|bytes| (bytes, None))
+            }
         }
     }
-    fn read_to_string(self, path: &std::path::Path) -> std::io::Result<String> {
-||||||| d919995ea
-    fn read_to_string(self, path: &std::path::Path) -> std::io::Result<String> {
-=======
     /// The root its files seem to be under, unless they're the disk's.
     fn root(&self) -> Option<PathBuf> {
         match self {
@@ -2059,7 +1913,6 @@ impl Files {
         }
     }
     fn read_to_string(&self, path: &std::path::Path) -> std::io::Result<String> {
->>>>>>> v0.4.1
         String::from_utf8(self.read(path)?).map_err(std::io::Error::other)
     }
     fn is_dir(&self, path: &std::path::Path) -> bool {
@@ -2125,72 +1978,42 @@ impl Entry {
             Entry::Named { name, .. } => format!("script:{name}"),
         }
     }
-<<<<<<< HEAD
-    /// Its path on disk, if loaded from a file.
-    fn path(&self) -> Option<&std::path::Path> {
-||||||| d919995ea
-    /// Its source, or (from a bundle) its bytecode.
-    fn code(&self, files: Files) -> Result<Vec<u8>, String> {
-=======
-    /// Its source, or (from a bundle) its bytecode.
-    fn code(&self, files: &Files) -> Result<Vec<u8>, String> {
->>>>>>> v0.4.1
-        match self {
-<<<<<<< HEAD
-            Script::File(path) | Script::Plugin { path, .. } => Some(path),
-            Script::Inline { .. } => None,
-||||||| d919995ea
-            Script::File(path) | Script::Plugin { path, .. } => files
-                .read(path)
-                .map_err(|e| format!("{}: {e}", path.display())),
-            Script::Inline { code, .. } => Ok(code.clone().into_bytes()),
-=======
-            Entry::File(path) | Entry::Named { path, .. } => files
-                .read(path)
-                .map_err(|e| format!("{}: {e}", path.display())),
-            Entry::Inline { code, .. } => Ok(code.clone().into_bytes()),
->>>>>>> v0.4.1
-        }
-    }
     /// Its source (or bytecode from a bundle), and its disk modification time
     /// when read from disk.
-    fn code_stamped(&self, files: Files) -> Result<(Vec<u8>, Option<SystemTime>), String> {
+    fn code_stamped(&self, files: &Files) -> Result<(Vec<u8>, Option<SystemTime>), String> {
         match self {
-            Script::File(path) | Script::Plugin { path, .. } => files
+            Entry::File(path) | Entry::Named { path, .. } => files
                 .read_stamped(path)
                 .map_err(|e| format!("{}: {e}", path.display())),
-            Script::Inline { code, .. } => Ok((code.clone().into_bytes(), None)),
+            Entry::Inline { code, .. } => Ok((code.clone().into_bytes(), None)),
         }
     }
 }
 
-/// Evaluate `code` as a chunk named `name`. With a [`bytecode_cache`]
-/// the source's compiled form is kept on disk and later loads call the
-/// cached function instead of compiling again; any miss, stale or
-/// unreadable entry falls back to loading the source as usual (which is
-/// also where parse errors are reported from).
-fn eval_chunk(
+/// `code`, read from the disk, as the function to call without compiling it
+/// here: compiled ahead from this very source ([`precompile`]), or kept in
+/// `cache` ([`ScriptHost::bytecode_cache`]). `None` leaves the caller to load
+/// the source as usual, which is also where parse errors are reported from.
+fn precompiled(
     lua: &Lua,
-    files: Files,
+    files: &Files,
     cache: Option<&std::path::Path>,
-    name: String,
-    code: Vec<u8>,
-) -> mlua::Result<mlua::Value> {
-    // Compiled ahead from this very source (`precompile`).
-    if let Files::Disk = files
-        && let Some(bytecode) = ahead::take(&code)
-        && let Ok(function) = lua.load(bytecode).set_name(name.clone()).into_function()
-    {
-        return function.call(());
+    name: &str,
+    code: &[u8],
+) -> Option<mlua::Function> {
+    if !matches!(files, Files::Disk) {
+        return None;
     }
-    if let (Files::Disk, Some(dir)) = (files, cache)
-        && let Some(function) = bytecode_cached(lua, dir, &name, &code)
+    if let Some(bytecode) = ahead::take(code)
+        && let Ok(function) = lua
+            .load(bytecode)
+            .set_mode(mlua::chunk::ChunkMode::Binary)
+            .set_name(name)
+            .into_function()
     {
-        return function.call(());
+        return Some(function);
     }
-    files
-        .chunk(lua.load(code).set_name(name))
-        .eval::<mlua::Value>()
+    bytecode_cached(lua, cache?, name, code)
 }
 
 /// The function `code` compiles to, from `dir`'s cache or freshly compiled
@@ -2248,6 +2071,11 @@ struct Require {
     packages: Vec<(String, PathBuf)>,
     files: Files,
     recorded: bool,
+    /// The paths asked for (before their extension or `init.luau`) whose
+    /// modules have run, and what each resolved to.
+    requests: RefCell<HashMap<PathBuf, (PathBuf, Files)>>,
+    /// Where the disk's modules keep their bytecode (`bytecode_cache`).
+    cache: Option<PathBuf>,
 }
 
 /// `require(name)` from a VM.
@@ -2279,11 +2107,17 @@ fn require_module(state: &Require, lua: &Lua, name: String) -> mlua::Result<mlua
         Some(None) => return Err(fail("a require cycle".into())),
         None => {}
     }
-    let code = files
-        .read(&path)
+    // A module loaded after startup is read, compiled and run in the
+    // middle of whatever needed it: with ZGX_PROFILE, slow ones say so.
+    let loading = zgx::profile::enabled().then(std::time::Instant::now);
+    let (code, modified) = files
+        .read_stamped(&path)
         .map_err(|e| fail(format!("{}: {e}", path.display())))?;
     if let Some(host) = host.upgrade() {
         host.required.borrow_mut().push(path.clone());
+        if matches!(files, Files::Disk) {
+            host.stamped(&path, modified);
+        }
     }
     modules.borrow_mut().insert(path.clone(), None);
     // Named by its path in the root: errors show it, and its own
@@ -2328,14 +2162,26 @@ fn require_module(state: &Require, lua: &Lua, name: String) -> mlua::Result<mlua
         Some(package) => package.bytecode(),
         None => compiled.as_deref().and_then(sources::Compiled::bytecode),
     };
-    let loaded = match bytecode {
-        Some(bytecode) => lua.load(bytecode).set_mode(mlua::chunk::ChunkMode::Binary),
-        None => files.chunk(lua.load(code)),
+    let name = format!("@{chunk}");
+    let ready = match bytecode {
+        Some(_) => None,
+        None => precompiled(lua, &files, state.cache.as_deref(), &name, &code),
     };
     // Its top level's registrations are its own, and so are the globals it
     // sets (the sandbox's one table: every chunk's).
     let globals_before = tracker.as_ref().map(|tracker| entered(tracker, &path, lua));
-    let evaluated = loaded.set_name(format!("@{chunk}")).eval::<mlua::Value>();
+    let evaluated = match (ready, bytecode) {
+        (Some(function), _) => function.call::<mlua::Value>(()),
+        (None, Some(bytecode)) => lua
+            .load(bytecode)
+            .set_mode(mlua::chunk::ChunkMode::Binary)
+            .set_name(name)
+            .eval::<mlua::Value>(),
+        (None, None) => files
+            .chunk(lua.load(code))
+            .set_name(name)
+            .eval::<mlua::Value>(),
+    };
     if let (Some(tracker), Some(before)) = (&tracker, globals_before) {
         left(tracker, lua, before);
     }
@@ -2348,6 +2194,15 @@ fn require_module(state: &Require, lua: &Lua, name: String) -> mlua::Result<mlua
         }
     };
     modules.borrow_mut().insert(path, Some(value.clone()));
+    if let Some(took) = loading
+        .map(|at| at.elapsed())
+        .filter(|t| t.as_millis() >= 5)
+    {
+        eprintln!(
+            "profile require {chunk}: {:.1} ms (its own requires included)",
+            took.as_secs_f64() * 1e3
+        );
+    }
     Ok(value)
 }
 
@@ -2402,6 +2257,8 @@ fn resolve(
         aliases,
         packages,
         files,
+        modules,
+        requests,
         ..
     } = state;
     let files = files.clone();
@@ -2479,6 +2336,16 @@ fn resolve(
         root.join(name)
     };
     let mut path = normalize(&joined);
+    // The same request can run on every render: once its module has run it
+    // is answered here, before `is_dir` and `within`, which can block on the
+    // disk. A module a partial reload runs again is looked for again.
+    let request = (!json && !name.starts_with("@app/")).then(|| path.clone());
+    if let Some(request) = &request
+        && let Some((found, files)) = requests.borrow().get(request)
+        && matches!(modules.borrow().get(found), Some(Some(_)))
+    {
+        return Ok((found.clone(), files.clone()));
+    }
     if json {
         if files.is_dir(&path) {
             return Err(fail("names a folder, not a JSON file".into()));
@@ -2532,6 +2399,11 @@ fn resolve(
             _ => files,
         },
     };
+    if let Some(request) = request {
+        requests
+            .borrow_mut()
+            .insert(request, (path.clone(), files.clone()));
+    }
     Ok((path, files))
 }
 
@@ -2749,25 +2621,9 @@ struct Inner {
     async_actions: calls::AsyncActions,
     /// The transport `ui.fetch` and remote images use (`fetcher`).
     fetcher: calls::SharedFetcher,
-<<<<<<< HEAD
-    /// Told of each `image` the app sets (`on_image`), for a host that relays them to another process.
+    /// Told of each `image` the app sets (`on_image`), for a host that
+    /// relays them to another process.
     image_observer: RefCell<Option<ImageObserver>>,
-    /// What each plugin may do beyond its sandbox (`grant`), by name.
-    grants: RefCell<HashMap<String, Vec<Capability>>>,
-    /// The plugins the app manages (`set_plugins`).
-    managed: RefCell<Vec<Script>>,
-    /// Host actions and shared keys plugins reach (`expose_*`).
-    exposed_actions: Exposed,
-    exposed_shared: Exposed,
-||||||| d919995ea
-    /// What each plugin may do beyond its sandbox (`grant`), by name.
-    grants: RefCell<HashMap<String, Vec<Capability>>>,
-    /// The plugins the app manages (`set_plugins`).
-    managed: RefCell<Vec<Script>>,
-    /// Host actions and shared keys plugins reach (`expose_*`).
-    exposed_actions: Exposed,
-    exposed_shared: Exposed,
-=======
     /// The transport `ui.socket` connects through (`socket_connector`).
     connector: socket::SharedConnector,
     /// The scripts the host loads beside the root (`set_scripts`), with
@@ -2780,7 +2636,6 @@ struct Inner {
     /// Its place among the thread's hosts that have loaded, which a
     /// registry's change reaches (`registry::hosts_of`).
     link: registry::HostLink,
->>>>>>> v0.4.1
     /// Tells `watch` to look at what it watches again (after a reload).
     rewatch: RefCell<Option<zgx::task::LatestSender<()>>>,
     /// The window's clipboard and dialogs, once the view mounts in one.
@@ -2805,29 +2660,19 @@ struct Inner {
     /// Tells `error_hooks` of what the framework reports (`zgx::issues`).
     _issues: zgx::issues::IssueListener,
     error_watch: RefCell<Option<Box<dyn std::any::Any>>>,
-<<<<<<< HEAD
-    plugin_dir: Option<PathBuf>,
-    plugins: Vec<Script>,
-    /// Where scripts read from the disk keep their compiled bytecode
-    /// ([`ScriptHost::bytecode_cache`]).
-    bytecode_cache: Option<PathBuf>,
-    limits: Cell<Limits>,
-||||||| d919995ea
-    plugin_dir: Option<PathBuf>,
-    plugins: Vec<Script>,
-    limits: Limits,
-=======
     /// A folder whose every script loads beside the root (`scripts_in`),
     /// and their limits.
     scripts_dir: Option<(PathBuf, Limits)>,
     /// Module folders outside the script's directory the app may require,
     /// by name (`package`): `@name/…`.
     packages: Vec<(String, PathBuf)>,
-    limits: Limits,
+    /// Where scripts read from the disk keep their compiled bytecode
+    /// ([`ScriptHost::bytecode_cache`]).
+    bytecode_cache: Option<PathBuf>,
+    limits: Cell<Limits>,
     /// The collector's goal for a large heap (`ScriptHost::large_heap_goal`),
     /// in percent: none, Luau's own at every size.
     large_heap_goal: Option<u16>,
->>>>>>> v0.4.1
     stores: RefCell<HashMap<String, Rc<Store>>>,
     shared: Rc<Store>,
     /// Keeps `ui.window.titlebar_area` and `controls` as the window's
@@ -2863,7 +2708,11 @@ struct Inner {
     /// Where focus was as a reload began, before its scripts ran.
     focus: zgx::compose::FocusHold,
     error: Signal<Option<String>>,
-    stamps: RefCell<Vec<(PathBuf, Option<std::time::SystemTime>)>>,
+    stamps: RefCell<Vec<(PathBuf, Option<SystemTime>)>>,
+    /// While a load runs: when each script file it read had last changed,
+    /// from the file as it was open, so stamping the load asks the disk for
+    /// none of them again (and an edit made during it isn't missed).
+    read_stamps: RefCell<Option<HashMap<PathBuf, Option<SystemTime>>>>,
     /// Files scripts `require`d in the last load: watched with the scripts.
     required: RefCell<Vec<PathBuf>>,
     /// What a load writes to state that outlives it, undone if it fails.
@@ -2909,26 +2758,17 @@ struct Inner {
     type_errors: Signal<Option<String>>,
     /// What `zgx lint` finds in the scripts as loaded (debug builds).
     lint: Signal<Option<String>>,
-<<<<<<< HEAD
     /// The lint running since the last reload: finding every loaded file's
     /// findings on the main thread held it for tens of milliseconds, so the
     /// scan runs on a thread of its own and `poll_lint` applies it.
     linter: RefCell<Option<LintJob>>,
-||||||| d919995ea
-=======
     /// Where each name was registered from (debug builds).
     #[cfg(debug_assertions)]
     registrations: RefCell<Registrations>,
->>>>>>> v0.4.1
     /// The theme file error shown, if any (cleared when the file reads).
-<<<<<<< HEAD
-    theme_error: RefCell<Option<String>>,
+    theme_error: RefCell<Option<Box<str>>>,
     /// Host-provided native views (`ui.native`): they outlive reloads.
     natives: Rc<Natives>,
-||||||| d919995ea
-    theme_error: RefCell<Option<String>>,
-=======
-    theme_error: RefCell<Option<Box<str>>>,
     /// Collects the VMs' garbage as the host goes idle (`zgx::idle`).
     idle: RefCell<Option<zgx::idle::IdleTrim>>,
     /// The scripts' `audio`: the host's engine, made at their first call.
@@ -2962,7 +2802,16 @@ pub(crate) fn live_host(
     let id = inner.id;
     let app = ScriptHost(inner).app();
     Some((id, app.identity(app.dir().as_deref()).into()))
->>>>>>> v0.4.1
+}
+
+impl Inner {
+    /// `path`, read as a load runs, had last changed at `modified`
+    /// (`read_stamps`).
+    fn stamped(&self, path: &std::path::Path, modified: Option<SystemTime>) {
+        if let Some(read) = self.read_stamps.borrow_mut().as_mut() {
+            read.insert(path.to_path_buf(), modified);
+        }
+    }
 }
 
 /// A wake-up for one waiting task: `notify` before or during the wait ends it.
@@ -2998,33 +2847,19 @@ fn diagnostics_requested() -> bool {
         .any(|name| zgx::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
-<<<<<<< HEAD
 type ImageObserver = Rc<dyn Fn(&str, Option<&std::sync::Arc<zgx::image::ImageData>>)>;
 
-/// Loads an application script and its plugins and mounts what they describe.
-||||||| d919995ea
-/// Loads an application script and its plugins and mounts what they describe.
-=======
 /// A declared window's smallest and largest size in points, each a width
 /// and height or none (`ScriptHost::window_size_limits`).
 pub type WindowSizeLimits = (Option<(f64, f64)>, Option<(f64, f64)>);
 
 /// Loads an application's root script and the scripts beside it, and mounts
 /// what they describe.
->>>>>>> v0.4.1
 #[derive(Clone)]
 pub struct ScriptHost(Rc<Inner>);
-/// A lint running on its own thread (`lint_loaded`): what it found is taken
-/// once it finishes. A reload replaces the slot, so a stale scan's findings
+/// A lint running on its own thread (`lint_loaded`), and what it finds. A reload replaces the slot, so a stale scan's findings
 /// never show.
-struct LintJob {
-    result: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
-}
-impl LintJob {
-    fn take(&self) -> Option<Vec<String>> {
-        self.result.lock().unwrap_or_else(|e| e.into_inner()).take()
-    }
-}
+struct LintJob(std::thread::JoinHandle<Vec<String>>);
 /// A script run: its VM, the view it returned and its slot contributions.
 type Ran = (
     Rc<Vm>,
@@ -3067,14 +2902,8 @@ impl ScriptHost {
             files: RefCell::new(Files::Disk),
             async_actions: Rc::default(),
             fetcher: Rc::default(),
-<<<<<<< HEAD
             image_observer: RefCell::default(),
-            grants: RefCell::default(),
-||||||| d919995ea
-            grants: RefCell::default(),
-=======
             connector: Rc::default(),
->>>>>>> v0.4.1
             managed: RefCell::default(),
             id: {
                 thread_local!(static HOSTS: Cell<u64> = const { Cell::new(0) });
@@ -3110,21 +2939,11 @@ impl ScriptHost {
                 }
             }),
             error_watch: RefCell::default(),
-<<<<<<< HEAD
-            plugin_dir: None,
-            plugins: Vec::new(),
-            bytecode_cache: None,
-            limits: Cell::new(Limits::default()),
-||||||| d919995ea
-            plugin_dir: None,
-            plugins: Vec::new(),
-            limits: Limits::default(),
-=======
             scripts_dir: None,
             packages: Vec::new(),
-            limits: Limits::default(),
+            bytecode_cache: None,
+            limits: Cell::new(Limits::default()),
             large_heap_goal: None,
->>>>>>> v0.4.1
             stores: RefCell::default(),
             elements: elements.clone(),
             engine: {
@@ -3156,6 +2975,7 @@ impl ScriptHost {
             focus: zgx::compose::FocusHold::default(),
             error: runtime.signal(None),
             stamps: RefCell::default(),
+            read_stamps: RefCell::default(),
             required: RefCell::default(),
             journal: Rc::default(),
             package_compiles: Cell::new(0),
@@ -3181,22 +3001,14 @@ impl ScriptHost {
             checker: RefCell::default(),
             type_errors: runtime.signal(None),
             lint: runtime.signal(None),
-<<<<<<< HEAD
             linter: RefCell::default(),
-||||||| d919995ea
-=======
             #[cfg(debug_assertions)]
             registrations: RefCell::default(),
->>>>>>> v0.4.1
             theme_error: RefCell::default(),
-<<<<<<< HEAD
             natives: Rc::new(Natives::new(runtime)),
-||||||| d919995ea
-=======
             idle: RefCell::default(),
             #[cfg(feature = "audio")]
             audio: audio::AudioHost::new(runtime),
->>>>>>> v0.4.1
         }));
         host.0
             .assets
@@ -3298,7 +3110,7 @@ impl ScriptHost {
     #[doc(hidden)]
     pub fn validate(&self, files: ScriptFiles, entry: &str) -> Result<(), ReloadError> {
         let runtime = Runtime::new();
-        let limits = self.0.limits;
+        let limits = self.0.limits.get();
         let trial = Self::from_files(&runtime, files, entry, self.code_mode())
             .limits(limits)
             .error_banner(false);
@@ -3843,12 +3655,12 @@ impl ScriptHost {
         let function = self.0.functions.borrow().get(name).cloned();
         function.map(|function| function(arg))
     }
-    /// Every `ui.shared` value now, by key, in key order.
     /// Every shared value's signal, by key: a relay reads `version()` to
     /// skip the values that haven't changed without copying them.
     pub fn shared_signals(&self) -> Vec<(String, Signal<Value>)> {
         self.0.shared.entries()
     }
+    /// Every `ui.shared` value now, by key, in key order.
     pub fn shared_values(&self) -> Vec<(String, Value)> {
         self.0
             .shared
@@ -4005,12 +3817,14 @@ impl ScriptHost {
         }
         self.0.assets.set_hosted(name, image, &self.0.runtime);
     }
-<<<<<<< HEAD
-    /// `observer` hears of every `image` set from here on (a host relaying a window's scripts to another process).
-    pub fn on_image(&self, observer: impl Fn(&str, Option<&std::sync::Arc<zgx::image::ImageData>>) + 'static) {
+    /// `observer` hears of every `image` set from here on (a host relaying a
+    /// window's scripts to another process).
+    pub fn on_image(
+        &self,
+        observer: impl Fn(&str, Option<&std::sync::Arc<zgx::image::ImageData>>) + 'static,
+    ) {
         *self.0.image_observer.borrow_mut() = Some(Rc::new(observer));
-||||||| d919995ea
-=======
+    }
     /// The image `host:<name>` shows now ([`ScriptHost::image`]'s, or a
     /// native module's), if any.
     #[doc(hidden)]
@@ -4038,7 +3852,6 @@ impl ScriptHost {
         name: &str,
     ) -> Option<std::rc::Rc<zgx::native_surface::NativeSurface>> {
         self.0.assets.hosted_surface(name)
->>>>>>> v0.4.1
     }
     /// The transport for `ui.fetch` (and remote images): the app owns the
     /// HTTP stack, headers and credentials (a token minted per request), and
@@ -4106,7 +3919,6 @@ impl ScriptHost {
     pub fn set_scripts(&self, scripts: Vec<Script>) {
         *self.0.managed.borrow_mut() = scripts.into_iter().map(Script::entry).collect();
     }
-<<<<<<< HEAD
     /// Provides a native view under `key`, for scripts to place with
     /// `ui.native { key = key, … }`: laid out, clipped, rounded and faded as
     /// any node, with zgx content drawn over it on the overlay plane. On
@@ -4130,24 +3942,6 @@ impl ScriptHost {
         }
         removed
     }
-    /// Let plugins read and write shared state `key` (`ui.shared`): all of
-    /// them, or (`Some`) those granted `capability`. Plugins reach no shared
-    /// state the app does not expose.
-    pub fn expose_shared(&self, key: impl Into<String>, capability: Option<Capability>) {
-        self.0
-            .exposed_shared
-            .borrow_mut()
-            .insert(key.into(), capability);
-||||||| d919995ea
-    /// Let plugins read and write shared state `key` (`ui.shared`): all of
-    /// them, or (`Some`) those granted `capability`. Plugins reach no shared
-    /// state the app does not expose.
-    pub fn expose_shared(&self, key: impl Into<String>, capability: Option<Capability>) {
-        self.0
-            .exposed_shared
-            .borrow_mut()
-            .insert(key.into(), capability);
-=======
     /// The script calling the host now: its name, inside a host action,
     /// function or async action it called (`ui.action`, `ui.invoke`,
     /// `ui.call_sync`, `ui.call`), and `None` outside one. For a host whose
@@ -4155,7 +3949,6 @@ impl ScriptHost {
     #[doc(hidden)]
     pub fn calling_script(&self) -> Option<Rc<str>> {
         CALLING.with_borrow(Clone::clone)
->>>>>>> v0.4.1
     }
     /// State shared by the application and every script (`ui.shared`). Rust
     /// can publish model data here and observe what scripts write.
@@ -4488,6 +4281,7 @@ impl ScriptHost {
     /// a saved value that is not JSON), each once, oldest first. They also
     /// go to stderr.
     pub fn warnings(&self) -> Vec<String> {
+        self.finish_lint();
         self.0.warnings.borrow().list.clone()
     }
     /// How strictly the scripts' styles must use theme tokens: hard-coded
@@ -4773,6 +4567,7 @@ impl ScriptHost {
     /// build (see `docs/scripting.md`), shown in the window's corner
     /// (`lint_strip`).
     pub fn lint_findings(&self) -> Signal<Option<String>> {
+        self.finish_lint();
         self.0.lint.clone()
     }
     /// Turns the window's layout inspector on or off (`zgx::inspect`):
@@ -4881,109 +4676,83 @@ impl ScriptHost {
             .collect();
         files.sort();
         files.dedup();
-<<<<<<< HEAD
-        let job = LintJob {
-            result: std::sync::Arc::default(),
+        let app = (*self.app()).clone();
+        let scan = move || {
+            let mut sources: Vec<(PathBuf, String)> = files
+                .iter()
+                .filter_map(|file| Some((file.clone(), std::fs::read_to_string(file).ok()?)))
+                .collect();
+            // An app written inline is no file, but its scripts target what it
+            // declares (`unknown-target`): read with them, its own findings left
+            // as an inline app's always were.
+            let inline = match &app {
+                Entry::Inline { name, code } if !files.is_empty() => {
+                    let path = PathBuf::from(format!("<inline {name}>"));
+                    sources.push((path.clone(), code.clone()));
+                    Some(path)
+                }
+                _ => None,
+            };
+            // The app's tokens' types, where its editor reads them (`zgx types`
+            // or `zgx check` wrote them), as the names change: from every script
+            // in its directory, as `zgx types` writes them, not only those this
+            // run has loaded (a module not yet required declares tokens too).
+            if let Some(dir) = app.dir()
+                && app_types::types_file(&dir).is_file()
+            {
+                let _ = app_types::write_types(&dir);
+            }
+            lint::lint_app(&sources)
+                .into_iter()
+                .filter(|d| inline.as_ref() != Some(&d.file))
+                .map(|d| {
+                    let name = d.file.file_name().unwrap_or(d.file.as_os_str());
+                    format!(
+                        "{}:{}:{}: lint[{}]: {}",
+                        name.to_string_lossy(),
+                        d.line,
+                        d.column,
+                        d.code,
+                        d.message
+                    )
+                })
+                .collect::<Vec<String>>()
         };
-        let slot = job.result.clone();
+        // Without threads it runs here.
+        if cfg!(target_family = "wasm") {
+            self.linted(scan());
+            return;
+        }
         *self.0.linter.borrow_mut() = std::thread::Builder::new()
             .name("zgx-lint".into())
-            .spawn(move || {
-                let mut found = Vec::new();
-                for file in &files {
-                    let Ok(source) = std::fs::read_to_string(file) else {
-                        continue;
-                    };
-                    for d in lint::lint_source(file, &source) {
-                        let name = d.file.file_name().unwrap_or(d.file.as_os_str());
-                        found.push(format!(
-                            "{}:{}:{}: lint[{}]: {}",
-                            name.to_string_lossy(),
-                            d.line,
-                            d.column,
-                            d.code,
-                            d.message
-                        ));
-                    }
-                }
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
-            })
+            .spawn(scan)
             .ok()
-            .map(|_| job);
+            .map(LintJob);
     }
     /// Applies a finished background lint (`lint_loaded`): each finding once
     /// on stderr and in `warnings`, and over the interface while there is no
     /// error. Called where `poll_check` is, and on each reload at the latest.
     pub fn poll_lint(&self) {
-        let result = self.0.linter.borrow().as_ref().and_then(|job| job.take());
-        let Some(found) = result else {
-            return;
-        };
-        *self.0.linter.borrow_mut() = None;
+        let done = (self.0.linter.borrow().as_ref()).is_some_and(|job| job.0.is_finished());
+        if done {
+            self.finish_lint();
+        }
+    }
+    /// Applies the lint of the last load, waiting for one still running:
+    /// what asks for its findings gets that load's.
+    fn finish_lint(&self) {
+        let job = self.0.linter.borrow_mut().take();
+        if let Some(found) = job.and_then(|job| job.0.join().ok()) {
+            self.linted(found);
+        }
+    }
+    /// What a load's lint found, said and shown.
+    fn linted(&self, found: Vec<String>) {
         for line in &found {
             warning(Some(&self.0.warnings), line.clone());
-||||||| d919995ea
-        let mut found = Vec::new();
-        for file in &files {
-            let Ok(source) = std::fs::read_to_string(file) else {
-                continue;
-            };
-            for d in lint::lint_source(file, &source) {
-                let name = d.file.file_name().unwrap_or(d.file.as_os_str());
-                let line = format!(
-                    "{}:{}:{}: lint[{}]: {}",
-                    name.to_string_lossy(),
-                    d.line,
-                    d.column,
-                    d.code,
-                    d.message
-                );
-                warning(Some(&self.0.warnings), line.clone());
-                found.push(line);
-            }
-=======
-        let mut found = Vec::new();
-        let mut sources: Vec<(PathBuf, String)> = files
-            .iter()
-            .filter_map(|file| Some((file.clone(), std::fs::read_to_string(file).ok()?)))
-            .collect();
-        // An app written inline is no file, but its scripts target what it
-        // declares (`unknown-target`): read with them, its own findings left
-        // as an inline app's always were.
-        let inline = match &*self.app() {
-            Entry::Inline { name, code } if !files.is_empty() => {
-                let path = PathBuf::from(format!("<inline {name}>"));
-                sources.push((path.clone(), code.clone()));
-                Some(path)
-            }
-            _ => None,
-        };
-        // The app's tokens' types, where its editor reads them (`zgx types`
-        // or `zgx check` wrote them), as the names change: from every script
-        // in its directory, as `zgx types` writes them, not only those this
-        // run has loaded (a module not yet required declares tokens too).
-        if let Some(dir) = self.app().dir()
-            && app_types::types_file(&dir).is_file()
-        {
-            let _ = app_types::write_types(&dir);
->>>>>>> v0.4.1
         }
-        for d in lint::lint_app(&sources) {
-            if inline.as_ref() == Some(&d.file) {
-                continue;
-            }
-            let name = d.file.file_name().unwrap_or(d.file.as_os_str());
-            let line = format!(
-                "{}:{}:{}: lint[{}]: {}",
-                name.to_string_lossy(),
-                d.line,
-                d.column,
-                d.code,
-                d.message
-            );
-            warning(Some(&self.0.warnings), line.clone());
-            found.push(line);
-        }
+        #[allow(unused_mut)]
+        let mut found = found;
         // The host's own (a name registered twice), first.
         #[cfg(debug_assertions)]
         found.splice(0..0, self.0.registrations.borrow().findings.iter().cloned());
@@ -5055,35 +4824,25 @@ impl ScriptHost {
         self.0.audio.begin_load();
         self.0.commands.begin();
         self.0.windows.begin();
-<<<<<<< HEAD
-        let (loaded, stamps) = self.load();
-        // After loading: the files it required are watched too (stamped from
-        // the `fstat`s already taken while reading them, with no extra
-        // `fs::metadata` pass).
-        *self.0.stamps.borrow_mut() = stamps;
-||||||| d919995ea
-        let loaded = self.load();
-        // After loading: the files it required are watched too.
-        *self.0.stamps.borrow_mut() = self.stamps();
-=======
         let reports = self.0.error.version();
         // Before the scripts run: what they set can move focus in the
         // interface shown (a `ui.presence` keyed by it ending), and what is
         // built again keeps focus where it was before.
         self.0.focus.take();
+        *self.0.read_stamps.borrow_mut() = Some(HashMap::new());
         let loaded = match ran {
             Some(ran) => self.load_kept(&ran),
             None => self.load(),
         };
         // After loading: the files it required are watched too.
-        *self.0.stamps.borrow_mut() = self.stamps();
+        let read = self.0.read_stamps.take().unwrap_or_default();
+        *self.0.stamps.borrow_mut() = self.stamps_from(&read);
         if self.0.sources.hot() {
             let stamps = self.0.stamps.borrow();
             self.0
                 .sources
                 .keep_only(stamps.iter().map(|(path, _)| path.as_path()));
         }
->>>>>>> v0.4.1
         match loaded {
             Ok(mut loaded) => {
                 // What the load reported as it ran (a task's error, a
@@ -5378,7 +5137,7 @@ impl ScriptHost {
         allow(dead_code)
     )]
     fn watched_files(&self) -> Vec<PathBuf> {
-        let mut files = self.disk_paths(None);
+        let mut files = self.disk_paths();
         files.extend(self.0.assets.files());
         files.extend(zgx::theme::Themes::of(&self.0.runtime).files());
         files.extend(self.0.locales.files());
@@ -5431,6 +5190,7 @@ impl ScriptHost {
                     applied: None,
                     actions: low.actions.clone(),
                     elements: low.elements.clone(),
+                    natives: low.natives.clone(),
                     runtime: low.runtime.clone(),
                     assets: low.assets.clone(),
                     inspector: low.inspector.clone(),
@@ -5482,16 +5242,10 @@ impl ScriptHost {
                 let current = host.current.borrow().clone();
                 // Its root's `on_key` hears what nothing focused takes.
                 current.map_or_else(div, |loaded| {
-<<<<<<< HEAD
-                    let view = if mount {
-                        lower::lower(&loaded.root, &loaded.lowering).takes_unfocused_keys()
-                    } else {
-                        div()
-                    };
-||||||| d919995ea
-                    let view = lower::lower(&loaded.root, &loaded.lowering).takes_unfocused_keys();
-=======
                     let mut view = match loaded.lowering.hooks.is_some() {
+                        // Its scripts run, their interface built only once
+                        // the host mounts it.
+                        _ if !mount => div(),
                         true => lower::plugged(&loaded.root, &loaded.lowering),
                         false => lower::lower(&loaded.root, &loaded.lowering),
                     }
@@ -5513,7 +5267,6 @@ impl ScriptHost {
                             }
                         });
                     }
->>>>>>> v0.4.1
                     if loaded.mounted.is_empty() {
                         return view;
                     }
@@ -5668,46 +5421,6 @@ impl ScriptHost {
             .filter(|path| path.extension().is_some_and(|ext| ext == "luau"))
             .collect();
         files.sort();
-<<<<<<< HEAD
-        files.into_iter().map(Script::File).collect()
-    }
-    /// Every disk script and required module path that can change on disk.
-    /// Bundled scripts are excluded since they never change on disk.
-    fn disk_paths(&self, plugin_scripts: Option<&[Script]>) -> Vec<PathBuf> {
-        let bundle_root = match self.0.files {
-            Files::Bundle(bundle) => Some(bundle.root),
-            Files::Disk => None,
-        };
-        let is_disk = |path: &std::path::Path| bundle_root.is_none_or(|r| !path.starts_with(r));
-        let mut paths = Vec::new();
-        if bundle_root.is_none() {
-            let owned;
-            let scripts = match plugin_scripts {
-                Some(scripts) => scripts,
-                None => {
-                    owned = self.scripts();
-                    &owned
-                }
-            };
-            paths.extend(scripts.iter().filter_map(|s| s.path().map(PathBuf::from)));
-            if let Script::File(path) = &self.0.app {
-                paths.push(path.clone());
-            }
-||||||| d919995ea
-        files.into_iter().map(Script::File).collect()
-    }
-    fn stamps(&self) -> Vec<(PathBuf, Option<SystemTime>)> {
-        let mut paths: Vec<_> = self
-            .scripts()
-            .into_iter()
-            .filter_map(|s| match s {
-                Script::File(path) | Script::Plugin { path, .. } => Some(path),
-                Script::Inline { .. } => None,
-            })
-            .collect();
-        if let Script::File(path) = &self.0.app {
-            paths.push(path.clone());
-=======
         let limits = self
             .0
             .scripts_dir
@@ -5758,7 +5471,17 @@ impl ScriptHost {
             .map(std::path::Path::to_path_buf)
             .collect()
     }
-    fn stamps(&self) -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
+    /// `script`'s source, its file's time noted as the load reads it.
+    fn code_of(&self, script: &Entry, files: &Files) -> Result<Vec<u8>, String> {
+        let (code, modified) = script.code_stamped(files)?;
+        if let (Files::Disk, Entry::File(path) | Entry::Named { path, .. }) = (files, script) {
+            self.0.stamped(path, modified);
+        }
+        Ok(code)
+    }
+    /// The scripts' and modules' files that can change on the disk: not
+    /// those compiled into the app or handed to it in memory.
+    fn disk_paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<_> = self
             .others()
             .into_iter()
@@ -5769,33 +5492,26 @@ impl ScriptHost {
             .collect();
         if let Entry::File(path) = &*self.app() {
             paths.push(path.clone());
->>>>>>> v0.4.1
         }
-<<<<<<< HEAD
-        for script in self.0.managed.borrow().iter() {
-            if let Script::Plugin { path, .. } = script
-                && is_disk(path)
-            {
-                paths.push(path.clone());
-            }
-        }
-||||||| d919995ea
-        for script in self.0.managed.borrow().iter() {
-            if let Script::Plugin { path, .. } = script {
-                paths.push(path.clone());
-            }
-        }
-=======
->>>>>>> v0.4.1
         paths.extend(self.0.required.borrow().iter().cloned());
+        match &*self.0.files.borrow() {
+            Files::Bundle(bundle, _) => paths.retain(|p| !p.starts_with(bundle.root)),
+            Files::Memory(memory, _) => paths.retain(|p| !p.starts_with(memory.root_path())),
+            Files::Disk | Files::Folder(..) => {}
+        }
         paths
     }
+    fn stamps(&self) -> Vec<(PathBuf, Option<SystemTime>)> {
+        self.stamps_from(&HashMap::new())
+    }
+    /// `stamps`, with the times in `seen` (what a load read, as it read it)
+    /// in place of asking the disk again: a save during the load is a
+    /// change, not what was loaded.
     fn stamps_from(
         &self,
-        plugin_scripts: &[Script],
         seen: &HashMap<PathBuf, Option<SystemTime>>,
     ) -> Vec<(PathBuf, Option<SystemTime>)> {
-        self.disk_paths(Some(plugin_scripts))
+        self.disk_paths()
             .into_iter()
             .map(|path| {
                 let modified = match seen.get(&path) {
@@ -5806,38 +5522,7 @@ impl ScriptHost {
             })
             .collect()
     }
-    fn stamps(&self) -> Vec<(PathBuf, Option<SystemTime>)> {
-        self.disk_paths(None)
-            .into_iter()
-            .map(|path| {
-                let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-                (path, modified)
-            })
-            .collect()
-    }
 
-<<<<<<< HEAD
-    fn load(&self) -> (Result<Loaded, String>, Vec<(PathBuf, Option<SystemTime>)>) {
-        self.0.required.borrow_mut().clear();
-        let canon = Rc::new(RefCell::new(CanonicalCache::default()));
-        let seen: StampCache = Rc::new(RefCell::new(Some(HashMap::new())));
-        let files = self.scripts();
-        let result = self.load_with(&files, &canon, &seen);
-        let seen = seen.borrow_mut().take().unwrap_or_default();
-        let stamps = self.stamps_from(&files, &seen);
-        (result, stamps)
-    }
-
-    fn load_with(
-        &self,
-        files: &[Script],
-        canon: &Rc<RefCell<CanonicalCache>>,
-        seen: &StampCache,
-    ) -> Result<Loaded, String> {
-||||||| d919995ea
-    fn load(&self) -> Result<Loaded, String> {
-        self.0.required.borrow_mut().clear();
-=======
     /// Loads every script anew. One that fails after one that succeeded
     /// leaves the state its scripts wrote as they ran (`ui.state`,
     /// `ui.persist`, `ui.shared`) as it was, keys they made gone (a first
@@ -5879,30 +5564,9 @@ impl ScriptHost {
         if let Some(tracker) = tracking(&self.0) {
             tracker.begin(self.app_key());
         }
->>>>>>> v0.4.1
         let mut vms = Vec::new();
-<<<<<<< HEAD
-        let mut slots = node::Slots::new();
-||||||| d919995ea
-        let mut slots = node::Slots::new();
-        let files = self.scripts();
-=======
         let mut ran = Vec::new();
->>>>>>> v0.4.1
         let mut broken = Vec::new();
-<<<<<<< HEAD
-        let managed = self.0.managed.borrow().clone();
-        for script in self.0.plugins.iter().chain(files).chain(&managed) {
-            // A plugin that fails is left out, not the app: the error is
-            // reported, and the app and the other plugins load.
-            let (vm, root, contributions) = match self.run(script, true, canon, seen) {
-||||||| d919995ea
-        let managed = self.0.managed.borrow().clone();
-        for script in self.0.plugins.iter().chain(&files).chain(&managed) {
-            // A plugin that fails is left out, not the app: the error is
-            // reported, and the app and the other plugins load.
-            let (vm, root, contributions) = match self.run(script, true) {
-=======
         let others = self.others();
         // Each script's identity, the root's first: one beside it that is
         // the same script again (by path, or by name) is left out, said so.
@@ -5936,7 +5600,6 @@ impl ScriptHost {
                 self.0.windows.discard_since(declared.1);
             };
             let (vm, root, contributions, added) = match self.run(script, *limits, false) {
->>>>>>> v0.4.1
                 Ok(ran) => ran,
                 Err(error) => {
                     discard();
@@ -5963,19 +5626,7 @@ impl ScriptHost {
             }
             vms.push(vm);
         }
-<<<<<<< HEAD
-        let (vm, root, contributions) = self.run(&self.0.app, false, canon, seen)?;
-        for (slot, owner, node) in contributions {
-            slots.entry(slot).or_default().push((owner, node));
-        }
-||||||| d919995ea
-        let (vm, root, contributions) = self.run(&self.0.app, false)?;
-        for (slot, owner, node) in contributions {
-            slots.entry(slot).or_default().push((owner, node));
-        }
-=======
-        let (vm, root, contributions, added) = self.run(&app, self.0.limits, true)?;
->>>>>>> v0.4.1
+        let (vm, root, contributions, added) = self.run(&app, self.0.limits.get(), true)?;
         vms.push(vm);
         if !contributions.is_empty() || !added.is_empty() {
             let identity = match seen.first() {
@@ -6054,6 +5705,7 @@ impl ScriptHost {
             applied: None,
             actions: self.0.actions.clone(),
             elements: self.0.elements.clone(),
+            natives: self.0.natives.clone(),
             runtime: self.0.runtime.clone(),
             assets: self.0.assets.clone(),
             inspector: self.0.inspector.clone(),
@@ -6081,34 +5733,7 @@ impl ScriptHost {
             mounted,
             broken,
             root,
-<<<<<<< HEAD
-            lowering: Rc::new(lower::Lowering {
-                slots,
-                actions: self.0.actions.clone(),
-                elements: self.0.elements.clone(),
-                runtime: self.0.runtime.clone(),
-                assets: self.0.assets.clone(),
-                inspector: self.0.inspector.clone(),
-                depth: Default::default(),
-                #[cfg(feature = "components")]
-                commands: self.0.commands.clone(),
-                natives: self.0.natives.clone(),
-            }),
-||||||| d919995ea
-            lowering: Rc::new(lower::Lowering {
-                slots,
-                actions: self.0.actions.clone(),
-                elements: self.0.elements.clone(),
-                runtime: self.0.runtime.clone(),
-                assets: self.0.assets.clone(),
-                inspector: self.0.inspector.clone(),
-                depth: Default::default(),
-                #[cfg(feature = "components")]
-                commands: self.0.commands.clone(),
-            }),
-=======
             lowering,
->>>>>>> v0.4.1
         })
     }
 
@@ -6160,8 +5785,8 @@ impl ScriptHost {
             env.live.set(false);
         }
         let (app, files) = (self.app(), self.files());
-        let loaded = app.code(&files).and_then(|code| {
-            let load = self.0.limits.load;
+        let loaded = self.code_of(&app, &files).and_then(|code| {
+            let load = self.0.limits.get().load;
             let (root, contributions, added) =
                 self.evaluate(&vm, &app, files.clone(), &code, load)?;
             self.finish_load(
@@ -6225,29 +5850,11 @@ impl ScriptHost {
         lua: &Lua,
         dir: Option<PathBuf>,
         files: Files,
-<<<<<<< HEAD
-        canon: Rc<RefCell<CanonicalCache>>,
-        seen: StampCache,
-||||||| d919995ea
-    fn install_require(&self, lua: &Lua, dir: Option<PathBuf>, files: Files) -> mlua::Result<()> {
-=======
         root_script: bool,
->>>>>>> v0.4.1
     ) -> mlua::Result<()> {
         let host = Rc::downgrade(&self.0);
         let cache = self.0.bytecode_cache.clone();
         let modules: Rc<RefCell<HashMap<PathBuf, Option<mlua::Value>>>> = Rc::default();
-<<<<<<< HEAD
-        // The same request can run on every render. Remember successful results before
-        // is_dir and within (both can block on disk). A reload creates a fresh VM and cache.
-        let requests = RefCell::new(HashMap::<PathBuf, mlua::Value>::new());
-        let root = dir.map(|d| match files {
-            Files::Disk => canon.borrow_mut().canonical_dir(&d),
-            Files::Bundle(_) => normalize(&d),
-        });
-||||||| d919995ea
-        let root = dir.map(|d| d.canonicalize().unwrap_or(d));
-=======
         // A partial reload runs modules again in this VM: it reaches the
         // cache of what they returned.
         if root_script
@@ -6257,202 +5864,10 @@ impl ScriptHost {
             *tracked.cache.borrow_mut() = Some(modules.clone());
         }
         let root = dir.map(|d| d.canonicalize().unwrap_or(d));
->>>>>>> v0.4.1
         let aliases = root
             .as_deref()
             .map(|root| read_aliases(root, &files))
             .unwrap_or_default();
-<<<<<<< HEAD
-        let require = lua.create_function(move |lua, name: String| {
-            let Some(root) = &root else {
-                return Err(mlua::Error::runtime(
-                    "require needs a script loaded from a file",
-                ));
-            };
-            let fail = |why: String| mlua::Error::runtime(format!("require(\"{name}\"): {why}"));
-            // The requiring file, from its chunk name (its path in the root).
-            let caller = lua
-                .inspect_stack(1, |d| d.source().source.map(|s| s.into_owned()))
-                .flatten()
-                .and_then(|s| s.strip_prefix('@').map(|rel| root.join(rel)));
-            let here = caller
-                .as_deref()
-                .and_then(std::path::Path::parent)
-                .unwrap_or(root)
-                .to_path_buf();
-            let joined = if let Some(rest) = name.strip_prefix("@self") {
-                here.join(rest.trim_start_matches('/'))
-            } else if let Some(rest) = name.strip_prefix('@') {
-                let (alias, rest) = rest.split_once('/').unwrap_or((rest, ""));
-                let base = aliases
-                    .get(alias)
-                    .ok_or_else(|| fail(format!("no alias `@{alias}` in .luaurc")))?;
-                base.join(rest)
-            } else if name.starts_with("./") || name.starts_with("../") {
-                // An `init.luau` is its directory as a module: its relative
-                // requires start beside that directory (as Luau's and
-                // luau-lsp's do); `@self` reaches inside it.
-                let is_init = caller
-                    .as_deref()
-                    .and_then(std::path::Path::file_stem)
-                    .is_some_and(|stem| stem == "init");
-                let base = if is_init {
-                    here.parent().unwrap_or(&here)
-                } else {
-                    &here
-                };
-                base.join(&name)
-            } else {
-                root.join(&name)
-            };
-            let request = normalize(&joined);
-            if let Some(value) = requests.borrow().get(&request) {
-                return Ok(value.clone());
-            }
-            let mut path = request.clone();
-            let remember = |value: mlua::Value| {
-                requests.borrow_mut().insert(request, value.clone());
-                Ok(value)
-            };
-            if files.is_dir(&path) {
-                path = path.join("init.luau");
-            } else if path.extension().is_none() {
-                path.set_extension("luau");
-            }
-            if !canon.borrow_mut().within(root, &path, files) {
-                return Err(fail(
-                    "modules come from the script's directory or below".into(),
-                ));
-            }
-            match modules.borrow().get(&path) {
-                Some(Some(value)) => return remember(value.clone()),
-                Some(None) => return Err(fail("a require cycle".into())),
-                None => {}
-            }
-            // A module loaded after startup is read, compiled and run in the
-            // middle of whatever needed it: with ZGX_PROFILE, slow ones say so.
-            let loading = zgx::profile::enabled().then(std::time::Instant::now);
-            let (code, modified) = files
-                .read_stamped(&path)
-                .map_err(|e| fail(format!("{}: {e}", path.display())))?;
-            if matches!(files, Files::Disk) {
-                if let Some(host) = host.upgrade() {
-                    host.required.borrow_mut().push(path.clone());
-                }
-                if let Some(map) = seen.borrow_mut().as_mut() {
-                    map.insert(path.clone(), modified);
-                }
-            }
-            modules.borrow_mut().insert(path.clone(), None);
-            // Named by its path in the root: errors show it, and its own
-            // requires resolve from it.
-            let chunk = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned();
-            let value = match eval_chunk(lua, files, cache.as_deref(), format!("@{chunk}"), code) {
-                Ok(mlua::Value::Nil) => mlua::Value::Boolean(true),
-                Ok(value) => value,
-                Err(e) => {
-                    modules.borrow_mut().remove(&path);
-                    return Err(e);
-                }
-            };
-            modules.borrow_mut().insert(path.clone(), Some(value.clone()));
-            if let Some(took) = loading.map(|at| at.elapsed()).filter(|t| t.as_millis() >= 5) {
-                eprintln!("profile require {chunk}: {:.1} ms (its own requires included)", took.as_secs_f64() * 1e3);
-            }
-            remember(value)
-        })?;
-||||||| d919995ea
-        let require = lua.create_function(move |lua, name: String| {
-            let Some(root) = &root else {
-                return Err(mlua::Error::runtime(
-                    "require needs a script loaded from a file",
-                ));
-            };
-            let fail = |why: String| mlua::Error::runtime(format!("require(\"{name}\"): {why}"));
-            // The requiring file, from its chunk name (its path in the root).
-            let caller = lua
-                .inspect_stack(1, |d| d.source().source.map(|s| s.into_owned()))
-                .flatten()
-                .and_then(|s| s.strip_prefix('@').map(|rel| root.join(rel)));
-            let here = caller
-                .as_deref()
-                .and_then(std::path::Path::parent)
-                .unwrap_or(root)
-                .to_path_buf();
-            let joined = if let Some(rest) = name.strip_prefix("@self") {
-                here.join(rest.trim_start_matches('/'))
-            } else if let Some(rest) = name.strip_prefix('@') {
-                let (alias, rest) = rest.split_once('/').unwrap_or((rest, ""));
-                let base = aliases
-                    .get(alias)
-                    .ok_or_else(|| fail(format!("no alias `@{alias}` in .luaurc")))?;
-                base.join(rest)
-            } else if name.starts_with("./") || name.starts_with("../") {
-                // An `init.luau` is its directory as a module: its relative
-                // requires start beside that directory (as Luau's and
-                // luau-lsp's do); `@self` reaches inside it.
-                let is_init = caller
-                    .as_deref()
-                    .and_then(std::path::Path::file_stem)
-                    .is_some_and(|stem| stem == "init");
-                let base = if is_init {
-                    here.parent().unwrap_or(&here)
-                } else {
-                    &here
-                };
-                base.join(&name)
-            } else {
-                root.join(&name)
-            };
-            let mut path = normalize(&joined);
-            if files.is_dir(&path) {
-                path = path.join("init.luau");
-            } else if path.extension().is_none() {
-                path.set_extension("luau");
-            }
-            if !within(root, &path) {
-                return Err(fail(
-                    "modules come from the script's directory or below".into(),
-                ));
-            }
-            match modules.borrow().get(&path) {
-                Some(Some(value)) => return Ok(value.clone()),
-                Some(None) => return Err(fail("a require cycle".into())),
-                None => {}
-            }
-            let code = files
-                .read(&path)
-                .map_err(|e| fail(format!("{}: {e}", path.display())))?;
-            if let Some(host) = host.upgrade() {
-                host.required.borrow_mut().push(path.clone());
-            }
-            modules.borrow_mut().insert(path.clone(), None);
-            // Named by its path in the root: errors show it, and its own
-            // requires resolve from it.
-            let chunk = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned();
-            let value = match files
-                .chunk(lua.load(code).set_name(format!("@{chunk}")))
-                .eval::<mlua::Value>()
-            {
-                Ok(mlua::Value::Nil) => mlua::Value::Boolean(true),
-                Ok(value) => value,
-                Err(e) => {
-                    modules.borrow_mut().remove(&path);
-                    return Err(e);
-                }
-            };
-            modules.borrow_mut().insert(path, Some(value.clone()));
-            Ok(value)
-        })?;
-=======
         // `@app` and `@app-original` are zgx's own aliases.
         for reserved in ["app", "app-original"] {
             if aliases.contains_key(reserved)
@@ -6496,6 +5911,8 @@ impl ScriptHost {
             packages,
             files,
             recorded: root_script,
+            requests: RefCell::default(),
+            cache,
         };
         let state = Rc::new(state);
         let loads = state.clone();
@@ -6506,29 +5923,12 @@ impl ScriptHost {
         lua.set_app_data(json::Load(Rc::new(move |lua: &Lua, name: String| {
             load_json(&loads, lua, name)
         })));
->>>>>>> v0.4.1
         lua.globals().set("require", require)
     }
 
-<<<<<<< HEAD
-    /// Run `script`: the application's, or a `plugin` (sandboxed further:
-    /// only what the host grants it).
-    fn run(
-        &self,
-        script: &Script,
-        plugin: bool,
-        canon: &Rc<RefCell<CanonicalCache>>,
-        seen: &StampCache,
-    ) -> Result<Ran, String> {
-||||||| d919995ea
-    /// Run `script`: the application's, or a `plugin` (sandboxed further:
-    /// only what the host grants it).
-    fn run(&self, script: &Script, plugin: bool) -> Result<Ran, String> {
-=======
     /// Run `script` within `limits`: the root script (`root`, whose view
     /// mounts), or another the host loads beside it.
     fn run(&self, script: &Entry, limits: Limits, root: bool) -> Result<Ran, String> {
->>>>>>> v0.4.1
         let name = script.name();
         let fail = |error: mlua::Error| describe(&name, &error);
         // A script outside the app's bundle reads from the disk.
@@ -6550,48 +5950,12 @@ impl ScriptHost {
             }
             (files, _) => files,
         };
-<<<<<<< HEAD
-        let grants = Rc::new(if plugin {
-            Grants::Only(
-                self.0
-                    .grants
-                    .borrow()
-                    .get(&name)
-                    .cloned()
-                    .unwrap_or_default(),
-            )
-        } else {
-            Grants::All
-        });
-        let (code, modified) = script.code_stamped(files)?;
-        if matches!(files, Files::Disk)
-            && let Some(path) = script.path()
-            && let Some(map) = seen.borrow_mut().as_mut()
-        {
-            map.insert(path.to_path_buf(), modified);
-        }
-||||||| d919995ea
-        let grants = Rc::new(if plugin {
-            Grants::Only(
-                self.0
-                    .grants
-                    .borrow()
-                    .get(&name)
-                    .cloned()
-                    .unwrap_or_default(),
-            )
-        } else {
-            Grants::All
-        });
-        let code = script.code(files)?;
-=======
         if let Entry::Named { name, .. } = script {
             self.0
                 .persist
                 .adopt(&format!("plugin:{name}"), &script.key());
         }
-        let code = script.code(&files)?;
->>>>>>> v0.4.1
+        let code = self.code_of(script, &files)?;
         #[cfg(all(luau_asserts, not(debug_assertions)))]
         warning(
             Some(&self.0.warnings),
@@ -6606,29 +5970,6 @@ impl ScriptHost {
         // not, and the VM frees all it holds when the last one goes.
         mlua::pool_pages(zgx::idle::heap_returns_whole_runs());
         let lua = Lua::new().clone();
-<<<<<<< HEAD
-        let limits = self.0.limits.get();
-        let memory = if plugin {
-            limits.plugin_memory
-        } else {
-            limits.memory
-        };
-        lua.set_memory_limit(memory).map_err(fail)?;
-        let deadline: Rc<Cell<Option<Deadline>>> = Rc::default();
-        let interrupt = interrupt::install(&lua, deadline.clone(), memory);
-        let watch = interrupt.watch();
-||||||| d919995ea
-        let limits = self.0.limits;
-        let memory = if plugin {
-            limits.plugin_memory
-        } else {
-            limits.memory
-        };
-        lua.set_memory_limit(memory).map_err(fail)?;
-        let deadline: Rc<Cell<Option<Deadline>>> = Rc::default();
-        let interrupt = interrupt::install(&lua, deadline.clone(), memory);
-        let watch = interrupt.watch();
-=======
         // No limit: 0, as Luau and the meter read it. A fresh Luau state
         // already starts with limit 0 and `unlikely_memory_error = true`.
         let memory = limits.memory.unwrap_or(0);
@@ -6644,7 +5985,6 @@ impl ScriptHost {
         let watch = interrupt.as_ref().map(interrupt::Installed::watch);
         #[cfg(test)]
         tests::count_closing(&lua);
->>>>>>> v0.4.1
         let vm = Rc::new(Vm {
             name: name.clone(),
             lua: lua.clone(),
@@ -6657,13 +5997,9 @@ impl ScriptHost {
             layout_ids: Default::default(),
             locate: self.0.locate.clone(),
             warnings: self.0.warnings.clone(),
-<<<<<<< HEAD
             stats: Cell::default(),
-||||||| d919995ea
-=======
             point: Default::default(),
             gc_mark: Default::default(),
->>>>>>> v0.4.1
         });
         let store = self
             .0
@@ -6714,54 +6050,6 @@ impl ScriptHost {
         }
         node::install(&lua).map_err(fail)?;
         let ui: mlua::Table = lua.globals().get("ui").map_err(fail)?;
-<<<<<<< HEAD
-        term::install(&lua, &ui, self.0.terms.clone()).map_err(fail)?;
-        node::install_web(&lua, &ui, self.0.webs.clone()).map_err(fail)?;
-        command::install(&lua, &ui, self.0.commands.clone()).map_err(fail)?;
-        windows::install(&lua, &ui, self.0.windows.clone(), &self.0.shared).map_err(fail)?;
-        let may = |capability: Capability| grants.allows(&capability);
-        let fetch = may(Capability::Fetch).then(|| self.0.fetcher.clone());
-        calls::install(&lua, &ui, self.0.async_actions.clone(), fetch).map_err(fail)?;
-        io::install(
-            &lua,
-            &ui,
-            self.0.platform.clone(),
-            self.0.picked.clone(),
-            may(Capability::Clipboard),
-            may(Capability::Files),
-            may(Capability::Web),
-        )
-        .map_err(fail)?;
-        theme::install(&lua, &ui, script.dir()).map_err(fail)?;
-        form::install(&lua, &ui).map_err(fail)?;
-        opens::install(&lua, &ui, self.0.opens.clone(), plugin).map_err(fail)?;
-        ui.set_readonly(true);
-        anime::api::install(&lua).map_err(fail)?;
-        self.install_require(&lua, script.dir(), files, canon.clone(), seen.clone())
-||||||| d919995ea
-        term::install(&lua, &ui, self.0.terms.clone()).map_err(fail)?;
-        node::install_web(&lua, &ui, self.0.webs.clone()).map_err(fail)?;
-        command::install(&lua, &ui, self.0.commands.clone()).map_err(fail)?;
-        windows::install(&lua, &ui, self.0.windows.clone(), &self.0.shared).map_err(fail)?;
-        let may = |capability: Capability| grants.allows(&capability);
-        let fetch = may(Capability::Fetch).then(|| self.0.fetcher.clone());
-        calls::install(&lua, &ui, self.0.async_actions.clone(), fetch).map_err(fail)?;
-        io::install(
-            &lua,
-            &ui,
-            self.0.platform.clone(),
-            self.0.picked.clone(),
-            may(Capability::Clipboard),
-            may(Capability::Files),
-        )
-        .map_err(fail)?;
-        theme::install(&lua, &ui, script.dir()).map_err(fail)?;
-        form::install(&lua, &ui).map_err(fail)?;
-        opens::install(&lua, &ui, self.0.opens.clone(), plugin).map_err(fail)?;
-        ui.set_readonly(true);
-        anime::api::install(&lua).map_err(fail)?;
-        self.install_require(&lua, script.dir(), files)
-=======
         // Each module made the first time a script names it (`lazy`).
         let lazy = lazy::Lazy::default();
         lazy.ui(
@@ -6844,6 +6132,7 @@ impl ScriptHost {
                 "read_file",
                 "remembered_folder",
                 "save_file",
+                "window_snapshot",
                 "write_file",
                 "zip",
             ],
@@ -6898,7 +6187,6 @@ impl ScriptHost {
         lazy.ui(&["find_in_page"], controls::install_find);
         lazy.ui(&["text_selection"], controls::install_selection);
         self.install_require(&lua, script.dir(), files.clone(), root)
->>>>>>> v0.4.1
             .map_err(fail)?;
         lazy::attach(&lua, &ui, lazy).map_err(fail)?;
         ui.set_readonly(true);
@@ -6934,10 +6222,6 @@ impl ScriptHost {
         let lua = &vm.lua;
         // Building runs untracked: reading state while describing the tree
         // must not subscribe whatever is currently mounting.
-<<<<<<< HEAD
-        let cache = self.0.bytecode_cache.clone();
-||||||| d919995ea
-=======
         let compiled = match (&files, script) {
             (Files::Disk, Entry::File(path) | Entry::Named { path, .. }) => self
                 .0
@@ -6946,24 +6230,20 @@ impl ScriptHost {
                 .or_else(|| sources::prefetched(code)),
             _ => None,
         };
->>>>>>> v0.4.1
         let result = self.0.runtime.untracked(|| {
-<<<<<<< HEAD
-            vm.guard(limits.load, || {
-                eval_chunk(&lua, files, cache.as_deref(), format!("@{name}"), code)
-||||||| d919995ea
-            vm.guard(limits.load, || {
-                files
-                    .chunk(lua.load(code).set_name(format!("@{name}")))
-                    .eval::<mlua::Value>()
-=======
             vm.guard(load, || {
+                let chunk = format!("@{name}");
                 let loaded = match compiled.as_deref().and_then(sources::Compiled::bytecode) {
                     Some(bytecode) => lua.load(bytecode).set_mode(mlua::chunk::ChunkMode::Binary),
-                    None => files.chunk(lua.load(code)),
+                    None => {
+                        let cache = self.0.bytecode_cache.as_deref();
+                        if let Some(function) = precompiled(lua, &files, cache, &chunk, code) {
+                            return function.call::<mlua::Value>(());
+                        }
+                        files.chunk(lua.load(code))
+                    }
                 };
-                loaded.set_name(format!("@{name}")).eval::<mlua::Value>()
->>>>>>> v0.4.1
+                loaded.set_name(chunk).eval::<mlua::Value>()
             })
         });
         let result = result.map_err(|error| {
@@ -7406,13 +6686,9 @@ mod tests {
             layout_ids: Default::default(),
             locate: Rc::default(),
             warnings: Rc::default(),
-<<<<<<< HEAD
             stats: Cell::default(),
-||||||| d919995ea
-=======
             point: Default::default(),
             gc_mark: Default::default(),
->>>>>>> v0.4.1
         };
         let host = vm
             .lua
@@ -7591,6 +6867,7 @@ mod tests {
             layout_ids: Default::default(),
             locate: Rc::default(),
             warnings: Rc::default(),
+            stats: Cell::default(),
             point: Default::default(),
             gc_mark: Default::default(),
         };
@@ -7698,6 +6975,7 @@ mod tests {
             layout_ids: Default::default(),
             locate: Rc::default(),
             warnings: Rc::default(),
+            stats: Cell::default(),
             point: Default::default(),
             gc_mark: Default::default(),
         };
@@ -7774,6 +7052,7 @@ mod tests {
             layout_ids: Default::default(),
             locate: Rc::default(),
             warnings: Rc::default(),
+            stats: Cell::default(),
             point: Default::default(),
             gc_mark: Default::default(),
         };
@@ -7829,6 +7108,7 @@ mod tests {
             layout_ids: Default::default(),
             locate: Rc::default(),
             warnings: Rc::default(),
+            stats: Cell::default(),
             point: Default::default(),
             gc_mark: Default::default(),
         };
@@ -7952,6 +7232,7 @@ mod tests {
             layout_ids: Default::default(),
             locate: Rc::default(),
             warnings: Rc::default(),
+            stats: Cell::default(),
             point: Default::default(),
             gc_mark: Default::default(),
         };
@@ -7997,6 +7278,7 @@ mod tests {
             layout_ids: Default::default(),
             locate: Rc::default(),
             warnings: Rc::default(),
+            stats: Cell::default(),
             point: Default::default(),
             gc_mark: Default::default(),
         };
@@ -8018,6 +7300,42 @@ mod tests {
         assert!(
             installed.goal_is_tight(),
             "tightens once the outermost call exits"
+        );
+    }
+
+    /// A call out of time says its budget and what spent it, once, though the
+    /// error passes out through the calls around it.
+    #[test]
+    fn running_out_of_time_says_what_the_time_went_on() {
+        let runtime = Runtime::new();
+        let lua = Lua::new();
+        let deadline: Rc<Cell<Option<Deadline>>> = Rc::default();
+        let vm = Vm {
+            name: "loops".into(),
+            interrupt: Some(interrupt::install(&lua, Some(deadline.clone()), 0, None)),
+            lua,
+            base: None,
+            deadline: Some(deadline),
+            budget: Some(Duration::from_millis(20)),
+            runtime: runtime.clone(),
+            errors: runtime.signal(None),
+            layout_ids: Default::default(),
+            locate: Rc::default(),
+            warnings: Rc::default(),
+            stats: Cell::default(),
+            point: Default::default(),
+            gc_mark: Default::default(),
+        };
+        let looping = || vm.guard(vm.budget, || vm.lua.load("while true do end").exec());
+        let error = vm.guard(vm.budget, looping).unwrap_err().to_string();
+        assert!(
+            error.contains("script exceeded its time budget (20 ms in one call; all of it in the script itself)"),
+            "{error}"
+        );
+        assert_eq!(error.matches("ms in one call").count(), 1, "{error}");
+        assert!(
+            vm.deadline.as_ref().unwrap().get().is_none(),
+            "no call left running"
         );
     }
 }
@@ -8131,36 +7449,5 @@ mod luau_asserts_tests {
         if cfg!(luau_asserts) != cfg!(debug_assertions) {
             panic!("Luau's asserts don't follow this build's debug assertions");
         }
-    }
-
-    /// A call out of time says its budget and what spent it, once, though the
-    /// error passes out through the calls around it.
-    #[test]
-    fn running_out_of_time_says_what_the_time_went_on() {
-        let runtime = Runtime::new();
-        let lua = Lua::new();
-        let deadline: Rc<Cell<Option<Deadline>>> = Rc::default();
-        let vm = Vm {
-            name: "loops".into(),
-            interrupt: interrupt::install(&lua, deadline.clone(), 0),
-            lua,
-            base: None,
-            deadline,
-            budget: Duration::from_millis(20),
-            runtime: runtime.clone(),
-            errors: runtime.signal(None),
-            layout_ids: Default::default(),
-            locate: Rc::default(),
-            warnings: Rc::default(),
-            stats: Cell::default(),
-        };
-        let looping = || vm.guard(vm.budget, || vm.lua.load("while true do end").exec());
-        let error = vm.guard(vm.budget, looping).unwrap_err().to_string();
-        assert!(
-            error.contains("script exceeded its time budget (20 ms in one call; all of it in the script itself)"),
-            "{error}"
-        );
-        assert_eq!(error.matches("ms in one call").count(), 1, "{error}");
-        assert!(vm.deadline.get().is_none(), "no call left running");
     }
 }

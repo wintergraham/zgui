@@ -1243,10 +1243,6 @@ impl UserData for RefUd {
 /// their target as one.
 #[derive(Clone)]
 pub(crate) struct ElementUd(pub Rc<Element>);
-/// What a state just set is synced into (an input's text), and what an
-/// input just edited synced out to, before an input's selection is read or
-/// set: a handler setting the text, then selecting in it, selects in the
-/// new text (`Runtime::settle`).
 /// `again` once the input event in hand has been handled whole
 /// (`Runtime::defer`): a handler's focus or selection is made at once, so
 /// the handler reads it back, and made again if the event's own default
@@ -1278,7 +1274,12 @@ fn bump(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>) -> u64 {
 /// nothing the script asked since changed it and the field's own edit (or
 /// its text arriving from state) moved it: an inline completion keeps its
 /// suffix selected as typing goes on.
-fn select_and_keep(lua: &mlua::Lua, editor: zgx::widgets::EditorHandle, anchor: usize, focus: usize) {
+fn select_and_keep(
+    lua: &mlua::Lua,
+    editor: zgx::widgets::EditorHandle,
+    anchor: usize,
+    focus: usize,
+) {
     {
         let editor = editor.clone();
         off_clock(lua, move |_| editor.set_selection(anchor, focus));
@@ -1298,6 +1299,10 @@ fn select_and_keep(lua: &mlua::Lua, editor: zgx::widgets::EditorHandle, anchor: 
         }
     });
 }
+/// What a state just set is synced into (an input's text), and what an
+/// input just edited synced out to, before an input's selection is read or
+/// set: a handler setting the text, then selecting in it, selects in the
+/// new text (`Runtime::settle`).
 fn settle(lua: &mlua::Lua) {
     // Most find nothing due: no clocks read for it, each a system call.
     if crate::node::env(lua).is_ok_and(|env| env.runtime.nothing_due()) {
@@ -1499,33 +1504,13 @@ impl UserData for ElementUd {
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-<<<<<<< HEAD
         // `a == b`: the same node, however each handle reached the script
         // (each handler call makes a new one).
         methods.add_meta_method(mlua::MetaMethod::Eq, |_, e, other: mlua::AnyUserData| {
-            Ok(other.borrow::<ElementUd>().is_ok_and(|o| Rc::ptr_eq(&e.0, &o.0)))
+            Ok(other
+                .borrow::<ElementUd>()
+                .is_ok_and(|o| Rc::ptr_eq(&e.0, &o.0)))
         });
-        // Keyboard focus to the node or its first focusable descendant, once
-        // the handler's writes have settled: an input the same handler
-        // reveals can take it.
-        methods.add_method("focus", |lua, e, ()| {
-            settle(lua);
-            let Some(handle) = e.0.handle.get().cloned() else {
-                return Ok(false);
-            };
-            let asked = bump(&FOCUS_ASKED);
-            let took = handle.focus();
-            again(lua, move || {
-                if FOCUS_ASKED.with(|n| n.get()) == asked && !handle.has_focus_within() {
-                    handle.focus();
-                }
-            });
-            Ok(took)
-||||||| d919995ea
-        // Keyboard focus to the node or its first focusable descendant.
-        methods.add_method("focus", |_, e, ()| {
-            Ok(e.0.handle.get().is_some_and(NodeHandle::focus))
-=======
         // On the script's clock, as `offset_at` is: a query, not an update,
         // and each new width lays out every line, so a loop of widths off it
         // would hold the thread past any budget.
@@ -1547,12 +1532,25 @@ impl UserData for ElementUd {
         });
         // Keyboard focus to the node or its first focusable descendant,
         // scrolled into view; `{ scroll = false }` leaves it where it is.
-        methods.add_method("focus", |_, e, options: Option<mlua::Table>| {
+        // Once the handler's writes have settled: an input the same handler
+        // reveals can take it.
+        methods.add_method("focus", |lua, e, options: Option<mlua::Table>| {
             let scroll = match options {
                 Some(options) => options.get::<Option<bool>>("scroll")?.unwrap_or(true),
                 None => true,
             };
-            Ok(e.0.handle.get().is_some_and(|h| h.focus_with(scroll)))
+            settle(lua);
+            let Some(handle) = e.0.handle.get().cloned() else {
+                return Ok(false);
+            };
+            let asked = bump(&FOCUS_ASKED);
+            let took = handle.focus_with(scroll);
+            again(lua, move || {
+                if FOCUS_ASKED.with(|n| n.get()) == asked && !handle.has_focus_within() {
+                    handle.focus_with(scroll);
+                }
+            });
+            Ok(took)
         });
         // How far a scroll view or list is scrolled and how far it can go:
         // `{ offset, range, at_start, at_end }` along its axis, nil for
@@ -1567,7 +1565,6 @@ impl UserData for ElementUd {
             info.set("at_start", offset <= 0.5)?;
             info.set("at_end", offset >= range - 0.5)?;
             Ok(Some(info))
->>>>>>> v0.4.1
         });
         // A list's row in view: `el:scroll_to_row(i, { align = "center" })`,
         // `i` from 1, `align` start, center, end or nearest (the default).
@@ -1737,7 +1734,6 @@ impl UserData for ElementUd {
             settle(lua);
             Ok(true)
         });
-<<<<<<< HEAD
         // A step of the script's own in the input's undo history, between
         // the edits of its text (an attachment added beside a message):
         // undo and redo reaching it call the input's `on_history(token,
@@ -1754,8 +1750,7 @@ impl UserData for ElementUd {
             };
             editor.push_history(token as u64);
             Ok(true)
-||||||| d919995ea
-=======
+        });
         // A caret move or a deletion, as its key does it: `el:edit("word_left")`,
         // `el:edit("line_end", true)` extending the selection there,
         // `el:edit("delete_word_backward")` (one step of undo). Whether the
@@ -1773,6 +1768,7 @@ impl UserData for ElementUd {
                 )));
             };
             settle(lua);
+            bump(&SELECT_ASKED);
             let Some(editor) = e.0.handle.get().and_then(NodeHandle::editor) else {
                 return Ok(false);
             };
@@ -1817,6 +1813,7 @@ impl UserData for ElementUd {
                 if !cut {
                     return Ok(Some(editor.copy()));
                 }
+                bump(&SELECT_ASKED);
                 let text = off_clock(lua, |_| editor.cut()).unwrap_or_default();
                 // The state it is bound to holds the new text when this returns.
                 settle(lua);
@@ -1852,7 +1849,6 @@ impl UserData for ElementUd {
                 out.raw_set(i + 1, t)?;
             }
             Ok(out)
->>>>>>> v0.4.1
         });
         // A picture of the element as the window last showed it, at most
         // `max_width` pixels wide (480 if not given): the `src` of an image
@@ -1881,21 +1877,28 @@ impl UserData for ElementUd {
         // it: an effect only while something runs. Its `layer_params` and
         // `layerParam` animations carry on. For an element whose props set
         // no `layer_shader` of their own (a restyle puts that one back).
-        methods.add_method("set_layer_shader", |_, e, shader: Option<mlua::AnyUserData>| {
-            let shader = match shader {
-                Some(ud) => Some(
-                    ud.borrow::<crate::node::LayerShaderUd>()
-                        .map_err(|_| mlua::Error::runtime("set_layer_shader takes a ui.layer_shader or nil"))?
-                        .0
-                        .clone(),
-                ),
-                None => None,
-            };
-            if let Some(handle) = e.0.handle.get() {
-                handle.set_layer_shader(shader);
-            }
-            Ok(())
-        });
+        methods.add_method(
+            "set_layer_shader",
+            |_, e, shader: Option<mlua::AnyUserData>| {
+                let shader = match shader {
+                    Some(ud) => Some(
+                        ud.borrow::<crate::node::LayerShaderUd>()
+                            .map_err(|_| {
+                                mlua::Error::runtime(
+                                    "set_layer_shader takes a ui.layer_shader or nil",
+                                )
+                            })?
+                            .0
+                            .clone(),
+                    ),
+                    None => None,
+                };
+                if let Some(handle) = e.0.handle.get() {
+                    handle.set_layer_shader(shader);
+                }
+                Ok(())
+            },
+        );
         methods.add_method("has_class", |_, e, class: String| {
             Ok(e.0.classes.iter().any(|c| **c == *class))
         });

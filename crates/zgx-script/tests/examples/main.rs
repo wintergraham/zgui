@@ -11,14 +11,10 @@ mod channels_example;
 mod chat_example;
 #[path = "../code_editor_example.rs"]
 mod code_editor_example;
-<<<<<<< HEAD
-#[path = "../controls_lab.rs"]
-mod controls_lab;
-||||||| d919995ea
-=======
 #[path = "../composed_example.rs"]
 mod composed_example;
->>>>>>> v0.4.1
+#[path = "../controls_lab.rs"]
+mod controls_lab;
 #[path = "../dashboard_example.rs"]
 mod dashboard_example;
 #[path = "../example_scripts.rs"]
@@ -33,20 +29,16 @@ mod inbox_example;
 mod mail_example;
 #[path = "../monitor_example.rs"]
 mod monitor_example;
-<<<<<<< HEAD
 #[path = "../navbar_lab.rs"]
 mod navbar_lab;
-#[path = "../quick_ask.rs"]
-mod quick_ask;
-#[path = "../sidebar_pip.rs"]
-mod sidebar_pip;
-||||||| d919995ea
-=======
 #[path = "../plugins_example.rs"]
 mod plugins_example;
+#[path = "../quick_ask.rs"]
+mod quick_ask;
 #[path = "../settings_example.rs"]
 mod settings_example;
->>>>>>> v0.4.1
+#[path = "../sidebar_pip.rs"]
+mod sidebar_pip;
 #[path = "../sketch_example.rs"]
 mod sketch_example;
 #[path = "../team_example.rs"]

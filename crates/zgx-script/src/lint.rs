@@ -408,16 +408,12 @@ const NOT_ELEMENTS: &[&str] = &[
     "badge",
     "read_file",
     "write_file",
-<<<<<<< HEAD
     "window_snapshot",
-||||||| d919995ea
-=======
     "load_font",
     "zip",
     "i18n",
     "t",
     "selector",
->>>>>>> v0.4.1
 ];
 
 /// Lint every `.luau` script at `paths` (files, or directories searched).

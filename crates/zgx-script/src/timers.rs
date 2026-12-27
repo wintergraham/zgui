@@ -14,12 +14,7 @@ use std::{
     future::{Future, poll_fn},
     pin::Pin,
     rc::Rc,
-<<<<<<< HEAD
-    task::Poll,
-||||||| d919995ea
-=======
     task::{Poll, Waker},
->>>>>>> v0.4.1
     time::Duration,
 };
 
@@ -31,7 +26,7 @@ type Pending = Pin<Box<dyn Future<Output = ()>>>;
 struct Gate {
     paused: Cell<bool>,
     /// A waker per timer waiting out the pause (`wait` polls each in turn).
-    wakers: RefCell<Vec<std::task::Waker>>,
+    wakers: RefCell<Vec<Waker>>,
 }
 impl Gate {
     fn set(&self, paused: bool) {
@@ -46,7 +41,7 @@ impl Gate {
     }
     /// Resolves once unpaused (at once while unpaused already).
     fn wait(&self) -> impl Future<Output = ()> + '_ {
-        std::future::poll_fn(|cx| {
+        poll_fn(|cx| {
             if !self.paused.get() {
                 return Poll::Ready(());
             }
@@ -65,11 +60,8 @@ pub(crate) struct Timers {
     /// What ends the `ui.frames` measure running now (a new one ends it).
     measuring: RefCell<Option<Box<dyn FnOnce()>>>,
     pending: RefCell<Vec<Pending>>,
-<<<<<<< HEAD
     /// `set_paused`'s hold on every timer: `fire`s wait it out.
     gate: Rc<Gate>,
-||||||| d919995ea
-=======
     clocks: Rc<Clocks>,
 }
 /// What timers wait on, read as they first run (after the view mounts).
@@ -77,12 +69,15 @@ pub(crate) struct Timers {
 struct Clocks {
     /// A test's time, in place of the wall clock.
     test: RefCell<Option<Rc<TestClock>>>,
->>>>>>> v0.4.1
 }
 impl Timers {
     /// Keep the test's time from now on: see [`TestClock`].
     pub fn use_test_clock(&self) {
         self.clocks.test.borrow_mut().get_or_insert_default();
+    }
+    /// The test's time, for what else sleeps on it (`anime`'s engine).
+    pub(crate) fn test_clock(&self) -> Option<Rc<TestClock>> {
+        self.clocks.test.borrow().clone()
     }
     /// The test's time: how far its frames and waits have moved it.
     pub fn test_now(&self) -> Duration {
@@ -116,14 +111,12 @@ impl Timers {
         }
         *self.tasks.borrow_mut() = Some(tasks);
     }
-<<<<<<< HEAD
     /// Hold every timer's `fire` until resumed (`ScriptHost::pause_timers`): a
     /// host whose window is out of sight has no use for the callbacks. Waits
     /// already made wait out the pause.
     pub fn set_paused(&self, paused: bool) {
         self.gate.set(paused);
-||||||| d919995ea
-=======
+    }
     /// The view whose tasks timers ran on went: those made from now wait
     /// for the next.
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
@@ -153,7 +146,6 @@ impl Timers {
     /// The view's frames, once it has mounted.
     pub(crate) fn frames(&self) -> Option<zgx::frame::FrameClock> {
         self.frames.borrow().clone()
->>>>>>> v0.4.1
     }
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + 'static) {
         match &*self.tasks.borrow() {
@@ -171,24 +163,10 @@ impl Timers {
     ) -> Stop {
         let alive = Rc::new(Cell::new(true));
         let running = alive.clone();
-<<<<<<< HEAD
-        let gate = self.gate.clone();
-||||||| d919995ea
-=======
-        let clocks = self.clocks.clone();
->>>>>>> v0.4.1
+        let (clocks, gate) = (self.clocks.clone(), self.gate.clone());
         self.spawn(async move {
             let test = clocks.test.borrow().clone();
             loop {
-<<<<<<< HEAD
-                zgx::timer::sleep(period).await;
-                if !running.get() {
-                    return;
-                }
-                gate.wait().await;
-||||||| d919995ea
-                zgx::timer::sleep(period).await;
-=======
                 match &test {
                     Some(test) => test.sleep(period).await,
                     // A window's next-frame timer is a millisecond's; a virtual
@@ -196,7 +174,10 @@ impl Timers {
                     None if zgx::clock::is_virtual() => zgx::timer::sleep(period).await,
                     None => zgx::timer::sleep(period.max(Duration::from_millis(1))).await,
                 }
->>>>>>> v0.4.1
+                // Paused, it fires at the resume (a stopped one waits for nothing).
+                if running.get() {
+                    gate.wait().await;
+                }
                 if !running.get() || !fire() || !repeat {
                     // (What keeps its `Stop` may let it go: `Stop::done`.)
                     running.set(false);
@@ -240,6 +221,9 @@ pub(crate) struct TestClock {
     next: Cell<u64>,
 }
 impl TestClock {
+    pub(crate) fn now(&self) -> Duration {
+        self.now.get()
+    }
     #[cold]
     #[inline(never)]
     fn run(&self, to: Duration, mut settle: impl FnMut()) {
@@ -271,7 +255,7 @@ impl TestClock {
         }
         due.into_iter().for_each(Waker::wake);
     }
-    fn sleep(&self, period: Duration) -> impl Future<Output = ()> + '_ {
+    pub(crate) fn sleep(&self, period: Duration) -> impl Future<Output = ()> + '_ {
         let due = self.now.get() + period;
         let key = (due, self.next.get());
         self.next.set(key.1 + 1);

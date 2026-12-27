@@ -462,12 +462,11 @@ fn a_clipping_layout_box_clips_to_the_space() {
     );
 }
 
-<<<<<<< HEAD
 /// A clipping layout box around one that eases (a trace around a step
 /// opening) takes each new size at once: easing after the inner box would
 /// lag it and cut off what follows it until it caught up.
 #[test]
-fn a_layout_box_follows_one_easing_inside_it() {
+fn a_layout_box_cuts_nothing_while_one_inside_it_eases() {
     let mut h = Harness::inline(
         r##"local open = ui.state("open", false)
         return ui.column {
@@ -500,8 +499,9 @@ fn a_layout_box_follows_one_easing_inside_it() {
     assert!(
         after > 20.5 && after < 99.5,
         "`after` slides with the inner box: {after}"
-||||||| d919995ea
-=======
+    );
+}
+
 /// A layout box inside a layout box (a fold in a group that folds too): the
 /// inner one eases its change, and the outer one's space follows it frame
 /// for frame, so what follows the outer box stays right under the content,
@@ -627,7 +627,6 @@ fn layout_boxes_mounting_look_for_none_inside_them() {
     assert!(
         changed > 0 && changed < 20,
         "one fold's change looks a few times, not for every box: {changed}"
->>>>>>> v0.4.1
     );
 }
 

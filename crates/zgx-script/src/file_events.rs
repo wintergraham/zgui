@@ -15,34 +15,8 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-<<<<<<< HEAD
-/// Kernel notifications for files and directory entries on macOS.
+/// Changes to a set of files and directories, heard from FSEvents (macOS).
 pub struct FileEvents {
-    /// The queue, shared with its thread: it closes when both have let go,
-    /// so neither uses its number after the other closed it (when the
-    /// system may have given the number to another file).
-    queue: Arc<OwnedFd>,
-    /// Set when this goes: its thread lets go of the queue and ends.
-    done: Arc<AtomicBool>,
-    /// What is watched now, and the descriptors that watch it (closing
-    /// one drops what watched it).
-    watched: Vec<PathBuf>,
-    watch_complete: bool,
-    fds: Vec<OwnedFd>,
-||||||| d919995ea
-pub(crate) struct FileEvents {
-    /// The queue, shared with its thread: it closes when both have let go,
-    /// so neither uses its number after the other closed it (when the
-    /// system may have given the number to another file).
-    queue: Arc<OwnedFd>,
-    /// Set when this goes: its thread lets go of the queue and ends.
-    done: Arc<AtomicBool>,
-    /// What is watched now, and the descriptors that watch it (closing
-    /// one drops what watched it).
-    watched: Vec<PathBuf>,
-    fds: Vec<OwnedFd>,
-=======
-pub(crate) struct FileEvents {
     /// What the stream's callback matches its events against, and whom it
     /// tells.
     shared: Arc<Shared>,
@@ -50,7 +24,8 @@ pub(crate) struct FileEvents {
     stream: Option<Stream>,
     /// What is watched now: files, then directories.
     watched: (Vec<PathBuf>, Vec<PathBuf>),
->>>>>>> v0.4.1
+    /// Whether all of it is: `watch` tries again if not.
+    complete: bool,
     changed: zgx::task::LatestReceiver<()>,
 }
 
@@ -77,246 +52,40 @@ impl FileEvents {
     /// Nothing watched yet; `None` if the system gives no queue to hear
     /// changes on.
     pub fn new() -> Option<Self> {
-<<<<<<< HEAD
-        // SAFETY: `kqueue` takes no arguments; it returns a new descriptor,
-        // or -1.
-        let queue = unsafe { libc::kqueue() };
-        if queue < 0 {
-            return None;
-        }
-        // SAFETY: `queue` was just opened, and nothing else owns it.
-        let queue = Arc::new(unsafe { OwnedFd::from_raw_fd(queue) });
-        // Its own event, to wake the thread when this goes.
-        let wake = libc::kevent {
-            ident: 0,
-            filter: libc::EVFILT_USER,
-            flags: libc::EV_ADD | libc::EV_CLEAR,
-            fflags: 0,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        // SAFETY: `queue` is open; one change is read from `wake`, and no
-        // event is written.
-        let registered = unsafe {
-            libc::kevent(
-                queue.as_raw_fd(),
-                &wake,
-                1,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null(),
-            )
-        };
-        if registered != 0 {
-            return None;
-        }
-||||||| d919995ea
-        // SAFETY: `kqueue` takes no arguments; it returns a new descriptor,
-        // or -1.
-        let queue = unsafe { libc::kqueue() };
-        if queue < 0 {
-            return None;
-        }
-        // SAFETY: `queue` was just opened, and nothing else owns it.
-        let queue = Arc::new(unsafe { OwnedFd::from_raw_fd(queue) });
-        // Its own event, to wake the thread when this goes.
-        let wake = libc::kevent {
-            ident: 0,
-            filter: libc::EVFILT_USER,
-            flags: libc::EV_ADD | libc::EV_CLEAR,
-            fflags: 0,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        // SAFETY: `queue` is open; one change is read from `wake`, and no
-        // event is written.
-        unsafe {
-            libc::kevent(
-                queue.as_raw_fd(),
-                &wake,
-                1,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null(),
-            )
-        };
-=======
->>>>>>> v0.4.1
         let (tell, changed) = zgx::task::latest::<()>();
         Some(Self {
-<<<<<<< HEAD
-            queue,
-            done,
-            watched: Vec::new(),
-            watch_complete: true,
-            fds: Vec::new(),
-||||||| d919995ea
-            queue,
-            done,
-            watched: Vec::new(),
-            fds: Vec::new(),
-=======
             shared: Arc::new(Shared {
                 wanted: Mutex::default(),
                 tell,
             }),
             stream: None,
             watched: Default::default(),
->>>>>>> v0.4.1
+            complete: true,
             changed,
         })
     }
 
-<<<<<<< HEAD
-    /// Watch `paths` (and their directories) and the entries of `whole`
-    /// from now on, instead of what was watched before. Watching what is
-    /// already watched opens nothing again, unless a file was replaced (its
-    /// descriptor still names the old one).
-    /// Returns whether every requested watch was registered. On failure,
-    /// successful watches remain active; callers can also poll as a fallback.
-    pub fn watch(&mut self, mut paths: Vec<PathBuf>, whole: Vec<PathBuf>, replaced: bool) -> bool {
-        let mut dirs: Vec<PathBuf> = paths
-            .iter()
-            .filter_map(|path| path.parent().map(PathBuf::from))
-            .chain(whole)
-            .collect();
-        dirs.sort();
-        dirs.dedup();
-||||||| d919995ea
-    /// Watch `paths` (and their directories) and the entries of `whole`
-    /// from now on, instead of what was watched before. Watching what is
-    /// already watched opens nothing again, unless a file was replaced (its
-    /// descriptor still names the old one).
-    pub fn watch(&mut self, mut paths: Vec<PathBuf>, whole: Vec<PathBuf>, replaced: bool) {
-        let mut dirs: Vec<PathBuf> = paths
-            .iter()
-            .filter_map(|path| path.parent().map(PathBuf::from))
-            .chain(whole)
-            .collect();
-        dirs.sort();
-        dirs.dedup();
-=======
     /// Watch `paths` and the entries of `whole` from now on, instead of what
     /// was watched before. Watching what is already watched starts nothing
     /// again; `replaced` (a change was heard) has links resolved again, in
-    /// case one now points elsewhere.
-    pub fn watch(&mut self, mut paths: Vec<PathBuf>, mut whole: Vec<PathBuf>, replaced: bool) {
->>>>>>> v0.4.1
+    /// case one now points elsewhere. A file still to be made counts: its
+    /// folder is watched, so its making is heard.
+    ///
+    /// Returns whether all of it is watched; if not (the system gave no
+    /// stream), callers can poll instead, and the next call tries again.
+    pub fn watch(
+        &mut self,
+        mut paths: Vec<PathBuf>,
+        mut whole: Vec<PathBuf>,
+        replaced: bool,
+    ) -> bool {
         paths.sort();
         paths.dedup();
-<<<<<<< HEAD
-        let wanted: Vec<PathBuf> = paths.iter().chain(&dirs).cloned().collect();
-        if wanted == self.watched && self.watch_complete && !replaced {
-            return true;
-||||||| d919995ea
-        let wanted: Vec<PathBuf> = paths.iter().chain(&dirs).cloned().collect();
-        if wanted == self.watched && !replaced {
-            return;
-=======
         whole.sort();
         whole.dedup();
-        if (&paths, &whole) == (&self.watched.0, &self.watched.1) && !replaced {
-            return;
->>>>>>> v0.4.1
+        if (&paths, &whole) == (&self.watched.0, &self.watched.1) && self.complete && !replaced {
+            return true;
         }
-<<<<<<< HEAD
-        // Closing a descriptor drops what watched it.
-        self.fds.clear();
-        let file = libc::NOTE_WRITE
-            | libc::NOTE_EXTEND
-            | libc::NOTE_ATTRIB
-            | libc::NOTE_DELETE
-            | libc::NOTE_RENAME
-            | libc::NOTE_REVOKE;
-        let mut complete = true;
-        for (path, notes) in paths
-            .iter()
-            .map(|p| (p, file))
-            .chain(dirs.iter().map(|d| (d, libc::NOTE_WRITE)))
-        {
-            let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-                complete = false;
-                continue;
-            };
-            // SAFETY: `c_path` is a NUL-terminated path, read for the call.
-            let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
-            if fd < 0 {
-                complete = false;
-                continue;
-            }
-            // SAFETY: `fd` was just opened, and nothing else owns it.
-            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-            let change = libc::kevent {
-                ident: fd.as_raw_fd() as usize,
-                filter: libc::EVFILT_VNODE,
-                flags: libc::EV_ADD | libc::EV_CLEAR,
-                fflags: notes,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            };
-            // SAFETY: the queue is open while this holds it; one change is
-            // read from `change`, and no event is written.
-            let registered = unsafe {
-                libc::kevent(
-                    self.queue.as_raw_fd(),
-                    &change,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                )
-            };
-            if registered == 0 {
-                self.fds.push(fd);
-            } else {
-                complete = false;
-            }
-||||||| d919995ea
-        // Closing a descriptor drops what watched it.
-        self.fds.clear();
-        let file = libc::NOTE_WRITE
-            | libc::NOTE_EXTEND
-            | libc::NOTE_ATTRIB
-            | libc::NOTE_DELETE
-            | libc::NOTE_RENAME
-            | libc::NOTE_REVOKE;
-        for (path, notes) in paths
-            .iter()
-            .map(|p| (p, file))
-            .chain(dirs.iter().map(|d| (d, libc::NOTE_WRITE)))
-        {
-            let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-                continue;
-            };
-            // SAFETY: `c_path` is a NUL-terminated path, read for the call.
-            let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
-            if fd < 0 {
-                continue;
-            }
-            // SAFETY: `fd` was just opened, and nothing else owns it.
-            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-            let change = libc::kevent {
-                ident: fd.as_raw_fd() as usize,
-                filter: libc::EVFILT_VNODE,
-                flags: libc::EV_ADD | libc::EV_CLEAR,
-                fflags: notes,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            };
-            // SAFETY: the queue is open while this holds it; one change is
-            // read from `change`, and no event is written.
-            unsafe {
-                libc::kevent(
-                    self.queue.as_raw_fd(),
-                    &change,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                )
-            };
-            self.fds.push(fd);
-=======
         let (wanted, roots) = resolve(&paths, &whole);
         // Matched against before the stream (if new) can hear anything.
         *self
@@ -331,17 +100,11 @@ impl FileEvents {
                 .then(|| Stream::start(roots, &self.shared))
                 .flatten();
             self.stream = next;
->>>>>>> v0.4.1
         }
-<<<<<<< HEAD
-        self.watched = wanted;
-        self.watch_complete = complete;
-        complete
-||||||| d919995ea
-        self.watched = wanted;
-=======
         self.watched = (paths, whole);
->>>>>>> v0.4.1
+        self.complete =
+            self.stream.is_some() || (self.watched.0.is_empty() && self.watched.1.is_empty());
+        self.complete
     }
 
     /// Wait for a change to what is watched; `false` once nothing can
@@ -748,6 +511,26 @@ mod tests {
         dir
     }
 
+    /// A file still to be made is watched (its folder is), so a caller needn't
+    /// poll for it; nor to be told again once it is there.
+    #[test]
+    fn a_file_still_to_be_made_is_watched() {
+        let dir = scratch("unmade");
+        let file = dir.join("app.luau");
+        let mut events = FileEvents::new().unwrap();
+        assert!(events.watch(vec![file.clone()], Vec::new(), false));
+        settle(&mut events);
+        std::fs::write(&file, "return 1").unwrap();
+        assert!(heard(&mut events, SOON), "made");
+        assert!(events.watch(vec![file.clone()], Vec::new(), false));
+        settle(&mut events);
+        std::fs::write(&file, "return 2").unwrap();
+        assert!(heard(&mut events, SOON), "written");
+        // Watching nothing is watching all of it.
+        assert!(events.watch(Vec::new(), Vec::new(), false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn writes_are_heard_and_watches_come_and_go() {
         let dir = scratch("writes");
@@ -771,24 +554,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
-    fn incomplete_watches_are_reported_and_can_be_retried() {
-        let dir =
-            std::env::temp_dir().join(format!("zgx-kqueue-incomplete-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("app.luau");
-        let mut events = FileEvents::new().unwrap();
-        assert!(!events.watch(vec![file.clone()], Vec::new(), false));
-        assert!(!events.watch(vec![file.clone()], Vec::new(), false));
-        std::fs::write(&file, "return 1").unwrap();
-        assert!(events.watch(vec![file.clone()], Vec::new(), false));
-        while heard(&mut events, Duration::from_millis(50)) {}
-        std::fs::write(&file, "return 2").unwrap();
-        assert!(heard(&mut events, Duration::from_secs(5)));
-        drop(events);
-||||||| d919995ea
-=======
     fn writes_and_replacements_of_watched_files_are_heard_and_others_are_not() {
         let dir = scratch("files");
         let app = dir.join("app.luau");
@@ -953,7 +718,6 @@ mod tests {
         settle(&mut events);
         std::fs::write(&files[1234], "changed").unwrap();
         assert!(heard(&mut events, SOON));
->>>>>>> v0.4.1
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

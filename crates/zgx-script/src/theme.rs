@@ -112,7 +112,7 @@ fn theme_tokens(theme: &mut Theme, prefix: &str, group: &Value) -> Result<(), St
     let Value::Map(members) = group else {
         return Ok(());
     };
-    for (key, value) in members.iter() {
+    for Field(key, value) in members.iter() {
         let name = if prefix.is_empty() {
             key.to_string()
         } else {
@@ -153,8 +153,8 @@ fn theme_tokens(theme: &mut Theme, prefix: &str, group: &Value) -> Result<(), St
             group @ Value::Map(fields)
                 if kind == Some(TokenKind::Shadow)
                     || kind.is_none()
-                        && fields.iter().any(|(k, _)| &**k == "x" || &**k == "y")
-                        && fields.iter().all(|(k, _)| {
+                        && fields.iter().any(|Field(k, _)| &**k == "x" || &**k == "y")
+                        && fields.iter().all(|Field(k, _)| {
                             matches!(&**k, "x" | "y" | "blur" | "spread" | "color")
                         }) =>
             {
@@ -448,27 +448,11 @@ pub(crate) fn install(
                 declared.extend(inputs(key, value).map_err(fail)?);
             }
             let themes = themes(lua)?;
-<<<<<<< HEAD
-            off_clock(lua, || {
-                themes.declare_many(
-                    declared
-                        .into_iter()
-                        .map(|(name, input)| (token(&name), input)),
-                );
-            });
-||||||| d919995ea
-            off_clock(lua, || {
-                for (name, input) in declared {
-                    themes.declare(token(&name), input);
-                }
-            });
-=======
             // At once: each declared alone would evaluate every token there is.
             let declared = declared
                 .into_iter()
                 .map(|(name, input)| (token(&name), input));
             off_clock(lua, || themes.declare_inputs(declared));
->>>>>>> v0.4.1
             Ok(())
         })?,
     )?;

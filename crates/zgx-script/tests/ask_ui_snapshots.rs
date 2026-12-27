@@ -44,7 +44,7 @@ impl Shot {
         let l10n = std::env::var_os("ASK_UI_L10N")
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|json| zgx_script::Value::from_json(&json));
-        let rtl = matches!(&l10n, Some(zgx_script::Value::Map(m)) if m.iter().any(|(k, v)| &**k == "rtl" && matches!(v, zgx_script::Value::Bool(true))));
+        let rtl = matches!(&l10n, Some(zgx_script::Value::Map(m)) if m.iter().any(|zgx_script::Field(k, v)| &**k == "rtl" && matches!(v, zgx_script::Value::Bool(true))));
         zgx::scene::set_mirror_physical(rtl);
         let h = Harness::new(|runtime| {
             let host = ScriptHost::new(runtime, script);

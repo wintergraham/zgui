@@ -167,13 +167,11 @@ path = "examples/stream_bench.rs"
 name = "script_web_view"
 path = "examples/web_view.rs"
 
-<<<<<<< HEAD
 # Ask's chrome benchmark reads frame traces (`zgx::trace`), which `inspect` turns on.
 [[example]]
 name = "chrome_bench"
 required-features = ["inspect"]
-||||||| d919995ea
-=======
+
 [[example]]
 name = "scene3d"
 required-features = ["scene3d"]
@@ -188,7 +186,6 @@ required-features = ["modules"]
 # the host's own way of doing the same.
 name = "module_reach_bench"
 required-features = ["modules"]
->>>>>>> v0.4.1
 
 [dev-dependencies]
 # The perf gate's output check, called by the gate benches each frame.
@@ -338,7 +335,6 @@ path = "tests/streamed_memory.rs"
 name = "bundle"
 path = "tests/bundle.rs"
 
-<<<<<<< HEAD
 # GPU snapshot runners for Ask's UI, driven by environment variables.
 [[test]]
 name = "ask_ui_snapshots"
@@ -347,9 +343,7 @@ path = "tests/ask_ui_snapshots.rs"
 [[test]]
 name = "navbar_snapshots"
 path = "tests/navbar_snapshots.rs"
-||||||| d919995ea
-=======
+
 [[test]]
 name = "reload_memory"
 path = "tests/reload_memory.rs"
->>>>>>> v0.4.1

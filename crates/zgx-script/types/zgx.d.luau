@@ -1223,11 +1223,6 @@ export type Resource<T> = {
 	reload: () -> (),
 }
 
-<<<<<<< HEAD
--- A mounted node a script reaches: through `on_mount`, `on_resize`, a ref (two handles on one node compare `==`)
-||||||| d919995ea
--- A mounted node a script reaches: through `on_mount`, `on_resize`, a ref
-=======
 -- A list loaded a page at a time (`ui.paged`): `items` grows by a page on
 -- each `more()`.
 export type Paged<T> = {
@@ -1332,7 +1327,6 @@ export type EditName =
 	| "transpose"
 
 -- A mounted node a script reaches: through `on_mount`, `on_resize`, a ref
->>>>>>> v0.4.1
 -- or an animation's function values.
 declare extern type Element with
 	id: string?
@@ -1383,14 +1377,6 @@ declare extern type Element with
 	-- The selection replaced by `text`, as typing it would (one step of
 	-- undo): a search's Replace.
 	function replace_selection(self, text: string): boolean
-<<<<<<< HEAD
-	-- A step of the script's own in an input's undo history, between the
-	-- edits of its text (an attachment added beside a message): undo and
-	-- redo reaching it call the input's `on_history(token, how)`. `token`
-	-- is a whole number from 0 the script maps to its change.
-	function push_history(self, token: number): boolean
-||||||| d919995ea
-=======
 	-- A caret move or a deletion, as its key does it, a move extending the
 	-- selection with `extend`: whether the selection or the text changed.
 	function edit(self, edit: EditName, extend: boolean?): boolean
@@ -1420,7 +1406,6 @@ declare extern type Element with
 		revision: number,
 		exact: boolean,
 	}?
->>>>>>> v0.4.1
 	-- A picture of it as the window last showed it, at most `max_width`
 	-- pixels wide (480 if not given): the `src` of an image showing it,
 	-- replaced on each call. Nil if it is not laid out or the host takes
@@ -2255,15 +2240,9 @@ export type PointerEvent = {
 	local_x: number,
 	local_y: number,
 	clicks: number?,
-<<<<<<< HEAD
-	cancelled: boolean?,
-	pressed: boolean?,
-||||||| d919995ea
-=======
 	dx: number?,
 	dy: number?,
 	locked: boolean?,
->>>>>>> v0.4.1
 	shift: boolean,
 	ctrl: boolean,
 	alt: boolean,
@@ -2954,13 +2933,6 @@ export type NodeProps = {
 	variants: (Variants | ((choice: any) -> Variants))?,
 	ref: (Ref | { Ref })?,
 	focusable: boolean?,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: boolean?,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -2970,7 +2942,6 @@ export type NodeProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: boolean?,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -3006,20 +2977,11 @@ export type NodeProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: (string | Readable<string?> | (() -> string?))?,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-<<<<<<< HEAD
-	-- decoration, or what is said elsewhere. A state or function is followed:
-	-- what may only be read at some times.
-	aria_hidden: (boolean | Readable<boolean> | (() -> boolean))?,
-||||||| d919995ea
-	-- decoration, or what is said elsewhere.
-	aria_hidden: boolean?,
-=======
 	-- decoration, or what is said elsewhere.
 	aria_hidden: boolean?,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
 	aria_modal: boolean?,
->>>>>>> v0.4.1
 	-- One Tab stop for the focusable things inside; the arrows along this
 	-- axis (and Home, End) move among them, as ARIA's composite widgets
 	-- behave. `role = "listbox"` is vertical, "toolbar" and "tablist"
@@ -3031,20 +2993,11 @@ export type NodeProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: (PointerEvents | Readable<PointerEvents> | (() -> PointerEvents))?,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Reactive<boolean>?,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: ("target" | "shown")?,
->>>>>>> v0.4.1
 	window_drag: boolean?,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -3470,14 +3423,6 @@ export type Props = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -3487,7 +3432,6 @@ export type Props = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -3539,20 +3483,11 @@ export type Props = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -3938,14 +3873,8 @@ export type Props_class = string?
 export type Props_variants = (Variants | ((choice: any) -> Variants))?
 export type Props_ref = (Ref | { Ref })?
 export type Props_focusable = boolean?
-<<<<<<< HEAD
-export type Props_keep_focus = boolean?
-export type Props_secondary_passes = boolean?
-||||||| d919995ea
-=======
 export type Props_focus_on_press = boolean?
 export type Props_capture_keys = boolean?
->>>>>>> v0.4.1
 export type Props_role = AriaRole?
 export type Props_heading = number?
 export type Props_level = (number | Readable<number> | (() -> number))?
@@ -3957,22 +3886,11 @@ export type Props_live = ("polite" | "assertive" | "off")?
 export type Props_description = (string | ReadOnlyState<string> | (() -> string))?
 export type Props_value_text = Reactive<string>?
 export type Props_error = (string | Readable<string?> | (() -> string?))?
-<<<<<<< HEAD
-export type Props_aria_hidden = (boolean | Readable<boolean> | (() -> boolean))?
-||||||| d919995ea
-export type Props_aria_hidden = boolean?
-=======
 export type Props_aria_hidden = boolean?
 export type Props_aria_modal = boolean?
->>>>>>> v0.4.1
 export type Props_focus_group = ("vertical" | "horizontal" | "both")?
 export type Props_pointer_events = (PointerEvents | Readable<PointerEvents> | (() -> PointerEvents))?
-<<<<<<< HEAD
-export type Props_inert = Reactive<boolean>?
-||||||| d919995ea
-=======
 export type Props_hit = ("target" | "shown")?
->>>>>>> v0.4.1
 export type Props_window_drag = boolean?
 export type Props_hook = string?
 export type Props_selectable = boolean?
@@ -4273,14 +4191,6 @@ export type ContainerProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -4290,7 +4200,6 @@ export type ContainerProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -4342,20 +4251,11 @@ export type ContainerProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -5298,14 +5198,6 @@ export type ScrollProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -5315,7 +5207,6 @@ export type ScrollProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -5367,20 +5258,11 @@ export type ScrollProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -5844,14 +5726,6 @@ export type TextProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -5861,7 +5735,6 @@ export type TextProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -5913,20 +5786,11 @@ export type TextProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -6349,14 +6213,6 @@ export type MarkdownViewProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -6366,7 +6222,6 @@ export type MarkdownViewProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -6418,20 +6273,11 @@ export type MarkdownViewProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -6642,24 +6488,6 @@ export type MarkdownViewProps = {
 export type SpanProps = {
 	-- The text first.
 	[number]: Text,
-<<<<<<< HEAD
-	color: Color?,
-	bg: Color?,
-	text_size: number?,
-	weight: number?,
-	bold: boolean?,
-	italic: boolean?,
-	-- `"dashed"`: underlined in dashes (and a strikethrough too).
-	underline: (boolean | "dashed")?,
-||||||| d919995ea
-	color: Color?,
-	bg: Color?,
-	text_size: number?,
-	weight: number?,
-	bold: boolean?,
-	italic: boolean?,
-	underline: boolean?,
-=======
 	-- These follow a state or a function: a change builds the paragraph
 	-- again, keeping its node and any selection in it.
 	color: Reactive<Color>?,
@@ -6676,23 +6504,9 @@ export type SpanProps = {
 	font: Reactive<string>?,
 	-- The language its text is in, over its paragraph's (`lang`).
 	lang: string?,
->>>>>>> v0.4.1
 	-- How far below the baseline the underline sits (CSS's
 	-- `text-underline-offset`).
 	underline_offset: number?,
-<<<<<<< HEAD
-	-- The underline's colour, when not the text's (CSS's
-	-- `text-decoration-color`).
-	underline_color: Color?,
-	strike: boolean?,
-	font: "mono"?,
-	-- A link shown as chosen (the menu it opens is open): the rounded fill
-	-- it has under the pointer, deeper, kept there.
-	active: boolean?,
-||||||| d919995ea
-	strike: boolean?,
-	font: "mono"?,
-=======
 	-- How the underline is drawn, its colour and its thickness; any of them
 	-- underlines the span (unless `underline = false`). `"wavy"` marks a
 	-- mistake or a diagnostic.
@@ -6707,7 +6521,6 @@ export type SpanProps = {
 		ms: number,
 		power: number?,
 	}?,
->>>>>>> v0.4.1
 	-- A link (`on_click`) under the pointer: underlined, recoloured. With
 	-- it, the link isn't underlined at rest unless `underline` says so.
 	hover: { underline: boolean?, color: Color? }?,
@@ -6989,14 +6802,6 @@ export type RichProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -7006,7 +6811,6 @@ export type RichProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -7058,20 +6862,11 @@ export type RichProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -7488,14 +7283,6 @@ export type ImageProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -7505,7 +7292,6 @@ export type ImageProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -7557,20 +7343,11 @@ export type ImageProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -8004,14 +7781,6 @@ export type SvgProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -8021,7 +7790,6 @@ export type SvgProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -8073,20 +7841,11 @@ export type SvgProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -9129,14 +8888,6 @@ export type CanvasProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -9146,7 +8897,6 @@ export type CanvasProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -9198,20 +8948,11 @@ export type CanvasProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -9660,14 +9401,6 @@ export type CheckboxProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -9677,7 +9410,6 @@ export type CheckboxProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -9729,20 +9461,11 @@ export type CheckboxProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -10169,14 +9892,6 @@ export type InputProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -10186,7 +9901,6 @@ export type InputProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -10238,20 +9952,11 @@ export type InputProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -10581,13 +10286,6 @@ export type InputProps = {
 	-- column in characters) and the selection's anchor and focus in bytes
 	-- from 0 (as `selection_bytes`).
 	on_caret: ((line: number, column: number, anchor: number, focus: number) -> ())?,
-<<<<<<< HEAD
-	-- Undo or redo reached a step recorded with `el:push_history(token)`:
-	-- the script undoes (`how` is "undo") or redoes ("redo") its change;
-	-- the text is left as it is.
-	on_history: ((token: number, how: "undo" | "redo") -> ())?,
-||||||| d919995ea
-=======
 	-- The first line in view, from 1, whenever it changes: an outline following
 	-- the text.
 	on_top_line: ((line: number) -> ())?,
@@ -10674,7 +10372,6 @@ export type InsertAtomOptions = {
 	name: string?,
 	-- The characters it takes the place of (the `@que` typed to ask for it).
 	replace: { from: number, to: number }?,
->>>>>>> v0.4.1
 }
 -- `value` from 0 to 1, or nil: indeterminate (work of unknown size), a
 -- stretch of the bar sweeping across.
@@ -10899,14 +10596,6 @@ export type ProgressProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -10916,7 +10605,6 @@ export type ProgressProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -10968,20 +10656,11 @@ export type ProgressProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -11399,14 +11078,6 @@ export type SliderProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -11416,7 +11087,6 @@ export type SliderProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -11465,20 +11135,11 @@ export type SliderProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -11914,14 +11575,6 @@ export type SegmentedProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -11931,7 +11584,6 @@ export type SegmentedProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -11983,20 +11635,11 @@ export type SegmentedProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -12425,14 +12068,6 @@ export type StepperProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -12442,7 +12077,6 @@ export type StepperProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -12494,20 +12128,11 @@ export type StepperProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -12937,14 +12562,6 @@ export type DisclosureProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -12954,7 +12571,6 @@ export type DisclosureProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -13006,20 +12622,11 @@ export type DisclosureProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -13460,14 +13067,6 @@ export type AccordionProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -13477,7 +13076,6 @@ export type AccordionProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -13529,20 +13127,11 @@ export type AccordionProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -13957,14 +13546,6 @@ export type SectionProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -13974,7 +13555,6 @@ export type SectionProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -14026,20 +13606,11 @@ export type SectionProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -14479,14 +14050,6 @@ export type SeparatorProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -14496,7 +14059,6 @@ export type SeparatorProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -14548,20 +14110,11 @@ export type SeparatorProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -14984,14 +14537,6 @@ export type TabsProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -15001,7 +14546,6 @@ export type TabsProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -15053,20 +14597,11 @@ export type TabsProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -15511,14 +15046,6 @@ export type TreeProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -15528,7 +15055,6 @@ export type TreeProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -15580,20 +15106,11 @@ export type TreeProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -16034,14 +15551,6 @@ export type DataGridProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -16051,7 +15560,6 @@ export type DataGridProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -16103,20 +15611,11 @@ export type DataGridProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -16553,14 +16052,6 @@ export type CalendarProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -16570,7 +16061,6 @@ export type CalendarProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -16622,20 +16112,11 @@ export type CalendarProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -17065,14 +16546,6 @@ export type DatePickerProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -17082,7 +16555,6 @@ export type DatePickerProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -17134,20 +16606,11 @@ export type DatePickerProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -17575,14 +17038,6 @@ export type TimeFieldProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -17592,7 +17047,6 @@ export type TimeFieldProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -17644,20 +17098,11 @@ export type TimeFieldProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -18084,14 +17529,6 @@ export type ComboboxProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -18101,7 +17538,6 @@ export type ComboboxProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -18153,20 +17589,11 @@ export type ComboboxProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -18601,14 +18028,6 @@ export type CommandPaletteProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -18618,7 +18037,6 @@ export type CommandPaletteProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -18670,20 +18088,11 @@ export type CommandPaletteProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -19106,14 +18515,6 @@ export type SelectProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -19123,7 +18524,6 @@ export type SelectProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -19175,20 +18575,11 @@ export type SelectProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -19618,14 +19009,6 @@ export type SplitProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -19635,7 +19018,6 @@ export type SplitProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -19687,20 +19069,11 @@ export type SplitProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -20186,14 +19559,6 @@ export type ListProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -20203,7 +19568,6 @@ export type ListProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -20255,20 +19619,11 @@ export type ListProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -20785,14 +20140,6 @@ export type LayerProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -20802,7 +20149,6 @@ export type LayerProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -20854,20 +20200,11 @@ export type LayerProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -21304,14 +20641,6 @@ export type ModalProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -21321,7 +20650,6 @@ export type ModalProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -21373,20 +20701,11 @@ export type ModalProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -21841,14 +21160,6 @@ export type PopoverProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -21858,7 +21169,6 @@ export type PopoverProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -21910,20 +21220,11 @@ export type PopoverProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -22388,14 +21689,6 @@ export type MenuItemProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -22405,7 +21698,6 @@ export type MenuItemProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -22453,20 +21745,11 @@ export type MenuItemProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -22892,14 +22175,6 @@ export type SubmenuProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -22909,7 +22184,6 @@ export type SubmenuProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -22961,20 +22235,11 @@ export type SubmenuProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -23754,14 +23019,6 @@ export type WebViewProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -23771,7 +23028,6 @@ export type WebViewProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -23823,20 +23079,11 @@ export type WebViewProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -24295,14 +23542,6 @@ export type TerminalProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -24312,7 +23551,6 @@ export type TerminalProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -24364,20 +23602,11 @@ export type TerminalProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -25271,14 +24500,6 @@ export type SlotProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -25288,7 +24509,6 @@ export type SlotProps = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -25340,20 +24560,11 @@ export type SlotProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -25869,14 +25080,6 @@ export type EachOptions = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -25886,7 +25089,6 @@ export type EachOptions = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -25938,20 +25140,11 @@ export type EachOptions = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -26384,14 +25577,6 @@ export type PresenceOptions = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
-<<<<<<< HEAD
-	-- Pressing it (or what inside takes no focus) leaves keyboard focus
-	-- where it is, as a web page's `mousedown` with `preventDefault`: a
-	-- suggestion row under a search field keeps the caret in the field.
-	keep_focus: Props_keep_focus,
-	secondary_passes: Props_secondary_passes,
-||||||| d919995ea
-=======
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -26401,7 +25586,6 @@ export type PresenceOptions = {
 	-- or menu item takes one (a field recording a shortcut). As focus
 	-- leaves, shortcuts work again.
 	capture_keys: Props_capture_keys,
->>>>>>> v0.4.1
 	-- What assistive technology takes it for (ARIA's `role`), instead of
 	-- what it is: a clickable row as an "option", a row of buttons as a
 	-- "toolbar". It keeps what it does.
@@ -26453,20 +25637,11 @@ export type PresenceOptions = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
-<<<<<<< HEAD
-	-- HTML's inert: the node and everything in it, handlers included, are
-	-- absent for input. The pointer reaches what is under it and nothing in
-	-- it takes focus: a closed panel left mounted while it fades out. A state
-	-- or function follows.
-	inert: Props_inert,
-||||||| d919995ea
-=======
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
->>>>>>> v0.4.1
 	window_drag: Props_window_drag,
 	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
 	-- a stable point the app declares.
@@ -27134,23 +26309,6 @@ declare ui: {
 	open_files: (opts: FilePickerOptions?) -> Promise<{ File }>,
 	-- Where the user chooses to save: a promise of a `File`, or nil.
 	save_file: (opts: FilePickerOptions?) -> Promise<File?>,
-<<<<<<< HEAD
-	-- A file the user picked, read as text off the main thread: a promise.
-	read_file: (file: File | string) -> Promise<string>,
-	-- Write `text` to a file the user picked (beside it, then over it).
-	write_file: (file: File | string, text: string) -> Promise<nil>,
-	-- The window as the user sees it, native views (web pages) included,
-	-- as a `Bitmap` in device pixels (nil where the platform can't take
-	-- one): a promise, as the window server composites it and its pixels
-	-- are read off the main thread (about 40 ms on macOS). Show it with a
-	-- shader fill (`bg_shader` with `bg_image` a state holding it).
-	window_snapshot: () -> Promise<Bitmap?>,
-||||||| d919995ea
-	-- A file the user picked, read as text off the main thread: a promise.
-	read_file: (file: File | string) -> Promise<string>,
-	-- Write `text` to a file the user picked (beside it, then over it).
-	write_file: (file: File | string, text: string) -> Promise<nil>,
-=======
 	-- A folder the user picks: a promise of its handle, or nil if they cancel.
 	-- Only this makes a `Folder`, and it reaches nothing outside what was picked.
 	-- `remember` asks the host to keep it past the run under that key.
@@ -27185,7 +26343,6 @@ declare ui: {
 	-- A .zip into a file the user picked (`ui.save_file`), one entry at a
 	-- time, so the whole archive is never held: see `Zip`.
 	zip: (file: File | string) -> Zip,
->>>>>>> v0.4.1
 	-- What the app was launched with after its script (`zgx-run app/
 	-- notes.txt` gives `{ "notes.txt" }`).
 	args: { string },

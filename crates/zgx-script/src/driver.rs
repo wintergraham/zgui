@@ -418,14 +418,8 @@ impl<'a> Logical<'a> {
     }
 }
 
-<<<<<<< HEAD
-fn describe(ui: &Ui, node: NodeId) -> String {
-    ui.refresh_names();
-||||||| d919995ea
-fn describe(ui: &Ui, node: NodeId) -> String {
-=======
 pub(crate) fn describe(ui: &Ui, node: NodeId) -> String {
->>>>>>> v0.4.1
+    ui.refresh_names();
     let scene = ui.scene.borrow();
     let semantics = ui.semantics.borrow();
     let mut out = format!("@{}", number(node));
@@ -984,10 +978,6 @@ pub fn tree(
     from: Option<NodeId>,
     options: &TreeOptions,
 ) -> (Vec<Line>, usize) {
-<<<<<<< HEAD
-    ui.refresh_names();
-||||||| d919995ea
-=======
     let (lines, hidden) = tree_lines(ui, handle, from, options);
     (lines.into_iter().map(|l| l.line).collect(), hidden)
 }
@@ -999,7 +989,7 @@ pub fn tree_lines(
     from: Option<NodeId>,
     options: &TreeOptions,
 ) -> (Vec<TreeLine>, usize) {
->>>>>>> v0.4.1
+    ui.refresh_names();
     let scene = ui.scene.borrow();
     let semantics = ui.semantics.borrow();
     let focused = ui.input.focused();
@@ -1402,6 +1392,7 @@ pub(crate) fn controls_where(
     keep: impl Fn(&Scene, NodeId) -> bool,
     foreign: impl Fn(NodeId) -> bool,
 ) -> Vec<Control> {
+    ui.refresh_names();
     let scene = ui.scene.borrow();
     let semantics = ui.semantics.borrow();
     let focused = ui.input.focused();

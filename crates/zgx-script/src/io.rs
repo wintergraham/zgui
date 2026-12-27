@@ -271,15 +271,6 @@ fn off_thread(
     Ok(PromiseUd(promise))
 }
 
-<<<<<<< HEAD
-/// Installs `ui.clipboard` (text and images), `ui.open_files`, `ui.save_file`, `ui.read_file`,
-/// `ui.write_file` and `ui.window_snapshot`. `clipboard` and `files` are false for a plugin the
-/// host did not grant them, `snapshot` for one not granted web pages (a snapshot holds theirs).
-||||||| d919995ea
-/// Installs `ui.clipboard` (text and images), `ui.open_files`, `ui.save_file`, `ui.read_file`
-/// and `ui.write_file`. `clipboard` and `files` are false for a plugin the
-/// host did not grant them.
-=======
 /// The largest font file `ui.load_font` reads: what `FontData` takes.
 const FONT_LIMIT: u64 = 64 * 1024 * 1024;
 
@@ -365,48 +356,36 @@ pub(crate) fn pasted_files(lua: &Lua) -> mlua::Result<mlua::Value> {
 const WRITE_LIMIT: usize = 256 << 20;
 
 /// Installs `ui.clipboard` (text and images), `ui.open_files`, `ui.save_file`, `ui.read_file`,
-/// `ui.write_file` and `ui.load_font`.
->>>>>>> v0.4.1
+/// `ui.write_file`, `ui.load_font` and `ui.window_snapshot`.
 pub(crate) fn install(
     lua: &Lua,
     ui: &Table,
     shared: SharedPlatform,
     picked: Picked,
-<<<<<<< HEAD
-    clipboard: bool,
-    files: bool,
-    snapshot: bool,
-||||||| d919995ea
-    clipboard: bool,
-    files: bool,
-=======
->>>>>>> v0.4.1
 ) -> mlua::Result<()> {
     {
         let shared = shared.clone();
         ui.set(
-<<<<<<< HEAD
+            "load_font",
+            lua.create_function(move |lua, src: mlua::Value| load_font(lua, src, shared.clone()))?,
+        )?;
+    }
+    {
+        let shared = shared.clone();
+        ui.set(
             "window_snapshot",
             // A promise: the window server composites the window (native
             // views included) and its pixels are read off the main thread.
             lua.create_function(move |lua, ()| {
-                if !snapshot {
-                    return Err(denied("ui.window_snapshot", "Web"));
-                }
                 let taking = platform(&shared, "ui.window_snapshot")?.0.window_snapshot();
                 let promise = pending(lua, "window_snapshot".into())?;
-                settle_with(lua, &promise, async move {
+                settle_with(lua, &promise, crate::errors::Kind::Io, async move {
                     Ok(taking
                         .await
                         .map_or(Value::Nil, |image| Value::Image(Arc::new(image))))
                 })?;
                 Ok(PromiseUd(promise))
             })?,
-||||||| d919995ea
-=======
-            "load_font",
-            lua.create_function(move |lua, src: mlua::Value| load_font(lua, src, shared.clone()))?,
->>>>>>> v0.4.1
         )?;
     }
     let board = lua.create_table()?;

@@ -100,20 +100,11 @@ pub(crate) struct Watch {
     /// collector a turn, and a loop of them between host calls would fill
     /// the VM with garbage until the limit failed the script.
     collect_at: Cell<usize>,
-<<<<<<< HEAD
-    /// The allocator passed `collect_at` (its alarm, `on_memory`) and the
-    /// interrupt has not finished collecting since: the interrupt collects
-    /// at its next check, and stays set until a cycle has run.
-||||||| d919995ea
-    /// The allocator passed `collect_at` (its alarm, `on_memory`): the
-    /// interrupt collects at its next check.
-=======
     /// The allocator passed its alarm (`on_memory`): at `collect_at`, or past
     /// `GC_TIGHT_FROM` with the collector's goal Luau's own. The interrupt
-    /// looks at its next check.
->>>>>>> v0.4.1
+    /// looks at its next check, and for `collect_at` stays set until a
+    /// collection cycle has run.
     collect: Cell<bool>,
-<<<<<<< HEAD
     /// When the cycle's next piece may run: a check collecting holds off
     /// until then (`GC_SPACING`), so one frame holds a piece or two, not
     /// the burst back to back that a call's many checks would give it.
@@ -122,8 +113,6 @@ pub(crate) struct Watch {
     /// Collection steps the interrupt has run (a test counts them).
     #[cfg(test)]
     steps: Cell<u64>,
-||||||| d919995ea
-=======
     /// The collector's goal past `GC_TIGHT_FROM`, if the host asked for one
     /// (`ScriptHost::large_heap_goal`): with none, nothing here changes it.
     large_goal: Option<c_int>,
@@ -151,7 +140,6 @@ pub(crate) fn collector_goal_for(used: usize, tight: bool, large: c_int) -> Opti
         true if used < GC_TIGHT_FROM * 3 / 4 => Some(GC_GOAL_DEFAULT),
         _ => None,
     }
->>>>>>> v0.4.1
 }
 /// Maximum heap growth before triggering an incremental collection cycle, even
 /// when the hard memory limit is large (e.g. 1 GiB for app scripts). Keeps
@@ -200,7 +188,9 @@ impl Watch {
         unsafe { ffi::lua_gc(state, ffi::LUA_GCSETGOAL, goal) };
     }
     /// The allocator's alarm: at `collect_at` if there is a limit, and past
-    /// `GC_TIGHT_FROM` while the goal is Luau's own; the lower of the two.
+    /// `GC_TIGHT_FROM` while the goal is Luau's own; the lower of the two,
+    /// the goal's first where they are the same (`MAX_GC_GROWTH` puts the
+    /// first collection of a large limit there).
     fn set_memory_alarm(&self) {
         // A watch kept past its VM (by a meter) sets nothing.
         if !self.alive.get() {
@@ -213,7 +203,7 @@ impl Watch {
             (a, b) => a.or(b),
         };
         self.alarm_tightens
-            .set(tighten.is_some() && at == tighten && collect.is_none_or(|c| c > GC_TIGHT_FROM));
+            .set(tighten.is_some() && at == tighten && collect.is_none_or(|c| c >= GC_TIGHT_FROM));
         let alarm = at.map(|_| mlua::MemoryAlarm {
             call: on_memory,
             data: std::ptr::from_ref(self).cast(),
@@ -357,7 +347,6 @@ struct Watchdog {
 /// budget is spent. Only a call running almost its whole budget runs its
 /// last moments with the interrupt set.
 const EARLY: u64 = 5_000_000;
-<<<<<<< HEAD
 /// One incremental collection step's size (`LUA_GCSTEP`, in KB): small
 /// enough that a single step's work stays a fraction of a millisecond on
 /// the heaps scripts hold.
@@ -375,8 +364,6 @@ const GC_BUDGET: Duration = Duration::from_micros(700);
 /// `collect_at` gives it. A heap closing on the limit does not wait
 /// (the check ignores the spacing within the last eighth of it).
 const GC_SPACING: Duration = Duration::from_millis(8);
-||||||| d919995ea
-=======
 /// In the browser, how many interrupt checks one in looks at most
 /// (`check`): where safepoints are quick.
 #[cfg(target_arch = "wasm32")]
@@ -558,7 +545,6 @@ fn pace(now: Instant) -> (Option<Instant>, u32) {
         (last, stride)
     })
 }
->>>>>>> v0.4.1
 impl Watchdog {
     /// The process's watchdog.
     fn get() -> &'static Watchdog {
@@ -1226,16 +1212,12 @@ fn install_on(
         live: Cell::new(0),
         collect_at: Cell::new(next_collect_at(0, limit)),
         collect: Cell::new(false),
-<<<<<<< HEAD
         next_collect: Cell::new(Instant::now()),
         #[cfg(test)]
         steps: Cell::new(0),
-||||||| d919995ea
-=======
         large_goal,
         tight: Cell::new(false),
         alarm_tightens: Cell::new(false),
->>>>>>> v0.4.1
     });
     watch.set_memory_alarm();
     if let Some(watchdog) = watchdog {
@@ -1445,18 +1427,15 @@ unsafe fn check(state: *mut ffi::lua_State, memory_alarm: bool) -> Verdict {
         return Verdict::Continue;
     };
     let limit = watch.limit.get();
-<<<<<<< HEAD
-    if limit == 0 {
-        watch.collect.set(false);
-    } else if watch.collect.get() {
-        // SAFETY: the counts read the VM's totals.
-        let used = |state| unsafe {
-            ffi::lua_gc(state, ffi::LUA_GCCOUNT, 0) as usize * 1024
-                + ffi::lua_gc(state, ffi::LUA_GCCOUNTB, 0) as usize
-        };
+    // SAFETY: the counts read the VM's totals.
+    let used = |state| unsafe {
+        ffi::lua_gc(state, ffi::LUA_GCCOUNT, 0) as usize * 1024
+            + ffi::lua_gc(state, ffi::LUA_GCCOUNTB, 0) as usize
+    };
+    if watch.collect.get() && !watch.alarm_tightens.get() {
         // A full collection of a large heap takes milliseconds inside the
-        // running call — a visible hitch in a frame — so it runs in
-        // bounded pieces: `GC_STEP` of incremental work at a time, at most
+        // running call, a visible hitch in a frame, so it runs in bounded
+        // pieces: `GC_STEP` of incremental work at a time, at most
         // `GC_BUDGET` of it a check, and a check waits `GC_SPACING` after
         // the last piece before the next (without it a call's many checks
         // would run the pieces back to back, the whole cycle again inside
@@ -1464,19 +1443,21 @@ unsafe fn check(state: *mut ffi::lua_State, memory_alarm: bool) -> Verdict {
         // set (`collect` left set) until the cycle ends. A heap within an
         // eighth of the limit cannot wait for the beat: pieces then run
         // at every check, as the whole collection once did.
-        if Instant::now() >= watch.next_collect.get()
+        if limit == 0 {
+            watch.collect.set(false);
+        } else if Instant::now() >= watch.next_collect.get()
             || used(state) >= limit.saturating_sub(limit / 8)
         {
-            // SAFETY: the steps run at a safepoint, where the VM has
-            // saved its frame and keeps the thread's top above every live
-            // register, as they do for the collection steps its own
-            // instructions take. They raise no error (a collection only
-            // frees and shrinks). The collector may run userdata
-            // destructors (Rust drops), as any allocation's step may; no
-            // borrow of `WATCHES` is held meanwhile, so one dropping an
-            // `Installed` is fine.
             let until = Instant::now() + GC_BUDGET;
             let done = loop {
+                // SAFETY: the steps run at a safepoint, where the VM has
+                // saved its frame and keeps the thread's top above every live
+                // register, as they do for the collection steps its own
+                // instructions take. They raise no error (a collection only
+                // frees and shrinks). The collector may run userdata
+                // destructors (Rust drops), as any allocation's step may; no
+                // borrow of `WATCHES` is held meanwhile, so one dropping an
+                // `Installed` is fine.
                 let done = unsafe { ffi::lua_gc(state, ffi::LUA_GCSTEP, GC_STEP) } != 0;
                 #[cfg(test)]
                 watch.steps.set(watch.steps.get() + 1);
@@ -1490,52 +1471,11 @@ unsafe fn check(state: *mut ffi::lua_State, memory_alarm: bool) -> Verdict {
                 let live = used(state);
                 watch.live.set(live);
                 watch.collect_at.set(next_collect_at(live, limit));
+                // SAFETY: as above, at a safepoint.
+                unsafe { watch.steer_goal(state, live) };
                 watch.set_memory_alarm();
             }
         }
-||||||| d919995ea
-    if watch.collect.replace(false) && limit > 0 {
-        // SAFETY: the counts read the VM's totals. The full collection runs
-        // at a safepoint, where the VM has saved its frame and keeps the
-        // thread's top above every live register, as it does for the
-        // collection steps its own instructions take. Neither raises an
-        // error (a collection only frees and shrinks). The collector may run
-        // userdata destructors (Rust drops), as any allocation's step may;
-        // no borrow of `WATCHES` is held meanwhile, so one dropping an
-        // `Installed` is fine.
-        let used = |state| unsafe {
-            ffi::lua_gc(state, ffi::LUA_GCCOUNT, 0) as usize * 1024
-                + ffi::lua_gc(state, ffi::LUA_GCCOUNTB, 0) as usize
-        };
-        unsafe { ffi::lua_gc(state, ffi::LUA_GCCOLLECT, 0) };
-        let live = used(state);
-        watch.live.set(live);
-        watch.collect_at.set(live + limit.saturating_sub(live) / 2);
-        watch.set_memory_alarm();
-=======
-    // SAFETY: the counts read the VM's totals.
-    let used = |state| unsafe {
-        ffi::lua_gc(state, ffi::LUA_GCCOUNT, 0) as usize * 1024
-            + ffi::lua_gc(state, ffi::LUA_GCCOUNTB, 0) as usize
-    };
-    if watch.collect.get() && !watch.alarm_tightens.get() && limit > 0 {
-        watch.collect.set(false);
-        // SAFETY: the full collection runs at a safepoint, where the VM has
-        // saved its frame and keeps the thread's top above every live
-        // register, as it does for the collection steps its own instructions
-        // take. Neither raises an
-        // error (a collection only frees and shrinks). The collector may run
-        // userdata destructors (Rust drops), as any allocation's step may;
-        // no borrow of `WATCHES` is held meanwhile, so one dropping an
-        // `Installed` is fine.
-        unsafe { ffi::lua_gc(state, ffi::LUA_GCCOLLECT, 0) };
-        let live = used(state);
-        watch.live.set(live);
-        watch.collect_at.set(live + limit.saturating_sub(live) / 2);
-        // SAFETY: as above, at a safepoint.
-        unsafe { watch.steer_goal(state, live) };
-        watch.set_memory_alarm();
->>>>>>> v0.4.1
     }
     // In the browser, once this VM's pending memory collection is serviced,
     // downgrade its VM-local `Hook::Memory` back to `Hook::Normal` (if a
@@ -1674,7 +1614,6 @@ mod tests {
         assert!(set(), "a pending collection keeps it set past a call's end");
     }
 
-<<<<<<< HEAD
     /// The collection the memory alarm asks for runs in bounded steps over
     /// as many checks as it takes, not one pause inside the call: a cycle
     /// over a heap this size takes more than one step, and `live` is
@@ -1685,8 +1624,8 @@ mod tests {
         let limit = 8 << 20;
         lua.set_memory_limit(limit).unwrap();
         let deadline: Rc<Cell<Option<Deadline>>> = Rc::default();
-        let installed = install(&lua, deadline, limit);
-        installed.publish(Some(Deadline::start(Duration::from_secs(60))));
+        let installed = install(&lua, Some(deadline), limit, None);
+        installed.publish(Deadline::start(Duration::from_secs(60)).due());
         // Growth past `collect_at` (kept alive, so it is not collected
         // back under it): the alarm sets the interrupt, whose checks step
         // the collector.
@@ -1701,7 +1640,7 @@ mod tests {
                 break;
             }
             std::thread::sleep(GC_SPACING + Duration::from_millis(2));
-            installed.publish(Some(Deadline::start(Duration::from_secs(60))));
+            installed.publish(Deadline::start(Duration::from_secs(60)).due());
             lua.load("for i = 1, 2000 do local t = { i } end")
                 .exec()
                 .unwrap();
@@ -1718,14 +1657,18 @@ mod tests {
         // The next alarm is halfway from the live heap to the limit, not at
         // the live heap itself (which would start the next cycle at once).
         let (live, at) = (installed.watch.live.get(), installed.watch.collect_at.get());
-        assert_eq!(at, live + (limit - live) / 2, "the alarm set halfway up again");
+        assert_eq!(
+            at,
+            live + (limit - live) / 2,
+            "the alarm set halfway up again"
+        );
         assert!(
             installed.watch.steps.get() > 1,
             "a cycle took several steps: {} step(s)",
             installed.watch.steps.get()
         );
-||||||| d919995ea
-=======
+    }
+
     /// The goal Luau holds for `installed`'s VM, in percent (read by setting
     /// it back as it was, between calls).
     fn luau_goal(installed: &Installed) -> c_int {
@@ -1832,13 +1775,17 @@ mod tests {
             .exec()
             .unwrap();
         assert!(lua.used_memory() > GC_TIGHT_FROM);
-        assert!(!installed.watch.collect.get(), "no alarm at the line");
+        // (The alarm that went off there is `collect_at`'s: growth is capped
+        // at `MAX_GC_GROWTH`, the same 32 MiB.)
+        assert!(
+            !installed.watch.alarm_tightens.get(),
+            "no alarm for the goal at the line"
+        );
         installed.publish(None);
         assert!(!installed.goal_is_tight());
         assert_eq!(luau_goal(&installed), GC_GOAL_DEFAULT);
         installed.heap_settled(lua.used_memory());
         assert_eq!(luau_goal(&installed), GC_GOAL_DEFAULT);
->>>>>>> v0.4.1
     }
 
     /// With no call running the watchdog parks for good: an idle app wakes

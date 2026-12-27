@@ -159,36 +159,12 @@ pub(crate) fn animate(
         )
     };
     let autoplay = timing.autoplay;
-<<<<<<< HEAD
-    // Weak: the script holds the clip, so a clip holding the script's state
-    // would keep a replaced script running for as long as it was held.
-    let (weak, engine, own) = (lua.weak(), ctx.engine.clone(), params.clone());
-||||||| d919995ea
-    let (lua2, engine, own) = (lua.clone(), ctx.engine.clone(), params.clone());
-=======
     // The state through the clip's owner: a clip lives in the state (its
     // userdata), and a handle of its own there would keep it from closing.
     let engine = ctx.engine.clone();
->>>>>>> v0.4.1
     let builder: super::engine::Builder = Box::new(move |clip| {
-<<<<<<< HEAD
-        let params = &own;
-        let ctx = Ctx {
-            lua: weak.try_upgrade().ok_or("script unloaded")?,
-            vm: clip.owner.upgrade().ok_or("script unloaded")?,
-            engine: engine.clone(),
-        };
-||||||| d919995ea
-        let params = &own;
-        let ctx = Ctx {
-            lua: lua2.clone(),
-            vm: clip.owner.upgrade().ok_or("script unloaded")?,
-            engine: engine.clone(),
-        };
-=======
         let vm = clip.owner.vm().ok_or("script unloaded")?;
         let ctx = Ctx::of(vm, engine.clone());
->>>>>>> v0.4.1
         let targets = targets(&ctx, targets_value.clone())?;
         let compiled = build::compile(&ctx, &targets, &Params::new(&own, None), &|_, _, _| None)?;
         *clip.tracks.borrow_mut() = compiled.tracks;
@@ -245,30 +221,10 @@ fn timeline(lua: &Lua, params: Option<Table>) -> mlua::Result<ClipUd> {
     let p = Params::new(&own, None);
     let timing = build::timing(&ctx, &p).map_err(rt)?;
     let autoplay = timing.autoplay;
-<<<<<<< HEAD
-    let (weak, engine) = (lua.weak(), ctx.engine.clone());
-||||||| d919995ea
-    let (lua2, engine) = (lua.clone(), ctx.engine.clone());
-=======
     let engine = ctx.engine.clone();
->>>>>>> v0.4.1
     let builder: super::engine::Builder = Box::new(move |clip| {
-<<<<<<< HEAD
-        let ctx = Ctx {
-            lua: weak.try_upgrade().ok_or("script unloaded")?,
-            vm: clip.owner.upgrade().ok_or("script unloaded")?,
-            engine: engine.clone(),
-        };
-||||||| d919995ea
-        let ctx = Ctx {
-            lua: lua2.clone(),
-            vm: clip.owner.upgrade().ok_or("script unloaded")?,
-            engine: engine.clone(),
-        };
-=======
         let vm = clip.owner.vm().ok_or("script unloaded")?;
         let ctx = Ctx::of(vm, engine.clone());
->>>>>>> v0.4.1
         let ops = std::mem::take(&mut *clip.ops.borrow_mut());
         let defaults = clip.defaults.borrow().clone();
         let result = build::build_timeline(&ctx, clip, &ops, defaults.as_ref());

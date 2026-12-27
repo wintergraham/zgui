@@ -2049,6 +2049,7 @@ impl Lowering {
             depth: std::cell::Cell::new(self.depth.get()),
             #[cfg(feature = "components")]
             commands: self.commands.clone(),
+            natives: self.natives.clone(),
         })
     }
 }
@@ -3557,13 +3558,7 @@ fn build_scoped_seeing(
         cx.retain(resource);
     }
     let mounted: Vec<mlua::Function> = scope.mounted.borrow_mut().drain(..).collect();
-<<<<<<< HEAD
-    let view = built(vm, f, result, low);
-||||||| d919995ea
-    let view = built(vm, result, low);
-=======
     let view = built(vm, result, low, role, f);
->>>>>>> v0.4.1
     if mounted.is_empty() {
         return view;
     }
@@ -3791,46 +3786,6 @@ fn web_view_of(spec: &crate::node::WebSpec, vm: &Rc<Vm>, low: &Rc<Lowering>) -> 
     })
 }
 
-<<<<<<< HEAD
-/// Builds a node script function `f` returned. A wrong return names `f` by
-/// where it is defined: the error surfaces when the view builds, long after
-/// the script line that set it up, so without it there is nothing to search.
-fn built(vm: &Rc<Vm>, f: &mlua::Function, result: mlua::Result<mlua::Value>, low: &Rc<Lowering>) -> View {
-    let site = || {
-        let info = f.info();
-        match (info.short_src, info.line_defined) {
-            (Some(src), Some(line)) => format!("{src}:{line}: "),
-            _ => String::new(),
-        }
-    };
-    match result.and_then(|v| match v {
-        mlua::Value::UserData(ud) => ud.borrow::<NodeUd>().map(|n| n.0.clone()),
-        mlua::Value::Nil => Err(mlua::Error::runtime(format!(
-            "{}the function defined here returned nothing; return a ui node (`ui.div {{}}` for an empty one)",
-            site()
-        ))),
-        other => Err(mlua::Error::runtime(format!(
-            "{}the function defined here returned {}; expected a ui node",
-            site(),
-            other.type_name()
-        ))),
-    }) {
-        Ok(node) => lower(&node, low),
-||||||| d919995ea
-/// Builds a node a script function returned.
-fn built(vm: &Rc<Vm>, result: mlua::Result<mlua::Value>, low: &Rc<Lowering>) -> View {
-    match result.and_then(|v| match v {
-        mlua::Value::UserData(ud) => ud.borrow::<NodeUd>().map(|n| n.0.clone()),
-        mlua::Value::Nil => Err(mlua::Error::runtime(
-            "the function returned nothing; return a ui node",
-        )),
-        other => Err(mlua::Error::runtime(format!(
-            "expected a ui node, got {}",
-            other.type_name()
-        ))),
-    }) {
-        Ok(node) => lower(&node, low),
-=======
 /// Where `hook` was added, as an error leads with it (`app.luau:12: `):
 /// nothing if the line wasn't known.
 fn site_of(hook: &crate::node::HookContribution) -> String {
@@ -3865,7 +3820,6 @@ fn built(
             Err(_) => not_a_node(vm, role, f, mlua::Value::UserData(ud.clone())),
         },
         Ok(other) => not_a_node(vm, role, f, other),
->>>>>>> v0.4.1
         Err(error) => {
             vm.report_as(error, role, f);
             div()
@@ -3903,15 +3857,11 @@ fn kind_view(
             horizontal,
             follow,
             scrollbar,
-<<<<<<< HEAD
             stretch,
-||||||| d919995ea
-=======
             contain,
             wheel_across,
             paging,
             padding,
->>>>>>> v0.4.1
         } => {
             let offset = match offset {
                 Some(offset) => bridge(need(&mut cx), offset, number, |x| Value::Num(x as f64)),
@@ -3926,7 +3876,6 @@ fn kind_view(
                 scroll(offset)
             };
             let view = view.follow_end(*follow);
-<<<<<<< HEAD
             // Told only: nothing the script sets moves the stretch.
             let view = match stretch {
                 Some(out) => {
@@ -3944,12 +3893,6 @@ fn kind_view(
                 }
                 None => view,
             };
-            if *scrollbar {
-                view.scrollbar(true)
-||||||| d919995ea
-            if *scrollbar {
-                view.scrollbar(true)
-=======
             let view = if *contain {
                 view.overscroll_contain()
             } else {
@@ -3967,7 +3910,6 @@ fn kind_view(
             };
             if let Some(spec) = scrollbar {
                 with_scrollbar(view, spec, vm)
->>>>>>> v0.4.1
             } else {
                 view
             }
@@ -4032,7 +3974,6 @@ fn kind_view(
         Kind::Host(name) => crate::host_views::view(name),
         Kind::Portable { key, child } => zgx::compose::portable(key.clone(), shown(child, low)),
         Kind::Terminal(term) => zgx::terminal::terminal(term),
-<<<<<<< HEAD
         Kind::Native(key) => {
             let (key, vm, natives) = (resolve_owned(key), vm.clone(), low.natives.clone());
             zgx::web_view::native_view_when(move || {
@@ -4045,12 +3986,9 @@ fn kind_view(
                     .ok_or_else(|| format!("Native view · {key} (not provided)"))
             })
         }
-||||||| d919995ea
-=======
         #[cfg(feature = "scene3d")]
         Kind::Scene3d(spec) => crate::scene3d::lower(spec, vm, &low.assets, need(&mut cx)),
         Kind::Glass(spec) => glass_of(spec, vm),
->>>>>>> v0.4.1
         Kind::Canvas(draw, options) => {
             let (draw, vm) = (draw.clone(), vm.clone());
             let theme = match cx.as_deref().map(Context::theme) {
@@ -4936,8 +4874,8 @@ fn build(
     styled(view, node, vm, low, cx, element);
 }
 
-/// `window_drag` and `focus_on_press`, rare: apart from the node's common
-/// path.
+/// `window_drag`, `focus_on_press` (`keep_focus`) and `secondary_passes`,
+/// rare: apart from the node's common path.
 #[cold]
 #[inline(never)]
 fn press_flagged(mut view: View, flags: u8) -> View {
@@ -4946,6 +4884,9 @@ fn press_flagged(mut view: View, flags: u8) -> View {
     }
     if flags & crate::node::WINDOW_DRAG != 0 {
         view = view.window_drag();
+    }
+    if flags & crate::node::SECONDARY_PASSES != 0 {
+        view = view.secondary_passes(true);
     }
     view
 }
@@ -4977,32 +4918,21 @@ fn styled(
     // Kept by the node's reactive style for its life. Its first entry takes
     // room for one (`fitted`), not four: most have one.
     let mut dynamic = Vec::new();
-<<<<<<< HEAD
+    // The node's handle, for its loops: they rest while it is out of sight.
     let mut loop_target: Option<Rc<OnceCell<NodeHandle>>> = None;
-||||||| d919995ea
-=======
     // An animated `x` or `y` lands on whole pixels.
     let mut snap = false;
->>>>>>> v0.4.1
     for (prop, source) in &node.props {
         match source {
             Source::Lit(lit) => statics.push((*prop, lit.clone())),
             Source::Anim(spec) => {
-<<<<<<< HEAD
+                snap |= matches!(prop, Prop::X | Prop::Y);
                 let target = spec
                     .source
                     .is_none()
                     .then(|| loop_target.get_or_insert_with(Rc::default).clone());
                 let scalar = anim::drive(need(&mut cx), spec, *prop, target);
-                dynamic.push((*prop, resolve_owned(source), Some(scalar)));
-||||||| d919995ea
-                let scalar = anim::drive(need(&mut cx), spec);
-                dynamic.push((*prop, resolve_owned(source), Some(scalar)));
-=======
-                snap |= matches!(prop, Prop::X | Prop::Y);
-                let scalar = anim::drive(need(&mut cx), spec);
                 fitted(&mut dynamic).push((*prop, resolve_owned(source), Some(scalar)));
->>>>>>> v0.4.1
             }
             _ => fitted(&mut dynamic).push((*prop, resolve_owned(source), None)),
         }
@@ -5120,7 +5050,18 @@ fn styled(
         || node.a11y.is_some()
     {
         moved_through(view, |view| {
-            styled_rest(view, snap, dynamic, bg_image, node, vm, low, cx, element)
+            styled_rest(
+                view,
+                snap,
+                dynamic,
+                bg_image,
+                loop_target,
+                node,
+                vm,
+                low,
+                cx,
+                element,
+            )
         });
     }
 }
@@ -5135,6 +5076,7 @@ fn styled_rest(
     snap: bool,
     dynamic: Vec<(Prop, Owned, Option<Signal<f32>>)>,
     bg_image: Option<BgImage>,
+    loop_target: Option<Rc<OnceCell<NodeHandle>>>,
     node: &Rc<Node>,
     vm: &Rc<Vm>,
     low: &Rc<Lowering>,
@@ -5245,10 +5187,6 @@ fn styled_rest(
                     }
                 }
             };
-<<<<<<< HEAD
-            // A path, or a bitmap itself (a state holding one).
-||||||| d919995ea
-=======
             let styles = match layer.as_deref() {
                 Some((shader, params, bleed, reach)) => {
                     let animated = element
@@ -5270,13 +5208,12 @@ fn styled_rest(
             let Some((bg_image, shader, params_only, pictures)) = extras.as_deref() else {
                 return styles;
             };
->>>>>>> v0.4.1
-            let image = bg_image.as_ref().and_then(|(src, fit, low)| {
-                match picture_of(src, &vm)? {
+            let image = bg_image
+                .as_ref()
+                .and_then(|(src, fit, low)| match picture_of(src, &vm)? {
                     Picture::Path(path) => load_image(&vm, low, &path).map(|image| (image, *fit)),
                     Picture::Image(image) => Some((image, *fit)),
-                }
-            });
+                });
             // With a shader fill, the image is what the shader samples
             // (`zgx_image`), not a background of its own.
             let (styles, image) = match image {
@@ -5309,20 +5246,14 @@ fn styled_rest(
                                 styles.token(zgx::theme::Field::ShaderParam(slot as u8), *token);
                         }
                     }
-<<<<<<< HEAD
-                    match image {
+                    let styles = match image {
                         Some(image) => styles.bg_shader_image(fill.clone(), image),
                         None => styles.bg_shader(fill.clone()),
-                    }
-                    .shader_uniforms(uniforms)
-||||||| d919995ea
-                    styles.bg_shader(fill.clone()).shader_uniforms(uniforms)
-=======
+                    };
                     match driven {
-                        true => styles.bg_shader(fill.clone()),
-                        false => styles.bg_shader(fill.clone()).shader_uniforms(uniforms),
+                        true => styles,
+                        false => styles.shader_uniforms(uniforms),
                     }
->>>>>>> v0.4.1
                 }
                 None => match *params_only {
                     Some(params) => styles.shader_uniforms(
@@ -5445,25 +5376,15 @@ fn styled_rest(
         }
         None => {}
     }
-<<<<<<< HEAD
-    if let Some(inert) = &node.inert {
+    if let Some(inert) = &node.rare().inert {
         let (inert, vm) = (resolve_owned(inert), vm.clone());
         view =
             view.inert_when(move || resolve(&inert, Ty::Bool, None, &vm) == Some(Lit::Bool(true)));
     }
-    if node.keep_focus {
-        view = view.keeps_focus(true);
-    }
-    if node.secondary_passes {
-        view = view.secondary_passes(true);
-    }
-||||||| d919995ea
-=======
     // `sound =`: it plays on `ui` as the node is activated, before its
     // handler runs (a press, Enter or Space, assistive technology's).
     #[cfg(feature = "audio")]
     let sound = node.events().sound.clone();
->>>>>>> v0.4.1
     if let Some(handler) = &node.events().click {
         let (handler, vm, actions) = (handler.clone(), vm.clone(), low.actions.clone());
         #[cfg(feature = "audio")]
@@ -5488,21 +5409,6 @@ fn styled_rest(
     // The node's handle, for local pointer coordinates and elements: made
     // only for what reads it.
     let events = node.events();
-<<<<<<< HEAD
-    let handle: Option<Rc<OnceCell<NodeHandle>>> = loop_target.or_else(|| {
-        (element.is_some()
-            || events.any_input()
-            || events.any_drag()
-            || events.drag_preview.is_some())
-        .then(Rc::default)
-    });
-||||||| d919995ea
-    let handle: Option<Rc<OnceCell<NodeHandle>>> = (element.is_some()
-        || events.any_input()
-        || events.any_drag()
-        || events.drag_preview.is_some())
-    .then(Rc::default);
-=======
     // Zoomable: its zoom bound to the script's number state, read and
     // written there (no context of its own to bridge it).
     if let Some(zoom) = &events.zoomable {
@@ -5516,17 +5422,18 @@ fn styled_rest(
             }),
         );
     }
-    let handle: Option<Rc<OnceCell<NodeHandle>>> = (element.is_some()
-        || events.any_input()
-        || events.any_drag()
-        || events.drags().drag_preview.is_some())
-    .then(Rc::default);
->>>>>>> v0.4.1
+    let handle: Option<Rc<OnceCell<NodeHandle>>> = loop_target.or_else(|| {
+        (element.is_some()
+            || events.any_input()
+            || events.any_drag()
+            || events.drags().drag_preview.is_some())
+        .then(Rc::default)
+    });
     let handle_for = || handle.clone().expect("made for what reads it");
     // Drag first: its press arms the gesture before a press handler's
     // capture would leave it unarmed (a pressable row that is also a drag
     // source).
-    if events.any_drag() || events.drag_preview.is_some() {
+    if events.any_drag() || events.drags().drag_preview.is_some() {
         view = with_drag(view, node, vm, low, handle_for());
     }
     if events.any_input() {
@@ -5535,15 +5442,6 @@ fn styled_rest(
             view = with_rare(view, rare, vm, low, handle_for());
         }
     }
-<<<<<<< HEAD
-||||||| d919995ea
-    if events.any_drag() || events.drag_preview.is_some() {
-        view = with_drag(view, node, vm, low, handle_for());
-    }
-=======
-    if events.any_drag() || events.drags().drag_preview.is_some() {
-        view = with_drag(view, node, vm, low, handle_for());
-    }
     if let Some(guard) = events
         .rare
         .as_ref()
@@ -5551,7 +5449,6 @@ fn styled_rest(
     {
         view = link_guarded(view, guard.clone(), vm);
     }
->>>>>>> v0.4.1
     if let Some(style) = &node.events().context_menu_style {
         view = view.context_menu_style(apply_all(Styles::new(), style));
     }
@@ -5589,13 +5486,7 @@ fn styled_rest(
             let depth = if node.sizes_layout() { 2 } else { 0 };
             (node.rare().layout_id.clone(), timing, depth)
         });
-<<<<<<< HEAD
-        let (mount, resize, bounds, visible, vm) = (
-||||||| d919995ea
-        let (mount, resize, visible, vm) = (
-=======
-        let (mount, resize, visible, visible_margin, vm) = (
->>>>>>> v0.4.1
+        let (mount, resize, bounds, visible, visible_margin, vm) = (
             node.events().mount.clone(),
             node.events().resize.clone(),
             node.events().bounds.clone(),
@@ -5680,7 +5571,7 @@ fn styled_rest(
                         t.set("w", r.width)?;
                         t.set("h", r.height)?;
                         let el = vm.lua.create_userdata(ElementUd(element.clone()))?;
-                        vm.call::<()>(&f, (t, el))
+                        vm.call_as::<()>("the on_bounds handler", &f, (t, el))
                     };
                     if let Err(e) = vm.runtime.untracked(call) {
                         vm.report(e);
@@ -5825,17 +5716,14 @@ fn styled_rest(
         if a11y.hidden {
             view = view.accessible_hidden();
         }
-<<<<<<< HEAD
         if let Some(hidden) = &a11y.hidden_when {
             let (hidden, vm) = (resolve_owned(hidden), vm.clone());
             view = view.accessible_hidden_when(move || {
                 resolve(&hidden, Ty::Bool, None, &vm) == Some(Lit::Bool(true))
             });
-||||||| d919995ea
-=======
+        }
         if a11y.modal {
             view = view.accessible_modal();
->>>>>>> v0.4.1
         }
         if let Some(axis) = a11y.focus_group {
             view = view.focus_group(axis);
@@ -6167,39 +6055,6 @@ fn layout_ease(layout: &LayoutAnim) -> (crate::anime::ease::Ease, f64) {
     .resolve()
 }
 
-<<<<<<< HEAD
-thread_local! {
-    /// Layout boxes easing now: their scene, their content's node and the
-    /// tween. A box whose content changes because one inside it eases takes
-    /// each new size at once rather than easing after it, which would lag a
-    /// frame behind every step and (clipping) cut off what follows the inner
-    /// box until it caught up.
-    static EASING: std::cell::RefCell<Vec<(usize, zgx::scene::NodeId, std::rc::Weak<crate::anime::engine::Clip>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Whether a layout box inside `node` (not `node` itself) is easing now.
-fn inner_box_easing(
-    scene: &Rc<std::cell::RefCell<zgx::scene::Scene>>,
-    node: zgx::scene::NodeId,
-) -> bool {
-    let key = Rc::as_ptr(scene) as usize;
-    EASING.with(|easing| {
-        let mut easing = easing.borrow_mut();
-        easing.retain(|(_, _, clip)| {
-            clip.upgrade()
-                .is_some_and(|c| !c.is_completed() && !c.is_paused())
-        });
-        let scene = scene.borrow();
-        easing.iter().any(|(at, inner, _)| {
-            *at == key
-                && *inner != node
-                && scene.contains(*inner)
-                && scene.ancestors(*inner).any(|n| n == node)
-        })
-    })
-||||||| d919995ea
-=======
 /// A size-animated box while it is mounted (`layout_box`): its content, the
 /// content's laid-out size, and its ease, if one has run.
 struct LiveBox {
@@ -6269,7 +6124,6 @@ fn boxes_inside(outer: &LiveBox) -> Vec<Rc<LiveBox>> {
         .filter(|b| !inside.iter().any(|other| other.content.holds(&b.content)))
         .cloned()
         .collect()
->>>>>>> v0.4.1
 }
 
 /// Wraps `inner` in a box whose size follows the inner content's, animated.
@@ -6304,12 +6158,6 @@ pub(crate) fn layout_box(
         let (Some(sizes), Some((engine, owner))) = (handle.observe_size(), mover.engine()) else {
             return;
         };
-<<<<<<< HEAD
-        let (node, scene) = (handle.node(), handle.scene());
-        let last: std::cell::Cell<Option<(f32, f32)>> = Default::default();
-||||||| d919995ea
-        let last: std::cell::Cell<Option<(f32, f32)>> = Default::default();
-=======
         let last: Rc<std::cell::Cell<Option<(f32, f32)>>> = Default::default();
         let me = Rc::new(LiveBox {
             content: handle.clone(),
@@ -6321,7 +6169,6 @@ pub(crate) fn layout_box(
         // The boxes inside it that were moving as it last looked: one that
         // has just stopped (its last frame) is still the change's.
         let moving_before: std::cell::RefCell<Vec<std::rc::Weak<LiveBox>>> = Default::default();
->>>>>>> v0.4.1
         let runtime = engine.runtime.clone();
         let effect = runtime.effect(move || {
             let size = sizes.get();
@@ -6380,14 +6227,6 @@ pub(crate) fn layout_box(
                     let (dw, dh) = (size.0 - width, size.1 - height);
                     dw.abs() > 0.5 && dw * dh <= 0.
                 });
-<<<<<<< HEAD
-            // A box inside eases: follow it at once (see `EASING`).
-            let following = previous.is_some()
-                && scene
-                    .as_ref()
-                    .is_some_and(|scene| inner_box_easing(scene, node));
-||||||| d919995ea
-=======
             // Height corrections coming from virtualized rows measuring as an
             // ancestor list scrolls should snap rather than launch a 200 ms
             // layout tween that re-lays out every ancestor on 24 frames in a row.
@@ -6397,7 +6236,6 @@ pub(crate) fn layout_box(
                 && me
                     .content
                     .recently_scrolled(std::time::Duration::from_millis(120));
->>>>>>> v0.4.1
             for (on, prop, side, now, before) in [
                 (
                     grow_h,
@@ -6417,13 +6255,7 @@ pub(crate) fn layout_box(
                 if !on {
                     continue;
                 }
-<<<<<<< HEAD
-                if following || (reflowed && prop == Prop::Mb) {
-||||||| d919995ea
-                if reflowed && prop == Prop::Mb {
-=======
                 if (reflowed || scrolling) && prop == Prop::Mb {
->>>>>>> v0.4.1
                     snap.push((element.clone(), Property::Style(prop), V::Num(0.), None));
                     if clip {
                         snap.push((element.clone(), side, V::Num(0.), None));
@@ -6434,20 +6266,12 @@ pub(crate) fn layout_box(
                     // Entering grows from nothing; a first size otherwise holds.
                     None if enter => 0.,
                     None => continue,
-<<<<<<< HEAD
-                    // Under a hundredth of a point is rounding (text measured, a shrinking parent): chasing it
-                    // re-lays the box out each frame, and may never settle.
-                    Some(before) if (before - now).abs() < 0.01 => continue,
-||||||| d919995ea
-                    Some(before) if before == now => continue,
-=======
                     // Rounding (text measured again, a shrinking parent's
                     // share): easing it would lay the box out again each
                     // frame for nothing.
                     Some(before) if before == now || (before - now).abs() < EASED_SIZE_NOISE => {
                         continue;
                     }
->>>>>>> v0.4.1
                     Some(before) => before + current(prop).unwrap_or(0.),
                 };
                 let margin = (shown - now) as f64;
@@ -6467,22 +6291,7 @@ pub(crate) fn layout_box(
             }
             engine.set_now(from);
             let (ease, duration) = layout_ease(&layout);
-<<<<<<< HEAD
-            let clip = engine.tween(vm2.clone(), to, duration, ease, Default::default());
-            if let Some(scene) = &scene {
-                EASING.with(|easing| {
-                    easing.borrow_mut().push((
-                        Rc::as_ptr(scene) as usize,
-                        node,
-                        Rc::downgrade(&clip),
-                    ))
-                });
-            }
-||||||| d919995ea
-            engine.tween(vm2.clone(), to, duration, ease, Default::default());
-=======
             engine.tween(owner.clone(), to, duration, ease, Default::default());
->>>>>>> v0.4.1
         });
         handle.retain(effect);
     });
@@ -6739,35 +6548,6 @@ fn remote_status_in(
     });
     ready.get()
 }
-<<<<<<< HEAD
-fn load_image(vm: &Rc<Vm>, low: &Lowering, src: &str) -> Option<Arc<ImageData>> {
-    // No path is no picture (a field a script left empty), not the script's folder read as a file.
-    if src.is_empty() {
-        return None;
-    }
-    // The host's own images, followed as it replaces them.
-    if src.starts_with("host:") {
-        low.assets.hosted(src, &low.runtime).get();
-        return low.assets.images.borrow().get(src).cloned();
-    }
-    if let Some(image) = low.assets.images.borrow().get(src) {
-        return Some(image.clone());
-    }
-    if is_remote(src) {
-        remote_ready(vm, low, src, false);
-||||||| d919995ea
-fn load_image(vm: &Rc<Vm>, low: &Lowering, src: &str) -> Option<Arc<ImageData>> {
-    // The host's own images, followed as it replaces them.
-    if src.starts_with("host:") {
-        low.assets.hosted(src, &low.runtime).get();
-        return low.assets.images.borrow().get(src).cloned();
-    }
-    if let Some(image) = low.assets.images.borrow().get(src) {
-        return Some(image.clone());
-    }
-    if is_remote(src) {
-        remote_ready(vm, low, src, false);
-=======
 /// A node's background image: its source, fit and lowering.
 type BgImage = (Owned, ObjectFit, Rc<Lowering>);
 /// A node's shader fill: the shader, its parameters, the theme tokens bound
@@ -6813,7 +6593,6 @@ struct Pictures {
 fn pictures(node: &Node) -> Option<Box<Pictures>> {
     let rare = node.rare.as_deref()?;
     if rare.bg_layers.is_none() && rare.border_image.is_none() {
->>>>>>> v0.4.1
         return None;
     }
     let marked = node
@@ -7267,11 +7046,11 @@ fn with_events(
     let captures = press.is_some() && (moved.is_some() || release.is_some());
     let composing = events.composing.clone();
     let was_composing = Rc::new(std::cell::Cell::new(false));
-    // A primary press this node heard, until its release or cancel, and the
-    // pointer's last place it saw: a press the platform takes away still
-    // ends here (`PointerCancel` below).
-    let pressed = Rc::new(std::cell::Cell::new(false));
-    let last = Rc::new(std::cell::Cell::new((0f32, 0f32)));
+    // A primary press this node heard, until its release or cancel, and
+    // where the pointer was last during it: a press the platform takes away
+    // still ends here (`PointerCancel` below).
+    let mut pressed = false;
+    let mut pressed_at = (0_f32, 0_f32);
     let (vm, actions) = (vm.clone(), low.actions.clone());
     // Where the last move was, for the next one's `dx`, `dy`.
     let mut last: Option<(f32, f32)> = None;
@@ -7313,14 +7092,10 @@ fn with_events(
                 motion,
             )
         };
-<<<<<<< HEAD
+        let point = |x: f32, y: f32| point_with(x, y, None);
         // At the target it keeps the pointer at once; pressed through a
         // child with listeners of its own, from the first move unless the
         // child starts a drag (a draggable bar under its own controls).
-||||||| d919995ea
-=======
-        let point = |x: f32, y: f32| point_with(x, y, None);
->>>>>>> v0.4.1
         if captures
             && event.phase != EventPhase::Capture
             && matches!(
@@ -7348,8 +7123,8 @@ fn with_events(
                 y,
                 button: PointerButton::Primary,
             } => {
-                pressed.set(true);
-                last.set((*x, *y));
+                pressed = true;
+                pressed_at = (*x, *y);
                 if let (Some(h), Ok(p)) = (&press, point(*x, *y)) {
                     // The press's count: 2 for a double click's second.
                     let _ = p.set("clicks", event.click_count());
@@ -7361,12 +7136,11 @@ fn with_events(
                 y,
                 button: PointerButton::Primary,
             } => {
-                pressed.set(false);
+                pressed = false;
                 if let (Some(h), Ok(p)) = (&release, point(*x, *y)) {
                     run(h, &vm, &actions, p);
                 }
             }
-<<<<<<< HEAD
             // The platform took the press away: its release went to another
             // window (a web page's child window on Windows, found with no
             // button down any more), a menu's tracking or a window drag took
@@ -7375,32 +7149,24 @@ fn with_events(
             // pointer was last, or it would follow the pointer with no button
             // held.
             InputEvent::PointerCancel => {
-                if pressed.replace(false) {
-                    let (x, y) = last.get();
+                if std::mem::take(&mut pressed) {
+                    let (x, y) = pressed_at;
                     if let (Some(h), Ok(p)) = (&release, point(x, y)) {
                         let _ = p.set("cancelled", true);
                         run(h, &vm, &actions, p);
                     }
                 }
             }
-||||||| d919995ea
-=======
             // `dx`, `dy`: how far it moved since the last move heard, in
             // the window's points (the DOM's `movementX`).
->>>>>>> v0.4.1
             InputEvent::PointerMove { x, y } => {
-<<<<<<< HEAD
-                last.set((*x, *y));
-                if let (Some(h), Ok(p)) = (&moved, point(*x, *y)) {
-                    // Whether a press this node heard still holds: a move
-                    // without one only hovers.
-                    let _ = p.set("pressed", pressed.get());
-||||||| d919995ea
-                if let (Some(h), Ok(p)) = (&moved, point(*x, *y)) {
-=======
                 let (dx, dy) = last.map_or((0., 0.), |(lx, ly)| (x - lx, y - ly));
                 last = Some((*x, *y));
+                pressed_at = (*x, *y);
                 if let (Some(h), Ok(p)) = (&moved, point_with(*x, *y, Some((dx, dy, false)))) {
+                    // Whether a press this node heard still holds: a move
+                    // without one only hovers.
+                    let _ = p.set("pressed", pressed);
                     run(h, &vm, &actions, p);
                 }
             }
@@ -7409,7 +7175,7 @@ fn with_events(
             InputEvent::PointerMotion { dx, dy } => {
                 let (x, y) = handle.get().and_then(|h| h.pointer()).unwrap_or_default();
                 if let (Some(h), Ok(p)) = (&moved, point_with(x, y, Some((*dx, *dy, true)))) {
->>>>>>> v0.4.1
+                    let _ = p.set("pressed", pressed);
                     run(h, &vm, &actions, p);
                 }
             }
@@ -7490,21 +7256,13 @@ fn with_events(
                     .unwrap_or((*delta_x, *delta_y));
                 if let Some(h) = &wheel
                     && let Ok(t) = point(*x, *y)
-<<<<<<< HEAD
-                    && t.set("dx", *delta_x)
-                        .and_then(|_| t.set("dy", *delta_y))
+                    && t.set("dx", dx)
+                        .and_then(|_| t.set("dy", dy))
                         .and_then(|_| match zgx::input::Trackpad::buffered_motion_age() {
                             Some(age) => t.set("age_ms", age.as_secs_f64() * 1000.),
                             None => Ok(()),
                         })
                         .is_ok()
-||||||| d919995ea
-                    && t.set("dx", *delta_x)
-                        .and_then(|_| t.set("dy", *delta_y))
-                        .is_ok()
-=======
-                    && t.set("dx", dx).and_then(|_| t.set("dy", dy)).is_ok()
->>>>>>> v0.4.1
                     && run(h, &vm, &actions, t).is_some_and(|v| v.as_boolean() == Some(true))
                 {
                     event.prevent_default();
@@ -7805,69 +7563,41 @@ fn with_drag(
             },
         )
     }
-<<<<<<< HEAD
-    if let Some(drag) = events.drag.clone() {
-        let payload = {
-            let vm = vm.clone();
-            move || -> Value {
-                call(&vm, &drag, ())
-                    .and_then(|v| Value::from_lua(v, &vm.lua).ok())
-                    .unwrap_or(Value::Nil)
-            }
-        };
-        view = match events.drag_when.clone() {
-            None => view.on_drag(payload),
-            Some(when) => {
-                let vm = vm.clone();
-                view.on_drag_when(
-                    move |dx, dy| {
-                        let at = vm.lua.create_table().ok();
-                        if let Some(at) = &at {
-                            let _ = at.set("dx", dx);
-                            let _ = at.set("dy", dy);
-                        }
-                        call(&vm, &when, at).is_some_and(|v| {
-                            !matches!(v, mlua::Value::Nil | mlua::Value::Boolean(false))
-                        })
-                    },
-                    payload,
-                )
-            }
-        };
-||||||| d919995ea
-    if let Some(drag) = events.drag.clone() {
-        let vm = vm.clone();
-        view = view.on_drag(move || -> Value {
-            call(&vm, &drag, ())
-                .and_then(|v| Value::from_lua(v, &vm.lua).ok())
-                .unwrap_or(Value::Nil)
-        });
-=======
     if let Some(drag) = events.drags().drag.clone() {
         let vm = vm.clone();
+        let when_vm = vm.clone();
         // Nil (or an error) starts no drag from this press: a row that drags
         // only some of what it shows.
-        view = view.on_drag_when(move || -> Option<Value> {
+        let payload = move || -> Option<Value> {
             call(&vm, &drag, ())
                 .and_then(|v| Value::from_lua(v, &vm.lua).ok())
                 .filter(|v| !matches!(v, Value::Nil))
-        });
->>>>>>> v0.4.1
+        };
+        view = match events.drags().drag_when.clone() {
+            None => view.on_drag_when(payload),
+            // `drag_when`: asked at each move past the threshold, and the
+            // press keeps the pointer until it says so.
+            Some(when) => view.on_drag_gated(
+                move |dx, dy| {
+                    let at = when_vm.lua.create_table().ok();
+                    if let Some(at) = &at {
+                        let _ = at.set("dx", dx);
+                        let _ = at.set("dy", dy);
+                    }
+                    call(&when_vm, &when, at).is_some_and(|v| {
+                        !matches!(v, mlua::Value::Nil | mlua::Value::Boolean(false))
+                    })
+                },
+                payload,
+            ),
+        };
     }
     if let Some(preview) = events.drags().drag_preview.clone() {
         let (vm, low) = (vm.clone(), low.clone());
         let build = move |payload: &Value| {
-<<<<<<< HEAD
-            let result = vm.call::<mlua::Value>(&preview, payload.clone());
-            built(&vm, &preview, result, &low)
-||||||| d919995ea
-            let result = vm.call::<mlua::Value>(&preview, payload.clone());
-            built(&vm, result, &low)
-=======
             const ROLE: &str = "the drag_preview function";
             let result = vm.call_as::<mlua::Value>(ROLE, &preview, payload.clone());
             built(&vm, result, &low, ROLE, &preview)
->>>>>>> v0.4.1
         };
         view = match (
             events.drags().drag_preview_anchor,
@@ -7929,8 +7659,9 @@ fn with_drag(
             })
         });
     }
-    if events.files_hover.is_some() || events.files_drop.is_some() {
-        let (hover, dropped, vm) = (events.files_hover.clone(), events.files_drop.clone(), vm.clone());
+    let (files_hover, files_drop) = (&events.drags().files_hover, &events.drags().files_drop);
+    if files_hover.is_some() || files_drop.is_some() {
+        let (hover, dropped, vm) = (files_hover.clone(), files_drop.clone(), vm.clone());
         view = view.on_event(move |cx| {
             if cx.phase == EventPhase::Capture {
                 return;
@@ -7948,7 +7679,10 @@ fn with_drag(
                 }
                 InputEvent::FilesDrop { paths, .. } => {
                     if let Some(dropped) = &dropped {
-                        let paths: Vec<String> = paths.iter().map(|path| path.to_string_lossy().into_owned()).collect();
+                        let paths: Vec<String> = paths
+                            .iter()
+                            .map(|path| path.to_string_lossy().into_owned())
+                            .collect();
                         call(&vm, dropped, paths);
                         cx.prevent_default();
                         cx.stop_propagation();
@@ -9284,28 +9018,14 @@ fn resolve(source: &Owned, ty: Ty, scalar: Option<&Signal<f32>>, vm: &Vm) -> Opt
                 }
             }
         }
-<<<<<<< HEAD
-        Owned::Computed(f) => vm
+        // A function in what it returned is left out (`Vm::derived`).
+        Owned::Computed(f, _) => vm
             .call::<mlua::Value>(f, ())
             .and_then(|v| vm.derived(f, v, None))
-            .map_err(|e| vm.report(e))
-||||||| d919995ea
-        Owned::Computed(f) => vm
-            .call::<Value>(f, ())
-            .map_err(|e| vm.report(e))
-=======
-        Owned::Computed(f, _) => vm
-            .call::<Value>(f, ())
             .map_err(|e| vm.report_as(e, PROPERTY, f))
->>>>>>> v0.4.1
             .ok()
-<<<<<<< HEAD
-            .and_then(|(v, _)| lit(&v, ty)),
-||||||| d919995ea
-            .and_then(|v| lit(&v, ty)),
-=======
+            .map(|(v, _)| v)
             .and_then(|v| lit(&v, ty).or_else(|| refused(&v, ty, vm, None))),
->>>>>>> v0.4.1
         Owned::Anim(from, to) => {
             let t = scalar?.get();
             match (from, to) {
@@ -9327,30 +9047,16 @@ fn resolve_value(source: &Owned, vm: &Vm) -> Value {
         Owned::Lit(Lit::Num(n)) => Value::Num(*n as f64),
         Owned::Lit(Lit::Bool(b)) => Value::Bool(*b),
         Owned::State(s) => s.get(),
-<<<<<<< HEAD
-        Owned::Computed(f) => match vm
-            .call::<mlua::Value>(f, ())
-            .and_then(|v| vm.derived(f, v, None))
-        {
-            Ok((value, _)) => value,
-            Err(e) => {
-                vm.report(e);
-                Value::Nil
-            }
-        },
-||||||| d919995ea
-        Owned::Computed(f) => vm.call::<Value>(f, ()).unwrap_or_else(|e| {
-            vm.report(e);
-            Value::Nil
-        }),
-=======
         // As it was: an error a value's function raises names its line in
         // its traceback (this runs as often as what it reads changes).
-        Owned::Computed(f, _) => vm.call::<Value>(f, ()).unwrap_or_else(|e| {
-            vm.report(e);
-            Value::Nil
-        }),
->>>>>>> v0.4.1
+        Owned::Computed(f, _) => vm
+            .call::<mlua::Value>(f, ())
+            .and_then(|v| vm.derived(f, v, None))
+            .map(|(value, _)| value)
+            .unwrap_or_else(|e| {
+                vm.report(e);
+                Value::Nil
+            }),
         _ => Value::Nil,
     }
 }
@@ -11061,33 +10767,15 @@ fn lower_rich(spans: &[Span], vm: &Rc<Vm>, low: &Rc<Lowering>) -> View {
         size: Option<f32>,
         weight: Option<u16>,
         italic: bool,
-<<<<<<< HEAD
-        underline: bool,
-        dashed: bool,
-||||||| d919995ea
-        underline: bool,
-=======
         underline: Option<bool>,
->>>>>>> v0.4.1
         strike: bool,
-<<<<<<< HEAD
-        mono: bool,
         active: bool,
-||||||| d919995ea
-        mono: bool,
-=======
->>>>>>> v0.4.1
         padding: [f32; 2],
         radius: f32,
         underline_offset: Option<f32>,
-<<<<<<< HEAD
-        underline_color: Option<zgx::theme::Themed<Color>>,
-||||||| d919995ea
-=======
         underline_style: Option<zgx::rich_text::LineStyle>,
         underline_color: Option<zgx::theme::Themed<Color>>,
         underline_thickness: Option<f32>,
->>>>>>> v0.4.1
         hover: Option<(bool, Option<zgx::theme::Themed<Color>>)>,
     }
     // Whether any span fades in: known as they're taken, so a paragraph
@@ -11096,74 +10784,6 @@ fn lower_rich(spans: &[Span], vm: &Rc<Vm>, low: &Rc<Lowering>) -> View {
     let mut fades = false;
     let owned: Vec<OwnedSpan> = spans
         .iter()
-<<<<<<< HEAD
-        .map(|s| Owned {
-            text: match &s.text {
-                Text::Literal(l) => Text::Literal(l.clone()),
-                Text::Template(segments) => Text::Template(
-                    segments
-                        .iter()
-                        .map(|seg| match seg {
-                            Segment::Literal(l) => Segment::Literal(l.clone()),
-                            Segment::State(s, path) => Segment::State(s.clone(), path.clone()),
-                        })
-                        .collect(),
-                ),
-                Text::Computed(f) => Text::Computed(f.clone()),
-            },
-            style: SpanStyle {
-                color: s.color,
-                background: s.background,
-                size: s.size,
-                weight: s.weight,
-                italic: s.italic,
-                underline: s.underline,
-                dashed: s.dashed,
-                strike: s.strike,
-                mono: s.mono,
-                active: s.active,
-                padding: s.padding,
-                radius: s.radius,
-                underline_offset: s.underline_offset,
-                underline_color: s.underline_color,
-                hover: s.hover,
-            },
-            click: s.click.clone(),
-            href: s.href.clone(),
-            icon: s.icon.clone(),
-||||||| d919995ea
-        .map(|s| Owned {
-            text: match &s.text {
-                Text::Literal(l) => Text::Literal(l.clone()),
-                Text::Template(segments) => Text::Template(
-                    segments
-                        .iter()
-                        .map(|seg| match seg {
-                            Segment::Literal(l) => Segment::Literal(l.clone()),
-                            Segment::State(s, path) => Segment::State(s.clone(), path.clone()),
-                        })
-                        .collect(),
-                ),
-                Text::Computed(f) => Text::Computed(f.clone()),
-            },
-            style: SpanStyle {
-                color: s.color,
-                background: s.background,
-                size: s.size,
-                weight: s.weight,
-                italic: s.italic,
-                underline: s.underline,
-                strike: s.strike,
-                mono: s.mono,
-                padding: s.padding,
-                radius: s.radius,
-                underline_offset: s.underline_offset,
-                hover: s.hover,
-            },
-            click: s.click.clone(),
-            href: s.href.clone(),
-            icon: s.icon.clone(),
-=======
         .map(|s| {
             if let Some(rare) = &s.rare
                 && rare.fade.is_some()
@@ -11192,6 +10812,7 @@ fn lower_rich(spans: &[Span], vm: &Rc<Vm>, low: &Rc<Lowering>) -> View {
                     italic: s.italic,
                     underline: s.underline,
                     strike: s.strike,
+                    active: s.active,
                     padding: s.padding,
                     radius: s.radius,
                     underline_offset: s.underline_offset,
@@ -11209,7 +10830,6 @@ fn lower_rich(spans: &[Span], vm: &Rc<Vm>, low: &Rc<Lowering>) -> View {
                 href: s.href.clone(),
                 rare: s.rare.clone(),
             }
->>>>>>> v0.4.1
         })
         .collect();
     let (vm, actions, low) = (vm.clone(), low.actions.clone(), low.clone());
@@ -11278,40 +10898,19 @@ fn lower_rich(spans: &[Span], vm: &Rc<Vm>, low: &Rc<Lowering>) -> View {
                     weight,
                     italic,
                     underline,
-                    dashed,
                     strike,
-<<<<<<< HEAD
-                    mono,
                     active,
-||||||| d919995ea
-                    mono,
-=======
->>>>>>> v0.4.1
                     padding,
                     radius,
                     underline_offset,
-<<<<<<< HEAD
-                    underline_color,
-||||||| d919995ea
-=======
                     underline_style,
                     underline_color,
                     underline_thickness,
->>>>>>> v0.4.1
                     hover,
                 } = *style;
                 let decoration = || {
-<<<<<<< HEAD
-                    let mut d = zgx::rich_text::Decoration::default();
-                    if dashed {
-                        d = d.dashed();
-                    }
-||||||| d919995ea
-                    let d = zgx::rich_text::Decoration::default();
-=======
                     let d = zgx::rich_text::Decoration::new(underline_thickness.unwrap_or(1.))
                         .line(underline_style.unwrap_or_default());
->>>>>>> v0.4.1
                     match underline_offset {
                         Some(offset) => d.offset(offset),
                         None => d,
@@ -11349,14 +10948,10 @@ fn lower_rich(spans: &[Span], vm: &Rc<Vm>, low: &Rc<Lowering>) -> View {
                     });
                 }
                 if strike {
-                    let d = zgx::rich_text::Decoration::default();
-                    out = out.strikethrough(if dashed { d.dashed() } else { d });
+                    out = out.strikethrough(zgx::rich_text::Decoration::default());
                 }
                 if active {
                     out = out.active(true);
-                }
-                if let Some(c) = underline_color {
-                    out = out.underline_color(c);
                 }
                 if let Some(font) = font {
                     out = out.font_family(font_family(font));
@@ -11369,21 +10964,12 @@ fn lower_rich(spans: &[Span], vm: &Rc<Vm>, low: &Rc<Lowering>) -> View {
                 }
                 if let Some(handler) = &span.click {
                     let (handler, vm, actions) = (handler.clone(), vm.clone(), actions.clone());
-<<<<<<< HEAD
                     // Told the keys held, as an element's `on_click` is, and
                     // where its words are (`at`, `{ x, y, w, h }` in the
-                    // window): a menu opens under them.
-                    out = out.on_click_at(move |held, at| {
-||||||| d919995ea
-                    // Told the keys held, as an element's `on_click` is.
-                    out = out.on_click_with(move |held| {
-=======
-                    // Told the keys held, as an element's `on_click` is;
-                    // `true` back handled it, and its `href` stays shut.
-                    out = out.on_click_handled(move |held| {
->>>>>>> v0.4.1
+                    // window): a menu opens under them. `true` back handled
+                    // it, and its `href` stays shut.
+                    out = out.on_click_handled_at(move |held, at| {
                         let keys = modifiers_table(&vm.lua, held).ok();
-<<<<<<< HEAD
                         if let Some(keys) = &keys
                             && let Ok(place) = vm.lua.create_table()
                         {
@@ -11393,13 +10979,8 @@ fn lower_rich(spans: &[Span], vm: &Rc<Vm>, low: &Rc<Lowering>) -> View {
                             let _ = place.set("h", at.height);
                             let _ = keys.set("at", place);
                         }
-                        run(&handler, &vm, &actions, keys);
-||||||| d919995ea
-                        run(&handler, &vm, &actions, keys);
-=======
                         run(&handler, &vm, &actions, keys)
                             .is_some_and(|v| v.as_boolean() == Some(true))
->>>>>>> v0.4.1
                     });
                     // A link, otherwise underlined: `underline = false` too.
                     if underline == Some(false) {
