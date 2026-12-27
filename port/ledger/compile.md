@@ -34,7 +34,7 @@ Canary's pin moved one commit after the port began; it's merged here. One confli
 
 | Part | Where it is |
 | --- | --- |
-| **macOS** windows aren't restorable, so AppKit doesn't picture them | `window_place.rs` `place`, as it was |
+| **macOS** windows aren't restorable, so AppKit doesn't picture them | `window_place.rs` `place`, as it was. `objc2-app-kit`'s `NSWindowRestoration` feature is added to zgx-desktop: alone, zgx didn't compile without it (in Ask another crate must have turned it on) |
 | **macOS** what covers a popup is asked of the window server once per 100 ms and 24 points | `popup_window.rs`, as it was |
 | The walk stops at the first hit that takes the pointer | `PlaneSplit::taken`; `boxless` (upstream) is asked in `passes_pointer` |
 | A still pointer's route is worked out once | **Upstream has it**, nearly: `Scene::with_hits` keeps the last hit test for the point until the scene changes, so asking again walks no scene. `NativeViews::route`, its kept answer and `try_options_revision` are dropped: they need `options_revision`, which upstream's input state doesn't count. What repeats is a look at the topmost hits' options |
