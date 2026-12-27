@@ -9913,6 +9913,13 @@ impl Host {
         }
         self.scroll.active(now) || self.touch.flinging() || self.context.ui.has_scroll_animation()
     }
+    /// Whether a frame waits out the refresh of the last one (`input_draw_hold`).
+    fn frame_waits(&self) -> bool {
+        #[cfg(any(target_os = "macos", windows))]
+        return self.input_draw_at.is_some();
+        #[cfg(not(any(target_os = "macos", windows)))]
+        false
+    }
     /// Whether a native display link or aligned refresh timer is actively
     /// pacing this window's frames.
     fn is_refresh_paced(&self) -> bool {
@@ -10891,11 +10898,6 @@ impl WindowManager {
             crate::x11_startup::complete(&window, &token);
         }
     }
-<<<<<<< HEAD
-    fn menu_action(&mut self, token: u64, action: crate::MenuAction, held: bool) {
-||||||| d919995ea
-    fn menu_action(&mut self, token: u64, action: crate::MenuAction) {
-=======
     /// Carry out the native menu items chosen so far (`NATIVE_MENU_CHOSEN`),
     /// in the order they were chosen, each in the key window.
     #[cfg(target_os = "macos")]
@@ -10905,14 +10907,14 @@ impl WindowManager {
                 .lock()
                 .ok()
                 .and_then(|mut chosen| chosen.pop_front());
-            let Some(action) = next else {
+            let Some((action, held)) = next else {
                 return;
             };
-            self.native_menu_action(action);
+            self.native_menu_action(action, held);
         }
     }
     #[cfg(target_os = "macos")]
-    fn native_menu_action(&mut self, action: crate::MenuAction) {
+    fn native_menu_action(&mut self, action: crate::MenuAction, held: bool) {
         // The key window: winit reports a window unfocused while a
         // native view in it (a web page, a terminal) has first
         // responder, so ask AppKit too.
@@ -10947,13 +10949,13 @@ impl WindowManager {
             );
         }
         if let Some(token) = focused {
-            self.menu_action(token, action);
+            self.menu_action(token, action, held);
         }
     }
     /// Carry out the menu actions windows' keys chose that nothing in them
     /// took (`MENU_FALLBACKS`), in order, each in its window.
     fn menu_fallbacks(&mut self) {
-        while let Some((token, action)) =
+        while let Some((token, action, held)) =
             MENU_FALLBACKS.with(|queued| queued.borrow_mut().pop_front())
         {
             if crate::app_menu::enabled_action(&self.factory.menus.borrow(), &action)
@@ -10961,12 +10963,11 @@ impl WindowManager {
                 && !host.context.window.is_closed()
                 && let Some(callback) = &mut host.context.menu_action
             {
-                callback(action);
+                callback(action, held);
             }
         }
     }
-    fn menu_action(&mut self, token: u64, action: crate::MenuAction) {
->>>>>>> v0.4.1
+    fn menu_action(&mut self, token: u64, action: crate::MenuAction, held: bool) {
         // The window's zoom items, which zgx puts in the View menu.
         if let Some(zoom) = crate::app_menu::zoom_action(&action) {
             if let Some(host) = self.hosts.get(&token)
@@ -11330,32 +11331,8 @@ impl WindowManager {
                     }
                 }
             }
-<<<<<<< HEAD
             Event::MenuAction(token, action) => self.menu_action(token, action, false),
-            Event::MenuFallback(token, action, held) => {
-                if crate::app_menu::enabled_action(&self.factory.menus.borrow(), &action)
-                    && let Some(host) = self.hosts.get_mut(&token)
-                    && !host.context.window.is_closed()
-                    && let Some(callback) = &mut host.context.menu_action
-                {
-                    callback(action, held);
-                }
-            }
-||||||| d919995ea
-            Event::MenuAction(token, action) => self.menu_action(token, action),
-            Event::MenuFallback(token, action) => {
-                if crate::app_menu::enabled_action(&self.factory.menus.borrow(), &action)
-                    && let Some(host) = self.hosts.get_mut(&token)
-                    && !host.context.window.is_closed()
-                    && let Some(callback) = &mut host.context.menu_action
-                {
-                    callback(action);
-                }
-            }
-=======
-            Event::MenuAction(token, action) => self.menu_action(token, action),
             Event::MenuFallback => self.menu_fallbacks(),
->>>>>>> v0.4.1
             #[cfg(target_os = "linux")]
             Event::NativeFiles(token, event) => {
                 if let Some(host) = self.hosts.get_mut(&token)
@@ -11481,26 +11458,6 @@ impl WindowManager {
                 // inside `sendEvent:` / `performKeyEquivalent:`, so we never
                 // free a menu item or title before `recordKeyboardShortcutEvent:`.
                 #[cfg(target_os = "macos")]
-<<<<<<< HEAD
-                if self.menu_bar_due.is_none()
-                    && !self
-                        .native_menu
-                        .as_mut()
-                        .is_some_and(|menu| menu.update_states(&menus))
-                {
-                    let replacement = match crate::app_menu::NativeMenu::new(&menus) {
-                        Ok(menu) => menu,
-                        Err(error) => {
-                            self.fail(event_loop, error);
-                            return;
-||||||| d919995ea
-                if self.menu_bar_due.is_none() {
-                    let replacement = match crate::app_menu::NativeMenu::new(&menus) {
-                        Ok(menu) => menu,
-                        Err(error) => {
-                            self.fail(event_loop, error);
-                            return;
-=======
                 if self.menu_bar_due.is_none() {
                     if crate::app_menu::is_busy() {
                         self.menus_dirty = true;
@@ -11510,7 +11467,6 @@ impl WindowManager {
                             crate::app_menu::show_menus(&mut self.native_menu, &menus)
                         {
                             eprintln!("zgx: the menu bar: {error}; the last one stays");
->>>>>>> v0.4.1
                         }
                     }
                 }
@@ -11521,83 +11477,11 @@ impl WindowManager {
                         .context
                         .ui
                         .input
-<<<<<<< HEAD
-                        .bind_keys(root, menu_keys(&host.options, &menus));
-||||||| d919995ea
-                        .bind_keys(root, crate::app_menu::keymap(&menus));
-=======
-                        .bind_keys(root, crate::app_menu::keymap(&menus, &reserved));
->>>>>>> v0.4.1
+                        .bind_keys(root, menu_keys(&host.options, &menus, &reserved));
                 }
             }
             #[cfg(target_os = "macos")]
-<<<<<<< HEAD
-            Event::NativeMenuAction(action, held) => {
-                // The key window: winit reports a window unfocused while a
-                // native view in it (a web page, a terminal) has first
-                // responder, so ask AppKit too.
-                let focused = self
-                    .hosts
-                    .iter()
-                    .find(|(_, host)| host.native_focused && !host.context.window.is_closed())
-                    .or_else(|| {
-                        self.hosts.iter().find(|(_, host)| {
-                            !host.context.window.is_closed()
-                                && host.window.as_ref().is_some_and(|w| is_key_window(w))
-                        })
-                    })
-                    .map(|(token, _)| *token)
-                    // No key window (the app is in the background, a menu
-                    // chosen through accessibility): its only window.
-                    .or_else(|| {
-                        let mut open = self
-                            .hosts
-                            .iter()
-                            .filter(|(_, host)| !host.context.window.is_closed());
-                        match (open.next(), open.next()) {
-                            (Some((token, _)), None) => Some(*token),
-                            _ => None,
-                        }
-                    });
-                if let Some(token) = focused {
-                    self.menu_action(token, action, held);
-                }
-            }
-||||||| d919995ea
-            Event::NativeMenuAction(action) => {
-                // The key window: winit reports a window unfocused while a
-                // native view in it (a web page, a terminal) has first
-                // responder, so ask AppKit too.
-                let focused = self
-                    .hosts
-                    .iter()
-                    .find(|(_, host)| host.native_focused && !host.context.window.is_closed())
-                    .or_else(|| {
-                        self.hosts.iter().find(|(_, host)| {
-                            !host.context.window.is_closed()
-                                && host.window.as_ref().is_some_and(|w| is_key_window(w))
-                        })
-                    })
-                    .map(|(token, _)| *token)
-                    // No key window (the app is in the background, a menu
-                    // chosen through accessibility): its only window.
-                    .or_else(|| {
-                        let mut open = self
-                            .hosts
-                            .iter()
-                            .filter(|(_, host)| !host.context.window.is_closed());
-                        match (open.next(), open.next()) {
-                            (Some((token, _)), None) => Some(*token),
-                            _ => None,
-                        }
-                    });
-                if let Some(token) = focused {
-                    self.menu_action(token, action);
-                }
-            }
-=======
             Event::NativeMenuAction => self.native_menu_chosen(),
->>>>>>> v0.4.1
             Event::WindowCommand(token, command) => {
                 if let Some(host) = self.hosts.get_mut(&token) {
                     if !host.context.window.is_closed() {
@@ -12057,7 +11941,7 @@ impl WindowManager {
             crate::main_thread::set_scrolling(
                 self.hosts
                     .values()
-                    .any(|host| host.scroll.active(now) || host.touch.flinging()),
+                    .any(|host| host.scroll_live(now)),
             );
         }
         // A process that never draws (`set_draw_disabled`) never meets a frame's deadlines (a caret's blink, a frame
@@ -12069,45 +11953,29 @@ impl WindowManager {
             .flat_map(|host| {
                 let draws = host.draws();
                 [
-<<<<<<< HEAD
                     host.presentation.deadline().filter(|_| draws),
-                    host.context.ui.next_interaction_deadline().filter(|_| draws),
+                    // Due while a refresh is on its way, or while the frame
+                    // for it waits one out (`input_draw_at`), it goes with
+                    // that frame.
+                    host.context
+                        .ui
+                        .next_interaction_deadline()
+                        .filter(|_| draws && !host.is_refresh_paced() && !host.frame_waits()),
                     host.frame_deadline.filter(|_| draws),
                     #[cfg(any(target_os = "macos", windows))]
                     host.input_draw_at.filter(|_| draws),
-||||||| d919995ea
-                    host.presentation.deadline(),
-                    host.context.ui.next_interaction_deadline(),
-                    host.frame_deadline,
-=======
-                    host.presentation.deadline(),
-                    if host.is_refresh_paced() {
-                        None
-                    } else {
-                        host.context.ui.next_interaction_deadline()
-                    },
-                    host.frame_deadline,
                     host.popups.deadline(),
->>>>>>> v0.4.1
                     host.renderer_retry,
-<<<<<<< HEAD
                     #[cfg(windows)]
                     host.shown_check,
-||||||| d919995ea
-=======
                     host.render_retry,
                     host.plane_retry,
                     host.frames_held,
->>>>>>> v0.4.1
                     host.touch.hold_deadline(),
                     host.trim_at,
-<<<<<<< HEAD
                     host.hidden_trim_at,
-||||||| d919995ea
-=======
                     host.release_images_at,
                     host.release_rows_at,
->>>>>>> v0.4.1
                     host.frame_save_at,
                     host.accessibility_pacer.deadline(),
                     host.wheel_tape.borrow().deadline(),
@@ -13432,11 +13300,6 @@ const MENU_BAR_LATEST: std::time::Duration = std::time::Duration::from_secs(1);
 fn first_mark(once: &std::sync::Once, what: &str) {
     once.call_once(|| zgx::profile::mark(what));
 }
-<<<<<<< HEAD
-/// The pixels of a window's frame at `scale` that `rect` (in points) covers:
-/// `(x, y, width, height)`, less any part off its left or top edge (the
-/// frame's reader cuts the right and bottom).
-#[cfg(any(target_os = "macos", test))]
 /// What the window last showed (`Ui::snapshot`): the base plane's frame at
 /// its scale, and the overlay plane's over native views, with the plane's
 /// rect (points) and scale, while it shows.
@@ -13497,32 +13360,6 @@ fn over_plane(
     }
 }
 
-fn snapshot_region(rect: zgx::scene::Rect, scale: f64) -> (u32, u32, u32, u32) {
-    let span = |from: f32, length: f32| {
-        let start = (f64::from(from) * scale).round();
-        let end = (f64::from(from + length) * scale).round();
-        let start = start.max(0.);
-        (start as u32, (end - start).max(0.) as u32)
-    };
-    let (x, width) = span(rect.x, rect.width);
-    let (y, height) = span(rect.y, rect.height);
-    (x, y, width, height)
-||||||| d919995ea
-/// The pixels of a window's frame at `scale` that `rect` (in points) covers:
-/// `(x, y, width, height)`, less any part off its left or top edge (the
-/// frame's reader cuts the right and bottom).
-#[cfg(any(target_os = "macos", test))]
-fn snapshot_region(rect: zgx::scene::Rect, scale: f64) -> (u32, u32, u32, u32) {
-    let span = |from: f32, length: f32| {
-        let start = (f64::from(from) * scale).round();
-        let end = (f64::from(from + length) * scale).round();
-        let start = start.max(0.);
-        (start as u32, (end - start).max(0.) as u32)
-    };
-    let (x, width) = span(rect.x, rect.width);
-    let (y, height) = span(rect.y, rect.height);
-    (x, y, width, height)
-=======
 /// The process's first present, marked (`zgx::profile::mark`) and, with
 /// `ZGX_SHADER_LOG=1`, written alone to stderr: what a probe times a start
 /// by, or waits on before reading the window's pixels (ZGX_PROFILE's spans
@@ -13549,7 +13386,6 @@ fn first_present_mark() -> String {
         ),
         None => "first frame presented".into(),
     }
->>>>>>> v0.4.1
 }
 
 /// The system's spring-loading delay (Accessibility > Pointer Control), or
@@ -14787,7 +14623,6 @@ mod tests {
         assert_eq!(frame(8, 1.2), Latch::STEP);
         assert_eq!(frame(9, 0.3), Duration::ZERO);
     }
-<<<<<<< HEAD
     #[cfg(target_os = "macos")]
     #[test]
     fn the_wait_ends_early_enough_for_the_send_to_land_on_the_point() {
@@ -14798,30 +14633,29 @@ mod tests {
         let mut latch = Latch::default();
         // Nothing measured yet: the wait ends at the point itself.
         let ready = origin + period * 10 + ms(2.);
-        let mut at = latch.decide(ready, origin, period);
+        let mut at = latch.decide(ready, origin, period, false);
         assert_eq!(latch.send_from(at), at);
         // The send then ran 3 ms past it; the next wait ends before its
         // point by some of that, settling on all of it as the cost repeats.
         latch.sent(at + ms(3.));
-        at = latch.decide(origin + period * 11 + ms(2.), origin, period);
+        at = latch.decide(origin + period * 11 + ms(2.), origin, period, false);
         let wake = latch.send_from(at);
         assert!(wake < at && at - wake <= ms(3.));
         for i in 2..8 {
-            at = latch.decide(origin + period * (10 + i) + ms(2.), origin, period);
+            at = latch.decide(origin + period * (10 + i) + ms(2.), origin, period, false);
             latch.sent(at + ms(3.));
             assert!(at - latch.send_from(at) <= ms(3.));
         }
         assert!((at - latch.send_from(at)).abs_diff(ms(3.)) < ms(0.5));
         // A single slow send cannot move the wake past `SEND_MAX` early.
         latch.sent(at + ms(30.));
-        let at = latch.decide(origin + period * 30 + ms(2.), origin, period);
+        let at = latch.decide(origin + period * 30 + ms(2.), origin, period, false);
         assert!(at - latch.send_from(at) <= Latch::SEND_MAX);
         // And without a `decide` first there is nothing to measure.
         let mut latch = Latch::default();
         latch.sent(Instant::now() + ms(5.));
         assert_eq!(latch.send_from(at), at);
-||||||| d919995ea
-=======
+    }
     /// A live scroll's frames at 120 Hz, heavy and uneven (a long transcript
     /// under glass): each starts at the first refresh after the last was
     /// handed over, as the timer starts them, and is ready its work later.
@@ -14892,7 +14726,6 @@ mod tests {
         let light: Vec<f64> = works.iter().map(|w| 3. + (w - 3.5) * 1.5 / 3.5).collect();
         assert!(scroll_at_120(false, &light[1..]).0 > 0.99);
         assert!(scroll_at_120(true, &light[1..]).0 > 0.99);
->>>>>>> v0.4.1
     }
     #[test]
     fn window_commands_preserve_recreation_options() {
@@ -16438,7 +16271,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn armed_input_draws_at_once_only_once_a_refresh() {
         let t0 = std::time::Instant::now();
         let refresh = std::time::Duration::from_millis(16);
@@ -16460,8 +16292,8 @@ mod tests {
             input_draw_hold(Some(t0 + refresh), refresh, t0),
             Some(t0 + refresh * 2)
         );
-||||||| d919995ea
-=======
+    }
+    #[test]
     fn stale_drawable_tick_drops_only_overrun_refreshes() {
         let now = std::time::Instant::now();
         let earlier = now - std::time::Duration::from_millis(1);
@@ -16478,6 +16310,5 @@ mod tests {
         let presented = now;
         let dispatched = presented + std::time::Duration::from_millis(3);
         assert!(!stale_drawable_tick(Some(dispatched), Some(presented)));
->>>>>>> v0.4.1
     }
 }
