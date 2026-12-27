@@ -52,19 +52,12 @@ pub(crate) struct Node {
     /// Handlers, boxed: most nodes have none (read them with `events()`).
     pub events: Option<Box<Events>>,
     pub focusable: Option<bool>,
-<<<<<<< HEAD
-    /// `keep_focus = true`: pressing the node leaves focus where it is.
-    pub keep_focus: bool,
-    /// `secondary_passes = true`: a right-click (a control-click on macOS)
-    /// passes through the node to what is under it.
-    pub secondary_passes: bool,
-||||||| d919995ea
-=======
     /// `bg_shader`, `shader_params`, `layer_shader` and `layer_params`
     /// (boxed: few nodes have any).
     pub shaders: Option<Box<Shaders>>,
-    /// `window_drag = true` (`WINDOW_DRAG`) and `focus_on_press = false`
-    /// (`KEEPS_FOCUS`): rare, tested together where the node is styled.
+    /// `window_drag = true` (`WINDOW_DRAG`), `focus_on_press = false` or
+    /// `keep_focus = true` (`KEEPS_FOCUS`) and `secondary_passes = true`
+    /// (`SECONDARY_PASSES`): rare, tested together where the node is styled.
     pub press_flags: u8,
     /// `selectable = true`: the pointer selects the text in it (`false`
     /// keeps a part of a selectable node out).
@@ -79,7 +72,6 @@ pub(crate) struct Node {
 /// node's bytes, and a script's rows make thousands of nodes.
 #[derive(Clone, Default)]
 pub(crate) struct NodeRare {
->>>>>>> v0.4.1
     /// `pointer_events = "none"`: the pointer passes through. A literal, a
     /// state or a function (true or `"auto"` stops it, false or `"none"`
     /// lets it through).
@@ -124,6 +116,7 @@ pub(crate) struct NodeRare {
 impl NodeRare {
     pub(crate) const NONE: NodeRare = NodeRare {
         pointer_events: None,
+        inert: None,
         disabled: None,
         dim: None,
         layout: None,
@@ -1147,23 +1140,6 @@ impl Node {
             refs: Vec::new(),
             events: None,
             focusable: None,
-<<<<<<< HEAD
-            keep_focus: false,
-            secondary_passes: false,
-            pointer_events: None,
-            inert: None,
-            disabled: None,
-            layout: None,
-            layout_id: None,
-            mask: None,
-||||||| d919995ea
-            pointer_events: None,
-            disabled: None,
-            layout: None,
-            layout_id: None,
-            mask: None,
-=======
->>>>>>> v0.4.1
             shaders: None,
             press_flags: 0,
             selectable: None,
@@ -1425,6 +1401,7 @@ pub(crate) struct Drags {
 impl Drags {
     const NONE: Drags = Drags {
         drag: None,
+        drag_when: None,
         drag_preview: None,
         drag_preview_anchor: None,
         drag_preview_offset: None,
@@ -1433,6 +1410,8 @@ impl Drags {
         drag_outside: None,
         drag_moves_window: None,
         drop: None,
+        files_hover: None,
+        files_drop: None,
         drop_when: None,
         drag_over: None,
         drag_leave: None,
@@ -1508,41 +1487,8 @@ impl Events {
         resize: None,
         bounds: None,
         visible: None,
-<<<<<<< HEAD
-        drag: None,
-        drag_when: None,
-        drag_preview: None,
-        drag_preview_anchor: None,
-        drag_preview_offset: None,
-        drag_end: None,
-        drag_export: None,
-        drag_outside: None,
-        drag_moves_window: None,
-        drop: None,
-        files_hover: None,
-        files_drop: None,
-        drop_when: None,
-        drag_over: None,
-        drag_leave: None,
-        drag_spring: None,
-||||||| d919995ea
-        drag: None,
-        drag_preview: None,
-        drag_preview_anchor: None,
-        drag_preview_offset: None,
-        drag_end: None,
-        drag_export: None,
-        drag_outside: None,
-        drag_moves_window: None,
-        drop: None,
-        drop_when: None,
-        drag_over: None,
-        drag_leave: None,
-        drag_spring: None,
-=======
         visible_margin: None,
         drags: None,
->>>>>>> v0.4.1
         context_menu: None,
         context_menu_style: None,
         context_menu_below: false,
@@ -1554,24 +1500,11 @@ impl Events {
         self.input
     }
     pub fn any_drag(&self) -> bool {
-<<<<<<< HEAD
-        self.drag.is_some()
-            || self.drop.is_some()
-            || self.files_hover.is_some()
-            || self.files_drop.is_some()
-            || self.drag_over.is_some()
-            || self.drag_leave.is_some()
-            || self.drag_spring.is_some()
-||||||| d919995ea
-        self.drag.is_some()
-            || self.drop.is_some()
-            || self.drag_over.is_some()
-            || self.drag_leave.is_some()
-            || self.drag_spring.is_some()
-=======
         self.drags.as_deref().is_some_and(|d| {
             d.drag.is_some()
                 || d.drop.is_some()
+                || d.files_hover.is_some()
+                || d.files_drop.is_some()
                 || d.drag_over.is_some()
                 || d.drag_leave.is_some()
                 || d.drag_spring.is_some()
@@ -1580,7 +1513,6 @@ impl Events {
     /// Its drag and drop handlers, none if it has no box of them.
     pub fn drags(&self) -> &Drags {
         self.drags.as_deref().unwrap_or(&Drags::NONE)
->>>>>>> v0.4.1
     }
 }
 
@@ -1697,19 +1629,12 @@ pub(crate) enum Kind {
         offset: Option<Signal<Value>>,
         horizontal: bool,
         follow: bool,
-<<<<<<< HEAD
-        /// `scrollbar = true`: an interactive scrollbar over its edge.
-        scrollbar: bool,
-        /// `stretch`: state told how far a trackpad stretches it past an
-        /// edge (negative before the start, positive past the end).
-        stretch: Option<Signal<Value>>,
-||||||| d919995ea
-        /// `scrollbar = true`: an interactive scrollbar over its edge.
-        scrollbar: bool,
-=======
         /// `scrollbar = true` (or a table of how it looks): an interactive
         /// scrollbar over its edge.
         scrollbar: Option<Box<ScrollbarSpec>>,
+        /// `stretch`: state told how far a trackpad stretches it past an
+        /// edge (negative before the start, positive past the end).
+        stretch: Option<Signal<Value>>,
         /// `overscroll = "contain"`: a wheel over it stays with it.
         contain: bool,
         /// `wheel_across = true` (`ui.scroll_x`): a mouse wheel moves it.
@@ -1718,7 +1643,6 @@ pub(crate) enum Kind {
         paging: bool,
         /// `scroll_padding`: kept clear as what it holds scrolls into view.
         padding: Option<Box<ScrollPadding>>,
->>>>>>> v0.4.1
     },
     Text(Text),
     /// `ui.markdown_view { text }`: markdown drawn, parsed as the text
@@ -2036,25 +1960,12 @@ pub(crate) struct Span {
     pub size: Option<f32>,
     pub weight: Option<u16>,
     pub italic: bool,
-<<<<<<< HEAD
-    pub underline: bool,
-    /// Its underline (and strikethrough) as dashes: `underline = "dashed"`.
-    pub dashed: bool,
-||||||| d919995ea
-    pub underline: bool,
-=======
     /// `underline`: on, off (a link's too, which is otherwise underlined),
     /// or as it would be.
     pub underline: Option<bool>,
->>>>>>> v0.4.1
     pub strike: bool,
-<<<<<<< HEAD
-    pub mono: bool,
     /// A link shown as chosen (`active = true`): its rounded fill, kept.
     pub active: bool,
-||||||| d919995ea
-    pub mono: bool,
-=======
     /// `font`: as `ui.text`'s, `"mono"` or a family's name.
     pub font: Option<crate::Str>,
     /// `lang`: the language its text is in, over its paragraph's.
@@ -2063,7 +1974,6 @@ pub(crate) struct Span {
     /// given: read as the paragraph is built, so a change builds it again.
     /// Empty for most spans.
     pub followed: Vec<(&'static str, Ty, Source)>,
->>>>>>> v0.4.1
     /// Room around it (across, down) and its background's corners: an
     /// inline code chip.
     pub padding: [f32; 2],
@@ -2073,16 +1983,10 @@ pub(crate) struct Span {
     pub href: Option<std::sync::Arc<str>>,
     /// How far below the baseline its underline sits.
     pub underline_offset: Option<f32>,
-<<<<<<< HEAD
-    /// Its underline's colour, when not the text's.
-    pub underline_color: Option<Themed<Color>>,
-||||||| d919995ea
-=======
     /// How its underline is drawn: a line style, a colour, a thickness.
     pub underline_style: Option<zgx::rich_text::LineStyle>,
     pub underline_color: Option<Themed<Color>>,
     pub underline_thickness: Option<f32>,
->>>>>>> v0.4.1
     /// A link's look under the pointer: underlined, and its colour.
     pub hover: Option<(bool, Option<Themed<Color>>)>,
     /// What few spans have (an icon, a menu), apart: most spans carry none.
@@ -2350,6 +2254,9 @@ pub(crate) const KEEPS_FOCUS: u8 = 2;
 /// `Node::press_flags`: a node holding another in its place where scripts
 /// add (`lower::in_place`): never a target itself.
 pub(crate) const IN_PLACE: u8 = 4;
+/// `Node::press_flags`: a right-click (a control-click on macOS) passes
+/// through the node to what is under it.
+pub(crate) const SECONDARY_PASSES: u8 = 8;
 
 /// A node's tooltip (`tooltip`, `tooltip_placement`).
 #[derive(Default, Clone)]
@@ -2419,13 +2326,10 @@ pub(crate) struct CodeProps {
     /// `on_caret = function(line, column, anchor, focus)`: where the caret
     /// is, whenever it moves.
     pub on_caret: Option<Function>,
-<<<<<<< HEAD
     /// `on_history = function(token, how)`: undo (`how` is `"undo"`) or
     /// redo (`"redo"`) reached a step the script recorded in the editor's
     /// history with `el:push_history(token)`.
     pub on_history: Option<Function>,
-||||||| d919995ea
-=======
     /// `on_top_line = function(line)`: the first line in view, whenever it
     /// changes.
     pub on_top_line: Option<Function>,
@@ -2444,7 +2348,6 @@ pub(crate) struct CodeProps {
     pub atom_style: Option<Source>,
     /// `atom_style`'s mention look: colour, weight, underline and icon.
     pub atom_look: Option<Rc<AtomLook>>,
->>>>>>> v0.4.1
     /// `find = { query, case, current, limit, color, current_color }`: a
     /// search's matches marked behind the text, found where the text is
     /// held (no list of them made in the script).
@@ -2741,10 +2644,7 @@ pub(crate) enum Ty {
     Gradient,
     Radial,
     Corners,
-<<<<<<< HEAD
     BlurFade,
-||||||| d919995ea
-=======
     /// Wrapping: a boolean, or `"balance"`.
     Wrap,
     /// Background layers (`bg_layers`): a list of tables, each a
@@ -2753,7 +2653,6 @@ pub(crate) enum Ty {
     /// A picture: a path, a bitmap or a linear gradient (`border_image`),
     /// as one layer of `Layers`.
     Source,
->>>>>>> v0.4.1
 }
 
 macro_rules! props {
@@ -2815,19 +2714,9 @@ props! {
     "rounded_br" => RoundedBr: Num, "rounded_bl" => RoundedBl: Num,
     "border" => Border: Num, "border_sides" => BorderSides: Corners, "border_color" => BorderColor: Color,
     "outline" => Outline: Num, "outline_color" => OutlineColor: Color, "outline_offset" => OutlineOffset: Num,
-<<<<<<< HEAD
-    "border_over" => BorderOver: Bool, "border_dash" => BorderDash: Pair,
-    "shadow" => Shadow: Shadow, "inset_shadow" => InsetShadow: Shadow, "opacity" => Opacity: Num,
-    "brightness" => Brightness: Num, "contrast" => Contrast: Num, "saturate" => Saturate: Num, "blur" => Blur: Num, "backdrop_blur" => BackdropBlur: Num, "backdrop_fade" => BackdropFade: BlurFade,
-||||||| d919995ea
-    "border_over" => BorderOver: Bool, "border_dash" => BorderDash: Pair,
-    "shadow" => Shadow: Shadow, "inset_shadow" => InsetShadow: Shadow, "opacity" => Opacity: Num,
-    "brightness" => Brightness: Num, "contrast" => Contrast: Num, "saturate" => Saturate: Num, "blur" => Blur: Num, "backdrop_blur" => BackdropBlur: Num,
-=======
     "border_over" => BorderOver: Bool, "border_dash" => BorderDash: Pair, "border_style" => BorderStyle: Str, "outline_style" => OutlineStyle: Str, "outline_dash" => OutlineDash: Pair,
     "shadow" => Shadow: Shadow, "inset_shadow" => InsetShadow: Shadow, "text_shadow" => TextShadow: Shadow, "opacity" => Opacity: Num,
-    "brightness" => Brightness: Num, "contrast" => Contrast: Num, "saturate" => Saturate: Num, "hue_rotate" => HueRotate: Num, "sepia" => Sepia: Num, "invert" => Invert: Num, "blur" => Blur: Num, "backdrop_blur" => BackdropBlur: Num,
->>>>>>> v0.4.1
+    "brightness" => Brightness: Num, "contrast" => Contrast: Num, "saturate" => Saturate: Num, "hue_rotate" => HueRotate: Num, "sepia" => Sepia: Num, "invert" => Invert: Num, "blur" => Blur: Num, "backdrop_blur" => BackdropBlur: Num, "backdrop_fade" => BackdropFade: BlurFade,
     "blend" => Blend: Str,
     "fade" => Fade: Pair, "fade_x" => FadeX: Pair, "fade_sides" => FadeSides: Corners,
     "fade_overflow" => FadeOverflow: Bool, "snap" => Snap: Bool,
@@ -4238,7 +4127,6 @@ pub(crate) fn lit(value: &Value, ty: Ty) -> Option<Lit> {
             bottom_right: num(v, "br"),
             bottom_left: num(v, "bl"),
         }),
-<<<<<<< HEAD
         (Ty::BlurFade, Value::Num(n)) => Lit::Num(*n as f32),
         (Ty::BlurFade, Value::Str(s)) => Lit::BlurFade(zgx::scene::BlurFade::from(blur_side(s)?)),
         (Ty::BlurFade, Value::List(r)) if r.len() == 4 => {
@@ -4251,13 +4139,10 @@ pub(crate) fn lit(value: &Value, ty: Ty) -> Option<Lit> {
         }
         (Ty::BlurFade, Value::List(r)) if r.is_empty() => Lit::BlurFade(zgx::scene::BlurFade::None),
         (Ty::BlurFade, Value::Map(entries)) => Lit::BlurFade(blur_fade_map(entries)?),
-||||||| d919995ea
-=======
         // A background's layers and a border image, out of line: named, for
         // the match on `ty` to take them as any other (a default arm for
         // them tested every prop's type against the last).
         (Ty::Layers | Ty::Source, _) => return rare_lit(value, ty),
->>>>>>> v0.4.1
         _ => return None,
     })
 }
@@ -4713,14 +4598,10 @@ pub(crate) struct A11y {
     /// A `description` given as a state or function.
     pub description_of: Option<Source>,
     pub hidden: bool,
-<<<<<<< HEAD
     /// `aria_hidden` given as a state or function.
     pub hidden_when: Option<Source>,
-||||||| d919995ea
-=======
     /// `aria_modal = true`: while it shows, nothing else is read.
     pub modal: bool,
->>>>>>> v0.4.1
     pub focus_group: Option<zgx::input::FocusGroup>,
     /// A `label` given as a state or function.
     pub label: Option<Source>,
@@ -5028,12 +4909,8 @@ const WIDGET_FIELDS: &[&str] = &[
     "caret_glide",
     "tab",
     "on_caret",
-<<<<<<< HEAD
     "on_history",
-||||||| d919995ea
-=======
     "on_top_line",
->>>>>>> v0.4.1
     "animate",
     "size",
     "vertical",
@@ -5425,12 +5302,8 @@ fn set_handler(
         || matches!(
             key,
             "context_menu"
-<<<<<<< HEAD
                 | "drag_when"
-||||||| d919995ea
-=======
                 | "zoomable"
->>>>>>> v0.4.1
                 | "drag_preview"
                 | "drag_preview_anchor"
                 | "drag_preview_offset"
@@ -5540,46 +5413,20 @@ fn set_handler(
             };
             let drags = events.drags.get_or_insert_default();
             *match key {
-<<<<<<< HEAD
-                "on_drag" => &mut events.drag,
-                "drag_when" => &mut events.drag_when,
-                "drag_preview" => &mut events.drag_preview,
-                "on_drag_end" => &mut events.drag_end,
-                "drag_export" => &mut events.drag_export,
-                "on_drag_outside" => &mut events.drag_outside,
-                "drag_moves_window" => &mut events.drag_moves_window,
-                "on_drop" => &mut events.drop,
-                "on_files_hover" => &mut events.files_hover,
-                "on_files_drop" => &mut events.files_drop,
-                "drop_when" => &mut events.drop_when,
-                "on_drag_over" => &mut events.drag_over,
-                "on_drag_leave" => &mut events.drag_leave,
-                _ => &mut events.drag_spring,
-||||||| d919995ea
-                "on_drag" => &mut events.drag,
-                "drag_preview" => &mut events.drag_preview,
-                "on_drag_end" => &mut events.drag_end,
-                "drag_export" => &mut events.drag_export,
-                "on_drag_outside" => &mut events.drag_outside,
-                "drag_moves_window" => &mut events.drag_moves_window,
-                "on_drop" => &mut events.drop,
-                "drop_when" => &mut events.drop_when,
-                "on_drag_over" => &mut events.drag_over,
-                "on_drag_leave" => &mut events.drag_leave,
-                _ => &mut events.drag_spring,
-=======
                 "on_drag" => &mut drags.drag,
+                "drag_when" => &mut drags.drag_when,
                 "drag_preview" => &mut drags.drag_preview,
                 "on_drag_end" => &mut drags.drag_end,
                 "drag_export" => &mut drags.drag_export,
                 "on_drag_outside" => &mut drags.drag_outside,
                 "drag_moves_window" => &mut drags.drag_moves_window,
                 "on_drop" => &mut drags.drop,
+                "on_files_hover" => &mut drags.files_hover,
+                "on_files_drop" => &mut drags.files_drop,
                 "drop_when" => &mut drags.drop_when,
                 "on_drag_over" => &mut drags.drag_over,
                 "on_drag_leave" => &mut drags.drag_leave,
                 _ => &mut drags.drag_spring,
->>>>>>> v0.4.1
             } = Some(f);
             return Ok(None);
         }
@@ -5776,15 +5623,7 @@ fn fill_from(
     let mut variants = None;
     // One walk over the table: properties as they come, children kept to
     // put in order after.
-<<<<<<< HEAD
     let mut items = Vec::with_capacity(table.raw_len());
-    let keys = lua.app_data_ref::<StyleKeys>();
-||||||| d919995ea
-    let mut items = Vec::new();
-    let keys = lua.app_data_ref::<StyleKeys>();
-=======
-    let mut items = Vec::new();
->>>>>>> v0.4.1
     let lint = Some(lint);
     // Keys are read where they lie on the stack (a string key's identity
     // finds its property): no reference is made for them.
@@ -5878,17 +5717,11 @@ fn fill_from(
                 }
             },
             "focusable" => node.focusable = Some(lua.unpack(value)?),
-<<<<<<< HEAD
-            "keep_focus" => node.keep_focus = lua.unpack(value)?,
-            "secondary_passes" => node.secondary_passes = lua.unpack(value)?,
-            "inert" => node.inert = Some(source(lua, Ty::Bool, "inert", value)?),
-            "window_drag" => node.window_drag = lua.unpack(value)?,
-||||||| d919995ea
-            "window_drag" => node.window_drag = lua.unpack(value)?,
-=======
             "window_drag" => node.set_press_flag(WINDOW_DRAG, lua.unpack(value)?),
             "focus_on_press" => node.set_press_flag(KEEPS_FOCUS, !lua.unpack::<bool>(value)?),
->>>>>>> v0.4.1
+            "keep_focus" => node.set_press_flag(KEEPS_FOCUS, lua.unpack(value)?),
+            "secondary_passes" => node.set_press_flag(SECONDARY_PASSES, lua.unpack(value)?),
+            "inert" => node.rare_mut().inert = Some(source(lua, Ty::Bool, "inert", value)?),
             "selectable" => node.selectable = lua.unpack(value)?,
             "selection_color" | "selected_text_color" => {
                 let at = usize::from(key == "selected_text_color");
@@ -6314,29 +6147,6 @@ fn fill_from(
             "error" => {
                 node.a11y.get_or_insert_default().error = Some(source(lua, Ty::Str, "error", value)?);
             }
-<<<<<<< HEAD
-            "description" => {
-                node.a11y.get_or_insert_default().description =
-                    Some(lua.unpack::<String>(value)?.into());
-            }
-            "aria_hidden" => match source(lua, Ty::Bool, "aria_hidden", value)? {
-                Source::Lit(Lit::Bool(hidden)) => node.a11y.get_or_insert_default().hidden = hidden,
-                Source::Lit(_) => {
-                    return Err(mlua::Error::runtime(
-                        "`aria_hidden` is a boolean, or a state or function giving one",
-                    ));
-                }
-                followed => node.a11y.get_or_insert_default().hidden_when = Some(followed),
-            },
-||||||| d919995ea
-            "description" => {
-                node.a11y.get_or_insert_default().description =
-                    Some(lua.unpack::<String>(value)?.into());
-            }
-            "aria_hidden" => {
-                node.a11y.get_or_insert_default().hidden = lua.unpack(value)?;
-            }
-=======
             "description" => match value {
                 mlua::Value::String(text) => {
                     node.a11y.get_or_insert_default().description = Some(text.to_str()?.as_ref().into());
@@ -6347,13 +6157,18 @@ fn fill_from(
                         Some(source(lua, Ty::Str, "description", value)?);
                 }
             },
-            "aria_hidden" => {
-                node.a11y.get_or_insert_default().hidden = lua.unpack(value)?;
-            }
+            "aria_hidden" => match source(lua, Ty::Bool, "aria_hidden", value)? {
+                Source::Lit(Lit::Bool(hidden)) => node.a11y.get_or_insert_default().hidden = hidden,
+                Source::Lit(_) => {
+                    return Err(mlua::Error::runtime(
+                        "`aria_hidden` is a boolean, or a state or function giving one",
+                    ));
+                }
+                followed => node.a11y.get_or_insert_default().hidden_when = Some(followed),
+            },
             "aria_modal" => {
                 node.a11y.get_or_insert_default().modal = lua.unpack(value)?;
             }
->>>>>>> v0.4.1
             "focus_group" => {
                 let axis: String = lua.unpack(value)?;
                 node.a11y.get_or_insert_default().focus_group = Some(focus_group(&axis)?);
@@ -6637,158 +6452,23 @@ fn span(lua: &Lua, arg: mlua::Value, literal: bool) -> mlua::Result<Span> {
         size: None,
         weight: None,
         italic: false,
-<<<<<<< HEAD
-        underline: false,
-        dashed: false,
-||||||| d919995ea
-        underline: false,
-=======
         underline: None,
->>>>>>> v0.4.1
         strike: false,
-<<<<<<< HEAD
-        mono: false,
         active: false,
-||||||| d919995ea
-        mono: false,
-=======
         font: None,
         lang: None,
         followed: Vec::new(),
->>>>>>> v0.4.1
         padding: [0.; 2],
         radius: 0.,
         click: None,
         href: None,
         underline_offset: None,
-<<<<<<< HEAD
-        underline_color: None,
-||||||| d919995ea
-=======
         underline_style: None,
         underline_color: None,
         underline_thickness: None,
->>>>>>> v0.4.1
         hover: None,
         rare: None,
     };
-<<<<<<< HEAD
-    let table = match arg {
-        mlua::Value::Table(t) => t,
-        other => {
-            span.text = text_of(lua, other, "ui.span", literal)?;
-            return Ok(span);
-        }
-    };
-    // One walk over the table, its keys matched where they lie: a markdown
-    // view or a code block makes thousands of spans, and asking a table for
-    // each of twenty keys made a Lua string for every one.
-    let mut content = mlua::Value::Nil;
-    let mut literal = literal;
-    let mut bold = false;
-    let mut hover = None;
-    let mut icon = None;
-    table.for_each_borrowed(|key, value| {
-        let Some(key) = key.as_bytes() else {
-            if matches!(key.to_value()?, mlua::Value::Integer(1)) {
-                content = value.to_value()?;
-            }
-            return Ok(());
-        };
-        match key {
-            b"literal" => literal = value.get::<Option<bool>>()?.unwrap_or(literal),
-            b"color" => span.color = themed_color(&value.get::<Value>()?),
-            b"bg" => span.background = themed_color(&value.get::<Value>()?),
-            b"text_size" => span.size = value.get::<Value>()?.as_f64().map(|v| v as f32),
-            b"weight" => span.weight = value.get::<Value>()?.as_f64().map(|v| v as u16),
-            b"bold" => bold = value.get::<Value>()?.truthy(),
-            b"italic" => span.italic = value.get::<Value>()?.truthy(),
-            // `underline = "dashed"`: underlined, in dashes.
-            b"underline" => {
-                let underline = value.get::<Value>()?;
-                span.dashed = matches!(&underline, Value::Str(s) if &**s == "dashed");
-                span.underline = underline.truthy();
-            }
-            b"strike" => span.strike = value.get::<Value>()?.truthy(),
-            b"active" => span.active = value.get::<Value>()?.truthy(),
-            b"font" => span.mono = value.as_bytes() == Some(b"mono"),
-            // `padding = 4` (across) or `{ 4, 0.5 }` (across, down).
-            b"padding" => {
-                span.padding = match value.get::<Value>()? {
-                    Value::Num(x) => [x as f32, 0.],
-                    Value::List(l) => [
-                        l.first().and_then(Value::as_f64).unwrap_or(0.) as f32,
-                        l.get(1).and_then(Value::as_f64).unwrap_or(0.) as f32,
-                    ],
-                    _ => [0.; 2],
-                }
-            }
-            b"radius" => span.radius = value.get::<Value>()?.as_f64().unwrap_or(0.) as f32,
-            b"underline_offset" => {
-                span.underline_offset = value.get::<Value>()?.as_f64().map(|v| v as f32)
-            }
-            b"underline_color" => span.underline_color = themed_color(&value.get::<Value>()?),
-            b"hover" => hover = value.get::<Option<Table>>()?,
-            b"icon" => icon = value.get::<Option<Table>>()?,
-            b"on_click" => {
-                if let Some(h) = value.get::<Option<mlua::Value>>()? {
-                    span.click = Some(handler(h)?);
-                }
-            }
-            b"href" => span.href = value.get::<Option<String>>()?.map(Into::into),
-            _ => {}
-||||||| d919995ea
-    if let Some(t) = table {
-        let value = |k: &str| t.get::<Value>(k);
-        span.color = themed_color(&value("color")?);
-        span.background = themed_color(&value("bg")?);
-        span.size = value("text_size")?.as_f64().map(|v| v as f32);
-        span.weight = value("weight")?
-            .as_f64()
-            .map(|v| v as u16)
-            .or(value("bold")?.truthy().then_some(700));
-        span.italic = value("italic")?.truthy();
-        span.underline = value("underline")?.truthy();
-        span.strike = value("strike")?.truthy();
-        span.mono = matches!(&value("font")?, Value::Str(f) if &**f == "mono");
-        // `padding = 4` (across) or `{ 4, 0.5 }` (across, down).
-        span.padding = match value("padding")? {
-            Value::Num(x) => [x as f32, 0.],
-            Value::List(l) => [
-                l.first().and_then(Value::as_f64).unwrap_or(0.) as f32,
-                l.get(1).and_then(Value::as_f64).unwrap_or(0.) as f32,
-            ],
-            _ => [0.; 2],
-        };
-        span.radius = value("radius")?.as_f64().unwrap_or(0.) as f32;
-        span.underline_offset = value("underline_offset")?.as_f64().map(|v| v as f32);
-        // `hover = { underline = true, color = … }`: a link's look under
-        // the pointer (CSS's `a:hover`).
-        if let Some(hover) = t.get::<Option<Table>>("hover")? {
-            span.hover = Some((
-                hover.get::<Value>("underline")?.truthy(),
-                themed_color(&hover.get::<Value>("color")?),
-            ));
-        }
-        if let Some(icon) = t.get::<Option<Table>>("icon")? {
-            let src = match (
-                icon.get::<Option<String>>("src")?,
-                icon.get::<Option<String>>("code")?,
-            ) {
-                (Some(src), _) => src,
-                (None, Some(code)) => format!("code:{code}"),
-                (None, None) => {
-                    return Err(mlua::Error::runtime("a span's icon takes `src` or `code`"));
-                }
-            };
-            let tint = icon.get::<Value>("tint")?;
-            span.icon = Some(SpanIcon {
-                src,
-                size: icon.get::<Option<f32>>("size")?.unwrap_or(12.),
-                gap: icon.get::<Option<f32>>("gap")?.unwrap_or(4.),
-                tint: (!matches!(tint, Value::Nil)).then_some(tint),
-            });
-=======
     if let Some(t) = table {
         // One walk over what it holds: most spans set one or two options of
         // the twenty it could.
@@ -6817,8 +6497,17 @@ fn span(lua: &Lua, arg: mlua::Value, literal: bool) -> mlua::Result<Span> {
                 b"weight" => span.weight = number(given)?.map(|v| v as u16),
                 b"bold" => bold = lua.unpack::<Value>(given)?.truthy(),
                 b"italic" => span.italic = lua.unpack::<Value>(given)?.truthy(),
-                b"underline" => span.underline = Some(lua.unpack::<Value>(given)?.truthy()),
+                // `underline = "dashed"`: underlined, in dashes.
+                b"underline" => {
+                    let underline = lua.unpack::<Value>(given)?;
+                    if matches!(&underline, Value::Str(s) if &**s == "dashed") {
+                        let dashed = zgx::rich_text::LineStyle::Dashed;
+                        span.underline_style.get_or_insert(dashed);
+                    }
+                    span.underline = Some(underline.truthy());
+                }
                 b"strike" => span.strike = lua.unpack::<Value>(given)?.truthy(),
+                b"active" => span.active = lua.unpack::<Value>(given)?.truthy(),
                 b"font" => {
                     if let Value::Str(font) = lua.unpack(given)? {
                         span.font = Some(font);
@@ -6903,47 +6592,7 @@ fn span(lua: &Lua, arg: mlua::Value, literal: bool) -> mlua::Result<Span> {
             followed.sort_by_key(|(name, ..)| {
                 SPAN_FOLLOWS.iter().position(|(listed, _)| listed == name)
             });
->>>>>>> v0.4.1
         }
-<<<<<<< HEAD
-        Ok(())
-    })?;
-    span.text = text_of(lua, content, "ui.span", literal)?;
-    if span.weight.is_none() && bold {
-        span.weight = Some(700);
-    }
-    // `hover = { underline = true, color = … }`: a link's look under the
-    // pointer (CSS's `a:hover`).
-    if let Some(hover) = hover {
-        span.hover = Some((
-            hover.get::<Value>("underline")?.truthy(),
-            themed_color(&hover.get::<Value>("color")?),
-        ));
-    }
-    if let Some(icon) = icon {
-        let src = match (
-            icon.get::<Option<String>>("src")?,
-            icon.get::<Option<String>>("code")?,
-        ) {
-            (Some(src), _) => src,
-            (None, Some(code)) => format!("code:{code}"),
-            (None, None) => {
-                return Err(mlua::Error::runtime("a span's icon takes `src` or `code`"));
-            }
-        };
-        let tint = icon.get::<Value>("tint")?;
-        span.icon = Some(SpanIcon {
-            src,
-            size: icon.get::<Option<f32>>("size")?.unwrap_or(12.),
-            gap: icon.get::<Option<f32>>("gap")?.unwrap_or(4.),
-            tint: (!matches!(tint, Value::Nil)).then_some(tint),
-        });
-||||||| d919995ea
-        if let Some(h) = t.get::<Option<mlua::Value>>("on_click")? {
-            span.click = Some(handler(h)?);
-        }
-        span.href = t.get::<Option<String>>("href")?.map(Into::into);
-=======
         span.followed = followed;
         // One of them says it is underlined, as `underline = true` does
         // (unless `underline = false` says otherwise).
@@ -6954,7 +6603,6 @@ fn span(lua: &Lua, arg: mlua::Value, literal: bool) -> mlua::Result<Span> {
         {
             span.underline = Some(true);
         }
->>>>>>> v0.4.1
     }
     Ok(span)
 }
@@ -7146,16 +6794,12 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                             horizontal,
                             follow,
                             scrollbar,
-<<<<<<< HEAD
                             stretch,
-||||||| d919995ea
-=======
                             // Set as `fill` walks the table (`late_field`).
                             contain: false,
                             wheel_across: false,
                             paging: false,
                             padding: None,
->>>>>>> v0.4.1
                         },
                     ),
                     table.as_ref(),
@@ -7529,22 +7173,12 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                             })?)),
                         };
                         let current_line = optional("current_line", Ty::Color)?;
-<<<<<<< HEAD
                         let caret_glide = optional("caret_glide", Ty::Num)?;
-                        let tab = table.get::<Option<String>>("tab")?;
-                        let on_caret = table.get::<Option<Function>>("on_caret")?;
-                        let on_history = table.get::<Option<Function>>("on_history")?;
-                        let find = match table.get::<Option<Table>>("find")? {
-||||||| d919995ea
-                        let tab = table.get::<Option<String>>("tab")?;
-                        let on_caret = table.get::<Option<Function>>("on_caret")?;
-                        let find = match table.get::<Option<Table>>("find")? {
-=======
                         let tab = table.raw_get::<Option<String>>("tab")?;
                         let on_caret = table.raw_get::<Option<Function>>("on_caret")?;
+                        let on_history = table.raw_get::<Option<Function>>("on_history")?;
                         let on_top_line = table.raw_get::<Option<Function>>("on_top_line")?;
                         let find = match table.raw_get::<Option<Table>>("find")? {
->>>>>>> v0.4.1
                             None => None,
                             Some(find) => {
                                 let get = |key: &str, ty: Ty| -> mlua::Result<Option<Source>> {
@@ -7577,12 +7211,8 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                             || caret_glide.is_some()
                             || tab.is_some()
                             || on_caret.is_some()
-<<<<<<< HEAD
                             || on_history.is_some()
-||||||| d919995ea
-=======
                             || on_top_line.is_some()
->>>>>>> v0.4.1
                             || find.is_some())
                         .then(|| {
                             Rc::new(CodeProps {
@@ -7596,12 +7226,8 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                                 caret_glide,
                                 tab,
                                 on_caret,
-<<<<<<< HEAD
                                 on_history,
-||||||| d919995ea
-=======
                                 on_top_line,
->>>>>>> v0.4.1
                                 find,
                                 ..CodeProps::default()
                             })
@@ -8426,42 +8052,24 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     ui.set(
         "invoke",
         lua.create_function(|lua, (name, arg): (String, Option<Value>)| {
-<<<<<<< HEAD
-            let (action, vm) = {
-||||||| d919995ea
-            let action = {
-=======
-            let (action, who) = {
->>>>>>> v0.4.1
+            let (action, who, vm) = {
                 let env = env(lua)?;
-<<<<<<< HEAD
-                env.permits(&env.exposed_actions, &name, "ui.invoke")?;
-                (env.actions.borrow().get(&name).cloned(), env.vm.upgrade())
-||||||| d919995ea
-                env.permits(&env.exposed_actions, &name, "ui.invoke")?;
-                env.actions.borrow().get(&name).cloned()
-=======
-                (env.actions.borrow().get(&name).cloned(), env.owner.clone())
->>>>>>> v0.4.1
+                (
+                    env.actions.borrow().get(&name).cloned(),
+                    env.owner.clone(),
+                    env.vm.upgrade(),
+                )
             };
             match action {
                 Some(action) => {
-<<<<<<< HEAD
                     // The app's work, off the script's clock: a slow action
                     // mustn't stop the handler that asked for it.
-                    let arg = arg.unwrap_or(Value::Nil);
+                    let act = || crate::calling(Some(who), || action(arg.unwrap_or(Value::Nil)));
                     match vm {
-                        Some(vm) => vm.off_clock(|| action(arg)),
-                        None => action(arg),
+                        Some(vm) => vm.off_clock(act),
+                        None => act(),
                     }
-                    Ok(())
-||||||| d919995ea
-                    action(arg.unwrap_or(Value::Nil));
-                    Ok(())
-=======
-                    crate::calling(Some(who), || action(arg.unwrap_or(Value::Nil)));
                     crate::modules::failure().map_or(Ok(()), Err)
->>>>>>> v0.4.1
                 }
                 None => Err(mlua::Error::runtime(format!(
                     "no host action named `{name}`"
@@ -8473,45 +8081,27 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     ui.set(
         "call_sync",
         lua.create_function(|lua, (name, arg): (String, Option<Value>)| {
-<<<<<<< HEAD
-            let (function, vm) = {
-||||||| d919995ea
-            let function = {
-=======
-            let (function, who) = {
->>>>>>> v0.4.1
+            let (function, who, vm) = {
                 let env = env(lua)?;
-<<<<<<< HEAD
-                env.permits(&env.exposed_actions, &name, "ui.call_sync")?;
-                (env.functions.borrow().get(&name).cloned(), env.vm.upgrade())
-||||||| d919995ea
-                env.permits(&env.exposed_actions, &name, "ui.call_sync")?;
-                env.functions.borrow().get(&name).cloned()
-=======
                 (
                     env.functions.borrow().get(&name).cloned(),
                     env.owner.clone(),
+                    env.vm.upgrade(),
                 )
->>>>>>> v0.4.1
             };
             match function {
                 Some(function) => {
-<<<<<<< HEAD
-                    let arg = arg.unwrap_or(Value::Nil);
-                    Ok(match vm {
-                        Some(vm) => vm.off_clock(|| function(arg)),
-                        None => function(arg),
-                    })
-||||||| d919995ea
-                Some(function) => Ok(function(arg.unwrap_or(Value::Nil))),
-=======
-                    let value = crate::calling(Some(who), || function(arg.unwrap_or(Value::Nil)));
+                    let answer =
+                        || crate::calling(Some(who), || function(arg.unwrap_or(Value::Nil)));
+                    let value = match vm {
+                        Some(vm) => vm.off_clock(answer),
+                        None => answer(),
+                    };
                     // (A module's function says so when it can't answer.)
                     match crate::modules::failure() {
                         None => Ok(value),
                         Some(error) => Err(error),
                     }
->>>>>>> v0.4.1
                 }
                 None => Err(mlua::Error::runtime(format!(
                     "no host function named `{name}`"
@@ -8630,19 +8220,13 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                 shaders
                     .borrow_mut()
                     .entry(key.clone())
-<<<<<<< HEAD
-                    .or_insert_with(|| zgx::decoration::FillShader::layer(key.0.clone(), fps))
-||||||| d919995ea
-                    .or_insert_with(|| zgx::decoration::FillShader::new(key.0.clone(), fps))
-=======
                     .or_insert_with(|| {
                         // Compiled from now, off the frame, so the first frame
                         // drawing it (a one-shot's) finds it ready.
-                        let shader = zgx::decoration::FillShader::new(key.0.clone(), fps);
+                        let shader = zgx::decoration::FillShader::layer(key.0.clone(), fps);
                         zgx::decoration::declare_layer_shader(&shader);
                         shader
                     })
->>>>>>> v0.4.1
                     .clone()
             });
             Ok(LayerShaderUd(shader))
