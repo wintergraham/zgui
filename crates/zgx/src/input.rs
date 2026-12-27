@@ -2051,10 +2051,6 @@ impl InputDispatcher {
             self.unregister(id);
         }
     }
-    /// Where the pointer last was over the window, if inside.
-    pub(crate) fn pointer(&self) -> Option<(f32, f32)> {
-        self.state.borrow().pointer
-    }
     /// The node with keyboard focus, if any.
     pub fn focused(&self) -> Option<NodeId> {
         self.state.borrow().focused
