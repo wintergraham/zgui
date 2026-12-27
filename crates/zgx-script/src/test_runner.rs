@@ -993,7 +993,7 @@ mod tests {
         // watchdog or deadline slot (fails if hardcoded test budgets return).
         let hosts = run_once();
         assert_eq!(hosts.len(), 1);
-        assert_eq!(hosts[0].0.limits, Limits::default());
+        assert_eq!(hosts[0].0.limits.get(), Limits::default());
         {
             let current = hosts[0].0.current.borrow();
             let vm = &current.as_ref().expect("loaded")._vms[0];
@@ -1009,7 +1009,7 @@ mod tests {
         .unwrap();
         let hosts = run_once();
         assert_eq!(
-            hosts[0].0.limits,
+            hosts[0].0.limits.get(),
             Limits {
                 memory: Some(16 << 20),
                 load: Some(Duration::from_millis(250)),
