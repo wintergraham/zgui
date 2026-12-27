@@ -196,8 +196,6 @@ pub(crate) struct Tape {
     recording: Option<(Option<Instant>, Vec<Entry>)>,
     /// To deliver, each at its time, at a point in the window.
     playing: VecDeque<(Instant, Entry)>,
-    /// When the event `due` last gave was to happen; none between them.
-    pub happened: Option<Instant>,
     pub at: (f32, f32),
     /// Notches at their own times (`notches_as_timed`), not each at the
     /// start of its refresh.
@@ -292,29 +290,14 @@ impl Tape {
         self.playing.front().map(|(at, e)| self.plays_at(*at, e))
     }
     /// The next event due by `now`, as the platform would report it.
-<<<<<<< HEAD
-    pub fn due(&mut self, now: Instant, scale: f64) -> Option<(MouseScrollDelta, TouchPhase)> {
-        self.happened = None;
-        if self.playing.front().is_none_or(|(at, _)| *at > now) {
-||||||| d919995ea
-    pub fn due(&mut self, now: Instant, scale: f64) -> Option<(MouseScrollDelta, TouchPhase)> {
-        if self.playing.front().is_none_or(|(at, _)| *at > now) {
-=======
     pub fn due(&mut self, now: Instant, scale: f64) -> Option<Due> {
         if self
             .playing
             .front()
             .is_none_or(|(at, e)| self.plays_at(*at, e) > now)
         {
->>>>>>> v0.4.1
             return None;
         }
-<<<<<<< HEAD
-        let (at, e) = self.playing.pop_front()?;
-        self.happened = Some(at);
-||||||| d919995ea
-        let (_, e) = self.playing.pop_front()?;
-=======
         let (at, mut e) = self.playing.pop_front()?;
         self.played = Some(self.plays_at(at, &e));
         // The pointer's moves due by now come as one, the last: a platform
@@ -332,7 +315,6 @@ impl Tape {
             let at = (self.at.0 + e.delta.0, self.at.1 + e.delta.1);
             return Some(Due::Pointer(at, press));
         }
->>>>>>> v0.4.1
         let delta = if e.pixels {
             MouseScrollDelta::PixelDelta(
                 winit::dpi::LogicalPosition::new(e.delta.0 as f64, e.delta.1 as f64)

@@ -240,16 +240,12 @@ impl ScrollResampler {
     }
     /// Buffer pixel-precise motion that arrived at `now`.
     pub fn push_precise(&mut self, now: Instant, delta: (f32, f32)) {
-<<<<<<< HEAD
         // Never before the event ahead of it (`SentTimes` dates events back).
         let now = self.last_input.map_or(now, |last| now.max(last));
-||||||| d919995ea
-=======
         #[cfg(target_os = "macos")]
         {
             self.notched = false;
         }
->>>>>>> v0.4.1
         let last = self.last_input.replace(now);
         // Two scroll events arriving within 1 ms (e.g. drained from the OS
         // queue in one burst after a busy frame) belong to the same instant:
@@ -807,7 +803,6 @@ mod tests {
         }
     }
 
-<<<<<<< HEAD
     /// Frames start up to half a refresh late, each still in time for its own
     /// refresh: the content moves the same each refresh all the same. One
     /// held up past a refresh takes the motion of both.
@@ -823,7 +818,7 @@ mod tests {
                 let deadline = start + period * i + 2 * MS;
                 let now = deadline + Duration::from_micros([0, 4000, 300, 2500][i as usize % 4]);
                 let at = if on_grid { due(deadline, now, period) } else { now };
-                steps.push(resampler.sample(at).unwrap_or_default().1);
+                steps.push(resampler.sample(at, period).unwrap_or_default().1);
             }
             steps.split_off(8)
         };
@@ -848,17 +843,17 @@ mod tests {
         };
         for i in 0..10 {
             push(&mut resampler, i * 8, i * 8 + 1);
-            resampler.sample(start + (i * 8 + 4) * MS);
+            resampler.sample(start + (i * 8 + 4) * MS, 8 * MS);
         }
         for i in 10..13 {
             push(&mut resampler, i * 8, 98);
         }
-        let caught_up = resampler.sample(start + 98 * MS).unwrap_or_default().1;
-        let next = resampler.sample(start + 106 * MS).unwrap_or_default().1;
+        let caught_up = resampler.sample(start + 98 * MS, 8 * MS).unwrap_or_default().1;
+        let next = resampler.sample(start + 106 * MS, 8 * MS).unwrap_or_default().1;
         assert!((15. ..35.).contains(&caught_up), "{caught_up}");
         assert!((4. ..15.).contains(&next), "{next}");
-||||||| d919995ea
-=======
+    }
+
     /// Each event's motion, one frame's worth, sampled at a refresh of `refresh`
     /// just after it came: how far behind what has come each frame stands.
     fn behind(refresh: Duration, events: Duration) -> f32 {
@@ -954,7 +949,6 @@ mod tests {
                 "{refresh:?}: {steady:?}"
             );
         }
->>>>>>> v0.4.1
     }
 
     #[test]
