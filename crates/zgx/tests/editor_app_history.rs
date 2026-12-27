@@ -57,6 +57,27 @@ fn a_new_edit_clears_app_steps_that_could_be_redone() {
     assert_eq!(editor.undo_step(), Some(HistoryStep::App(2)));
 }
 
+/// What the app makes of a text joins the step before (`answer_next`), but
+/// not an app's step, which it would swallow with its token.
+#[test]
+fn an_answer_never_joins_an_app_step() {
+    let mut editor = TextEditor::new("");
+    typed(&mut editor, "a");
+    editor.push_app_step(5);
+    editor.answer_next();
+    editor.set_text("A");
+    assert_eq!(editor.undo_step(), Some(HistoryStep::Text));
+    assert_eq!(editor.text(), "a");
+    assert_eq!(editor.undo_step(), Some(HistoryStep::App(5)));
+    assert_eq!(editor.undo_step(), Some(HistoryStep::Text));
+    assert_eq!(editor.text(), "");
+    // Undone past an app's step, the answer replaces the text that step
+    // would be redone beside: it can't be redone.
+    editor.answer_next();
+    editor.set_text("B");
+    assert_eq!(editor.text(), "B");
+}
+
 #[test]
 fn the_history_limit_trims_app_steps() {
     let mut editor = TextEditor::new("");

@@ -346,7 +346,7 @@ fn batched_writes_publish_once_and_reads_see_them() {
     let themes = Themes::of(&runtime);
     themes.register(Theme::new("test-a", ThemeKind::Dark).with(tok::ACCENT, RED));
     themes.register(Theme::new("test-b", ThemeKind::Dark).with(tok::ACCENT, GREEN));
-    let epoch = || themes.root().epoch();
+    let epoch = || themes.root().revision();
     let base = epoch();
     let scope = themes.root().clone();
     let runs = std::rc::Rc::new(std::cell::Cell::new(0));

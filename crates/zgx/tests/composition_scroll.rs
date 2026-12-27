@@ -245,7 +245,6 @@ fn fractional_scrolling_moves_content_by_whole_device_pixels() {
     assert_eq!(top - ui.scene.borrow().bounds(row).y, moved.round());
 }
 
-<<<<<<< HEAD
 /// A view following its end, its content `height` tall, 100 tall itself.
 fn following(ui: &mut Ui, height: f32) -> (zgx::reactive::Signal<f32>, zgx::reactive::Signal<f32>) {
     let offset = ui.signal(0.);
@@ -327,8 +326,8 @@ fn a_script_sending_a_followed_view_past_its_end_makes_it_follow() {
     extent.set(1000.);
     ui.prepare_frame();
     assert_eq!(offset.get(), 900., "and following");
-||||||| d919995ea
-=======
+}
+
 #[test]
 fn a_view_mounted_scrolled_starts_where_its_state_says() {
     // As a page's `scrollTop` set before it shows: held, and past its end,
@@ -456,5 +455,4 @@ fn a_moved_layer_repaints_what_changed_after_the_move_where_it_was() {
         covered(Rect::new(0., 116., 120., 20.)),
         "the bar: {damage:?}"
     );
->>>>>>> v0.4.1
 }

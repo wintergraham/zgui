@@ -117,8 +117,7 @@ pub fn baked_loops() -> bool {
 }
 
 /// Every switch.
-<<<<<<< HEAD
-pub static ALL: [&Switch; 10] = [
+pub static ALL: [&Switch; 11] = [
     &SCROLL_COPY,
     &REFRESH_GRID,
     &PARTIAL_REPAINT,
@@ -129,12 +128,8 @@ pub static ALL: [&Switch; 10] = [
     &CATCH_UP,
     &EXACT_GRID,
     &FAINT_NATIVES,
+    &BAKED_LOOPS,
 ];
-||||||| d919995ea
-pub static ALL: [&Switch; 3] = [&SCROLL_COPY, &REFRESH_GRID, &PARTIAL_REPAINT];
-=======
-pub static ALL: [&Switch; 4] = [&SCROLL_COPY, &REFRESH_GRID, &PARTIAL_REPAINT, &BAKED_LOOPS];
->>>>>>> v0.4.1
 
 /// The switch named `name`.
 pub fn find(name: &str) -> Option<&'static Switch> {

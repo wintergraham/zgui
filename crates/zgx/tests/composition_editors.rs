@@ -405,7 +405,6 @@ fn reactive_editor_text_color_only_damages_paint() {
     assert!(ui.scene.borrow_mut().flush().is_idle());
 }
 
-<<<<<<< HEAD
 /// Focus leaving a field keeps what an input method was composing (the
 /// last Korean syllable typed before Tab or a click elsewhere), committed
 /// to its value, as native fields do; the host is told to reset the input
@@ -436,8 +435,33 @@ fn focus_leaving_keeps_the_composition() {
         editor.editor.borrow().composition_cancel_revision(),
         revision
     );
-||||||| d919995ea
-=======
+}
+
+/// An editor gone, its highlighter goes with it, though its line cache held
+/// a layout: a script's highlighter keeps the whole script alive.
+#[test]
+fn a_dropped_editor_lets_its_highlighter_go() {
+    for text in ["one\ntwo".to_owned(), "line of text\n".repeat(6000)] {
+        let held = std::rc::Rc::new(());
+        let keep = held.clone();
+        {
+            let mut ui = Ui::new(320., 240.);
+            let bound = ui.signal(text);
+            let view = ui.mount(zgx::compose::text_area("Notes", bound).size(300., 200.));
+            let editor = ui.editor(view.node()).unwrap();
+            editor.set_highlighter(Some(std::rc::Rc::new(move |_: &str, _| {
+                let _ = &keep;
+                (Vec::new(), 0)
+            })));
+            ui.prepare_frame();
+            ui.scene.borrow_mut().flush();
+            editor.set_selection(0, 0);
+            ui.prepare_frame();
+        }
+        assert_eq!(std::rc::Rc::strong_count(&held), 1);
+    }
+}
+
 /// Whether an editor of `long` text, mounted, edited and dropped with its
 /// whole interface, leaves its text shaper held: bound to a `TextValue`
 /// (`text_area_value`), or to a `String` (`text_area`).
@@ -717,5 +741,4 @@ fn a_one_line_field_follows_the_control_height_and_text_size_live() {
     ui.prepare_frame();
     assert_eq!(height_of(&ui, name), 48.);
     fits(&ui);
->>>>>>> v0.4.1
 }

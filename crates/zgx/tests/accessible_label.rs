@@ -107,7 +107,6 @@ fn names_from_state_wait_for_assistive_technology() {
     assert_eq!(calls.get(), before);
 }
 
-<<<<<<< HEAD
 /// `accessible_hidden_when` follows its state whether or not assistive
 /// technology listens: a client that starts asking never finds it shown.
 #[test]
@@ -138,8 +137,8 @@ fn hidden_from_state_follows_it_with_no_one_listening() {
     locked.set(true);
     ui.prepare_frame();
     assert!(hidden(&ui));
-||||||| d919995ea
-=======
+}
+
 /// Text a binding changes names its node and the button it is in only for
 /// assistive technology: with none listening neither is written, and once
 /// one listens both are the text as it is now, before the tree is read. A
@@ -313,5 +312,4 @@ fn a_hint_from_state_said_outside_a_component_reaches_the_node_it_builds() {
         hint(&mut ui).as_deref(),
         Some("Double tap to collapse the sheet.")
     );
->>>>>>> v0.4.1
 }

@@ -91,8 +91,6 @@ pub struct Decoration {
     /// None, as CSS's `auto`: a device pixel, or half its thickness where
     /// that is more.
     offset: Option<f32>,
-    /// Drawn as dashes (CSS `text-decoration-style: dashed`).
-    dashed: bool,
 }
 impl Decoration {
     /// A decoration `thickness` logical pixels thick (1 unless that is
@@ -107,22 +105,8 @@ impl Decoration {
             },
             line: LineStyle::Solid,
             offset: None,
-            dashed: false,
         }
     }
-<<<<<<< HEAD
-    /// Drawn as dashes rather than a solid line (CSS
-    /// `text-decoration-style: dashed`): each three times its thickness long,
-    /// two thicknesses apart.
-    pub fn dashed(mut self) -> Self {
-        self.dashed = true;
-        self
-    }
-    /// Whether it is drawn as dashes (`dashed`).
-    pub fn is_dashed(self) -> bool {
-        self.dashed
-||||||| d919995ea
-=======
     /// Drawn as `line`.
     pub fn line(mut self, line: LineStyle) -> Self {
         self.line = line;
@@ -131,7 +115,6 @@ impl Decoration {
     /// How its line is drawn.
     pub fn line_style(self) -> LineStyle {
         self.line
->>>>>>> v0.4.1
     }
     /// Below the baseline by `px` (an underline's; CSS `text-underline-offset`).
     pub fn offset(mut self, px: f32) -> Self {
@@ -517,22 +500,10 @@ impl RichText {
         self.same_metrics(other)
             && self.runs.iter().zip(other.runs.iter()).all(|(a, b)| {
                 a.background.is_some() == b.background.is_some()
-<<<<<<< HEAD
-                    && a.underline.map(|d| (d.thickness(), d.offset, d.dashed))
-                        == b.underline.map(|d| (d.thickness(), d.offset, d.dashed))
-                    && a.strikethrough.map(|d| (d.thickness(), d.dashed))
-                        == b.strikethrough.map(|d| (d.thickness(), d.dashed))
-||||||| d919995ea
-                    && a.underline.map(|d| (d.thickness(), d.offset))
-                        == b.underline.map(|d| (d.thickness(), d.offset))
-                    && a.strikethrough.map(|d| d.thickness())
-                        == b.strikethrough.map(|d| d.thickness())
-=======
                     && a.underline.map(|d| (d.thickness(), d.offset, d.line))
                         == b.underline.map(|d| (d.thickness(), d.offset, d.line))
                     && a.strikethrough.map(|d| (d.thickness(), d.line))
                         == b.strikethrough.map(|d| (d.thickness(), d.line))
->>>>>>> v0.4.1
             })
     }
     pub(crate) fn same_metrics(&self, other: &Self) -> bool {

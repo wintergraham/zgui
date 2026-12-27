@@ -170,19 +170,6 @@ fn cut(text: &str) -> Vec<Chunk> {
     while rest.len() > CHUNK {
         let end = rest.floor_char_boundary(CHUNK);
         // A line break in the last quarter, if there is one: end after it.
-<<<<<<< HEAD
-        let mut quarter = CHUNK * 3 / 4;
-        while !rest.is_char_boundary(quarter) {
-            quarter -= 1;
-        }
-        if let Some(at) = rest[quarter..end].rfind('\n') {
-            end = quarter + at + 1;
-        }
-||||||| d919995ea
-        if let Some(at) = rest[CHUNK * 3 / 4..end].rfind('\n') {
-            end = CHUNK * 3 / 4 + at + 1;
-        }
-=======
         // (Both bounds on character boundaries: a character may straddle
         // either.)
         let quarter = rest.floor_char_boundary(CHUNK * 3 / 4);
@@ -190,7 +177,6 @@ fn cut(text: &str) -> Vec<Chunk> {
             Some(at) => quarter + at + 1,
             None => end,
         };
->>>>>>> v0.4.1
         chunks.push(Chunk::new(&rest[..end]));
         rest = &rest[end..];
     }

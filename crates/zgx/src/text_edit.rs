@@ -402,7 +402,10 @@ struct Edit {
     inserted: String,
     before: Selection,
     after: Selection,
-<<<<<<< HEAD
+    /// The atoms it destroyed and made: their place in its editor's
+    /// `AtomState::steps`, 0 for none (most steps). A number, so a step drops
+    /// as it did before atoms.
+    atoms: u32,
     /// An app's own step (`push_app_step`): no text changed, `deleted`
     /// and `inserted` are empty, and undoing it tells the app this.
     app: Option<u64>,
@@ -416,12 +419,6 @@ pub enum HistoryStep {
     /// selection are as they were, and the app undoes or redoes its own
     /// change (an attachment added beside the text).
     App(u64),
-||||||| d919995ea
-=======
-    /// The atoms it destroyed and made: their place in its editor's
-    /// `AtomState::steps`, 0 for none (most steps). A number, so a step drops
-    /// as it did before atoms.
-    atoms: u32,
 }
 /// The atoms an undo step destroyed (their ranges before it), and made
 /// (after it): undo brings the first back, redo the second.
@@ -444,6 +441,7 @@ impl Edit {
             after: self.before,
             // (Joined at once, which keeps no atoms: `fold_answer`.)
             atoms: self.atoms,
+            app: self.app,
         }
     }
     /// `first` and then `second`, as one step; `text` is what `second`
@@ -472,6 +470,7 @@ impl Edit {
             before: first.before,
             after: second.after,
             atoms: 0,
+            app: None,
         }
     }
 }
@@ -505,7 +504,6 @@ struct Bound {
     /// The id of the long text it last took whole or followed (`taken`),
     /// and its revision then.
     taken: Option<(u64, u64)>,
->>>>>>> v0.4.1
 }
 /// A plain-text editing model: the text, its selection, IME preedit
 /// and a bounded undo history.
@@ -1331,12 +1329,8 @@ impl TextEditor {
                 inserted: value.to_owned(),
                 before,
                 after: self.selection,
-<<<<<<< HEAD
-                app: None,
-||||||| d919995ea
-=======
                 atoms,
->>>>>>> v0.4.1
+                app: None,
             });
         }
         self.run = run;
@@ -1604,12 +1598,8 @@ impl TextEditor {
             inserted,
             before,
             after: self.selection,
-<<<<<<< HEAD
-            app: None,
-||||||| d919995ea
-=======
             atoms,
->>>>>>> v0.4.1
+            app: None,
         });
         Self::trim(
             &mut self.undo,
@@ -1633,6 +1623,18 @@ impl TextEditor {
     /// are one step, or undo would go to text the app answers again and
     /// stick there. After an undo, it joins what redoes it.
     fn fold_answer(&mut self) {
+        // An app's step (`push_app_step`) holds no text to join: the answer
+        // stays a step of its own, and what was undone past it is let go,
+        // its text gone.
+        let app = |step: Option<&Edit>| step.is_some_and(|edit| edit.app.is_some());
+        if self.undone && app(self.redo.back()) {
+            self.redo.clear();
+            self.redo_bytes = 0;
+            return;
+        }
+        if (!self.undone || self.redo.is_empty()) && app(self.undo.iter().nth_back(1)) {
+            return;
+        }
         let Some(answer) = self.undo.pop_back() else {
             return;
         };
@@ -1750,10 +1752,8 @@ impl TextEditor {
             return next.start + rest.len() - rest.trim_start().len();
         }
         let rest = self.text.slice(pos..line.end);
-        rest.unicode_word_indices()
-            .map(|(at, _)| pos + at)
-            .find(|&at| at > pos)
-            .unwrap_or(line.end)
+        let next = words(&rest).map(|(at, _)| pos + at).find(|&at| at > pos);
+        next.unwrap_or(line.end)
     }
     fn move_to(&mut self, offset: usize, extend: bool) {
         self.run = None;
@@ -2263,20 +2263,6 @@ impl TextEditor {
         self.replace("", None);
         value
     }
-<<<<<<< HEAD
-    /// Record an app's own step in the history, between the edits of the
-    /// text around it: `token` names it to the app, which keeps what it
-    /// means (an attachment added or removed). It changes no text; like an
-    /// edit it ends a run of typing, clears what can be redone and counts
-    /// toward the history's entries (its payload is no bytes). Undoing or
-    /// redoing it changes nothing here and gives the token back
-    /// (`undo_step`, `redo_step`), for the app to undo or redo.
-    pub fn push_app_step(&mut self, token: u64) {
-||||||| d919995ea
-    /// Undo the last step, restoring the selection from before it. False
-    /// when there is none.
-    pub fn undo(&mut self) -> bool {
-=======
     /// Whether there is a step to undo.
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
@@ -2285,10 +2271,14 @@ impl TextEditor {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
-    /// Undo the last step, restoring the selection from before it. False
-    /// when there is none.
-    pub fn undo(&mut self) -> bool {
->>>>>>> v0.4.1
+    /// Record an app's own step in the history, between the edits of the
+    /// text around it: `token` names it to the app, which keeps what it
+    /// means (an attachment added or removed). It changes no text; like an
+    /// edit it ends a run of typing, clears what can be redone and counts
+    /// toward the history's entries (its payload is no bytes). Undoing or
+    /// redoing it changes nothing here and gives the token back
+    /// (`undo_step`, `redo_step`), for the app to undo or redo.
+    pub fn push_app_step(&mut self, token: u64) {
         self.run = None;
         self.redo.clear();
         self.redo_bytes = 0;
@@ -2298,6 +2288,7 @@ impl TextEditor {
             inserted: String::new(),
             before: self.selection,
             after: self.selection,
+            atoms: 0,
             app: Some(token),
         });
         Self::trim(
@@ -2322,38 +2313,25 @@ impl TextEditor {
         let step = match edit.app {
             Some(token) => HistoryStep::App(token),
             None => {
+                self.undone = true;
+                self.atom_reason_is("undo");
                 self.text
                     .replace_range(edit.start..edit.start + edit.inserted.len(), &edit.deleted);
+                let mark = self.atom_changes_len();
+                self.move_atoms(edit.start, &edit.inserted, edit.deleted.len());
+                if let Some(destroyed) = self.step(edit.atoms).map(|atoms| atoms.destroyed.clone())
+                {
+                    self.restore_atoms(&destroyed);
+                }
+                self.settle_atom_moves(mark);
                 self.revision = self.revision.wrapping_add(1);
+                self.sync.get_or_insert_default().last_edit =
+                    (edit.start, edit.inserted.len(), edit.deleted.len());
                 self.selection = edit.before;
                 self.cancel_preedit();
                 HistoryStep::Text
             }
         };
-<<<<<<< HEAD
-||||||| d919995ea
-        self.text
-            .replace_range(edit.start..edit.start + edit.inserted.len(), &edit.deleted);
-        self.revision = self.revision.wrapping_add(1);
-        self.selection = edit.before;
-        self.cancel_preedit();
-=======
-        self.undone = true;
-        self.atom_reason_is("undo");
-        self.text
-            .replace_range(edit.start..edit.start + edit.inserted.len(), &edit.deleted);
-        let mark = self.atom_changes_len();
-        self.move_atoms(edit.start, &edit.inserted, edit.deleted.len());
-        if let Some(destroyed) = self.step(edit.atoms).map(|atoms| atoms.destroyed.clone()) {
-            self.restore_atoms(&destroyed);
-        }
-        self.settle_atom_moves(mark);
-        self.revision = self.revision.wrapping_add(1);
-        self.sync.get_or_insert_default().last_edit =
-            (edit.start, edit.inserted.len(), edit.deleted.len());
-        self.selection = edit.before;
-        self.cancel_preedit();
->>>>>>> v0.4.1
         let bytes = edit.deleted.len() + edit.inserted.len();
         self.undo_bytes -= bytes;
         self.redo_bytes += bytes;
@@ -2381,38 +2359,24 @@ impl TextEditor {
         let step = match edit.app {
             Some(token) => HistoryStep::App(token),
             None => {
+                self.undone = false;
+                self.atom_reason_is("redo");
                 self.text
                     .replace_range(edit.start..edit.start + edit.deleted.len(), &edit.inserted);
+                let mark = self.atom_changes_len();
+                self.move_atoms(edit.start, &edit.deleted, edit.inserted.len());
+                if let Some(created) = self.step(edit.atoms).map(|atoms| atoms.created.clone()) {
+                    self.restore_atoms(&created);
+                }
+                self.settle_atom_moves(mark);
                 self.revision = self.revision.wrapping_add(1);
+                self.sync.get_or_insert_default().last_edit =
+                    (edit.start, edit.deleted.len(), edit.inserted.len());
                 self.selection = edit.after;
                 self.cancel_preedit();
                 HistoryStep::Text
             }
         };
-<<<<<<< HEAD
-||||||| d919995ea
-        self.text
-            .replace_range(edit.start..edit.start + edit.deleted.len(), &edit.inserted);
-        self.revision = self.revision.wrapping_add(1);
-        self.selection = edit.after;
-        self.cancel_preedit();
-=======
-        self.undone = false;
-        self.atom_reason_is("redo");
-        self.text
-            .replace_range(edit.start..edit.start + edit.deleted.len(), &edit.inserted);
-        let mark = self.atom_changes_len();
-        self.move_atoms(edit.start, &edit.deleted, edit.inserted.len());
-        if let Some(created) = self.step(edit.atoms).map(|atoms| atoms.created.clone()) {
-            self.restore_atoms(&created);
-        }
-        self.settle_atom_moves(mark);
-        self.revision = self.revision.wrapping_add(1);
-        self.sync.get_or_insert_default().last_edit =
-            (edit.start, edit.deleted.len(), edit.inserted.len());
-        self.selection = edit.after;
-        self.cancel_preedit();
->>>>>>> v0.4.1
         let bytes = edit.deleted.len() + edit.inserted.len();
         self.redo_bytes -= bytes;
         self.undo_bytes += bytes;
@@ -2700,7 +2664,6 @@ mod tests {
         editor.set_selection(end, end);
         editor.insert(text);
     }
-<<<<<<< HEAD
     /// On Windows a name's dots end its words; a number keeps its point.
     #[test]
     fn dots_between_letters_end_words_where_asked() {
@@ -2736,8 +2699,7 @@ mod tests {
         assert_eq!(editor.composition_cancel_revision(), revision + 1);
         assert!(editor.undo());
         assert_eq!(editor.text(), "안");
-||||||| d919995ea
-=======
+    }
     /// 0.1.6's `move_visually`, which apps may call, still moves by what the
     /// text shows: on a left-to-right line, as `move_right` and `move_left`
     /// do, a selection collapsing to its edge that way.
@@ -2761,7 +2723,6 @@ mod tests {
             (editor.selection().anchor, editor.selection().focus),
             (0, 0)
         );
->>>>>>> v0.4.1
     }
     /// A long text, held in chunks, edits, undoes and finds what a new
     /// value changed as a string does.

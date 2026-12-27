@@ -27,21 +27,6 @@ impl View {
 
     /// Begin a primary-button drag after moving four logical pixels. A simple
     /// press/release retains ordinary click behavior. Payloads stay window-local.
-<<<<<<< HEAD
-    pub fn on_drag<T: 'static>(self, payload: impl FnMut() -> T + 'static) -> Self {
-        self.on_drag_when(|_, _| true, payload)
-    }
-    /// `on_drag`, beginning only once `when(dx, dy)` (the pointer's offset
-    /// from the press) says so: until then the press keeps the pointer and
-    /// the view's own pointer moves see it, so a tab can slide along its strip
-    /// and only lift into a drag once it is pulled well away.
-    pub fn on_drag_when<T: 'static>(
-        self,
-        mut when: impl FnMut(f32, f32) -> bool + 'static,
-        mut payload: impl FnMut() -> T + 'static,
-||||||| d919995ea
-    pub fn on_drag<T: 'static>(self, mut payload: impl FnMut() -> T + 'static) -> Self {
-=======
     /// A descendant that takes presses and covers at least three quarters of
     /// this node doesn't stop it: moved, the press drags instead of clicking.
     /// A smaller one keeps its press, as a tab's close button does.
@@ -54,10 +39,17 @@ impl View {
     /// press stays a press: no preview, no drag events, and let go on the
     /// node it clicks.
     #[doc(hidden)]
-    pub fn on_drag_when<T: 'static>(
+    pub fn on_drag_when<T: 'static>(self, payload: impl FnMut() -> Option<T> + 'static) -> Self {
+        self.on_drag_gated(|_, _| true, payload)
+    }
+    /// `on_drag_when`, beginning only once `when(dx, dy)` (the pointer's
+    /// offset from the press) says so: until then the press keeps the pointer
+    /// and the view's own pointer moves see it, so a tab can slide along its
+    /// strip and only lift into a drag once it is pulled well away.
+    pub fn on_drag_gated<T: 'static>(
         self,
+        mut when: impl FnMut(f32, f32) -> bool + 'static,
         mut payload: impl FnMut() -> Option<T> + 'static,
->>>>>>> v0.4.1
     ) -> Self {
         let mut origin = None;
         self.on_event(move |cx| {

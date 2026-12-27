@@ -295,12 +295,16 @@ struct Shared {
     /// The system's display settings (`Themes::set_system_preferences`),
     /// with an in-process override applied (`override_reduced_motion`).
     preferences: Signal<SystemPreferences>,
-<<<<<<< HEAD
+    /// What the host last reported, apart from any override.
+    reported: Cell<SystemPreferences>,
+    /// Reduced motion as devtools set it, over the system's
+    /// (`zgx inspect prefers reduced-motion`); never the system's own.
+    reduced_motion_override: Cell<Option<bool>>,
     /// Writes made inside a batch that publish together at its end: every
     /// read forces the publish rather than seeing them half-applied.
-    pending: std::cell::Cell<bool>,
+    pending: Cell<bool>,
     /// A publish is already queued at the flush's start.
-    publishing: std::cell::Cell<bool>,
+    publishing: Cell<bool>,
     /// The root scope, which [`Shared::sync`] refreshes (`Themes` owns it).
     root: RefCell<Weak<ThemeScope>>,
 }
@@ -320,14 +324,6 @@ impl Shared {
             root.refresh();
         });
     }
-||||||| d919995ea
-=======
-    /// What the host last reported, apart from any override.
-    reported: Cell<SystemPreferences>,
-    /// Reduced motion as devtools set it, over the system's
-    /// (`zgx inspect prefers reduced-motion`); never the system's own.
-    reduced_motion_override: Cell<Option<bool>>,
->>>>>>> v0.4.1
 }
 
 /// The system's accessibility display settings, as a page's CSS media
@@ -555,14 +551,7 @@ impl ThemeScope {
     /// it lives (see `Signal::subscribe`): text restyled every frame then
     /// reads it untracked.
     pub(crate) fn subscribe_body(&self) {
-<<<<<<< HEAD
         self.shared.sync();
-        let existing = self.body.borrow().clone();
-        if let Some(signal) = existing.or_else(|| self.body_signal()) {
-||||||| d919995ea
-        let existing = self.body.borrow().clone();
-        if let Some(signal) = existing.or_else(|| self.body_signal()) {
-=======
         // Through the borrow, not a clone: subscribing touches only the
         // runtime and the signal, never this scope's body.
         if let Some(signal) = &*self.body.borrow() {
@@ -570,7 +559,6 @@ impl ThemeScope {
             return;
         }
         if let Some(signal) = self.body_signal() {
->>>>>>> v0.4.1
             signal.subscribe();
         }
     }
@@ -591,20 +579,11 @@ impl ThemeScope {
             signal.with(|_| ());
         }
     }
-<<<<<<< HEAD
-    /// Increases whenever a refresh changes any token's value here: equal
-    /// epochs, equal values. Reads force a batch's deferred publish.
-    pub fn epoch(&self) -> u64 {
-        self.shared.sync();
-||||||| d919995ea
-    /// Increases whenever a refresh changes any token's value here.
-    pub(crate) fn epoch(&self) -> u64 {
-=======
     /// Increases whenever a refresh changes any token's value here (a
     /// theme switched, a token overridden): what a cache of resolved tokens
-    /// compares to know it is stale.
+    /// compares to know it is stale. Reads force a batch's deferred publish.
     pub fn revision(&self) -> u64 {
->>>>>>> v0.4.1
+        self.shared.sync();
         self.epoch.get()
     }
     /// The token's value here, without subscribing to it.
@@ -649,6 +628,7 @@ impl ThemeScope {
     /// Whether `token` here is a built-in theme's own: no app theme, system
     /// value or override sets it.
     pub(crate) fn is_built_in(&self, token: impl Into<TokenId>) -> bool {
+        self.shared.sync();
         let id = token.into();
         let exprs = self.exprs.borrow();
         let Some(Some(expr)) = exprs.get(id.index()) else {
@@ -799,15 +779,11 @@ impl Themes {
             }),
             current: runtime.signal(DARK.into()),
             preferences: runtime.signal(SystemPreferences::default()),
-<<<<<<< HEAD
-            pending: std::cell::Cell::new(false),
-            publishing: std::cell::Cell::new(false),
-            root: RefCell::new(Weak::new()),
-||||||| d919995ea
-=======
             reported: Cell::new(SystemPreferences::default()),
             reduced_motion_override: Cell::new(None),
->>>>>>> v0.4.1
+            pending: Cell::new(false),
+            publishing: Cell::new(false),
+            root: RefCell::new(Weak::new()),
         });
         let root = ThemeScope::new(shared.clone(), None, ThemeOverride::default());
         *shared.root.borrow_mut() = Rc::downgrade(&root);
@@ -865,6 +841,7 @@ impl Themes {
     /// standard tokens, those the app declared (`declare`), and any the
     /// theme adds.
     pub fn token_names(&self) -> Vec<Arc<str>> {
+        self.shared.sync();
         self.root
             .exprs
             .borrow()
@@ -878,7 +855,7 @@ impl Themes {
     /// registered or loaded again, a token declared): what keeps
     /// `token_names` reads them again then.
     pub fn revision(&self) -> u64 {
-        self.root.epoch.get()
+        self.root.revision()
     }
     /// Apply the theme `name`. This also stops following the system.
     pub fn set(&self, name: &str) -> Result<(), ThemeError> {
@@ -1054,7 +1031,6 @@ impl Themes {
         let expr = default.into().0;
         self.declare_all([(id, expr)]);
     }
-<<<<<<< HEAD
     /// `declare` for many tokens at once: one publish for the batch of them,
     /// not one each (`ui.theme.tokens` declares a table's worth).
     pub fn declare_many<K, V>(&self, tokens: impl IntoIterator<Item = (K, V)>)
@@ -1067,18 +1043,12 @@ impl Themes {
                 .into_iter()
                 .map(|(id, default)| (id.into(), default.into().0)),
         );
-||||||| d919995ea
-=======
+    }
     /// [`declare`](Self::declare) for each of `tokens`, in order (a token's
     /// last is its default), the tokens evaluated once for them all.
     #[doc(hidden)]
     pub fn declare_inputs(&self, tokens: impl IntoIterator<Item = (TokenId, TokenInput)>) {
-        let tokens: Vec<_> = tokens
-            .into_iter()
-            .map(|(id, input)| (id, input.0))
-            .collect();
-        self.declare_all(tokens);
->>>>>>> v0.4.1
+        self.declare_many(tokens);
     }
     /// Declare an app token from a theme expression.
     pub fn declare_expr(&self, token: impl Into<TokenId>, default: &str) -> Result<(), ThemeError> {

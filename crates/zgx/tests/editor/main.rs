@@ -8,13 +8,10 @@ mod composition_read_only;
 mod composition_virtual_keyboard;
 #[path = "../editor_accessible_selection.rs"]
 mod editor_accessible_selection;
-<<<<<<< HEAD
-#[path = "../editor_app_history.rs"]
-mod editor_app_history;
-||||||| d919995ea
-=======
 #[path = "../editor_answer_history.rs"]
 mod editor_answer_history;
+#[path = "../editor_app_history.rs"]
+mod editor_app_history;
 #[path = "../editor_atom_moves.rs"]
 mod editor_atom_moves;
 #[path = "../editor_atom_pointer.rs"]
@@ -29,7 +26,6 @@ mod editor_atom_units;
 mod editor_atoms;
 #[path = "../editor_autocorrect.rs"]
 mod editor_autocorrect;
->>>>>>> v0.4.1
 #[path = "../editor_autoscroll.rs"]
 mod editor_autoscroll;
 #[path = "../editor_blur_selection.rs"]
