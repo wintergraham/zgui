@@ -184,6 +184,5 @@ Linux: X11 pages show and take the keyboard; copy in a page, paste in the addres
 - `application.rs` `return_to_gpu`: the raster branch is new and untested. It needs a Windows machine.
 - `application.rs` `sync_frames`: `missed` with `starts_late`. Read as exclusive, but only a frame trace will show it.
 - `frame_source.rs` `compositor_clock` (Windows) merged without conflicts: both sides' waits look whole, unproven.
-- `native_host/dcomp.rs:366` (not mine) still uses `natives.nodes()` where the other hosts use upstream's `shown_nodes(scene)`.
 - Drags: our `begun` comes before `begin` with upstream's drag generations. A drag refused at once may leave it set.
 - `Cargo.toml`: upstream's `webkitgtk` feature together with our X11 native views, both answering `supported`.
