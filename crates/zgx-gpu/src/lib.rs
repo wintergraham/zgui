@@ -227,48 +227,6 @@ const ATLAS_THRASH_FRAMES: u64 = 600;
 const WIDE_DRAWABLES: std::time::Duration = std::time::Duration::from_secs(2);
 /// SVG rasters up to this size (physical pixels) share the glyph atlas.
 const ATLAS_IMAGE_MAX: u32 = 128;
-/// Images up to this size get a mip chain (`mip_chain`): icons and avatars,
-/// where a bilinear sample of the source alone reads soft drawn small.
-const MIP_IMAGE_MAX: u32 = 512;
-/// `pixels`'s mip chain as `(width, height, texels)` levels down to 1x1, each
-/// a 2x2 box average of the one above (premultiplied RGBA in, so averaging
-/// stays correct).
-fn mip_chain(width: u32, height: u32, pixels: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
-    let mut levels = vec![(width, height, pixels.to_vec())];
-    loop {
-        let &(width, height, ref source) = levels.last().unwrap();
-        if width == 1 && height == 1 {
-            break;
-        }
-        let (narrow, short) = ((width / 2).max(1), (height / 2).max(1));
-        let mut texels = vec![0; (narrow * short * 4) as usize];
-        for y in 0..short {
-            // An odd size's levels floor its span: partition the texels so an
-            // edge column or row still lands in the last output pixel.
-            let (sy0, sy1) = (y * height / short, (y + 1) * height / short);
-            for x in 0..narrow {
-                let (sx0, sx1) = (x * width / narrow, (x + 1) * width / narrow);
-                let mut sum = [0u32; 4];
-                for sy in sy0..sy1 {
-                    for sx in sx0..sx1 {
-                        let i = ((sy * width + sx) * 4) as usize;
-                        for channel in 0..4 {
-                            sum[channel] += u32::from(source[i + channel]);
-                        }
-                    }
-                }
-                let n = (sx1 - sx0) * (sy1 - sy0);
-                let o = ((y * narrow + x) * 4) as usize;
-                for channel in 0..4 {
-                    texels[o + channel] = (sum[channel] / n) as u8;
-                }
-            }
-        }
-        levels.push((narrow, short, texels));
-    }
-    levels.remove(0);
-    levels
-}
 /// Where a `width` by `height` texel raster of a box goes at `scale` so each
 /// texel covers one device pixel: centred on the box, its corner on a whole
 /// device pixel. In logical units, as quads are.
@@ -5869,7 +5827,6 @@ struct Prepared {
     viewport_layout: wgpu::BindGroupLayout,
     quad_layout: wgpu::PipelineLayout,
     linear_sampler: wgpu::Sampler,
-    linear_mipmap_sampler: wgpu::Sampler,
     mapped_uploads: bool,
     vertex_ring: bool,
     areas: bool,
@@ -5957,7 +5914,6 @@ struct GpuContextInner {
     viewport_layout: wgpu::BindGroupLayout,
     /// Shared linear samplers reused across atlas, layer, and image bind groups.
     linear_sampler: wgpu::Sampler,
-    linear_mipmap_sampler: wgpu::Sampler,
     /// Vertex and small uniform uploads are CPU-mapped instead of copied
     /// (memory the CPU and GPU share).
     mapped_uploads: bool,
@@ -6499,13 +6455,6 @@ impl GpuContext {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let linear_mipmap_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("shared linear mipmap"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
         // (macOS's: measured there, a launch's first frames waiting on
         // Metal's compiler service. Elsewhere, made as they are met.)
         let warm = match warm && cfg!(target_os = "macos") {
@@ -6540,7 +6489,6 @@ impl GpuContext {
             viewport_layout,
             quad_layout,
             linear_sampler,
-            linear_mipmap_sampler,
             mapped_uploads,
             vertex_ring,
             areas,
@@ -6566,7 +6514,6 @@ impl GpuContext {
             viewport_layout,
             quad_layout,
             linear_sampler,
-            linear_mipmap_sampler,
             mapped_uploads,
             vertex_ring,
             areas,
@@ -6626,8 +6573,7 @@ impl GpuContext {
                     texture_layout,
                     viewport_layout,
                     linear_sampler,
-                    linear_mipmap_sampler,
-                    quad_layout,
+                            quad_layout,
                     mapped_uploads,
                     vertex_ring,
                     shaders,
@@ -13835,19 +13781,6 @@ impl GpuRenderer {
                 && d.x + d.width >= viewport.width
                 && d.y + d.height >= viewport.height
         });
-<<<<<<< HEAD #72
-        let has_blur = if made {
-            self.frame_draws.iter().any(|draw| draw.blur.is_some())
-        } else {
-            items
-                .iter()
-                .any(|item| item.effects.opacity > 0. && item.effects.blur_radius > 0.)
-        };
-||||||| d919995ea
-        let has_blur = items
-            .iter()
-            .any(|item| item.effects.opacity > 0. && item.effects.blur_radius > 0.);
-=======
         // The scene indexes its backdrop effects. Most frames can skip the
         // scan of their paint items entirely.
         let has_blur = scene.has_blur_filter()
@@ -13861,42 +13794,18 @@ impl GpuRenderer {
             };
         // Layer shaders reading what's behind them depend on it as a filter does.
         let readers = scene.has_backdrop_readers();
->>>>>>> v0.4.1
         // Reconstruct every sampled backdrop pixel before replaying filters. A
         // dependency can reach another filter, so expand to a fixed point.
         let damage = if self.fresh {
             vec![viewport]
-<<<<<<< HEAD #73
-        } else if let Some(merged) = merged {
-            merged
-        } else if MODE != PATCH && has_blur {
-            backdrop_damage(scene, &items, damage, viewport, self.scale)
-                .unwrap_or_else(|| merge_damage(damage, viewport, self.scale))
-||||||| d919995ea
-        } else if MODE != PATCH && has_blur {
-            // (Patching draws nothing: its damage is the window's.)
-            let dependencies: Vec<_> = items
-                .iter()
-                .filter_map(|item| {
-                    if item.effects.opacity <= 0. || item.effects.blur_radius <= 0. {
-                        return None;
-                    }
-                    let output = item
-                        .bounds
-                        .intersection(item.clip.unwrap_or(viewport))?
-                        .intersection(viewport)?;
-                    Some((output, item.effects.blur_radius))
-                })
-                .collect();
-            blur_damage(damage, &dependencies, viewport, self.scale)
-=======
         } else if made && has_blur && !readers {
             let filters: Vec<_> = self
                 .frame_draws
                 .iter()
                 .filter_map(|draw| {
-                    let (bounds, effects, _, _) = draw.blur.as_deref()?;
-                    Some((bounds.intersection(draw.clip)?, effects.blur_radius))
+                    let &(bounds, effects, _, _, fade) = draw.blur.as_deref()?;
+                    let active = fade.active_bounds(bounds)?;
+                    Some((active.intersection(draw.clip)?, effects.blur_radius))
                 })
                 .collect();
             blur_damage(damage, &filters, viewport, self.scale)
@@ -13926,8 +13835,9 @@ impl GpuRenderer {
                         if item.effects.opacity <= 0. || item.effects.blur_radius <= 0. {
                             return None;
                         }
-                        let output = item
-                            .bounds
+                        let output = scene
+                            .blur_fade(item.id)
+                            .active_bounds(item.bounds)?
                             .intersection(item.clip.unwrap_or(viewport))?
                             .intersection(viewport)?;
                         Some((output, item.effects.blur_radius))
@@ -13935,9 +13845,8 @@ impl GpuRenderer {
                     .collect();
                 blur_damage(damage, &dependencies, viewport, self.scale)
             }
->>>>>>> v0.4.1
         } else {
-            merge_damage(damage, viewport, self.scale)
+            merged.unwrap_or_else(|| merge_damage(damage, viewport, self.scale))
         };
         if damage.is_empty() && copies.is_empty() {
             self.forget_effects(&effect_jobs);
@@ -14034,158 +13943,6 @@ impl GpuRenderer {
                     )
                 }
             };
-<<<<<<< HEAD #74
-            let Some(clip) = node_clip.intersection(viewport) else {
-                continue;
-            };
-            // An isolated item's layer, as `prepare_layer` left it: none for
-            // one too large to draw at any scale, which draws nothing.
-            let layer_bounds = match item.isolated {
-                true => match self.layers.get(&item.id) {
-                    Some(layer) => Some(layer.bounds),
-                    None => continue,
-                },
-                false => None,
-            };
-
-            // A transformed layer's matrix, from this target's origin.
-            let matrix = item.projective().map(|matrix| {
-                use zgx::affine::{Affine, Projective};
-                let (x, y) = self.layer_origin;
-                Projective::from(Affine::translation(x, y))
-                    .then(matrix)
-                    .then(Projective::from(Affine::translation(-x, -y)))
-            });
-            // A layer composited through its layer shader, once that compiles.
-            let filter = item
-                .isolated
-                .then(|| scene.layer_shader(item.id))
-                .flatten()
-                .and_then(|layer| Some((layer.shader.clone()?, layer.uniforms)))
-                .filter(|(shader, _)| self.prepare_filter(shader));
-            // And blended with its backdrop, once that compiles.
-            let blend = item
-                .isolated
-                .then(|| scene.blend(item.id))
-                .filter(|mode| *mode != zgx::scene::BlendMode::Normal)
-                .filter(|_| self.prepare_blend(filter.as_ref().map(|(shader, _)| &**shader)));
-            // Blurred or masked: composited from its effect slot.
-            let effect = (item.isolated
-                && (item.effects.filter_blur > 0. || scene.mask(item.id).is_some()))
-            .then(|| self.effect_slot(item.id))
-            .flatten();
-            if !damage.iter().any(|d| {
-                d.intersects(clip)
-                    && d.intersects(if let Some(b) = layer_bounds {
-                        let b = Rect::new(
-                            b.x - self.layer_origin.0,
-                            b.y - self.layer_origin.1,
-                            b.width,
-                            b.height,
-                        );
-                        let b = effect.map_or(b, |slot| b.expand(slot.spread));
-                        matrix.map_or(b, |matrix| matrix.bounds(b))
-                    } else if let NodeKind::Quad(style) | NodeKind::Panel { quad: style, .. } =
-                        item.kind
-                    {
-                        style.paint_bounds(item.bounds)
-                    } else if let NodeKind::Svg(svg) = item.kind {
-                        svg.paint_bounds(item.bounds)
-                    } else if let NodeKind::Image(image) = item.kind {
-                        image.paint_bounds(item.bounds)
-                    } else {
-                        item.bounds
-                    })
-            }) {
-                continue;
-            }
-            let start = quads.len() as u32;
-            // A shader fill's draw uses its pipeline.
-            let mut fill_shading = None;
-            if item.isolated
-                && let Some(layer) = self.layers.get(&item.id)
-            {
-                let bounds = Rect::new(
-                    layer.bounds.x - self.layer_origin.0,
-                    layer.bounds.y - self.layer_origin.1,
-                    layer.bounds.width,
-                    layer.bounds.height,
-                );
-                let (bounds, uv) = match (effect, &self.effects) {
-                    (Some(slot), Some(atlas)) => slot.composite(bounds, atlas.size()),
-                    _ => (bounds, [0., 0., layer.uv[0], layer.uv[1]]),
-||||||| d919995ea
-            let Some(clip) = node_clip.intersection(viewport) else {
-                continue;
-            };
-
-            // A transformed layer's matrix, from this target's origin.
-            let matrix = item.projective().map(|matrix| {
-                use zgx::affine::{Affine, Projective};
-                let (x, y) = self.layer_origin;
-                Projective::from(Affine::translation(x, y))
-                    .then(matrix)
-                    .then(Projective::from(Affine::translation(-x, -y)))
-            });
-            // A layer composited through its layer shader, once that compiles.
-            let filter = item
-                .isolated
-                .then(|| scene.layer_shader(item.id))
-                .flatten()
-                .and_then(|layer| Some((layer.shader.clone()?, layer.uniforms)))
-                .filter(|(shader, _)| self.prepare_filter(shader));
-            // And blended with its backdrop, once that compiles.
-            let blend = item
-                .isolated
-                .then(|| scene.blend(item.id))
-                .filter(|mode| *mode != zgx::scene::BlendMode::Normal)
-                .filter(|_| self.prepare_blend(filter.as_ref().map(|(shader, _)| &**shader)));
-            // Blurred or masked: composited from its effect slot.
-            let effect = (item.isolated
-                && (item.effects.filter_blur > 0. || scene.mask(item.id).is_some()))
-            .then(|| self.effect_slot(item.id))
-            .flatten();
-            if !damage.iter().any(|d| {
-                d.intersects(clip)
-                    && d.intersects(if item.isolated {
-                        let b = self.layers[&item.id].bounds;
-                        let b = Rect::new(
-                            b.x - self.layer_origin.0,
-                            b.y - self.layer_origin.1,
-                            b.width,
-                            b.height,
-                        );
-                        let b = effect.map_or(b, |slot| b.expand(slot.spread));
-                        matrix.map_or(b, |matrix| matrix.bounds(b))
-                    } else if let NodeKind::Quad(style) | NodeKind::Panel { quad: style, .. } =
-                        item.kind
-                    {
-                        style.paint_bounds(item.bounds)
-                    } else if let NodeKind::Svg(svg) = item.kind {
-                        svg.paint_bounds(item.bounds)
-                    } else if let NodeKind::Image(image) = item.kind {
-                        image.paint_bounds(item.bounds)
-                    } else {
-                        item.bounds
-                    })
-            }) {
-                continue;
-            }
-            let start = quads.len() as u32;
-            // A shader fill's draw uses its pipeline.
-            let mut fill_shading = None;
-            if item.isolated {
-                let layer = self.layers.get(&item.id).expect("prepared layer");
-                let bounds = Rect::new(
-                    layer.bounds.x - self.layer_origin.0,
-                    layer.bounds.y - self.layer_origin.1,
-                    layer.bounds.width,
-                    layer.bounds.height,
-                );
-                let (bounds, uv) = match (effect, &self.effects) {
-                    (Some(slot), Some(atlas)) => slot.composite(bounds, atlas.size()),
-                    _ => (bounds, [0., 0., layer.uv[0], layer.uv[1]]),
-=======
             let damage = &damage[..];
             let mut items = items.into_iter();
             let items = LeftItems(&mut items);
@@ -14220,7 +13977,6 @@ impl GpuRenderer {
                     }
                 } else {
                     item.clip.unwrap_or(viewport)
->>>>>>> v0.4.1
                 };
                 // Where its shadows' quads lie among its own
                 // (`draw_text_shadows`).
@@ -14228,6 +13984,12 @@ impl GpuRenderer {
                 let Some(clip) = node_clip.intersection(viewport) else {
                     continue;
                 };
+                // `prepare_layer` leaves none for a layer too large to draw at
+                // any scale: the content's fault, not the frame's, so it alone
+                // shows nothing.
+                if item.isolated && !self.layers.contains_key(&item.id) {
+                    continue;
+                }
 
                 // A transformed layer's matrix, from this target's origin.
                 let matrix = item.projective().map(|matrix| {
@@ -14394,164 +14156,6 @@ impl GpuRenderer {
                             Some(_) => [m.a, m.c, m.b, m.d],
                             None => [0.; 4],
                         },
-<<<<<<< HEAD #75
-                        0.,
-                    ],
-                    shape: match matrix {
-                        Some(_) => [m.a, m.c, m.b, m.d],
-                        None => [0.; 4],
-                    },
-                    border: match (matrix, projective) {
-                        (Some(_), true) => [m.tx, m.ty, m.px, m.py],
-                        (Some(_), false) => [m.tx, m.ty, 0., 0.],
-                        (None, _) => [0.; 4],
-                    },
-                    mask: [
-                        region_index(&mut clips, Region::of(&item)),
-                        filter.as_ref().map_or(0., |(_, uniforms)| {
-                            region_index(&mut clips, Some(Region::uniforms(*uniforms)))
-                        }),
-                        blend.map_or(0., |mode| mode as u8 as f32),
-                        0.,
-                    ],
-                });
-                draws.push(Draw {
-                    shading: match (&filter, blend) {
-                        (Some((shader, _)), Some(_)) => Shading::FilterBlend(shader.id()),
-                        (None, Some(_)) => Shading::Blend,
-                        (Some((shader, _)), None) => Shading::Filter(shader.id()),
-                        (None, None) => Shading::Full,
-                    },
-                    start,
-                    end: quads.len() as u32,
-                    clip,
-                    bounds: quad_bounds(&quads[start as usize..]),
-                    // Effect layers sample the effect atlas, and batch.
-                    image: effect.map(|_| effects::EFFECT_ATLAS),
-                    layer: effect.is_none().then_some(item.id),
-                    blur: (item.effects.blur_radius > 0.).then(|| {
-                        Box::new((
-                            item.bounds,
-                            item.effects,
-                            blur_corners(item.kind, item.bounds),
-                            scene.blur_fade(item.id),
-                        ))
-                    }),
-                });
-                continue;
-            }
-            let bounds = item.bounds;
-            let fade = [bounds.x, bounds.y, bounds.width, bounds.height];
-            let mut canvas_image = None;
-            // A canvas drawn as quads clips them to its box, as its raster is.
-            let mut canvas_clip = None;
-            // And its polyline strokes, if any, drawn apart (`push_draw`).
-            let mut polylines = false;
-            // And a text whose quads are its glyphs alone (no selection, no
-            // decorations): drawn with one shading (`push_draw`).
-            let mut glyphs_alone = false;
-            match item.kind {
-                NodeKind::Canvas(canvas) => {
-                    if bounds.width <= 0. || bounds.height <= 0. {
-                        continue;
-                    }
-                    // A grid under its drawing (a board's dots), clipped to
-                    // its box: marks placed by the grid's view, none drawn.
-                    if scene.has_grid_fills()
-                        && let Some(grid) = scene.grid_fill(item.id)
-                    {
-                        grid_quads(grid, bounds, item.effects.opacity, &mut quads);
-                        canvas_clip = Some(bounds);
-                    }
-                    let view = scene.canvas_view(item.id);
-                    // Its own opacity and edge fade apply to it as a whole:
-                    // drawn in quads, each would take them alone.
-                    if item.effects.opacity >= 1.
-                        && item.effects.edge_fade <= 0.
-                        && let Some(drawn) =
-                            canvas_quads(canvas, (bounds.x, bounds.y), view, &mut points)
-                    {
-                        if let Some(old) = self.node_images.remove(&item.id) {
-                            self.images.remove(&old);
-||||||| d919995ea
-                        0.,
-                    ],
-                    shape: match matrix {
-                        Some(_) => [m.a, m.c, m.b, m.d],
-                        None => [0.; 4],
-                    },
-                    border: match (matrix, projective) {
-                        (Some(_), true) => [m.tx, m.ty, m.px, m.py],
-                        (Some(_), false) => [m.tx, m.ty, 0., 0.],
-                        (None, _) => [0.; 4],
-                    },
-                    mask: [
-                        region_index(&mut clips, Region::of(&item)),
-                        filter.as_ref().map_or(0., |(_, uniforms)| {
-                            region_index(&mut clips, Some(Region::uniforms(*uniforms)))
-                        }),
-                        blend.map_or(0., |mode| mode as u8 as f32),
-                        0.,
-                    ],
-                });
-                draws.push(Draw {
-                    shading: match (&filter, blend) {
-                        (Some((shader, _)), Some(_)) => Shading::FilterBlend(shader.id()),
-                        (None, Some(_)) => Shading::Blend,
-                        (Some((shader, _)), None) => Shading::Filter(shader.id()),
-                        (None, None) => Shading::Full,
-                    },
-                    start,
-                    end: quads.len() as u32,
-                    clip,
-                    bounds: quad_bounds(&quads[start as usize..]),
-                    // Effect layers sample the effect atlas, and batch.
-                    image: effect.map(|_| effects::EFFECT_ATLAS),
-                    layer: effect.is_none().then_some(item.id),
-                    blur: (item.effects.blur_radius > 0.).then(|| {
-                        Box::new((
-                            item.bounds,
-                            item.effects,
-                            blur_corners(item.kind, item.bounds),
-                        ))
-                    }),
-                });
-                continue;
-            }
-            let bounds = item.bounds;
-            let fade = [bounds.x, bounds.y, bounds.width, bounds.height];
-            let mut canvas_image = None;
-            // A canvas drawn as quads clips them to its box, as its raster is.
-            let mut canvas_clip = None;
-            // And its polyline strokes, if any, drawn apart (`push_draw`).
-            let mut polylines = false;
-            // And a text whose quads are its glyphs alone (no selection, no
-            // decorations): drawn with one shading (`push_draw`).
-            let mut glyphs_alone = false;
-            match item.kind {
-                NodeKind::Canvas(canvas) => {
-                    if bounds.width <= 0. || bounds.height <= 0. {
-                        continue;
-                    }
-                    // A grid under its drawing (a board's dots), clipped to
-                    // its box: marks placed by the grid's view, none drawn.
-                    if scene.has_grid_fills()
-                        && let Some(grid) = scene.grid_fill(item.id)
-                    {
-                        grid_quads(grid, bounds, item.effects.opacity, &mut quads);
-                        canvas_clip = Some(bounds);
-                    }
-                    let view = scene.canvas_view(item.id);
-                    // Its own opacity and edge fade apply to it as a whole:
-                    // drawn in quads, each would take them alone.
-                    if item.effects.opacity >= 1.
-                        && item.effects.edge_fade <= 0.
-                        && let Some(drawn) =
-                            canvas_quads(canvas, (bounds.x, bounds.y), view, &mut points)
-                    {
-                        if let Some(old) = self.node_images.remove(&item.id) {
-                            self.images.remove(&old);
-=======
                         border: match (matrix, projective) {
                             (Some(_), true) => [m.tx, m.ty, m.px, m.py],
                             (Some(_), false) => [m.tx, m.ty, 0., 0.],
@@ -14603,7 +14207,6 @@ impl GpuRenderer {
                             });
                             quads.push(layer_quad);
                             start + 1
->>>>>>> v0.4.1
                         }
                         _ => start,
                     };
@@ -14635,6 +14238,7 @@ impl GpuRenderer {
                                 item.effects,
                                 blur_corners(item.kind, item.bounds),
                                 item.rounded(),
+                                scene.blur_fade(item.id),
                             ))
                         }),
                     });
@@ -14712,9 +14316,8 @@ impl GpuRenderer {
                             canvas_clip = Some(bounds);
                             stats.canvas_quads += quads.len() - start as usize;
                         } else if self.canvases.tiled(item.id) {
-                            self.canvas_tiles(&item, canvas, view, &mut quads, &mut stats)?;
-                            canvas_tiled = true;
-                        } else {
+                            canvas_tiled = self.canvas_tiles(&item, canvas, view, &mut quads, &mut stats)?;
+                            } else {
                             let before = self.canvases.rasterizations();
                             let (width, height, scale) = (bounds.width, bounds.height, self.scale);
                             // Drawn to be panned: where the view puts it. A
@@ -14723,7 +14326,7 @@ impl GpuRenderer {
                             let wait = self.waits_for_shaders();
                             let mut placed = None;
                             let fonts = self.context.inner.canvas_fonts.clone();
-                            let id = self.canvas_texture(item.id, &mut stats, |cache| {
+                            let raster = self.canvas_texture(item.id, &mut stats, |cache| {
                                 cache.set_fonts(&fonts);
                                 let (raster, placement) = cache.get_panned(
                                     item.id, canvas, view, width, height, scale, wait,
@@ -14733,7 +14336,9 @@ impl GpuRenderer {
                             })?;
                             stats.canvas_rasterizations +=
                                 (self.canvases.rasterizations() - before) as usize;
-                            let canvas::Placement { rect, uv, scaled } = placed.expect("placed");
+                            // (One that won't raster draws nothing: `canvas_texture`.)
+                            let (id, canvas::Placement { rect, uv, scaled }) =
+                                raster.zip(placed).unwrap_or_default();
                             // Drawn again once that raster is made.
                             self.images_awaited |= scaled;
                             if rect[2] > 0. && rect[3] > 0. {
@@ -14756,169 +14361,16 @@ impl GpuRenderer {
                             }
                             // Panned past its raster or zoomed: in tiles now.
                             if self.canvases.tiled(item.id) {
-                                self.canvas_tiles(&item, canvas, view, &mut quads, &mut stats)?;
-                                canvas_tiled = true;
+                                canvas_tiled =
+                                    self.canvas_tiles(&item, canvas, view, &mut quads, &mut stats)?;
                             }
                         }
-<<<<<<< HEAD #76
-                        canvas_clip = Some(bounds);
-                        stats.canvas_quads += quads.len() - start as usize;
-                    } else {
-                        let before = self.canvases.rasterizations();
-                        let (width, height, scale) = (bounds.width, bounds.height, self.scale);
-                        let raster = self.canvas_texture(item.id, &mut stats, |cache| {
-                            cache.get_viewed(item.id, canvas, view, width, height, scale)
-                        })?;
-                        stats.canvas_rasterizations +=
-                            (self.canvases.rasterizations() - before) as usize;
-                        if let Some(id) = raster {
-                            canvas_image = Some(id);
-                            quads.push(Quad {
-                                rect: fade,
-                                uv: [0., 0., 1., 1.],
-                                color: [1., 1., 1., item.effects.opacity],
-                                fade,
-                                options: [item.effects.edge_fade, 2., 0., 0.],
-                                shape: [0.; 4],
-                                border: [0.; 4],
-                                mask: NO_MASK,
-                            });
-                        }
-||||||| d919995ea
-                        canvas_clip = Some(bounds);
-                        stats.canvas_quads += quads.len() - start as usize;
-                    } else {
-                        let before = self.canvases.rasterizations();
-                        let (width, height, scale) = (bounds.width, bounds.height, self.scale);
-                        let id = self.canvas_texture(item.id, &mut stats, |cache| {
-                            cache.get_viewed(item.id, canvas, view, width, height, scale)
-                        })?;
-                        stats.canvas_rasterizations +=
-                            (self.canvases.rasterizations() - before) as usize;
-                        canvas_image = Some(id);
-                        quads.push(Quad {
-                            rect: fade,
-                            uv: [0., 0., 1., 1.],
-                            color: [1., 1., 1., item.effects.opacity],
-                            fade,
-                            options: [item.effects.edge_fade, 2., 0., 0.],
-                            shape: [0.; 4],
-                            border: [0.; 4],
-                            mask: NO_MASK,
-                        });
-=======
->>>>>>> v0.4.1
                     }
-<<<<<<< HEAD #77
-                }
-                NodeKind::Rect(color) => quads.push(rect_quad(*color, fade, item.effects)),
-                NodeKind::Quad(style) | NodeKind::Panel { quad: style, .. } => {
-                    // More shadows than a panel draws: the content's fault,
-                    // not the frame's, so it alone shows nothing.
-                    if style.shadows().len() > 32 {
-                        if !std::mem::replace(&mut self.failed_canvas_logged, true) {
-                            eprintln!("zgx: a panel doesn't draw: it has over 32 shadows");
-                        }
-                        continue;
-                    }
-                    // A solid border (any widths per side, any radii) is a
-                    // ring the quad shader draws; dashed ones rasterize with
-                    // the fill.
-                    let ring = style.has_border()
-                        && style.decoration.as_ref().is_none_or(|detail| {
-                            detail.border_style == zgx::decoration::BorderStyle::Solid
-                        });
-                    let (opacity, edge_fade) = (item.effects.opacity, item.effects.edge_fade);
-                    if item.border_pass {
-                        // Its border alone, over what it holds, and its outline.
-                        if ring && style.border_over {
-                            quads.push(ring_quad(style, bounds, opacity, edge_fade));
-||||||| d919995ea
-                }
-                NodeKind::Rect(color) => quads.push(rect_quad(*color, fade, item.effects)),
-                NodeKind::Quad(style) | NodeKind::Panel { quad: style, .. } => {
-                    if style.shadows().len() > 32 {
-                        return Err(GpuError("panel exceeds 32 shadows".into()));
-                    }
-                    // A solid border (any widths per side, any radii) is a
-                    // ring the quad shader draws; dashed ones rasterize with
-                    // the fill.
-                    let ring = style.has_border()
-                        && style.decoration.as_ref().is_none_or(|detail| {
-                            detail.border_style == zgx::decoration::BorderStyle::Solid
-                        });
-                    let (opacity, edge_fade) = (item.effects.opacity, item.effects.edge_fade);
-                    if item.border_pass {
-                        // Its border alone, over what it holds, and its outline.
-                        if ring && style.border_over {
-                            quads.push(ring_quad(style, bounds, opacity, edge_fade));
-=======
                     NodeKind::Rect(color) => quads.push(rect_quad(*color, fade, item.effects)),
                     NodeKind::Quad(style) | NodeKind::Panel { quad: style, .. } => {
                         if style.shadows().len() > 32 {
                             self.warn("a panel has more than 32 shadows: the first 32 draw");
->>>>>>> v0.4.1
                         }
-<<<<<<< HEAD #78
-                        if let Some(outline) = style.outline.filter(|o| o.visible()) {
-                            quads.push(outline_quad(&outline, style, bounds, opacity, edge_fade));
-                        }
-                    } else {
-                        for shadow in style.shadows() {
-                            let core = bounds.expand(shadow.spread.max(0.));
-                            let core = Rect::new(
-                                core.x + shadow.offset.x,
-                                core.y + shadow.offset.y,
-                                core.width,
-                                core.height,
-                            );
-                            // Three sigmas out (`blur_radius` is the sigma).
-                            let outer = core.expand(shadow.blur_radius.max(0.) * 3.);
-                            quads.push(Quad {
-                                rect: [outer.x, outer.y, outer.width, outer.height],
-                                // The shader rebuilds the element's own box from
-                                // the shadow's offset and spread, to paint only
-                                // outside it, as CSS does.
-                                uv: [shadow.offset.x, shadow.offset.y, 0., 0.],
-                                color: rgba(shadow.color, item.effects.opacity),
-                                fade: [core.x, core.y, core.width, core.height],
-                                options: [0., 0., 0., 1.],
-                                shape: [
-                                    style.radius + shadow.spread.max(0.),
-                                    0.,
-                                    shadow.blur_radius.max(0.001),
-                                    shadow.spread.max(0.),
-                                ],
-                                border: decoration::shadow_corners(
-||||||| d919995ea
-                        if let Some(outline) = style.outline.filter(|o| o.visible()) {
-                            quads.push(outline_quad(&outline, style, bounds, opacity, edge_fade));
-                        }
-                    } else {
-                        for shadow in style.shadows() {
-                            let core = bounds.expand(shadow.spread.max(0.));
-                            let core = Rect::new(
-                                core.x + shadow.offset.x,
-                                core.y + shadow.offset.y,
-                                core.width,
-                                core.height,
-                            );
-                            // Three sigmas out (`blur_radius` is the sigma).
-                            let outer = core.expand(shadow.blur_radius.max(0.) * 3.);
-                            quads.push(Quad {
-                                rect: [outer.x, outer.y, outer.width, outer.height],
-                                uv: [0.; 4],
-                                color: rgba(shadow.color, item.effects.opacity),
-                                fade: [core.x, core.y, core.width, core.height],
-                                options: [0., 0., 0., 1.],
-                                shape: [
-                                    style.radius + shadow.spread.max(0.),
-                                    0.,
-                                    shadow.blur_radius.max(0.001),
-                                    0.,
-                                ],
-                                border: decoration::shadow_corners(
-=======
                         // A solid border (any widths per side, any radii) is a
                         // ring the quad shader draws; dashed ones rasterize with
                         // the fill.
@@ -14937,15 +14389,22 @@ impl GpuRenderer {
                                     && scene.outline_style(item.id)
                                         != zgx::decoration::BorderStyle::Solid
                                 {
-                                    let (id, quad) = self.styled_outline(
+                                    // (One that won't raster shows no outline.)
+                                    match self.styled_outline(
                                         (item.id, style, &outline),
                                         scene.outline_style(item.id),
                                         bounds,
                                         (opacity, edge_fade),
                                         &mut stats,
-                                    )?;
-                                    canvas_image = Some(id);
-                                    quads.push(quad);
+                                    ) {
+                                        Ok((id, quad)) => {
+                                            canvas_image = Some(id);
+                                            quads.push(quad);
+                                        }
+                                        Err(error) => {
+                                            self.warn(&format!("an outline doesn't draw: {}", error.0));
+                                        }
+                                    }
                                 } else {
                                     quads.push(outline_quad(
                                         &outline, style, bounds, opacity, edge_fade,
@@ -15000,305 +14459,16 @@ impl GpuRenderer {
                                 let outer = core
                                     .expand((shadow.blur_radius.max(0.) * 3.).max(1. / self.scale));
                                 let corners = decoration::shadow_corners(
->>>>>>> v0.4.1
                                     style,
                                     core.width,
                                     core.height,
-<<<<<<< HEAD #79
-                                    shadow.spread.max(0.),
-                                ),
-                                mask: NO_MASK,
-                            });
-                        }
-                        // Drawn by its border pass instead (`border_over`).
-                        let later = style.border_over && ring;
-                        // Per-corner radii over a flat fill need no raster: the
-                        // quad shader draws per-corner rounded rects, and their
-                        // solid borders as rings. Gradients, patterns and
-                        // dashes still rasterize.
-                        let flat_fill = style.decoration.as_deref().and_then(|detail| {
-                            let fill = match &detail.background {
-                                // An image or shader paints over the fill colour.
-                                None
-                                | Some(
-                                    zgx::decoration::Background::Image { .. }
-                                    | zgx::decoration::Background::Shader(_)
-                                    | zgx::decoration::Background::ShadedImage { .. },
-                                ) => style.fill,
-                                Some(zgx::decoration::Background::Brush(
-                                    zgx::canvas::Brush::Solid(color),
-                                )) => *color,
-                                Some(_) => return None,
-                            };
-                            (!style.has_border() || ring).then_some(fill)
-                        });
-                        if let Some(fill) = flat_fill {
-                            if let Some(old) = self.node_images.remove(&item.id) {
-                                self.images.remove(&old);
-                            }
-                            push_panel(
-                                &mut quads,
-                                Quad {
-                                    rect: fade,
-                                    uv: [0.; 4],
-                                    color: rgba(fill, opacity),
-                                    fade,
-                                    options: [edge_fade, 0., 0., 1.],
-                                    shape: [0., 0., 0., 1.],
-                                    border: decoration::shadow_corners(
-                                        style,
-                                        bounds.width,
-                                        bounds.height,
-                                        0.,
-                                    ),
-                                    mask: NO_MASK,
-                                },
-                                self.scale,
-                                self.split_shading,
-                            );
-                            if let Some(zgx::decoration::Background::Image { image, fit }) = style
-                                .decoration
-                                .as_deref()
-                                .and_then(|d| d.background.as_ref())
-                                && let Some(quad) =
-                                    background_quad(image, *fit, style, bounds, opacity, edge_fade)
-                                && self.ensure_image(image, &mut stats)
-                            {
-                                quads.push(quad);
-                                canvas_image = Some(image.id());
-                            }
-                            // A shader fill, and the image it samples (`zgx_image`) if
-                            // any: bound as the draw's texture, as an image's is.
-                            let shaded = match style
-                                .decoration
-                                .as_deref()
-                                .and_then(|d| d.background.as_ref())
-                            {
-                                Some(zgx::decoration::Background::Shader(shader)) => {
-                                    Some((shader, None))
-                                }
-                                Some(zgx::decoration::Background::ShadedImage {
-                                    shader,
-                                    image,
-                                }) => Some((shader, Some(image))),
-                                _ => None,
-                            };
-                            if let Some((shader, image)) = shaded
-                                && self.prepare_fill(shader)
-                                && image.is_none_or(|image| self.ensure_image(image, &mut stats))
-                            {
-                                if let Some(image) = image {
-                                    canvas_image = Some(image.id());
-                                }
-                                let uniforms = Region::uniforms(scene.shader_uniforms(item.id));
-                                let record = region_index(&mut clips, Some(uniforms));
-                                quads.push(Quad {
-                                    rect: fade,
-                                    uv: [0.; 4],
-                                    color: [1., 1., 1., opacity],
-                                    fade,
-                                    options: [edge_fade, 0., 0., 1.],
-                                    shape: [0., 0., 0., 1.],
-                                    border: decoration::shadow_corners(
-                                        style,
-                                        bounds.width,
-                                        bounds.height,
-                                        0.,
-                                    ),
-                                    mask: [0., record, 0., 0.],
-                                });
-                                fill_shading = Some(Shading::Fill(shader.id()));
-                            }
-                            // (A shader fill shades this item's quads: no insets over it.)
-                            if fill_shading.is_none() {
-                                quads.extend(inset_quads(style, bounds, opacity, edge_fade));
-                            }
-                            if ring && !later {
-                                quads.push(ring_quad(style, bounds, opacity, edge_fade));
-                            }
-                        } else if let Some((key, uv)) = (!style.has_border() || ring)
-                            .then(|| axis_gradient(style, bounds))
-                            .flatten()
-                        {
-                            // A gradient along one axis: a ramp texture
-                            // stretched over the box (its corners cut by the
-                            // quad shader), not a raster of the whole box.
-                            if let Some(old) = self.node_images.remove(&item.id) {
-                                self.images.remove(&old);
-                            }
-                            let ramp = match get_in::<MODE, _, _>(&mut self.ramps, &key) {
-                                Some(ramp) => ramp.clone(),
-                                None => {
-                                    let ramp = Arc::new(ramp_image(&key)?);
-                                    self.ramps.insert(key.clone(), ramp.clone());
-                                    ramp
-                                }
-                            };
-                            insert_in::<MODE, _, _>(&mut self.node_ramps, item.id, key);
-                            if self.ensure_image(&ramp, &mut stats) {
-                            canvas_image = Some(ramp.id());
-                            quads.push(Quad {
-                                rect: fade,
-                                uv,
-                                color: [1., 1., 1., opacity],
-                                fade,
-                                options: [edge_fade, 2., 0., 1.],
-                                shape: [0., 0., 0., 1.],
-                                border: decoration::shadow_corners(
-||||||| d919995ea
-                                    shadow.spread.max(0.),
-                                ),
-                                mask: NO_MASK,
-                            });
-                        }
-                        // Drawn by its border pass instead (`border_over`).
-                        let later = style.border_over && ring;
-                        // Per-corner radii over a flat fill need no raster: the
-                        // quad shader draws per-corner rounded rects, and their
-                        // solid borders as rings. Gradients, patterns and
-                        // dashes still rasterize.
-                        let flat_fill = style.decoration.as_deref().and_then(|detail| {
-                            let fill = match &detail.background {
-                                // An image or shader paints over the fill colour.
-                                None
-                                | Some(
-                                    zgx::decoration::Background::Image { .. }
-                                    | zgx::decoration::Background::Shader(_),
-                                ) => style.fill,
-                                Some(zgx::decoration::Background::Brush(
-                                    zgx::canvas::Brush::Solid(color),
-                                )) => *color,
-                                Some(_) => return None,
-                            };
-                            (!style.has_border() || ring).then_some(fill)
-                        });
-                        if let Some(fill) = flat_fill {
-                            if let Some(old) = self.node_images.remove(&item.id) {
-                                self.images.remove(&old);
-                            }
-                            push_panel(
-                                &mut quads,
-                                Quad {
-                                    rect: fade,
-                                    uv: [0.; 4],
-                                    color: rgba(fill, opacity),
-                                    fade,
-                                    options: [edge_fade, 0., 0., 1.],
-                                    shape: [0., 0., 0., 1.],
-                                    border: decoration::shadow_corners(
-                                        style,
-                                        bounds.width,
-                                        bounds.height,
-                                        0.,
-                                    ),
-                                    mask: NO_MASK,
-                                },
-                                self.scale,
-                                self.split_shading,
-                            );
-                            if let Some(zgx::decoration::Background::Image { image, fit }) = style
-                                .decoration
-                                .as_deref()
-                                .and_then(|d| d.background.as_ref())
-                                && let Some(quad) =
-                                    background_quad(image, *fit, style, bounds, opacity, edge_fade)
-                            {
-                                if !self.images.contains_key(&image.id()) {
-                                    self.upload_image(image)?;
-                                    stats.image_uploads += 1;
-                                }
-                                quads.push(quad);
-                                canvas_image = Some(image.id());
-                            }
-                            if let Some(zgx::decoration::Background::Shader(shader)) = style
-                                .decoration
-                                .as_deref()
-                                .and_then(|d| d.background.as_ref())
-                                && self.prepare_fill(shader)
-                            {
-                                let uniforms = Region::uniforms(scene.shader_uniforms(item.id));
-                                let record = region_index(&mut clips, Some(uniforms));
-                                quads.push(Quad {
-                                    rect: fade,
-                                    uv: [0.; 4],
-                                    color: [1., 1., 1., opacity],
-                                    fade,
-                                    options: [edge_fade, 0., 0., 1.],
-                                    shape: [0., 0., 0., 1.],
-                                    border: decoration::shadow_corners(
-                                        style,
-                                        bounds.width,
-                                        bounds.height,
-                                        0.,
-                                    ),
-                                    mask: [0., record, 0., 0.],
-                                });
-                                fill_shading = Some(Shading::Fill(shader.id()));
-                            }
-                            // (A shader fill shades this item's quads: no insets over it.)
-                            if fill_shading.is_none() {
-                                quads.extend(inset_quads(style, bounds, opacity, edge_fade));
-                            }
-                            if ring && !later {
-                                quads.push(ring_quad(style, bounds, opacity, edge_fade));
-                            }
-                        } else if let Some((key, uv)) = (!style.has_border() || ring)
-                            .then(|| axis_gradient(style, bounds))
-                            .flatten()
-                        {
-                            // A gradient along one axis: a ramp texture
-                            // stretched over the box (its corners cut by the
-                            // quad shader), not a raster of the whole box.
-                            if let Some(old) = self.node_images.remove(&item.id) {
-                                self.images.remove(&old);
-                            }
-                            let ramp = match get_in::<MODE, _, _>(&mut self.ramps, &key) {
-                                Some(ramp) => ramp.clone(),
-                                None => {
-                                    let ramp = Arc::new(ramp_image(&key)?);
-                                    self.ramps.insert(key.clone(), ramp.clone());
-                                    ramp
-                                }
-                            };
-                            if !self.images.contains_key(&ramp.id()) {
-                                self.upload_image(&ramp)?;
-                                stats.image_uploads += 1;
-                            }
-                            insert_in::<MODE, _, _>(&mut self.node_ramps, item.id, key);
-                            canvas_image = Some(ramp.id());
-                            quads.push(Quad {
-                                rect: fade,
-                                uv,
-                                color: [1., 1., 1., opacity],
-                                fade,
-                                options: [edge_fade, 2., 0., 1.],
-                                shape: [0., 0., 0., 1.],
-                                border: decoration::shadow_corners(
-=======
                                     spread,
                                 );
                                 let own = decoration::shadow_corners(
->>>>>>> v0.4.1
                                     style,
                                     bounds.width,
                                     bounds.height,
                                     0.,
-<<<<<<< HEAD #80
-                                ),
-                                mask: NO_MASK,
-                            });
-                            }
-                            quads.extend(inset_quads(style, bounds, opacity, edge_fade));
-                            if ring && !later {
-                                quads.push(ring_quad(style, bounds, opacity, edge_fade));
-||||||| d919995ea
-                                ),
-                                mask: NO_MASK,
-                            });
-                            quads.extend(inset_quads(style, bounds, opacity, edge_fade));
-                            if ring && !later {
-                                quads.push(ring_quad(style, bounds, opacity, edge_fade));
-=======
                                 );
                                 let sigma = shadow.blur_radius.max(0.001);
                                 let curved = continuous
@@ -15357,99 +14527,7 @@ impl GpuRenderer {
                                 // box too: drawn whole.)
                                 let split = self.split_shading && !curved;
                                 push_shadow(&mut quads, quad, (bounds, hole), self.scale, split);
->>>>>>> v0.4.1
                             }
-<<<<<<< HEAD #81
-                        } else if style.decoration.is_some()
-                            && bounds.width > 0.
-                            && bounds.height > 0.
-                        {
-                            // Its border left to the border pass, when it has one.
-                            let drawn = match later {
-                                true => std::borrow::Cow::Owned(zgx::scene::QuadStyle {
-                                    border_width: 0.,
-                                    decoration: style.decoration.as_deref().map(|detail| {
-                                        Arc::new(zgx::decoration::Decoration {
-                                            border_widths: None,
-                                            ..detail.clone()
-                                        })
-                                    }),
-                                    ..style.clone()
-                                }),
-                                false => std::borrow::Cow::Borrowed(style),
-                            };
-                            let before = self.canvases.rasterizations();
-                            let (width, height, scale) = (bounds.width, bounds.height, self.scale);
-                            let raster = self.canvas_texture(item.id, &mut stats, |cache| {
-                                cache.get_decoration(item.id, &drawn, width, height, scale)
-                            })?;
-                            stats.canvas_rasterizations +=
-                                (self.canvases.rasterizations() - before) as usize;
-                            if let Some(id) = raster {
-                                canvas_image = Some(id);
-                                quads.push(Quad {
-                                    rect: fade,
-                                    uv: [0., 0., 1., 1.],
-                                    color: [1., 1., 1., opacity],
-                                    fade,
-                                    options: [edge_fade, 2., 0., 0.],
-                                    shape: [0.; 4],
-                                    border: [0.; 4],
-                                    mask: NO_MASK,
-                                });
-                            }
-                        } else {
-                            push_panel(
-                                &mut quads,
-                                plain_panel_quad(style, fade, opacity, edge_fade, later),
-                                self.scale,
-                                self.split_shading,
-                            );
-||||||| d919995ea
-                        } else if style.decoration.is_some()
-                            && bounds.width > 0.
-                            && bounds.height > 0.
-                        {
-                            // Its border left to the border pass, when it has one.
-                            let drawn = match later {
-                                true => std::borrow::Cow::Owned(zgx::scene::QuadStyle {
-                                    border_width: 0.,
-                                    decoration: style.decoration.as_deref().map(|detail| {
-                                        Arc::new(zgx::decoration::Decoration {
-                                            border_widths: None,
-                                            ..detail.clone()
-                                        })
-                                    }),
-                                    ..style.clone()
-                                }),
-                                false => std::borrow::Cow::Borrowed(style),
-                            };
-                            let before = self.canvases.rasterizations();
-                            let (width, height, scale) = (bounds.width, bounds.height, self.scale);
-                            let id = self.canvas_texture(item.id, &mut stats, |cache| {
-                                cache.get_decoration(item.id, &drawn, width, height, scale)
-                            })?;
-                            stats.canvas_rasterizations +=
-                                (self.canvases.rasterizations() - before) as usize;
-                            canvas_image = Some(id);
-                            quads.push(Quad {
-                                rect: fade,
-                                uv: [0., 0., 1., 1.],
-                                color: [1., 1., 1., opacity],
-                                fade,
-                                options: [edge_fade, 2., 0., 0.],
-                                shape: [0.; 4],
-                                border: [0.; 4],
-                                mask: NO_MASK,
-                            });
-                        } else {
-                            push_panel(
-                                &mut quads,
-                                plain_panel_quad(style, fade, opacity, edge_fade, later),
-                                self.scale,
-                                self.split_shading,
-                            );
-=======
                             // Drawn by its border pass instead (`border_over`).
                             let later = style.border_over && ring;
                             // Per-corner radii over a flat fill need no raster: the
@@ -15462,7 +14540,8 @@ impl GpuRenderer {
                                     None
                                     | Some(
                                         zgx::decoration::Background::Image { .. }
-                                        | zgx::decoration::Background::Shader(_),
+                                        | zgx::decoration::Background::Shader(_)
+                                        | zgx::decoration::Background::ShadedImage { .. },
                                     ) => style.fill,
                                     Some(zgx::decoration::Background::Brush(
                                         zgx::canvas::Brush::Solid(color),
@@ -15518,12 +14597,34 @@ impl GpuRenderer {
                                     quads.push(quad);
                                     canvas_image = Some(image.id());
                                 }
-                                if let Some(zgx::decoration::Background::Shader(shader)) = style
+                                // A shader fill, and the image it samples (`zgx_image`) if
+                                // any: bound as the draw's texture, as an image's is.
+                                let shaded = match style
                                     .decoration
                                     .as_deref()
                                     .and_then(|d| d.background.as_ref())
-                                    && self.prepare_fill(shader)
                                 {
+                                    Some(zgx::decoration::Background::Shader(shader)) => {
+                                        Some((shader, None))
+                                    }
+                                    Some(zgx::decoration::Background::ShadedImage {
+                                        shader,
+                                        image,
+                                    }) => Some((shader, Some(image))),
+                                    _ => None,
+                                };
+                                if let Some((shader, image)) = shaded
+                                    && self.prepare_fill(shader)
+                                    && match image {
+                                        Some(image) => self.ensure_shown_image(
+                                            scene, item.id, image, None, &mut stats,
+                                        )?,
+                                        None => true,
+                                    }
+                                {
+                                    if let Some(image) = image {
+                                        canvas_image = Some(image.id());
+                                    }
                                     #[allow(unused_mut)]
                                     let mut uniforms = scene.shader_uniforms(item.id);
                                     #[cfg(target_os = "macos")]
@@ -15685,7 +14786,7 @@ impl GpuRenderer {
                                         (bounds.y * scale).round() as i32,
                                     ),
                                 };
-                                let id = match continuous {
+                                let raster = match continuous {
                                     false => self.canvas_texture(item.id, &mut stats, |cache| {
                                         canvas::placed_at(origin, || {
                                             cache.get_decoration_on(
@@ -15718,7 +14819,9 @@ impl GpuRenderer {
                                 };
                                 stats.canvas_rasterizations +=
                                     (self.canvases.rasterizations() - before) as usize;
-                                canvas_image = Some(id);
+                                // (One that won't raster shows its shadows alone.)
+                                canvas_image = raster;
+                                if canvas_image.is_some() {
                                 quads.push(Quad {
                                     rect: fade,
                                     uv: [0., 0., 1., 1.],
@@ -15729,6 +14832,7 @@ impl GpuRenderer {
                                     border: [0.; 4],
                                     mask: NO_MASK,
                                 });
+                                }
                             } else {
                                 push_panel(
                                     &mut quads,
@@ -15743,49 +14847,18 @@ impl GpuRenderer {
                                         self.continuous_box(&mut quads, start, fill_shading, true);
                                 }
                             }
->>>>>>> v0.4.1
                         }
                     }
-<<<<<<< HEAD #82
-                }
-                NodeKind::Svg(svg) => {
-                    if svg.paint_bounds(bounds).width <= 0. || svg.paint_bounds(bounds).height <= 0.
-                    {
-                        continue;
-                    }
-                    let before = self.svgs.rasterizations();
-                    // An SVG that won't draw (bad markup, too large) shows
-                    // nothing; it is the content's fault, not the frame's.
-                    let image =
-                        match self
-                            .svgs
-                            .get_mask(item.id, svg, bounds.width, bounds.height, self.scale)
-||||||| d919995ea
-                }
-                NodeKind::Svg(svg) => {
-                    if svg.paint_bounds(bounds).width <= 0. || svg.paint_bounds(bounds).height <= 0.
-                    {
-                        continue;
-                    }
-                    let before = self.svgs.rasterizations();
-                    // An SVG that won't draw (bad markup, too large) shows
-                    // nothing; it is the content's fault, not the frame's.
-                    let image =
-                        match self
-                            .svgs
-                            .get(item.id, svg, bounds.width, bounds.height, self.scale)
-=======
                     NodeKind::Svg(svg) => {
                         if svg.paint_bounds(bounds).width <= 0.
                             || svg.paint_bounds(bounds).height <= 0.
->>>>>>> v0.4.1
                         {
                             continue;
                         }
                         let before = self.svgs.rasterizations();
                         // An SVG that won't draw (bad markup, too large) shows
                         // nothing; it is the content's fault, not the frame's.
-                        let image = match self.svgs.get(
+                        let image = match self.svgs.get_mask(
                             item.id,
                             svg,
                             bounds.width,
@@ -15806,10 +14879,26 @@ impl GpuRenderer {
                         let transform = image.paint_transform(bounds);
                         let transformed = image.transform() != zgx::affine::Affine::IDENTITY;
                         // On whole device pixels where nothing transforms it,
-                        // as text's origin is (`snap_origin`).
+                        // as text's origin is (`snap_origin`), and a raster
+                        // texel to each device pixel, as a glyph's: the raster
+                        // is its box rounded up to whole device pixels, and
+                        // drawn over the box itself it was stretched a fraction
+                        // and, at a fractional scale (125%, 150%), sampled
+                        // between its texels: every stroke a soft two-pixel
+                        // smear (Ask's ASK-2).
                         let fade = match transformed {
                             true => fade,
-                            false => snap_origin(fade, self.scale),
+                            false => snapped_raster(
+                                bounds,
+                                image.width(),
+                                image.height(),
+                                self.scale,
+                            ),
+                        };
+                        // Its tint, over the mask it rasterizes as (`get_mask`).
+                        let color = match svg.tint() {
+                            Some(c) => rgba(c, item.effects.opacity),
+                            None => [1., 1., 1., item.effects.opacity],
                         };
                         // Icon-sized rasters live in the glyph atlas and batch with
                         // text; larger ones keep a texture of their own.
@@ -15837,216 +14926,16 @@ impl GpuRenderer {
                                 image.height() as f32 / atlas,
                             ]
                         } else {
-<<<<<<< HEAD #83
-                            if !self.ensure_image(&image, &mut stats) {
-||||||| d919995ea
-                            if !self.images.contains_key(&image.id()) {
-                                self.upload_image(&image)?;
-                                stats.image_uploads += 1;
-=======
                             if !self.ensure_image(&image, None, &mut stats)? {
->>>>>>> v0.4.1
                                 continue;
                             }
                             canvas_image = Some(image.id());
                             [0., 0., 1., 1.]
                         };
-<<<<<<< HEAD #84
-                    // Its raster texel for device pixel, as a glyph's: the
-                    // raster is its box rounded up to whole device pixels,
-                    // and drawn over the box itself it was stretched a
-                    // fraction and, at a fractional scale (125%, 150%) or on
-                    // a box off the device pixel grid, sampled between its
-                    // texels: every stroke a soft two-pixel smear (ASK-2).
-                    // Centred on its box, on whole device pixels instead.
-                    let rect = if transformed {
-                        fade
-                    } else {
-                        snapped_raster(bounds, image.width(), image.height(), self.scale)
-                    };
-                    let color = match svg.tint() {
-                        Some(c) => [
-                            c.0 as f32 / 255.,
-                            c.1 as f32 / 255.,
-                            c.2 as f32 / 255.,
-                            (c.3 as f32 / 255.) * item.effects.opacity,
-                        ],
-                        None => [1., 1., 1., item.effects.opacity],
-                    };
-                    quads.push(Quad {
-                        rect,
-                        uv,
-                        color,
-                        fade,
-                        options: [
-                            item.effects.edge_fade,
-                            2.,
-                            if transformed { 1. } else { 0. },
-                            0.,
-                        ],
-                        shape: if transformed {
-                            [transform.a, transform.c, transform.b, transform.d]
-                        } else {
-                            [0.; 4]
-                        },
-                        border: if transformed {
-                            [transform.tx, transform.ty, 0., 0.]
-                        } else {
-                            [0.; 4]
-                        },
-                        mask: NO_MASK,
-                    });
-                }
-                #[cfg(target_os = "macos")]
-                NodeKind::NativeSurface(frame) => {
-                    // (Never kept, so never patched: `changes_unmarked`.)
-                    // One that can't be shown (past the budget or the texture
-                    // size, a frame CoreVideo won't give) is left out.
-                    if MODE != PATCH {
-                        if self.images.contains_key(&frame.id()) {
-                            self.image_used.insert(frame.id(), self.image_frame);
-                        } else if let Err(error) = self.import_surface(frame, &mut stats) {
-                            self.image_dropped(&error, &mut stats);
-                            continue;
-                        }
-                    }
-                    canvas_image = Some(frame.id());
-                    quads.push(Quad {
-                        rect: fade,
-                        uv: [0., 0., 1., 1.],
-                        color: [1., 1., 1., item.effects.opacity],
-                        fade,
-                        options: [item.effects.edge_fade, 2., 0., 0.],
-                        shape: [0.; 4],
-                        border: [0.; 4],
-                        mask: NO_MASK,
-                    });
-                }
-                NodeKind::Image(image) => {
-                    if image.paint_bounds(bounds).width <= 0.
-                        || image.paint_bounds(bounds).height <= 0.
-                    {
-                        continue;
-                    }
-                    if !self.ensure_image(image, &mut stats) {
-                        continue;
-                    }
-                    let transform = image.paint_transform(bounds);
-                    let transformed = image.transform() != zgx::affine::Affine::IDENTITY;
-                    // An effect: its own quad, drawn with its own pipeline.
-                    if !matches!(image.effect(), zgx::image::ImageEffect::Plain) {
-                        let reveal = scene.shader_uniforms(item.id).params;
-                        let (opacity, edge) = (item.effects.opacity, item.effects.edge_fade);
-                        quads.push(image_effect_quad(
-                            image, transform, opacity, edge, fade, reveal,
-                        ));
-                        self.prepare_image_effects();
-                        fill_shading = Some(Shading::ImageEffect);
-                    } else {
-                        // Images have no procedural border/shape. Reuse those
-                        // attribute lanes rather than growing every glyph instance.
-||||||| d919995ea
-                    quads.push(Quad {
-                        rect: fade,
-                        uv,
-                        color: [1., 1., 1., item.effects.opacity],
-                        fade,
-                        options: [
-                            item.effects.edge_fade,
-                            2.,
-                            if transformed { 1. } else { 0. },
-                            0.,
-                        ],
-                        shape: if transformed {
-                            [transform.a, transform.c, transform.b, transform.d]
-                        } else {
-                            [0.; 4]
-                        },
-                        border: if transformed {
-                            [transform.tx, transform.ty, 0., 0.]
-                        } else {
-                            [0.; 4]
-                        },
-                        mask: NO_MASK,
-                    });
-                }
-                #[cfg(target_os = "macos")]
-                NodeKind::NativeSurface(frame) => {
-                    // (Never kept, so never patched: `changes_unmarked`.)
-                    if MODE != PATCH && !self.images.contains_key(&frame.id()) {
-                        let bytes = frame.width() as usize
-                            * frame.height() as usize
-                            * if frame.format() == zgx::native_surface::SurfaceFormat::Bgra {
-                                4
-                            } else {
-                                6
-                            };
-                        if bytes + self.images.values().map(|e| e.1).sum::<usize>()
-                            > 64 * 1024 * 1024
-                        {
-                            return Err(GpuError(
-                                "visible image and native surface textures exceed 64 MiB".into(),
-                            ));
-                        }
-                        if self.native_surfaces.is_none() {
-                            self.native_surfaces = Some(native_surface::SurfaceCache::new(
-                                &self.device,
-                                &self.queue,
-                            )?);
-                        }
-                        let cache = self.native_surfaces.as_mut().unwrap();
-                        cache.import(frame.clone())?;
-                        stats.native_surface_imports += 1;
-                        stats.native_surface_conversions += usize::from(
-                            frame.format() == zgx::native_surface::SurfaceFormat::Nv12FullRange,
-                        );
-                        let view = cache.texture(frame.id()).create_view(&Default::default());
-                        let bytes = cache.bytes(frame.id());
-                        let bind = self.texture_bind(&view, "native CoreVideo frame");
-                        self.images.insert(frame.id(), (bind, bytes, None));
-                    }
-                    canvas_image = Some(frame.id());
-                    quads.push(Quad {
-                        rect: fade,
-                        uv: [0., 0., 1., 1.],
-                        color: [1., 1., 1., item.effects.opacity],
-                        fade,
-                        options: [item.effects.edge_fade, 2., 0., 0.],
-                        shape: [0.; 4],
-                        border: [0.; 4],
-                        mask: NO_MASK,
-                    });
-                }
-                NodeKind::Image(image) => {
-                    if image.paint_bounds(bounds).width <= 0.
-                        || image.paint_bounds(bounds).height <= 0.
-                    {
-                        continue;
-                    }
-                    if !self.images.contains_key(&image.id()) {
-                        self.upload_image(image)?;
-                        stats.image_uploads += 1;
-                    }
-                    let transform = image.paint_transform(bounds);
-                    let transformed = image.transform() != zgx::affine::Affine::IDENTITY;
-                    // An effect: its own quad, drawn with its own pipeline.
-                    if !matches!(image.effect(), zgx::image::ImageEffect::Plain) {
-                        let reveal = scene.shader_uniforms(item.id).params;
-                        let (opacity, edge) = (item.effects.opacity, item.effects.edge_fade);
-                        quads.push(image_effect_quad(
-                            image, transform, opacity, edge, fade, reveal,
-                        ));
-                        self.prepare_image_effects();
-                        fill_shading = Some(Shading::ImageEffect);
-                    } else {
-                        // Images have no procedural border/shape. Reuse those
-                        // attribute lanes rather than growing every glyph instance.
-=======
->>>>>>> v0.4.1
                         quads.push(Quad {
                             rect: fade,
                             uv,
-                            color: [1., 1., 1., item.effects.opacity],
+                            color,
                             fade,
                             options: [
                                 item.effects.edge_fade,
@@ -16067,469 +14956,6 @@ impl GpuRenderer {
                             mask: NO_MASK,
                         });
                     }
-<<<<<<< HEAD #85
-                }
-                kind @ (NodeKind::Text { .. } | NodeKind::RichText { .. }) => {
-                    let rich = match kind {
-                        NodeKind::RichText { text } => Some(text.clone()),
-                        _ => None,
-                    };
-                    let rich_content = rich.as_ref().map(|r| r.text_arc());
-                    let (text, color, font_size) = match kind {
-                        NodeKind::Text {
-                            text,
-                            color,
-                            font_size,
-                        } => (text, *color, *font_size),
-                        NodeKind::RichText { .. } => (
-                            rich_content.as_ref().unwrap(),
-                            zgx::scene::Color(255, 255, 255, 255),
-                            16.,
-                        ),
-                        _ => unreachable!(),
-                    };
-                    // Text no size can draw draws nothing; the rest of the frame does.
-                    if !font_size.is_finite() || font_size <= 0. {
-                        continue;
-                    }
-                    // Colour-only rich changes (fades, highlights) keep glyph
-                    // positions: recolour the cached shape instead of re-shaping.
-                    if let (Some(new), Some(shaped)) = (&rich, self.shapes.get_mut(&item.id))
-                        && let Some(old) = &shaped.rich
-                        && !Arc::ptr_eq(old, new)
-                        && old.same_shape(new)
-                        && shaped.width == bounds.width
-                        && shaped.height == bounds.height
-                        && shaped.text_options == item.text_options
-                        && shaped.font == *item.font
-                    {
-                        for glyph in &mut shaped.glyphs {
-                            glyph.color = Some(new.runs()[glyph.run].color);
-                        }
-                        for decoration in &mut shaped.decorations {
-                            decoration.color = decoration.color_in(new);
-                        }
-                        shaped.rich = Some(new.clone());
-                        shaped.atlas_epoch = self.atlas_epoch.wrapping_sub(1);
-                    }
-                    let stale = self.shapes.get(&item.id).is_none_or(|s| {
-                        s.rich != rich
-                            || s.text_options != item.text_options
-                            || s.text != *text
-                            || s.font != *item.font
-                            || s.size != font_size
-                            || s.width != bounds.width
-                            || s.height != bounds.height
-                            || s.scale != self.scale
-                    });
-                    // A shape made this frame, held here until placed: into
-                    // the map once, not in and out again to place it.
-                    let mut fresh = None;
-                    if stale {
-                        // The old shape's glyphs and quads hold the new one's:
-                        // a changed value is as many allocations fewer.
-                        let (mut spare_glyphs, mut spare_quads) = (Vec::new(), Vec::new());
-                        if let Some(old) = self.shapes.remove(&item.id) {
-                            self.shaped_bytes -= old.bytes();
-                            (spare_glyphs, spare_quads) = (old.glyphs, old.quads);
-                            spare_glyphs.clear();
-                            spare_quads.clear();
-                        }
-                        let mut fonts = self.fonts.borrow_mut();
-                        // Default-option rich text: the prepared lines layout
-                        // measured with, laid out at this width, no reshaping.
-                        let prepared = rich
-                            .as_ref()
-                            .filter(|rich| prepared::TextCache::handles(rich));
-                        let plain = rich.is_none()
-                            && item.text_options == Default::default()
-                            && prepared::TextCache::handles_plain(text, font_size);
-                        // Text the prepared cache doesn't lay out (with clamping
-                        // or an ellipsis): another node's shape of the same
-                        // inputs, copied rather than shaped again (a list moved
-                        // by a row shows in each what the next showed).
-                        let content = (!plain && prepared.is_none()).then(|| {
-                            use std::hash::{Hash, Hasher};
-                            let mut hasher = rustc_hash::FxHasher::default();
-                            text.hash(&mut hasher);
-                            font_size.to_bits().hash(&mut hasher);
-                            bounds.width.to_bits().hash(&mut hasher);
-                            bounds.height.to_bits().hash(&mut hasher);
-                            hasher.finish()
-                        });
-                        let twin = content
-                            .and_then(|content| self.shaped_like.get(&content))
-                            .and_then(|id| self.shapes.get(id))
-                            .filter(|twin| {
-                                twin.text == *text
-                                    && twin.size == font_size
-                                    && twin.width == bounds.width
-                                    && twin.height == bounds.height
-                                    && twin.scale == self.scale
-                                    && twin.text_options == item.text_options
-                                    && twin.font == *item.font
-                                    && twin.rich == rich
-                            })
-                            .map(|twin| {
-                                spare_glyphs.extend_from_slice(&twin.glyphs);
-                                let placed = twin.atlas_epoch == self.atlas_epoch;
-                                if placed {
-                                    spare_quads.extend_from_slice(&twin.quads);
-                                }
-                                (twin.decorations.clone(), placed.then_some(twin.atlas_epoch))
-                            });
-                        let b = if let Some((decorations, epoch)) = twin {
-                            Err((std::mem::take(&mut spare_glyphs), decorations, None, epoch))
-                        } else if plain {
-                            let mut cache = self.text_cache.borrow_mut();
-                            let laid = cache.layout_plain(
-                                &mut fonts,
-                                text,
-                                font_size,
-                                item.font,
-                                Some(bounds.width),
-                            );
-                            // Plain text has one run: no line starts to find it by.
-                            let glyphs = glyphs_of(
-                                std::mem::take(&mut spare_glyphs),
-                                laid.runs(Some(bounds.height)),
-                                &[],
-                                None,
-                                self.scale,
-                            );
-                            let underlines = item.font.underline.map_or_else(Vec::new, |line| {
-                                text::plain_underlines(
-                                    laid.runs(Some(bounds.height)),
-                                    font_size,
-                                    line,
-                                )
-                            });
-                            Err((glyphs, underlines, Some(laid.key()), None))
-                        } else if let Some(rich) = prepared {
-                            let mut cache = self.text_cache.borrow_mut();
-                            let laid = cache.layout(&mut fonts, rich, Some(bounds.width));
-                            let starts = laid.line_starts();
-                            let glyphs = glyphs_of(
-                                std::mem::take(&mut spare_glyphs),
-                                laid.runs(Some(bounds.height)),
-                                &starts,
-                                Some(rich),
-                                self.scale,
-                            );
-                            let decorations = text::rich_decorations_in(
-                                laid.runs(Some(bounds.height)),
-                                &starts,
-                                rich,
-                            );
-                            Err((glyphs, decorations, Some(laid.key()), None))
-                        } else if let Some(rich) = &rich {
-                            Ok(text::rich_buffer(
-                                &mut fonts,
-                                rich,
-                                Some(bounds.width),
-                                Some(bounds.height),
-                            ))
-                        } else if item.text_options != Default::default() {
-                            Ok(text::display_buffer(
-                                &mut fonts,
-                                text,
-                                item.font,
-                                font_size,
-                                Some(bounds.width),
-                                Some(bounds.height),
-                                item.text_options,
-                            ))
-                        } else {
-                            let mut b = Buffer::new_empty(Metrics::new(
-                                font_size.max(1.),
-                                item.font.line_height.resolve(font_size),
-                            ));
-                            b.lines = text::spare_lines();
-                            b.set_size(text::wrap_width(Some(bounds.width)), Some(bounds.height));
-                            text::set_buffer_text(
-                                &mut fonts,
-                                &mut b,
-                                text,
-                                item.font,
-                                font_size.max(1.),
-                            );
-                            b.shape_until_scroll(&mut fonts, false);
-                            Ok(b)
-                        };
-                        let (glyphs, decorations, prepared, epoch) = match b {
-                            Err(made) => made,
-                            Ok(b) => {
-                                let glyphs = glyphs_of(
-                                    std::mem::take(&mut spare_glyphs),
-                                    b.layout_runs(),
-                                    &text::line_starts(&b),
-                                    rich.as_deref(),
-                                    self.scale,
-                                );
-                                let decorations = match (&rich, item.font.underline) {
-                                    (Some(rich), _) => text::rich_decorations(&b, rich),
-                                    (None, Some(line)) => {
-                                        text::plain_underlines(b.layout_runs(), font_size, line)
-                                    }
-                                    (None, None) => Vec::new(),
-                                };
-                                text::recycle_lines(b.lines);
-                                (glyphs, decorations, None, None)
-                            }
-                        };
-                        let shaped = Shaped {
-                            decorations,
-                            rich: rich.clone(),
-                            text_options: item.text_options,
-                            font: item.font.clone(),
-                            text: text.clone(),
-                            size: font_size,
-                            width: bounds.width,
-                            height: bounds.height,
-                            scale: self.scale,
-                            glyphs,
-                            // (A twin's quads, if it had them placed.)
-                            color_glyphs: spare_quads.iter().any(|quad| quad.paint[2] > 0.5),
-                            quads: spare_quads,
-                            atlas_epoch: epoch.unwrap_or(0),
-                            last_used: self.frame,
-                            prepared,
-                        };
-                        fresh = Some(shaped);
-                        stats.shaped_nodes += 1;
-                        if let Some(content) = content {
-                            if self.shaped_like.len() >= SHAPED_LIKE {
-                                self.shaped_like.clear();
-||||||| d919995ea
-                }
-                kind @ (NodeKind::Text { .. } | NodeKind::RichText { .. }) => {
-                    let rich = match kind {
-                        NodeKind::RichText { text } => Some(text.clone()),
-                        _ => None,
-                    };
-                    let rich_content = rich.as_ref().map(|r| r.text_arc());
-                    let (text, color, font_size) = match kind {
-                        NodeKind::Text {
-                            text,
-                            color,
-                            font_size,
-                        } => (text, *color, *font_size),
-                        NodeKind::RichText { .. } => (
-                            rich_content.as_ref().unwrap(),
-                            zgx::scene::Color(255, 255, 255, 255),
-                            16.,
-                        ),
-                        _ => unreachable!(),
-                    };
-                    if !font_size.is_finite() || font_size <= 0. {
-                        return Err(GpuError("font size must be finite and positive".into()));
-                    }
-                    // Colour-only rich changes (fades, highlights) keep glyph
-                    // positions: recolour the cached shape instead of re-shaping.
-                    if let (Some(new), Some(shaped)) = (&rich, self.shapes.get_mut(&item.id))
-                        && let Some(old) = &shaped.rich
-                        && !Arc::ptr_eq(old, new)
-                        && old.same_shape(new)
-                        && shaped.width == bounds.width
-                        && shaped.height == bounds.height
-                        && shaped.text_options == item.text_options
-                        && shaped.font == *item.font
-                    {
-                        for glyph in &mut shaped.glyphs {
-                            glyph.color = Some(new.runs()[glyph.run].color);
-                        }
-                        for decoration in &mut shaped.decorations {
-                            decoration.color = decoration.color_in(new);
-                        }
-                        shaped.rich = Some(new.clone());
-                        shaped.atlas_epoch = self.atlas_epoch.wrapping_sub(1);
-                    }
-                    let stale = self.shapes.get(&item.id).is_none_or(|s| {
-                        s.rich != rich
-                            || s.text_options != item.text_options
-                            || s.text != *text
-                            || s.font != *item.font
-                            || s.size != font_size
-                            || s.width != bounds.width
-                            || s.height != bounds.height
-                            || s.scale != self.scale
-                    });
-                    // A shape made this frame, held here until placed: into
-                    // the map once, not in and out again to place it.
-                    let mut fresh = None;
-                    if stale {
-                        // The old shape's glyphs and quads hold the new one's:
-                        // a changed value is as many allocations fewer.
-                        let (mut spare_glyphs, mut spare_quads) = (Vec::new(), Vec::new());
-                        if let Some(old) = self.shapes.remove(&item.id) {
-                            self.shaped_bytes -= old.bytes();
-                            (spare_glyphs, spare_quads) = (old.glyphs, old.quads);
-                            spare_glyphs.clear();
-                            spare_quads.clear();
-                        }
-                        let mut fonts = self.fonts.borrow_mut();
-                        // Default-option rich text: the prepared lines layout
-                        // measured with, laid out at this width, no reshaping.
-                        let prepared = rich
-                            .as_ref()
-                            .filter(|rich| prepared::TextCache::handles(rich));
-                        let plain = rich.is_none()
-                            && item.text_options == Default::default()
-                            && prepared::TextCache::handles_plain(text, font_size);
-                        // Text the prepared cache doesn't lay out (with clamping
-                        // or an ellipsis): another node's shape of the same
-                        // inputs, copied rather than shaped again (a list moved
-                        // by a row shows in each what the next showed).
-                        let content = (!plain && prepared.is_none()).then(|| {
-                            use std::hash::{Hash, Hasher};
-                            let mut hasher = rustc_hash::FxHasher::default();
-                            text.hash(&mut hasher);
-                            font_size.to_bits().hash(&mut hasher);
-                            bounds.width.to_bits().hash(&mut hasher);
-                            bounds.height.to_bits().hash(&mut hasher);
-                            hasher.finish()
-                        });
-                        let twin = content
-                            .and_then(|content| self.shaped_like.get(&content))
-                            .and_then(|id| self.shapes.get(id))
-                            .filter(|twin| {
-                                twin.text == *text
-                                    && twin.size == font_size
-                                    && twin.width == bounds.width
-                                    && twin.height == bounds.height
-                                    && twin.scale == self.scale
-                                    && twin.text_options == item.text_options
-                                    && twin.font == *item.font
-                                    && twin.rich == rich
-                            })
-                            .map(|twin| {
-                                spare_glyphs.extend_from_slice(&twin.glyphs);
-                                let placed = twin.atlas_epoch == self.atlas_epoch;
-                                if placed {
-                                    spare_quads.extend_from_slice(&twin.quads);
-                                }
-                                (twin.decorations.clone(), placed.then_some(twin.atlas_epoch))
-                            });
-                        let b = if let Some((decorations, epoch)) = twin {
-                            Err((std::mem::take(&mut spare_glyphs), decorations, None, epoch))
-                        } else if plain {
-                            let mut cache = self.text_cache.borrow_mut();
-                            let laid = cache.layout_plain(
-                                &mut fonts,
-                                text,
-                                font_size,
-                                item.font,
-                                Some(bounds.width),
-                            );
-                            // Plain text has one run: no line starts to find it by.
-                            let glyphs = glyphs_of(
-                                std::mem::take(&mut spare_glyphs),
-                                laid.runs(Some(bounds.height)),
-                                &[],
-                                None,
-                                self.scale,
-                            );
-                            let underlines = item.font.underline.map_or_else(Vec::new, |line| {
-                                text::plain_underlines(
-                                    laid.runs(Some(bounds.height)),
-                                    font_size,
-                                    line,
-                                )
-                            });
-                            Err((glyphs, underlines, Some(laid.key()), None))
-                        } else if let Some(rich) = prepared {
-                            let mut cache = self.text_cache.borrow_mut();
-                            let laid = cache.layout(&mut fonts, rich, Some(bounds.width));
-                            let starts = laid.line_starts();
-                            let glyphs = glyphs_of(
-                                std::mem::take(&mut spare_glyphs),
-                                laid.runs(Some(bounds.height)),
-                                &starts,
-                                Some(rich),
-                                self.scale,
-                            );
-                            let decorations = text::rich_decorations_in(
-                                laid.runs(Some(bounds.height)),
-                                &starts,
-                                rich,
-                            );
-                            Err((glyphs, decorations, Some(laid.key()), None))
-                        } else if let Some(rich) = &rich {
-                            Ok(text::rich_buffer(
-                                &mut fonts,
-                                rich,
-                                Some(bounds.width),
-                                Some(bounds.height),
-                            ))
-                        } else if item.text_options != Default::default() {
-                            Ok(text::display_buffer(
-                                &mut fonts,
-                                text,
-                                item.font,
-                                font_size,
-                                Some(bounds.width),
-                                Some(bounds.height),
-                                item.text_options,
-                            ))
-                        } else {
-                            let mut b = Buffer::new_empty(Metrics::new(
-                                font_size.max(1.),
-                                item.font.line_height.resolve(font_size),
-                            ));
-                            b.set_size(text::wrap_width(Some(bounds.width)), Some(bounds.height));
-                            text::set_buffer_text(
-                                &mut fonts,
-                                &mut b,
-                                text,
-                                item.font,
-                                font_size.max(1.),
-                            );
-                            b.shape_until_scroll(&mut fonts, false);
-                            Ok(b)
-                        };
-                        let (glyphs, decorations, prepared, epoch) = match b {
-                            Err(made) => made,
-                            Ok(b) => (
-                                glyphs_of(
-                                    std::mem::take(&mut spare_glyphs),
-                                    b.layout_runs(),
-                                    &text::line_starts(&b),
-                                    rich.as_deref(),
-                                    self.scale,
-                                ),
-                                match (&rich, item.font.underline) {
-                                    (Some(rich), _) => text::rich_decorations(&b, rich),
-                                    (None, Some(line)) => {
-                                        text::plain_underlines(b.layout_runs(), font_size, line)
-                                    }
-                                    (None, None) => Vec::new(),
-                                },
-                                None,
-                                None,
-                            ),
-                        };
-                        let shaped = Shaped {
-                            decorations,
-                            rich: rich.clone(),
-                            text_options: item.text_options,
-                            font: item.font.clone(),
-                            text: text.clone(),
-                            size: font_size,
-                            width: bounds.width,
-                            height: bounds.height,
-                            scale: self.scale,
-                            glyphs,
-                            quads: spare_quads,
-                            atlas_epoch: epoch.unwrap_or(0),
-                            last_used: self.frame,
-                            prepared,
-                        };
-                        fresh = Some(shaped);
-                        stats.shaped_nodes += 1;
-                        if let Some(content) = content {
-                            if self.shaped_like.len() >= SHAPED_LIKE {
-                                self.shaped_like.clear();
-=======
                     #[cfg(target_os = "macos")]
                     NodeKind::NativeSurface(frame) => {
                         // (Never kept, so never patched: `changes_unmarked`.)
@@ -16542,14 +14968,13 @@ impl GpuRenderer {
                                     6
                                 };
                             if bytes + self.images.values().map(|e| e.1).sum::<usize>()
-                                > 64 * 1024 * 1024
+                                > self.image_budget().max(NATIVE_SURFACES)
                             {
                                 self.warn(
-                                    "native surfaces past the 64 MiB budget of image textures \
+                                    "native surfaces past the budget of image textures \
                                      aren't drawn",
                                 );
                                 continue;
->>>>>>> v0.4.1
                             }
                             if self.native_surfaces.is_none() {
                                 match native_surface::SurfaceCache::new(&self.device, &self.queue) {
@@ -16663,378 +15088,13 @@ impl GpuRenderer {
                                 } else {
                                     [0.; 4]
                                 },
-<<<<<<< HEAD #86
-                                border: [0.; 4],
-                                mask: NO_MASK,
-                            }
-                        }));
-                    }
-                    // Its selected glyphs, in the selected-text colour.
-                    let selected = highlight.filter(|h| h.text_color.is_some());
-                    // On whole device pixels, as a browser draws text: an
-                    // atlas bitmap drawn a fraction off is sampled between
-                    // its texels, and a hinted one-pixel stroke (a minus
-                    // sign) turns into two rows at half strength.
-                    // Plain text's one colour, worked out once for its glyphs.
-                    let plain_color = rgba(color, item.effects.opacity);
-                    // Its quads from the shape's, placed and coloured.
-                    // (One extend, written straight into the room it makes: a
-                    // push a glyph would check that room each time.)
-                    let place = |quads: &mut Vec<Quad>, source: &[TextQuad], color_glyphs: bool| {
-                        // Plain and unselected: one colour, chosen once.
-                        if selected.is_none() && rich.is_none() && !color_glyphs {
-                            place_text_quads(
-                                quads,
-                                source,
-                                x,
-                                y,
-                                fade,
-                                item.effects.edge_fade,
-                                |_| plain_color,
-                            );
-                        } else {
-                            place_text_quads(
-                                quads,
-                                source,
-                                x,
-                                y,
-                                fade,
-                                item.effects.edge_fade,
-                                |cached| {
-                                    let own_colors = cached.paint[2] > 0.5;
-                                    let recolor = selected
-                                        .filter(|_| cached.paint[1] > 0.5 && !own_colors)
-                                        .and_then(|h| {
-                                            h.glyph_color(
-                                                cached.rect[0] + cached.rect[2] * 0.5,
-                                                cached.rect[1] + cached.rect[3] * 0.5,
-                                            )
-                                        });
-                                    if let Some(color) = recolor {
-                                        rgba(color, item.effects.opacity)
-                                    } else if own_colors && rich.is_none() {
-                                        [1., 1., 1., plain_color[3]]
-                                    } else if rich.is_some() {
-                                        [
-                                            cached.color[0],
-                                            cached.color[1],
-                                            cached.color[2],
-                                            cached.color[3] * item.effects.opacity,
-                                        ]
-                                    } else {
-                                        plain_color
-                                    }
-||||||| d919995ea
-                                border: [0.; 4],
-                                mask: NO_MASK,
-                            }
-                        }));
-                    }
-                    // Its selected glyphs, in the selected-text colour.
-                    let selected = highlight.filter(|h| h.text_color.is_some());
-                    // On whole device pixels, as a browser draws text: an
-                    // atlas bitmap drawn a fraction off is sampled between
-                    // its texels, and a hinted one-pixel stroke (a minus
-                    // sign) turns into two rows at half strength.
-                    // Plain text's one colour, worked out once for its glyphs.
-                    let plain_color = rgba(color, item.effects.opacity);
-                    // Its quads from the shape's, placed and coloured.
-                    // (One extend, written straight into the room it makes: a
-                    // push a glyph would check that room each time.)
-                    let place = |quads: &mut Vec<Quad>, source: &[TextQuad]| {
-                        // Plain and unselected: one colour, chosen once.
-                        if selected.is_none() && rich.is_none() {
-                            place_text_quads(
-                                quads,
-                                source,
-                                x,
-                                y,
-                                fade,
-                                item.effects.edge_fade,
-                                |_| plain_color,
-                            );
-                        } else {
-                            place_text_quads(
-                                quads,
-                                source,
-                                x,
-                                y,
-                                fade,
-                                item.effects.edge_fade,
-                                |cached| {
-                                    let recolor =
-                                        selected.filter(|_| cached.paint[1] > 0.5).and_then(|h| {
-                                            h.glyph_color(
-                                                cached.rect[0] + cached.rect[2] * 0.5,
-                                                cached.rect[1] + cached.rect[3] * 0.5,
-                                            )
-                                        });
-                                    if let Some(color) = recolor {
-                                        rgba(color, item.effects.opacity)
-                                    } else if rich.is_some() {
-                                        [
-                                            cached.color[0],
-                                            cached.color[1],
-                                            cached.color[2],
-                                            cached.color[3] * item.effects.opacity,
-                                        ]
-                                    } else {
-                                        plain_color
-                                    }
-=======
                                 border: if transformed {
                                     [transform.tx, transform.ty, 0., 0.]
                                 } else {
                                     [0.; 4]
->>>>>>> v0.4.1
                                 },
-<<<<<<< HEAD #87
-                            );
-                        }
-                    };
-                    // Its shape as it was, inside its clip and with the atlas it
-                    // was placed in: its quads, borrowed where they are kept.
-                    let whole =
-                        !self.cull_glyphs || (holds(viewport) && item.clip.is_none_or(holds));
-                    if whole
-                        && let Some(mut shaped) =
-                            fresh.take_if(|shaped| shaped.atlas_epoch == self.atlas_epoch)
-                    {
-                        // (A twin's, placed in this atlas already.)
-                        place(&mut quads, &shaped.quads, shaped.color_glyphs);
-                        glyphs_alone = marks.is_empty()
-                            && highlight.is_none()
-                            && shaped.decorations.is_empty();
-                        shaped.last_used = self.frame;
-                        self.shaped_bytes += shaped.bytes();
-                        self.shapes.insert(item.id, shaped);
-                    } else if whole
-                        && fresh.is_none()
-                        && let Some(shaped) = self.shapes.get_mut(&item.id)
-                        && shaped.atlas_epoch == self.atlas_epoch
-                    {
-                        place(&mut quads, &shaped.quads, shaped.color_glyphs);
-                        glyphs_alone = marks.is_empty()
-                            && highlight.is_none()
-                            && shaped.decorations.is_empty();
-                        shaped.last_used = self.frame;
-                    } else {
-                        let mut shaped = match fresh {
-                            Some(shaped) => shaped,
-                            None => {
-                                let shaped = self.shapes.remove(&item.id).unwrap();
-                                self.shaped_bytes -= shaped.bytes();
-                                shaped
-                            }
-                        };
-                        let partial = self.cull_glyphs
-                            && !(holds(viewport) && item.clip.is_none_or(holds))
-                            && self.visible_lines(
-                                &shaped,
-                                clip.y - y,
-                                clip.height,
-                                font_size,
-                                &mut stats,
-                            )?;
-                        if !partial && shaped.atlas_epoch != self.atlas_epoch {
-                            shaped.quads.clear();
-                            shaped.color_glyphs = false;
-                            shaped.quads.extend(
-                                shaped
-                                    .decorations
-                                    .iter()
-                                    .filter(|d| d.background)
-                                    .map(rich_decoration_quad),
-                            );
-                            shaped.quads.reserve(shaped.glyphs.len());
-                            for glyph in &shaped.glyphs {
-                                if let Some(a) = self.glyph::<MODE>(glyph.key, &mut stats)? {
-                                    shaped.quads.push(TextQuad {
-                                        rect: [
-                                            (glyph.x + a.left as f32) / self.scale,
-                                            (glyph.y - a.top as f32) / self.scale,
-                                            a.width as f32 / self.scale,
-                                            a.height as f32 / self.scale,
-                                        ],
-                                        uv: [
-                                            a.x as f32 / self.atlas_size as f32,
-                                            a.y as f32 / self.atlas_size as f32,
-                                            a.width as f32 / self.atlas_size as f32,
-                                            a.height as f32 / self.atlas_size as f32,
-                                        ],
-                                        color: glyph_color(glyph.color, a.color),
-                                        paint: glyph_paint(a.color),
-                                    });
-                                    shaped.color_glyphs |= a.color;
-                                }
-                            }
-                            shaped.quads.extend(
-                                shaped
-                                    .decorations
-                                    .iter()
-                                    .filter(|d| !d.background)
-                                    .map(rich_decoration_quad),
-                            );
-                            shaped.atlas_epoch = self.atlas_epoch;
-                            stats.geometry_rebuilds += 1;
-                        }
-                        let visible = std::mem::take(&mut self.visible_glyphs);
-                        if partial {
-                            let color_glyphs = visible.iter().any(|quad| quad.paint[2] > 0.5);
-                            place(&mut quads, &visible, color_glyphs);
-                        } else {
-                            place(&mut quads, &shaped.quads, shaped.color_glyphs);
-                        }
-                        glyphs_alone = marks.is_empty()
-                            && highlight.is_none()
-                            && shaped.decorations.is_empty();
-                        self.visible_glyphs = visible;
-                        shaped.last_used = self.frame;
-                        let bytes = shaped.bytes();
-                        if bytes <= SHAPE_BUDGET {
-                            if self.shapes.len() >= MAX_SHAPED_NODES
-                                || self.shaped_bytes + bytes > SHAPE_BUDGET
-                            {
-                                // Batch-evict oldest entries down to ~75% of budget
-                                // instead of an O(N) min_by_key scan on every insert.
-                                let target_bytes =
-                                    (SHAPE_BUDGET / 4 * 3).min(SHAPE_BUDGET.saturating_sub(bytes));
-                                let target_count = MAX_SHAPED_NODES / 4 * 3;
-                                let mut by_age: Vec<(u64, NodeId)> = self
-                                    .shapes
-                                    .iter()
-                                    .map(|(&id, s)| (s.last_used, id))
-                                    .collect();
-                                by_age.sort_unstable_by_key(|(last_used, _)| *last_used);
-                                for (_, id) in by_age {
-                                    if self.shapes.len() <= target_count
-                                        && self.shaped_bytes <= target_bytes
-                                    {
-                                        break;
-                                    }
-                                    if let Some(removed) = self.shapes.remove(&id) {
-                                        self.shaped_bytes =
-                                            self.shaped_bytes.saturating_sub(removed.bytes());
-                                    }
-                                }
-                            }
-                            self.shaped_bytes += bytes;
-                            self.shapes.insert(item.id, shaped);
-||||||| d919995ea
-                            );
-                        }
-                    };
-                    // Its shape as it was, inside its clip and with the atlas it
-                    // was placed in: its quads, borrowed where they are kept.
-                    let whole =
-                        !self.cull_glyphs || (holds(viewport) && item.clip.is_none_or(holds));
-                    if whole
-                        && let Some(mut shaped) =
-                            fresh.take_if(|shaped| shaped.atlas_epoch == self.atlas_epoch)
-                    {
-                        // (A twin's, placed in this atlas already.)
-                        place(&mut quads, &shaped.quads);
-                        glyphs_alone = marks.is_empty()
-                            && highlight.is_none()
-                            && shaped.decorations.is_empty();
-                        shaped.last_used = self.frame;
-                        self.shaped_bytes += shaped.bytes();
-                        self.shapes.insert(item.id, shaped);
-                    } else if whole
-                        && fresh.is_none()
-                        && let Some(shaped) = self.shapes.get_mut(&item.id)
-                        && shaped.atlas_epoch == self.atlas_epoch
-                    {
-                        place(&mut quads, &shaped.quads);
-                        glyphs_alone = marks.is_empty()
-                            && highlight.is_none()
-                            && shaped.decorations.is_empty();
-                        shaped.last_used = self.frame;
-                    } else {
-                        let mut shaped = match fresh {
-                            Some(shaped) => shaped,
-                            None => {
-                                let shaped = self.shapes.remove(&item.id).unwrap();
-                                self.shaped_bytes -= shaped.bytes();
-                                shaped
-                            }
-                        };
-                        let partial = self.cull_glyphs
-                            && !(holds(viewport) && item.clip.is_none_or(holds))
-                            && self.visible_lines(
-                                &shaped,
-                                clip.y - y,
-                                clip.height,
-                                font_size,
-                                &mut stats,
-                            )?;
-                        if !partial && shaped.atlas_epoch != self.atlas_epoch {
-                            shaped.quads.clear();
-                            shaped.quads.extend(
-                                shaped
-                                    .decorations
-                                    .iter()
-                                    .filter(|d| d.background)
-                                    .map(rich_decoration_quad),
-                            );
-                            shaped.quads.reserve(shaped.glyphs.len());
-                            for glyph in &shaped.glyphs {
-                                if let Some(a) = self.glyph::<MODE>(glyph.key, &mut stats)? {
-                                    shaped.quads.push(TextQuad {
-                                        rect: [
-                                            (glyph.x + a.left as f32) / self.scale,
-                                            (glyph.y - a.top as f32) / self.scale,
-                                            a.width as f32 / self.scale,
-                                            a.height as f32 / self.scale,
-                                        ],
-                                        uv: [
-                                            a.x as f32 / self.atlas_size as f32,
-                                            a.y as f32 / self.atlas_size as f32,
-                                            a.width as f32 / self.atlas_size as f32,
-                                            a.height as f32 / self.atlas_size as f32,
-                                        ],
-                                        color: glyph.color.map_or([0.; 4], |c| rgba(c, 1.)),
-                                        paint: [0., 1., 0., 0.],
-                                    });
-                                }
-                            }
-                            shaped.quads.extend(
-                                shaped
-                                    .decorations
-                                    .iter()
-                                    .filter(|d| !d.background)
-                                    .map(rich_decoration_quad),
-                            );
-                            shaped.atlas_epoch = self.atlas_epoch;
-                            stats.geometry_rebuilds += 1;
-                        }
-                        let visible = std::mem::take(&mut self.visible_glyphs);
-                        place(&mut quads, if partial { &visible } else { &shaped.quads });
-                        glyphs_alone = marks.is_empty()
-                            && highlight.is_none()
-                            && shaped.decorations.is_empty();
-                        self.visible_glyphs = visible;
-                        shaped.last_used = self.frame;
-                        let bytes = shaped.bytes();
-                        if bytes <= SHAPE_BUDGET {
-                            let mut used = self.shaped_bytes;
-                            while self.shapes.len() >= 1024 || used + bytes > SHAPE_BUDGET {
-                                let Some(id) = self
-                                    .shapes
-                                    .iter()
-                                    .min_by_key(|(_, s)| s.last_used)
-                                    .map(|(id, _)| *id)
-                                else {
-                                    break;
-                                };
-                                used -= self.shapes.remove(&id).unwrap().bytes();
-                            }
-                            self.shaped_bytes = used + bytes;
-                            self.shapes.insert(item.id, shaped);
-=======
                                 mask: NO_MASK,
                             });
->>>>>>> v0.4.1
                         }
                     }
                     kind @ (NodeKind::Text { .. } | NodeKind::RichText { .. }) => {
@@ -17073,118 +15133,6 @@ impl GpuRenderer {
                     }
                     NodeKind::Container(_) => {}
                 }
-<<<<<<< HEAD #88
-                NodeKind::Container(_) => {}
-            }
-            // A canvas drawn as quads: clipped to its box.
-            let clip = match canvas_clip.map(|canvas: Rect| clip.intersection(canvas)) {
-                None => clip,
-                Some(Some(inside)) => inside,
-                Some(None) => {
-                    quads.truncate(start as usize);
-                    continue;
-                }
-            };
-            // Inside rounded clips or a `fade_edges` container: cut and faded
-            // in the shader.
-            let region = region_index(&mut clips, Region::of(&item));
-            if region > 0. {
-                // Rounded clips alone leave flat fills uncut away from their
-                // corners: there the full shader (which the mask needs)
-                // gives way to the flat one.
-                let unmasked = (item.mask().is_none() && item.color().is_none())
-                    .then(|| unrounded(&item.rounded(), self.scale))
-                    .flatten();
-                for quad in quads.split_off(start as usize) {
-                    push_clipped(&mut quads, quad, region, unmasked);
-                }
-            }
-            // When the clip only culls whole quads, apply it on the CPU and
-            // draw under the viewport, so a change of clip never splits a
-            // batch: neighbouring text, icons and rows become one draw. Quads
-            // it would cut, transformed quads and filters keep the scissor.
-            // (The kept quads' bounds, when the clip culls on the CPU.)
-            let (draw_clip, culled_bounds) = match item.effects.blur_radius <= 0. {
-                true if glyphs_alone => {
-                    cull_glyphs(&mut quads, start as usize, clip, viewport, self.scale)
-                }
-                true => cull_on_cpu(&mut quads, start as usize, clip, viewport, self.scale),
-                false => (clip, None),
-            };
-            if quads.len() as u32 > start || item.effects.blur_radius > 0. {
-                let draw = Draw {
-                    shading: fill_shading.unwrap_or(Shading::Full),
-                    layer: None,
-                    blur: (item.effects.blur_radius > 0.).then(|| {
-                        Box::new((
-                            bounds,
-                            item.effects,
-                            blur_corners(item.kind, item.bounds),
-                            scene.blur_fade(item.id),
-                        ))
-                    }),
-                    start,
-                    end: quads.len() as u32,
-                    clip: draw_clip,
-                    bounds: culled_bounds.unwrap_or_else(|| quad_bounds(&quads[start as usize..])),
-                    image: if let Some(image) = canvas_image {
-                        Some(image)
-                    } else if let NodeKind::Image(image) = item.kind {
-                        Some(image.id())
-                    } else {
-                        None
-                    },
-||||||| d919995ea
-                NodeKind::Container(_) => {}
-            }
-            // A canvas drawn as quads: clipped to its box.
-            let clip = match canvas_clip.map(|canvas: Rect| clip.intersection(canvas)) {
-                None => clip,
-                Some(Some(inside)) => inside,
-                Some(None) => {
-                    quads.truncate(start as usize);
-                    continue;
-                }
-            };
-            // Inside rounded clips or a `fade_edges` container: cut and faded
-            // in the shader.
-            let region = region_index(&mut clips, Region::of(&item));
-            if region > 0. {
-                for quad in &mut quads[start as usize..] {
-                    quad.mask[0] = region;
-                }
-            }
-            // When the clip only culls whole quads, apply it on the CPU and
-            // draw under the viewport, so a change of clip never splits a
-            // batch: neighbouring text, icons and rows become one draw. Quads
-            // it would cut, transformed quads and filters keep the scissor.
-            // (The kept quads' bounds, when the clip culls on the CPU.)
-            let (draw_clip, culled_bounds) = match item.effects.blur_radius <= 0. {
-                true if glyphs_alone => {
-                    cull_glyphs(&mut quads, start as usize, clip, viewport, self.scale)
-                }
-                true => cull_on_cpu(&mut quads, start as usize, clip, viewport, self.scale),
-                false => (clip, None),
-            };
-            if quads.len() as u32 > start || item.effects.blur_radius > 0. {
-                let draw = Draw {
-                    shading: fill_shading.unwrap_or(Shading::Full),
-                    layer: None,
-                    blur: (item.effects.blur_radius > 0.).then(|| {
-                        Box::new((bounds, item.effects, blur_corners(item.kind, item.bounds)))
-                    }),
-                    start,
-                    end: quads.len() as u32,
-                    clip: draw_clip,
-                    bounds: culled_bounds.unwrap_or_else(|| quad_bounds(&quads[start as usize..])),
-                    image: if let Some(image) = canvas_image {
-                        Some(image)
-                    } else if let NodeKind::Image(image) = item.kind {
-                        Some(image.id())
-                    } else {
-                        None
-                    },
-=======
                 // A canvas drawn as quads: clipped to its box.
                 let clip = match canvas_clip.map(|canvas: Rect| clip.intersection(canvas)) {
                     None => clip,
@@ -17193,7 +15141,6 @@ impl GpuRenderer {
                         quads.truncate(start as usize);
                         continue;
                     }
->>>>>>> v0.4.1
                 };
                 // Inside rounded clips or a `fade_edges` container: cut and faded
                 // in the shader (its quads' lane is set once they're culled).
@@ -17314,6 +15261,7 @@ impl GpuRenderer {
                                 item.effects,
                                 blur_corners(item.kind, item.bounds),
                                 item.rounded(),
+                                scene.blur_fade(item.id),
                             ))
                         }),
                         start,
@@ -17434,16 +15382,10 @@ impl GpuRenderer {
         });
         let needed = quads.len() * std::mem::size_of::<Quad>();
         if needed > VERTEX_BUDGET {
-<<<<<<< HEAD #89
+            self.fresh = true;
             return Err(GpuError::over_texture_budget(
                 "frame geometry exceeds 32 MiB budget",
             ));
-||||||| d919995ea
-            return Err(GpuError("frame geometry exceeds 32 MiB budget".into()));
-=======
-            self.fresh = true;
-            return Err(GpuError("frame geometry exceeds 32 MiB budget".into()));
->>>>>>> v0.4.1
         }
         // What this frame changes in the retained target, for surfaces that
         // must catch up later (`begin_layer_frame`). Recorded only once the
@@ -17472,16 +15414,10 @@ impl GpuRenderer {
         // must not force every unrelated quad into its own render pass.
         let has_damaged_blur = has_blur
             && draws.iter().any(|draw| {
-<<<<<<< HEAD #90
-                draw.blur.as_deref().is_some_and(|&(bounds, _, _, fade)| {
+                draw.blur.as_deref().is_some_and(|&(bounds, _, _, _, fade)| {
                     let Some(active) = fade.active_bounds(bounds) else {
                         return false;
                     };
-||||||| d919995ea
-                draw.blur.as_deref().is_some_and(|&(bounds, _, _)| {
-=======
-                draw.blur.as_deref().is_some_and(|&(bounds, _, _, _)| {
->>>>>>> v0.4.1
                     damage.iter().any(|region| {
                         region
                             .intersection(draw.clip)
@@ -17493,17 +15429,9 @@ impl GpuRenderer {
             });
         // The part of a filter's output inside `region`, if it reaches it.
         let filtered = |draw: &Draw, region: &Rect| {
-<<<<<<< HEAD #91
-            let &(bounds, _, _, fade) = draw.blur.as_deref()?;
+            let &(bounds, _, _, _, fade) = draw.blur.as_deref()?;
             let active = fade.active_bounds(bounds)?;
             region.intersection(draw.clip)?.intersection(active)
-||||||| d919995ea
-            let &(bounds, _, _) = draw.blur.as_deref()?;
-            region.intersection(draw.clip)?.intersection(bounds)
-=======
-            let &(bounds, _, _, _) = draw.blur.as_deref()?;
-            region.intersection(draw.clip)?.intersection(bounds)
->>>>>>> v0.4.1
         };
         // A filter samples everything painted before it, so the filters a
         // damaged region reaches end passes. A filter joins the batch before
@@ -17518,7 +15446,6 @@ impl GpuRenderer {
         // region, draws batched within it.
         let mut batches: Vec<(usize, Vec<usize>)> = Vec::new();
         if has_damaged_blur {
-<<<<<<< HEAD #92
             let to_scissor = |rect: Rect| scissor(rect, self.scale, self.width, self.height);
             let scissors_overlap = |a: Scissor, b: Scissor| {
                 a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
@@ -17526,26 +15453,9 @@ impl GpuRenderer {
             // What a draw paints in device pixels: its quads and, for a
             // filter, its active blur output.
             let reaches = |draw: &Draw, area_px: Scissor| {
-                let blur = draw.blur.as_deref().and_then(|&(bounds, _, _, fade)| {
+                let blur = draw.blur.as_deref().and_then(|&(bounds, _, _, _, fade)| {
                     fade.active_bounds(bounds)?.intersection(draw.clip)
                 });
-||||||| d919995ea
-            let margin = 1. / self.scale;
-            // What a draw paints: its quads and, for a filter, its blur.
-            let reaches = |draw: &Draw, area: Rect| {
-                let blur = draw
-                    .blur
-                    .as_deref()
-                    .and_then(|(bounds, _, _)| bounds.intersection(draw.clip));
-=======
-            let margin = 1. / self.scale;
-            // What a draw paints: its quads and, for a filter, its blur.
-            let reaches = |draw: &Draw, area: Rect| {
-                let blur = draw
-                    .blur
-                    .as_deref()
-                    .and_then(|(bounds, _, _, _)| bounds.intersection(draw.clip));
->>>>>>> v0.4.1
                 [draw.bounds.intersection(draw.clip), blur]
                     .into_iter()
                     .flatten()
@@ -17560,13 +15470,7 @@ impl GpuRenderer {
                 {
                     continue;
                 }
-<<<<<<< HEAD #93
-                let Some(&(bounds, effects, _, fade)) = draw.blur.as_deref() else {
-||||||| d919995ea
-                let Some(&(bounds, effects, _)) = draw.blur.as_deref() else {
-=======
-                let Some(&(bounds, effects, _, _)) = draw.blur.as_deref() else {
->>>>>>> v0.4.1
+                let Some(&(bounds, effects, _, _, fade)) = draw.blur.as_deref() else {
                     continue;
                 };
                 let area = fade
@@ -17585,22 +15489,10 @@ impl GpuRenderer {
                                 .is_some_and(|q| scissors_overlap(q, area_px));
                             !reaches(before, area_px)
                                 || filters.contains(&k)
-<<<<<<< HEAD #94
                                     && !quads_hit
                                     && before.blur.as_deref().is_some_and(
-                                        |&(under, beneath, _, beneath_fade)| {
+                                        |&(under, beneath, _, _, beneath_fade)| {
                                             2. * peak_blur(under, &beneath, beneath_fade, area)
-||||||| d919995ea
-                                    && quads.is_none_or(|quads| quads.intersection(area).is_none())
-                                    && before.blur.as_deref().is_some_and(|&(under, beneath, _)| {
-                                        2. * peak_blur(under, &beneath, area) <= effects.blur_radius
-                                    })
-=======
-                                    && quads.is_none_or(|quads| quads.intersection(area).is_none())
-                                    && before.blur.as_deref().is_some_and(
-                                        |&(under, beneath, _, _)| {
-                                            2. * peak_blur(under, &beneath, area)
->>>>>>> v0.4.1
                                                 <= effects.blur_radius
                                         },
                                     )
@@ -17771,7 +15663,10 @@ impl GpuRenderer {
             say(!self.texture_uploads.is_empty(), "textures to upload");
             say(self.pending.get_mut().is_some(), "wgpu work pending");
             say(shown.is_none() && !copies.is_empty(), "a scroll copy");
-            say(self.layer_present.is_none() && self.surface.is_some(), "wgpu's surface");
+            say(
+                self.layer_present.is_none() && self.surface.is_some(),
+                "wgpu's surface",
+            );
             say(self.single_pass_format.is_some(), "a single-pass surface");
             for draw in &draws {
                 let what = match draw.shading {
@@ -17782,7 +15677,10 @@ impl GpuRenderer {
                 };
                 why.push(format!("{what} at {:?}", draw.bounds));
             }
-            format!("drawn through wgpu, not straight to Metal: {}", why.join(", "))
+            format!(
+                "drawn through wgpu, not straight to Metal: {}",
+                why.join(", ")
+            )
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // Glyphs rasterized while building this frame land before any pass
@@ -17869,7 +15767,7 @@ impl GpuRenderer {
             .as_ref()
             .is_some_and(|mapped| !mapped.borrow().has_ready(needed as u64))
         {
-            self.finish_direct();
+            self.finish_all_direct();
         }
         let vertices = if let Some(mapped) = &mut self.mapped {
             let mapped = mapped.get_mut();
@@ -19464,14 +17362,10 @@ impl GpuRenderer {
         let ran = buffer.GPUEndTime() - buffer.GPUStartTime();
         self.gpu_time
             .set((ran > 0.).then(|| std::time::Duration::from_secs_f64(ran)));
-<<<<<<< HEAD #102
         self.poll_direct_completed();
-||||||| d919995ea
-=======
         for flag in self.metal_inflight_ready.borrow_mut().drain(..) {
             flag.store(true, std::sync::atomic::Ordering::Release);
         }
->>>>>>> v0.4.1
         if let Some(mapped) = &self.mapped {
             mapped.borrow_mut().completed();
         }
@@ -21854,9 +19748,7 @@ impl GpuRenderer {
             return Ok(None);
         };
         self.retire_node_image(node, found.id);
-        if self.images.contains_key(&found.id) {
-            self.image_used.insert(found.id, self.image_frame);
-        } else {
+        if !self.images.contains_key(&found.id) {
             if found.pixels.is_none() {
                 self.canvases.forget(node);
                 let Some(fresh) = rasterize(self) else {
@@ -21868,186 +19760,12 @@ impl GpuRenderer {
                 debug_assert!(false, "a fresh raster without pixels");
                 return Ok(None);
             };
-            if !self.ensure_image(&pixels, stats) {
-                return Ok(None);
-            }
+            self.upload_image(&pixels)?;
+            stats.image_uploads += 1;
         }
         self.canvases.uploaded(node);
         Ok(Some(found.id))
     }
-    /// Evict least-recently-used images not used in the current frame until
-    /// `needed_bytes` and `needed_slots` fit within `IMAGE_BUDGET` and
-    /// `MAX_IMAGES` (or no evictable images remain).
-    fn evict_images_for(&mut self, needed_bytes: usize, needed_slots: usize) {
-        let mut total_bytes: usize = self.images.values().map(|e| e.1).sum();
-        if total_bytes + needed_bytes <= IMAGE_BUDGET
-            && self.images.len() + needed_slots <= MAX_IMAGES
-        {
-            return;
-        }
-        let current = self.image_frame;
-        let mut candidates: Vec<(u64, u64, usize)> = self
-            .images
-            .iter()
-            .filter_map(|(&id, entry)| {
-                if id == effects::EFFECT_ATLAS {
-                    return None;
-                }
-                let last = self.image_used.get(&id).copied().unwrap_or(0);
-                // Never evict an image already referenced by the current frame.
-                (last != current).then_some((last, id, entry.1))
-            })
-            .collect();
-        // Oldest last-used first; break ties by larger texture first.
-        candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(&a.2)));
-        for (_, id, bytes) in candidates {
-            if total_bytes + needed_bytes <= IMAGE_BUDGET
-                && self.images.len() + needed_slots <= MAX_IMAGES
-            {
-                break;
-            }
-            self.images.remove(&id);
-            self.image_used.remove(&id);
-            total_bytes = total_bytes.saturating_sub(bytes);
-        }
-    }
-    /// Whether `image` can be drawn, its texture made now if it had none.
-    /// One that can't be made (the frame's images past their budget) is left
-    /// out of this frame, which draws the rest, and the next frame repaints
-    /// the whole window to bring it back once it fits: one image never fails
-    /// a frame. Said at most every few seconds.
-    fn ensure_image(&mut self, image: &zgx::image::ImageData, stats: &mut GpuStats) -> bool {
-        if self.images.contains_key(&image.id()) {
-            self.image_used.insert(image.id(), self.image_frame);
-            return true;
-        }
-        match self.upload_image(image) {
-            Ok(()) => {
-                self.image_used.insert(image.id(), self.image_frame);
-                stats.image_uploads += 1;
-                true
-            }
-            Err(error) => {
-                self.image_dropped(&error, stats);
-                false
-            }
-        }
-    }
-    /// An image (or native surface) is left out of this frame for `error`:
-    /// the next frame repaints the window to try it again.
-    fn image_dropped(&mut self, error: &GpuError, stats: &mut GpuStats) {
-        self.images_dropped += 1;
-        stats.images_dropped += 1;
-        self.redraw_dropped = true;
-        let now = std::time::Instant::now();
-        if self
-            .image_dropped_logged
-            .is_none_or(|at| now.duration_since(at).as_secs() >= 5)
-        {
-            self.image_dropped_logged = Some(now);
-            eprintln!("zgx: an image is left out of the frame: {error}");
-        }
-    }
-    /// Import a CoreVideo `frame` for drawing, as `upload_image` uploads an image.
-    #[cfg(target_os = "macos")]
-    fn import_surface(
-        &mut self,
-        frame: &std::rc::Rc<zgx::native_surface::NativeSurface>,
-        stats: &mut GpuStats,
-    ) -> Result<(), GpuError> {
-        let bytes = frame.width() as usize
-            * frame.height() as usize
-            * if frame.format() == zgx::native_surface::SurfaceFormat::Bgra {
-                4
-            } else {
-                6
-            };
-        self.evict_images_for(bytes, 1);
-        if bytes + self.images.values().map(|e| e.1).sum::<usize>() > IMAGE_BUDGET {
-            return Err(GpuError::over_texture_budget(
-                "visible image and native surface textures exceed 160 MiB",
-            ));
-        }
-        if self.native_surfaces.is_none() {
-            self.native_surfaces = Some(native_surface::SurfaceCache::new(
-                &self.device,
-                &self.queue,
-            )?);
-        }
-        let Some(cache) = self.native_surfaces.as_mut() else {
-            return Ok(());
-        };
-        cache.import(frame.clone())?;
-        stats.native_surface_imports += 1;
-        stats.native_surface_conversions += usize::from(
-            frame.format() == zgx::native_surface::SurfaceFormat::Nv12FullRange,
-        );
-        let view = cache.texture(frame.id()).create_view(&Default::default());
-        let bytes = cache.bytes(frame.id());
-        let bind = self.texture_bind(&view, "native CoreVideo frame");
-        self.images.insert(frame.id(), (bind, bytes, None));
-        self.image_used.insert(frame.id(), self.image_frame);
-        Ok(())
-    }
-<<<<<<< HEAD #117
-    fn upload_image(&mut self, image: &zgx::image::ImageData) -> Result<(), GpuError> {
-        let limit = self.device.limits().max_texture_dimension_2d;
-        // The budget first, at the size it will be uploaded: an image dropped for it is tried again each frame, and
-        // copying a huge one only to drop it would be most of that frame.
-        let (fit_w, fit_h) = fitted_size(image.width(), image.height(), limit, MAX_IMAGE_TEXELS);
-        let texels = fit_w as usize * fit_h as usize * 4;
-        let estimate = if fit_w.max(fit_h) <= MIP_IMAGE_MAX { texels + texels / 3 } else { texels };
-        self.evict_images_for(estimate, 1);
-        if estimate + self.images.values().map(|entry| entry.1).sum::<usize>() > IMAGE_BUDGET {
-            return Err(GpuError::over_texture_budget(
-                "visible image textures exceed the 160 MiB budget",
-            ));
-        }
-        if self.images.len() >= MAX_IMAGES {
-            return Err(GpuError::over_texture_budget(&format!(
-                "visible images exceed the budget of {MAX_IMAGES}"
-            )));
-        }
-        let mut pixels = image.pixels().to_vec();
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            // Opaque pixels (most of a window's snapshot) are as they are.
-            if pixel[3] == 255 {
-                continue;
-            }
-            let alpha = u16::from(pixel[3]);
-            for channel in &mut pixel[..3] {
-                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
-||||||| d919995ea
-    fn upload_image(&mut self, image: &zgx::image::ImageData) -> Result<(), GpuError> {
-        let bytes = image.pixels().len();
-        if bytes + self.images.values().map(|entry| entry.1).sum::<usize>() > 64 * 1024 * 1024 {
-            return Err(GpuError(
-                "visible image textures exceed the 64 MiB budget".into(),
-            ));
-        }
-        if self.images.len() >= MAX_IMAGES {
-            return Err(GpuError(format!(
-                "visible images exceed the budget of {MAX_IMAGES}"
-            )));
-        }
-        if image.width() > self.device.limits().max_texture_dimension_2d
-            || image.height() > self.device.limits().max_texture_dimension_2d
-        {
-            return Err(GpuError("image exceeds GPU texture dimensions".into()));
-        }
-        let texture = sampled_texture(
-            &self.device,
-            self.unified,
-            image.width(),
-            image.height(),
-            "image",
-        );
-        let mut pixels = image.pixels().to_vec();
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            let alpha = u16::from(pixel[3]);
-            for channel in &mut pixel[..3] {
-                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
-=======
     /// `ensure_image` for `image` drawn as what `node` shows, counted while
     /// it shows it (`drew_image`). Out of line: the frame's draw loop calls
     /// it where it called `ensure_image`, and runs as it did.
@@ -22209,53 +19927,8 @@ impl GpuRenderer {
                     *drawn = self.image_frame;
                 }
                 return Ok(true);
->>>>>>> v0.4.1
             }
         }
-<<<<<<< HEAD #118
-        // Larger than the device makes a texture (a full-page screenshot,
-        // a decoration rastered over a very tall box: Metal stops at 16384)
-        // or than one image may take of the budget: drawn from a smaller
-        // texture, its aspect kept, instead of failing the frame. Draws
-        // sample it by fractions of the image, so they don't change.
-        let (width, height, mut pixels) =
-            fit_texture(image.width(), image.height(), pixels, limit, MAX_IMAGE_TEXELS);
-        if (width, height) != (image.width(), image.height()) {
-            if self.images_fitted == 0 {
-                eprintln!(
-                    "zgx: an image of {}x{} is drawn from a {width}x{height} texture, past the GPU's limit or its share of the budget",
-                    image.width(),
-                    image.height()
-                );
-            }
-            self.images_fitted += 1;
-        }
-        // A mip chain costs a third of the texels again, and turns shrinking
-        // past 2x from bilinear blur into trilinear sampling: how a favicon
-        // drawn at 16pt keeps its edge on a 2x screen. Worth it for images
-        // this small; a window snapshot's chain is real memory for mip levels
-        // no draw ever reaches.
-        let mips = if width.max(height) <= MIP_IMAGE_MAX {
-            mip_chain(width, height, &pixels)
-        } else {
-            Vec::new()
-        };
-        let bytes = pixels.len() + mips.iter().map(|level| level.2.len()).sum::<usize>();
-        let texture = sampled_texture(
-            &self.device,
-            self.unified,
-            width,
-            height,
-            1 + mips.len() as u32,
-            "image",
-        );
-        self.write_texels(&texture, (0, 0, width, height), &mut pixels);
-        for (index, (width, height, mut texels)) in mips.into_iter().enumerate() {
-            self.write_mip(&texture, index as u32 + 1, width, height, &mut texels);
-        }
-||||||| d919995ea
-        self.write_texels(&texture, (0, 0, image.width(), image.height()), &mut pixels);
-=======
         match self.upload_image_at(image, size) {
             Ok(()) => {}
             // Its pixels decoding: drawn once they are, or as it was till then.
@@ -22643,7 +20316,6 @@ impl GpuRenderer {
         };
         // Its decoded pixels may go now (`take_images_uploaded`).
         self.images_uploaded |= image.keeps_file();
->>>>>>> v0.4.1
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("image"),
             layout: &self.context.inner.texture_layout,
@@ -22657,7 +20329,7 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(
-                        &self.context.inner.linear_mipmap_sampler,
+                        &self.context.inner.linear_sampler,
                     ),
                 },
             ],
@@ -22759,11 +20431,6 @@ impl GpuRenderer {
     ) {
         #[cfg(target_os = "macos")]
         if self.mapped.is_some() {
-<<<<<<< HEAD #119
-            upload::write_texels(target, (x, y, width, height), 0, rgba);
-||||||| d919995ea
-            upload::write_texels(target, (x, y, width, height), rgba);
-=======
             upload::write_texels(target, 0, (x, y, width, height), rgba);
             return;
         }
@@ -22794,7 +20461,6 @@ impl GpuRenderer {
             } else {
                 state.textures.insert(target.clone(), surface);
             }
->>>>>>> v0.4.1
             return;
         }
         if self.unified {
@@ -22827,58 +20493,6 @@ impl GpuRenderer {
             );
         }
     }
-    /// Write premultiplied RGBA texels to mip `level` of a `sampled_texture`:
-    /// the whole level, uploaded fresh like level 0 is.
-    fn write_mip(
-        &mut self,
-        target: &wgpu::Texture,
-        level: u32,
-        width: u32,
-        height: u32,
-        rgba: &mut [u8],
-    ) {
-        #[cfg(target_os = "macos")]
-        if self.mapped.is_some() {
-            upload::write_texels(target, (0, 0, width, height), level, rgba);
-            return;
-        }
-        // A copy keeps bytes as they are: in `FORMAT`'s order, BGRA.
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: target,
-                mip_level: level,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: None,
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-    }
-<<<<<<< HEAD #120
-    /// Start the glyph atlas over: every glyph and icon cell (`entries`,
-    /// `image_cells`) given up together, so the next to take a cell never
-    /// draws over one still listed. On macOS with CPU-shared textures, swap to
-    /// a fresh atlas texture (`reset_atlas`) so in-flight GPU work keeps
-    /// reading the old texture without stalling the main thread.
-||||||| d919995ea
-    /// Start the glyph atlas over in place: every glyph and icon cell
-    /// (`entries`, `image_cells`) given up together, so the next to take a
-    /// cell never draws over one still listed. (A scale change once kept
-    /// the icons' cells: back at a scale, an icon drew the glyphs written
-    /// over it meanwhile.)
-=======
     /// The atlas filling: the cells of glyphs no text the renderer holds
     /// (`shapes`) draws given back where they lie, for glyphs to come. The
     /// rest stay where they are, so the quads placed from them still hold
@@ -22972,6 +20586,25 @@ impl GpuRenderer {
         }
         held
     }
+    /// Before reusing some of the atlas's cells: the CPU writes them in place
+    /// (macOS), and frames that sampled the old ones may still be on the GPU.
+    /// The atlas moves to a texture of its own, its cells where they lie,
+    /// rather than wait for them here; only where it can't, does it wait.
+    fn release_atlas_cells(&mut self) {
+        if cfg!(target_os = "macos") && self.mapped.is_some() {
+            let size = self.atlas_size;
+            let atlas = sampled_texture(&self.device, self.unified, size, size, "glyph atlas");
+            if self.copy_atlas_cells(&atlas, size, std::iter::once((0, 0, size, size, 0, 0))) {
+                self.atlas = atlas;
+                self.bind =
+                    self.texture_bind(&self.atlas.create_view(&Default::default()), "glyph atlas");
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            self.finish_all_direct();
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+    }
     /// `evict_glyphs`' giving back: whether any cell was.
     fn free_glyphs(&mut self) -> bool {
         let held = self.held_glyphs();
@@ -22989,19 +20622,20 @@ impl GpuRenderer {
         });
         if freed {
             // A frame still on the GPU may sample a cell given back: none
-            // is written over before it is done (as `recycle_atlas`).
+            // is written over in the texture it reads.
             self.release_atlas_cells();
             // A kept frame's quads may lie in them.
             self.kept = None;
         }
         freed
     }
-    /// Start the glyph atlas over in place: every glyph and icon cell
-    /// (`entries`, `image_cells`) given up together, so the next to take a
-    /// cell never draws over one still listed. (A scale change once kept
-    /// the icons' cells: back at a scale, an icon drew the glyphs written
-    /// over it meanwhile.)
->>>>>>> v0.4.1
+    /// Start the glyph atlas over: every glyph and icon cell (`entries`,
+    /// `image_cells`) given up together, so the next to take a cell never
+    /// draws over one still listed. (A scale change once kept the icons'
+    /// cells: back at a scale, an icon drew the glyphs written over it
+    /// meanwhile.) Where the CPU writes it in place (macOS), in a fresh
+    /// texture (`reset_atlas`): frames on the GPU go on reading the old one,
+    /// with nothing waiting for them.
     fn recycle_atlas(&mut self) {
         if cfg!(target_os = "macos") && self.mapped.is_some() {
             self.reset_atlas(self.atlas_size);
@@ -23016,7 +20650,7 @@ impl GpuRenderer {
         self.shelves = shelves::Shelves::new(self.atlas_size);
     }
     fn reset_atlas(&mut self, size: u32) {
-        self.atlas = sampled_texture(&self.device, self.unified, size, size, 1, "glyph atlas");
+        self.atlas = sampled_texture(&self.device, self.unified, size, size, "glyph atlas");
         self.atlas_size = size;
         self.bind = self.texture_bind(&self.atlas.create_view(&Default::default()), "glyph atlas");
         self.entries.clear();
@@ -23328,7 +20962,6 @@ impl GpuRenderer {
                 ));
 =======
                 self.glyph_too_large(size);
->>>>>>> v0.4.1
                 continue;
             }
             let entry = match self.entries.get_mut(&AtlasKey::from(glyph.key)) {
@@ -27022,81 +24655,6 @@ impl GpuRenderer {
         Ok(())
     }
 }
-<<<<<<< HEAD #139
-/// The most bytes of image textures (and native surfaces) one frame may
-/// show. A window's own snapshot swept off it over a capture of its page
-/// is two window-sized pictures: on a 5K display's large window, about
-/// 46 MB and 34 MB, which with the window's other images passed 64 MiB and
-/// failed every frame of the sweep. Only what shows is kept.
-const IMAGE_BUDGET: usize = 160 * 1024 * 1024;
-/// The most texels one image's texture has: half the budget, so one image
-/// never fills it alone (a larger one is drawn from a smaller texture,
-/// `fit_texture`). A 6K display's whole-window snapshot (6016 by 3384) fits.
-const MAX_IMAGE_TEXELS: usize = IMAGE_BUDGET / 2 / 4;
-/// The smallest whole factor that shrinks `width` by `height` to fit a texture of at most `limit` a side and
-/// `max_texels` in all (1: it fits).
-fn fit_factor(width: u32, height: u32, limit: u32, max_texels: usize) -> u32 {
-    let limit = limit.max(1);
-    let fits = |factor: u32| {
-        let (w, h) = (width.div_ceil(factor), height.div_ceil(factor));
-        w <= limit && h <= limit && (w as usize) * (h as usize) <= max_texels.max(1)
-    };
-    if fits(1) {
-        return 1;
-    }
-    let mut factor = width.max(height).div_ceil(limit).max(2);
-    while !fits(factor) {
-        factor += 1;
-    }
-    factor
-}
-/// The size `fit_texture` makes a `width` by `height` image.
-fn fitted_size(width: u32, height: u32, limit: u32, max_texels: usize) -> (u32, u32) {
-    let factor = fit_factor(width, height, limit, max_texels);
-    (width.div_ceil(factor), height.div_ceil(factor))
-}
-/// `pixels`, premultiplied RGBA8 `width` by `height`, made to fit a texture
-/// of at most `limit` texels a side and `max_texels` in all: averaged down
-/// by the smallest whole factor that fits, its aspect kept (within a texel).
-/// Returned as they are when they fit already.
-fn fit_texture(
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>,
-    limit: u32,
-    max_texels: usize,
-) -> (u32, u32, Vec<u8>) {
-    let factor = fit_factor(width, height, limit, max_texels);
-    if factor == 1 {
-        return (width, height, pixels);
-    }
-    let (w, h) = (width.div_ceil(factor), height.div_ceil(factor));
-    let mut out = vec![0u8; w as usize * h as usize * 4];
-    let stride = width as usize * 4;
-    for oy in 0..h {
-        let (y0, y1) = (oy * factor, ((oy + 1) * factor).min(height));
-        for ox in 0..w {
-            let (x0, x1) = (ox * factor, ((ox + 1) * factor).min(width));
-            let mut sum = [0u32; 4];
-            for y in y0..y1 {
-                let row = &pixels[y as usize * stride..][x0 as usize * 4..x1 as usize * 4];
-                for texel in row.as_chunks::<4>().0 {
-                    for channel in 0..4 {
-                        sum[channel] += u32::from(texel[channel]);
-                    }
-                }
-            }
-            let count = (y1 - y0) * (x1 - x0);
-            let at = (oy as usize * w as usize + ox as usize) * 4;
-            for channel in 0..4 {
-                out[at + channel] = ((sum[channel] + count / 2) / count) as u8;
-            }
-        }
-    }
-    (w, h, out)
-}
-||||||| d919995ea
-=======
 /// A BGRA pixel, as a little-endian word, swapped to RGBA: a few vector
 /// instructions a block of pixels.
 #[inline]
@@ -27218,7 +24776,6 @@ struct Swizzle {
     view: wgpu::TextureView,
 }
 
->>>>>>> v0.4.1
 /// A frame a window showed (`GpuRenderer::shown_frame`), its pixels
 /// readable while it is held.
 #[cfg(target_os = "macos")]
@@ -27684,20 +25241,13 @@ fn sampled_texture(
     #[allow(unused)] cpu_writes: bool,
     width: u32,
     height: u32,
-    mip_levels: u32,
     label: &str,
 ) -> wgpu::Texture {
     #[cfg(target_os = "macos")]
     if cpu_writes {
-<<<<<<< HEAD #144
-        return upload::shared_texture(device, width, height, mip_levels, label);
-||||||| d919995ea
-        return upload::shared_texture(device, width, height, label);
-=======
         return upload::shared_texture(device, width, height, 1, label);
->>>>>>> v0.4.1
     }
-    texture(device, width, height, mip_levels, label)
+    texture(device, width, height, label)
 }
 /// An image's `sampled_texture`, with `levels` mip levels (`mip_image`).
 fn image_texture(
@@ -27911,13 +25461,7 @@ fn atlas_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textur
         view_formats: &[],
     })
 }
-fn texture(
-    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-    mip_levels: u32,
-    label: &str,
-) -> wgpu::Texture {
+fn texture(device: &wgpu::Device, width: u32, height: u32, label: &str) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -27925,7 +25469,7 @@ fn texture(
             height,
             depth_or_array_layers: 1,
         },
-        mip_level_count: mip_levels,
+        mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: FORMAT,
