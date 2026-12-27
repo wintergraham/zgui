@@ -16,11 +16,13 @@
 mod catalog;
 mod format;
 mod locale;
+mod localizer;
 mod message;
 
 pub use catalog::{Catalog, I18nError};
 pub use format::plural_categories;
 pub use locale::{set_system_languages, system_languages};
+pub use localizer::{set_localizer, tr};
 pub use message::{Argument, ArgumentKind, DateLength, ParseError, Pattern};
 
 use crate::reactive::{Effect, Runtime, Signal};
