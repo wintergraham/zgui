@@ -209,7 +209,7 @@ Left as it is; the coordinator accepts what a first visit to a scale costs:
 
 ## 2i. One frame of a loop was never drawn
 
-On branch `port/speed`; **not compiled or run yet.** v0.4.1's own, not the merge's: a loop a layer plays (`loops.rs`) had one blank cell in its sheet, the first in 23 of 30 windows and the second in 7, so it blinked once a round, and a read of the window in that frame missed it. The cause below is from the code; it fits every one of the 30 windows, and the probe is its check.
+On branch `port/speed`; **not compiled or run yet.** The merge's: neither parent's code does it alone. v0.4.1 has the list of flags below, but waits for each frame it presents, which empties it; ours presents without a wait (5c6219b87) and has `finish_all_direct`, but no list. Together, a loop a layer plays (`loops.rs`) had one blank cell in its sheet, the first in 23 of 30 windows and the second in 7, so it blinked once a round, and a read of the window in that frame missed it. The cause below is from the code; it fits every one of the 30 windows, and the probe is its check.
 
 A direct frame's upload buffer has a flag that says it may be written again. Three things set it: Metal's completion handler, the ring, and `finish_direct` or `finish_all_direct`, from a list (`metal_inflight_ready`) that also keeps the flags of frames presented without a wait. The flag belonged to the buffer, not to the frame, so:
 
