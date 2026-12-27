@@ -3398,7 +3398,9 @@ fn background_css(
                 image_css(image)
             );
         }
-        Background::Layers(_) => {}
+        // A shader of the app's own has no CSS, as `Shader`'s above, and the
+        // image it reads isn't what it shows.
+        Background::ShadedImage { .. } | Background::Layers(_) => {}
     }
 }
 
