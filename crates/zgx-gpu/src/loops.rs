@@ -328,6 +328,32 @@ impl GpuRenderer {
             .map(|s| s.buffer.surface.id())
             .collect()
     }
+    /// Test hook: each sheet's cells, the pixel in the middle of each
+    /// (premultiplied BGRA), read now without waiting for anything.
+    #[doc(hidden)]
+    pub fn debug_loop_cells(&self) -> Vec<Vec<[u8; 4]>> {
+        let middles = |sheet: &LoopSheet| {
+            let surface = objc2_core_foundation::CFRetained::as_ptr(&sheet.buffer.surface)
+                .as_ptr()
+                .cast::<std::ffi::c_void>()
+                .cast_const();
+            // SAFETY: a live surface (held) of four bytes a pixel.
+            unsafe {
+                crate::iosurface::with_pixels(surface, |pixels, _, _, stride| {
+                    (0..sheet.starts.len() as u32)
+                        .map(|cell| {
+                            let x = cell % sheet.columns * sheet.cell.0 + sheet.cell.0 / 2;
+                            let y = cell / sheet.columns * sheet.cell.1 + sheet.cell.1 / 2;
+                            let at = y as usize * stride + x as usize * 4;
+                            [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+                        })
+                        .collect()
+                })
+            }
+            .unwrap_or_default()
+        };
+        self.loop_sheets.iter().map(middles).collect()
+    }
     /// Test hook: whether every sheet is tagged as the window's surfaces are.
     #[doc(hidden)]
     pub fn debug_loops_tagged_as_frames(&self) -> bool {
