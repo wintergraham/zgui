@@ -2170,7 +2170,7 @@ fn require_module(state: &Require, lua: &Lua, name: String) -> mlua::Result<mlua
     // Its top level's registrations are its own, and so are the globals it
     // sets (the sandbox's one table: every chunk's).
     let globals_before = tracker.as_ref().map(|tracker| entered(tracker, &path, lua));
-    let evaluated = match (ready, bytecode) {
+    let evaluated = node::at_top_level(lua, || match (ready, bytecode) {
         (Some(function), _) => function.call::<mlua::Value>(()),
         (None, Some(bytecode)) => lua
             .load(bytecode)
@@ -2181,7 +2181,7 @@ fn require_module(state: &Require, lua: &Lua, name: String) -> mlua::Result<mlua
             .chunk(lua.load(code))
             .set_name(name)
             .eval::<mlua::Value>(),
-    };
+    });
     if let (Some(tracker), Some(before)) = (&tracker, globals_before) {
         left(tracker, lua, before);
     }

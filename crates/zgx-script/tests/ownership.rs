@@ -2,10 +2,22 @@
 //! of the build it is made in and the effect or computed running. An
 //! effect's run owns what it makes until its next run, as a React effect's
 //! cleanup runs between runs; content a `ui.presence` swaps out takes its
-//! effects, and what they made, with it.
+//! effects, and what they made, with it. A module's top level is its
+//! script's, whatever required it first.
 mod common;
 
 use common::Harness;
+use zgx_script::ScriptHost;
+
+/// An app of `files` in a directory of its own.
+fn app(name: &str, files: &[(&str, &str)]) -> Harness {
+    let dir = common::temp_dir(&format!("ownership-{name}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, code) in files {
+        std::fs::write(dir.join(file), code).unwrap();
+    }
+    Harness::new(|runtime| ScriptHost::new(runtime, dir.join("app.luau")))
+}
 
 /// A cleanup made in an effect runs before the effect runs again, and when
 /// what holds the effect goes: here a `ui.presence` swapping its content.
@@ -107,4 +119,116 @@ fn timers_made_in_handlers_fire_and_stop_as_those_before_them_go() {
     std::thread::sleep(std::time::Duration::from_millis(40));
     h.frames(2);
     assert_eq!(h.text("stopped"), "0");
+}
+
+/// A module runs once and is shared, so its timers aren't those of the
+/// effect that required it first, which would stop them as it ran again;
+/// nor does that effect follow what the module read as it loaded.
+#[test]
+fn a_module_first_required_in_an_effect_keeps_its_timers_as_the_effect_reruns() {
+    let mut h = app(
+        "effect",
+        &[
+            (
+                "clock.luau",
+                r##"local seen = ui.shared("seen", 0)
+                local M = { ticks = ui.state("ticks", 0), cleaned = ui.state("cleaned", 0) }
+                seen:get()
+                ui.every(5, function() M.ticks:set(M.ticks:peek() + 1) end)
+                ui.on_cleanup(function() M.cleaned:set(1) end)
+                return M"##,
+            ),
+            (
+                "app.luau",
+                r##"local tick = ui.state("tick", 0)
+                local seen = ui.shared("seen", 0)
+                local runs = ui.state("runs", 0)
+                local ticks = ui.state("ticks", 0)
+                local cleaned = ui.state("cleaned", 0)
+                ui.effect(function()
+                    tick:get()
+                    runs:set(runs:peek() + 1)
+                    local clock = require("./clock")
+                    ui.effect(function() ticks:set(clock.ticks:get()) end)
+                    ui.effect(function() cleaned:set(clock.cleaned:get()) end)
+                end)
+                return ui.column {
+                    ui.button { id = "again", w = 10, h = 10, on_click = function() tick:set(tick:peek() + 1) end },
+                    ui.button { id = "see", w = 10, h = 10, on_click = function() seen:set(seen:peek() + 1) end },
+                    ui.text { id = "runs", "{runs}" },
+                    ui.text { id = "ticks", "{ticks}" },
+                    ui.text { id = "cleaned", "{cleaned}" },
+                }"##,
+            ),
+        ],
+    );
+    let ticks = |h: &mut Harness| h.text("ticks").parse::<u32>().unwrap();
+    assert!(h.wait_until(|app| app.text("ticks") != "0"), "it ticks");
+    h.click("again");
+    h.frames(2);
+    assert_eq!(h.text("runs"), "2", "the effect ran again");
+    // What was due as it ran again may still show: well past that.
+    let before = ticks(&mut h);
+    assert!(
+        h.wait_until(|app| app.text("ticks").parse::<u32>().unwrap() > before + 3),
+        "still at {before}: its timer stopped with the effect's run"
+    );
+    assert_eq!(h.text("cleaned"), "0", "nor did its cleanup run");
+    h.click("see");
+    h.frames(2);
+    assert_eq!(
+        h.text("runs"),
+        "2",
+        "what the module read isn't the effect's"
+    );
+}
+
+/// So with a component: what the module made outlives the instance that
+/// required it first. Its `ui.on_mount` runs as that one mounts.
+#[test]
+fn a_module_first_required_in_a_component_outlives_it() {
+    let mut h = app(
+        "component",
+        &[
+            (
+                "clock.luau",
+                r##"local ticks = ui.shared("ticks", 0)
+                local mounted = ui.shared("mounted", 0)
+                ui.every(5, function() ticks:set(ticks:peek() + 1) end)
+                ui.on_mount(function() mounted:set(mounted:peek() + 1) end)
+                return { label = "shown" }"##,
+            ),
+            (
+                "app.luau",
+                r##"local open = ui.state("open", false)
+                local ticks = ui.shared("ticks", 0)
+                local mounted = ui.shared("mounted", 0)
+                local Panel = ui.component(function()
+                    return ui.text { id = "panel", require("./clock").label }
+                end)
+                return ui.column {
+                    ui.button { id = "toggle", w = 10, h = 10, on_click = ui.toggle(open) },
+                    ui.show(open, function() return Panel {} end),
+                    ui.text { id = "ticks", "{ticks}" },
+                    ui.text { id = "mounted", "{mounted}" },
+                }"##,
+            ),
+        ],
+    );
+    let ticks = |h: &mut Harness| h.text("ticks").parse::<u32>().unwrap();
+    h.click("toggle");
+    h.frames(2);
+    assert_eq!(h.text("panel"), "shown");
+    assert_eq!(h.text("mounted"), "1");
+    h.click("toggle");
+    h.frames(2);
+    let before = ticks(&mut h);
+    assert!(
+        h.wait_until(|app| app.text("ticks").parse::<u32>().unwrap() > before + 3),
+        "still at {before}: its timer went with the component"
+    );
+    h.click("toggle");
+    h.frames(2);
+    assert_eq!(h.text("panel"), "shown");
+    assert_eq!(h.text("mounted"), "1", "the module ran once");
 }

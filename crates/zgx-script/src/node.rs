@@ -9028,6 +9028,43 @@ pub(crate) fn retain(env: &Env, resource: Box<dyn Any>) {
         None => keep_in(&mut env.retained.borrow_mut(), resource),
     }
 }
+/// `run`, a required module's top level, as if nothing were being built and
+/// no effect ran, whatever required it first. A module runs once and every
+/// later `require` shares it, so what it makes is its script's: its timers
+/// would otherwise stop as the effect that happened to require it ran again.
+/// Its `ui.on_mount`s still run as the component requiring it mounts: the
+/// interface's own have run by then.
+pub(crate) fn at_top_level<R>(lua: &Lua, run: impl FnOnce() -> R) -> R {
+    struct Outside<'a> {
+        lua: &'a Lua,
+        scope: Option<Rc<Scope>>,
+        /// How many `ui.on_mount`s the script had before.
+        mounted: usize,
+    }
+    impl Drop for Outside<'_> {
+        fn drop(&mut self) {
+            if let (Some(scope), Some(env)) = (self.scope.take(), self.lua.app_data_ref::<Env>()) {
+                let mut mounted = env.mounted.borrow_mut();
+                let at = self.mounted.min(mounted.len());
+                scope.mounted.borrow_mut().extend(mounted.drain(at..));
+                drop(mounted);
+                env.scope.replace(Some(scope));
+            }
+        }
+    }
+    let Some((runtime, scope, mounted)) = lua.app_data_ref::<Env>().map(|env| {
+        let mounted = env.mounted.borrow().len();
+        (env.runtime.clone(), env.scope.take(), mounted)
+    }) else {
+        return run();
+    };
+    let _outside = Outside {
+        lua,
+        scope,
+        mounted,
+    };
+    runtime.untracked(run)
+}
 /// `resource` kept in `kept`, which lasts as long as what owns it, the whole
 /// app's life for one made in a handler at no scope. So timers that have ended
 /// go before the list grows: each `ui.after` would otherwise stay for good.

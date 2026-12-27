@@ -450,7 +450,7 @@ A cleanup, a timer (`ui.after`, `ui.every`) and an effect or computed belong to 
 - **A build** (a component, an `each` row, `presence` or `switch` content) owns what it makes until that part goes. Content a `presence` swaps out takes its effects, and what they made, with it.
 - **An effect's run** owns what it makes until the effect runs again, and until the effect goes: its cleanups run before each new run, as a React effect's do.
 - **A computed's run** owns what it makes until its next run. A computed is a derivation, as React's `useMemo` is: start timers in an effect or a handler, not in a computed.
-- **The script** owns what its top level makes, until it reloads.
+- **The script** owns what its top level makes, until it reloads. So with the top level of a module it requires, wherever it's first required: an effect, a computed or a component that requires a module doesn't own what the module makes, nor follow what it reads as it loads.
 
 `ui.now()` is milliseconds since the epoch, to the microsecond; it is not tracked (`os.time` counts whole seconds). `print` writes a line to the app's stderr.
 
