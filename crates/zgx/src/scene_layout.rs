@@ -577,7 +577,8 @@ impl Scene {
                     && self.holds_unsized_scroll(child)
                 {
                     true => {
-                        let least = self.automatic_minimum::<true>(child, constraints, true, size.0);
+                        let least =
+                            self.automatic_minimum::<true>(child, constraints, true, size.0);
                         size.0.min(least)
                     }
                     false => size.0,
