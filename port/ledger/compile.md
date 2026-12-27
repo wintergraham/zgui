@@ -159,8 +159,27 @@ One commit on 53700b4ec: a wrapped line over 4 KB is laid out in pieces, so a do
 
 Known limit: a picture (`SpanStyle::inline_svg`) whose text a cut falls in, one in 4 KB of the same line, would show in both pieces. Cuts come after a space where one is near, so a picture's text without spaces is safe in ordinary prose.
 
+## 2h. Slower than Ask's 0.1.3: tab switching and zoom
+
+**Written from the code and the frame files of Ask's runs; not compiled, run or measured yet** (branch `port/speed`). Against our fork at 53700b4ec, Ask on the port took 36 ms against 20 for a cold tab switch, and 7.3 against 3.7 ms p95 for a zoom step.
+
+| What | Cause | Fix |
+| --- | --- | --- |
+| Tab switching: encodes of 5 to 25 ms that execute few instructions (200,000 to 325,000), so waits | Likely, not proven: the upload ring has four buffers. With all in flight, the port waited for every frame committed (`finish_all_direct`). Ours waited for one since 5c6219b87, which the merge lost | `MappedRing::make_room` waits for the direct frame committed first of those reading a buffer, and an idle buffer too small is replaced without a wait. The wait is noted in devtools' trace |
+| Zoom: each step laid the window out twice | Upstream's `text_rescaled` lays text out again at a new device scale, but as the next frame begins, after `apply_zoom` had already laid it out | `apply_zoom` takes it before its own layout |
+| Zoom: each step shaped every text again | Upstream lays text out for its device scale (runs a whole number of 64ths of a device pixel, Han faces by device size), and cleared the text cache as the scale changed | `TextCache::rescale` puts the texts aside, for the last three scales (`PARKED`), and takes them back with their scale. A window at rest, or a font changed, drops them |
+
+Left as it is:
+
+- A scale not shown before still shapes every text once. Ours didn't: its layout didn't depend on the scale. Upstream's does on purpose, so this part of a zoom stays slower.
+- The port's paint takes about 2 ms more a tab switch, with about as many instructions in its largest frame. No cause found, nothing changed.
+- Hiding and showing the sidebar probably waited as tab switching did; not looked at apart.
+
+Benchmarks: `upload_wait_bench` (zgx-gpu; the port with and without the fix: 53700b4ec waits for each offscreen frame, so it can't be compared there) and `zoom_bench` (zgx-desktop; builds at 53700b4ec too).
+
 ## 3. Tests changed
 
+- New with 2h, not run yet: zgx-gpu `upload.rs` `a_full_ring_waits_for_its_oldest_frame_alone` and `an_idle_buffer_too_small_is_replaced_without_a_wait`; zgx-text `prepared.rs` `a_scale_come_back_to_shapes_nothing` and `texts_put_aside_go_with_the_rest`.
 - `types/zgx.d.luau` is written again from its source: `Props_keep_focus`, `Props_secondary_passes` and `Props_inert` are defined, and every type, field and function of v0.4.1's file is there.
 - New in zgx-script `tests/ownership.rs`: `a_module_first_required_in_an_effect_keeps_its_timers_as_the_effect_reruns` and `a_module_first_required_in_a_component_outlives_it`.
 - zgx `tests/links.rs`: a link's boxes reach 3 points beside its words and 1 above and below, as our hovered link's fill does (300cbe941). `a_links_fill_moves_none_of_its_boxes` (was `.._ring_..`) looks for our fill, not upstream's outline.
