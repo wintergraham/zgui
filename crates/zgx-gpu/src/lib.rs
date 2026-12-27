@@ -24085,7 +24085,8 @@ fn shown_image(kind: &NodeKind) -> Option<u64> {
         NodeKind::NativeSurface(frame) => Some(frame.id()),
         NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => {
             match quad.decoration.as_deref()?.background.as_ref()? {
-                zgx::decoration::Background::Image { image, .. } => Some(image.id()),
+                zgx::decoration::Background::Image { image, .. }
+                | zgx::decoration::Background::ShadedImage { image, .. } => Some(image.id()),
                 _ => None,
             }
         }
