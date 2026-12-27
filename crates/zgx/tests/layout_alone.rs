@@ -5,6 +5,8 @@
 //! before, and so does every change in a column sized by its widest child,
 //! which asks each child for its natural width too. Every case ends where a
 //! fresh scene with the same text puts everything.
+use std::sync::Arc;
+use zgx::layout::{Display, LayoutOptions};
 use zgx::scene::{Align, Color, Layout, NodeId, NodeKind, Scene, Style};
 
 const ROWS: usize = 40;
@@ -387,4 +389,159 @@ fn a_box_found_not_to_stand_after_one_laid_out_alone_lays_out_inside_it() {
     let (fresh, fresh_held, fresh_text, _) = build("cd", "ab");
     assert_eq!(live.bounds(held), fresh.bounds(fresh_held), "the box");
     assert_eq!(live.bounds(text), fresh.bounds(fresh_text), "its text");
+}
+
+/// A page holding a card (`hidden`: not displayed) with, in it: a fixed box
+/// of a full-width centred column (a scroll's viewport), in the flow and out
+/// of it, a row of one text, and a row with an absolute bar in it. Returns
+/// the card, the nodes a change is made to and every node below the card.
+struct Card {
+    card: NodeId,
+    rows: Vec<NodeId>,
+    label: NodeId,
+    bar: NodeId,
+    all: Vec<NodeId>,
+}
+
+fn shown_or_not(hidden: bool) -> Style {
+    Style {
+        width: Some(300.),
+        height: Some(400.),
+        layout_options: hidden.then(|| {
+            Arc::new(LayoutOptions {
+                display: Some(Display::None),
+                ..LayoutOptions::default()
+            })
+        }),
+        ..Style::default()
+    }
+}
+
+fn card(scene: &mut Scene, hidden: bool) -> Card {
+    let root = scene.root();
+    let card = scene.append(
+        root,
+        NodeKind::Container(Layout::Column),
+        shown_or_not(hidden),
+    );
+    let (mut all, mut rows) = (Vec::new(), Vec::new());
+    for absolute in [false, true] {
+        let viewport = scene.append(
+            card,
+            NodeKind::Container(Layout::Column),
+            Style {
+                width: Some(48.),
+                height: Some(120.),
+                flex_shrink: 0.,
+                clip: true,
+                absolute,
+                ..Style::default()
+            },
+        );
+        let column = scene.append(
+            viewport,
+            NodeKind::Container(Layout::Column),
+            Style {
+                width_percent: Some(1.),
+                align: Align::Center,
+                ..Style::default()
+            },
+        );
+        let row = scene.append(column, NodeKind::Rect(Color(1, 2, 3, 255)), sized(32., 32.));
+        rows.push(row);
+        all.extend([viewport, column, row]);
+    }
+    let line = scene.append(card, NodeKind::Container(Layout::Row), Style::default());
+    let label = label(scene, line, "one");
+    let holder = scene.append(card, NodeKind::Container(Layout::Row), sized_across(80.));
+    let bar = scene.append(
+        holder,
+        NodeKind::Rect(Color(4, 5, 6, 255)),
+        Style {
+            absolute: true,
+            ..sized(10., 4.)
+        },
+    );
+    all.extend([line, label, holder, bar]);
+    Card {
+        card,
+        rows,
+        label,
+        bar,
+        all,
+    }
+}
+
+fn sized(width: f32, height: f32) -> Style {
+    Style {
+        width: Some(width),
+        height: Some(height),
+        ..Style::default()
+    }
+}
+
+fn sized_across(width: f32) -> Style {
+    Style {
+        width: Some(width),
+        ..Style::default()
+    }
+}
+
+/// Every change made to a card's insides, one a frame.
+fn change(scene: &mut Scene, card: &Card, step: usize) {
+    match step {
+        0 | 1 => scene.set_style(card.rows[step], sized(20., 24.)),
+        2 => scene.set_text(card.label, "one two"),
+        _ => scene.set_style(
+            card.bar,
+            Style {
+                absolute: true,
+                ..sized(30., 6.)
+            },
+        ),
+    }
+}
+
+/// Under a node not displayed there is no room to lay anything out in: a
+/// change there waits, whatever it is inside (a box of a fixed size, one
+/// laid out alone, one with an absolute child), and nothing there is given a
+/// box of an unlimited width, as one laid out by itself in the constraints
+/// it was measured hidden under was.
+#[test]
+fn a_change_under_a_box_not_displayed_waits_for_it_to_be() {
+    // Measured shown first, and hidden after; or never shown.
+    for shown_first in [false, true] {
+        let mut live = Scene::new(640., 480.);
+        let live_card = card(&mut live, !shown_first);
+        live.flush();
+        if shown_first {
+            live.set_style(live_card.card, shown_or_not(true));
+            live.flush();
+        }
+        for step in 0..4 {
+            change(&mut live, &live_card, step);
+            live.flush();
+            for (i, node) in live_card.all.iter().enumerate() {
+                let b = live.bounds(*node);
+                assert_eq!(
+                    (b.width, b.height),
+                    (0., 0.),
+                    "node {i} after change {step}, shown first {shown_first}: {b:?}"
+                );
+                assert!(b.x.is_finite() && b.y.is_finite(), "node {i}: {b:?}");
+            }
+        }
+        live.set_style(live_card.card, shown_or_not(false));
+        live.flush();
+
+        let mut fresh = Scene::new(640., 480.);
+        let fresh_card = card(&mut fresh, false);
+        for step in 0..4 {
+            change(&mut fresh, &fresh_card, step);
+        }
+        fresh.flush();
+        for (i, (a, b)) in live_card.all.iter().zip(&fresh_card.all).enumerate() {
+            assert_eq!(live.bounds(*a), fresh.bounds(*b), "node {i}, revealed");
+        }
+    }
 }

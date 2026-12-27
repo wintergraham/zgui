@@ -1,5 +1,7 @@
 //! Incremental layout (measurement caches, layout boundaries) must place every
 //! node exactly where a from-scratch layout of the same tree would.
+use std::sync::Arc;
+use zgx::layout::{Display, LayoutOptions};
 use zgx::scene::{Align, Color, Insets, Justify, Layout, NodeId, NodeKind, Scene, Style};
 
 struct Rng(u64);
@@ -242,6 +244,56 @@ fn mutate(scene: &mut Scene, tree: &mut Tree, step: u64) {
                 let mut style = scene.style(fixed);
                 style.width = Some(30. + rng.below(60) as f32);
                 scene.set_style(fixed, style);
+            }
+        }
+    }
+}
+
+/// `mutate`, and the strip of fixed boxes, the page or one box of the strip
+/// is hidden or shown again at some steps: what changes while hidden is
+/// where a fresh layout puts it both then and once it shows.
+fn mutate_hiding(scene: &mut Scene, tree: &mut Tree, step: u64) {
+    let mut rng = Rng(0x51_7cc1_b727_220a ^ (step + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    if rng.below(3) == 0 {
+        let strip = tree.all[2];
+        let one = tree.boxes[rng.below(tree.boxes.len() as u64) as usize];
+        let target = [strip, tree.page, one][rng.below(3) as usize];
+        let mut style = scene.style(target);
+        style.layout_options = match style.layout_options {
+            Some(_) => None,
+            None => Some(Arc::new(LayoutOptions {
+                display: Some(Display::None),
+                ..LayoutOptions::default()
+            })),
+        };
+        scene.set_style(target, style);
+    }
+    mutate(scene, tree, step);
+}
+
+#[test]
+fn incremental_layout_matches_a_fresh_one_with_parts_hidden_and_shown() {
+    let (mut live, mut live_tree) = build();
+    live.flush();
+    for step in 0..120 {
+        mutate_hiding(&mut live, &mut live_tree, step);
+        live.flush();
+        let (mut fresh, mut fresh_tree) = build();
+        for replay in 0..=step {
+            mutate_hiding(&mut fresh, &mut fresh_tree, replay);
+        }
+        fresh.flush();
+        assert_eq!(live_tree.all.len(), fresh_tree.all.len());
+        for (index, (a, b)) in live_tree.all.iter().zip(&fresh_tree.all).enumerate() {
+            let (a, b) = (live.bounds(*a), fresh.bounds(*b));
+            // Without a box, where one would be is nothing's to read.
+            assert_eq!(
+                (a.width, a.height),
+                (b.width, b.height),
+                "node {index} diverged after step {step}"
+            );
+            if b.width > 0. || b.height > 0. {
+                assert_eq!(a, b, "node {index} diverged after step {step}");
             }
         }
     }
