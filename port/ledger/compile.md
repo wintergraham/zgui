@@ -134,6 +134,15 @@ Seen there, **not changed**:
 - `device_text.rs` drops the entries of transformed glyphs past 1,024 matrices without giving their cells back, so they stay taken until the atlas starts again.
 - `ui.measure_text` in scripts measures at 1x. Ask doesn't call it.
 
+## 2f. A port at rest asked for 120 frames a second
+
+`port/compare`, 2fb80fc30: four commits on 5d43e7f4c, merged here at 6bee7a98f. Found by measuring the ported Ask at rest: until Settings was first opened it asked for every frame and drew none. Two faults, one feeding the other.
+
+| Fault | Cause | Fix |
+| --- | --- | --- |
+| A box under a node not displayed gets a width of f32::MAX or infinity, and x = inf, when something in it changes | Lost in the join. What is hidden is measured under a mark, a forced width of infinity. Ours refused such a box as a layout boundary; upstream's rules for where a walk may stop (`is_layout_boundary`, `stops_alone`, `set_style_within`) don't ask, and only our `is_allotted_boundary` still did. So a box of a fixed size, as a scroll view's viewport is, was laid out by itself under that mark | Asked for again under that mark, a box is measured as hidden (`measure_uncached`). The stops stay upstream's, but for a box in its parent's flow, which isn't laid out alone while hidden. Refusing every stop, as ours did, left work for the next layout above, which `compose_remove_native` counts |
+| A tween or spring to a NaN never ends | It stops where the value equals its target, and a NaN equals nothing. The same in v0.4.1 and in ours, which never made the NaN | A target that isn't a number is passed over and the last one kept, as a sound's binding does (`audio.rs`). One with no end is landed on at once |
+
 ## 3. Tests changed
 
 - `types/zgx.d.luau` is written again from its source: `Props_keep_focus`, `Props_secondary_passes` and `Props_inert` are defined, and every type, field and function of v0.4.1's file is there.
@@ -159,6 +168,7 @@ Seen there, **not changed**:
 - From 53700b4ec, as they were: zgx `tests/drag_drop.rs` `a_drag_outlives_the_keyboard_moving_within_its_window`, and zgx-gpu `tests/present_altered.rs`, **not run**: it needs Windows with a desktop.
 - New for 2d: zgx `tests/native_views.rs` `a_view_that_does_not_paint_keeps_its_mount`, and zgx-desktop `tests/native_mounts.rs` (macOS), with AppKit's own views: six ways of not painting, from the start and later, keep one superview and join the window once; a view at two nodes shows at the one that shows; a window whose only view is hidden mounts it, and lets go of it. With ac36e0044's filter put back in the macOS host, it fails at its first step. `a_page_registered_twice_is_shown_by_the_node_that_shows` also checks there is one mount.
 - New for 2e: zgx-gpu `src/emoji_tests.rs` edits lines of repeated and mixed emoji for 480 steps at 1x and 2x, moving between them, past what the atlas holds. With the old cells it panics as Ask did (`shelves.rs:213`, index 11 of 11). Its `field_places` (macOS) compares a field's caret, clicks and selection with the drawn glyphs at 1x, 1.5x and 2x, for emoji, skin tones and joiners, CJK and mixed lines, in one line, wrapped, and shown by lines. Also `shared_colour_cells_tests`, `tests/emoji_device_size.rs`, and two in `tests/canvas_text.rs`. **Sharing on Windows and Linux ran only as the old code on macOS, not there.**
+- New for 2f, each failing before its fix except where said: zgx `tests/layout_alone.rs` `a_change_under_a_box_not_displayed_is_given_no_box`; zgx-script `ui::a_hidden_rails_rows_change_without_a_box_or_a_frame`, a copy of Ask's settings rail and its highlight, and `ui::a_spring_or_tween_to_a_target_not_finite_ends`. `incremental_layout_matches_a_fresh_one_with_parts_hidden_and_shown` hides and shows parts between random changes; it passed before as well, having no absolute box.
 
 ## 4. Open
 
@@ -194,12 +204,12 @@ It can't see types: a method called on the wrong type when another type has one 
 
 ## 6. What ran
 
-zgx, zgx-gpu, zgx-text, zgx-desktop, zgx-run and zgx-script (marked *) ran at 28b73c247, with sections 2c to 2e in. The others ran at ac36e0044, whose code they still are.
+zgx, zgx-gpu, zgx-text, zgx-desktop, zgx-run and zgx-script (marked *) ran at 6bee7a98f, with sections 2c to 2f in. The others ran at ac36e0044, whose code they still are.
 
 | Crate, on macOS | Passed | Failed | Ignored |
 | --- | --- | --- | --- |
-| zgx * | 2,234 | 0 | 2 |
-| zgx-script, all features * | 1,921 | 0 | 11 |
+| zgx * | 2,236 | 0 | 2 |
+| zgx-script, all features * | 1,923 | 0 | 11 |
 | zgx-script's native and module tests | 57 | 0 | 0 |
 | zgx-gpu, default features, on the GPU * | 925 | 0 | 3 |
 | zgx-gpu, no features | 863 | 13 | 3 |
@@ -221,7 +231,7 @@ zgx, zgx-gpu, zgx-text, zgx-desktop, zgx-run and zgx-script (marked *) ran at 28
 
 The 13 draw PNG and SVG pictures, which zgx-gpu without features doesn't read. They don't ask for the features, in v0.4.1 either.
 
-Checked, not run (`cargo check`, all without errors; Windows' and Linux's workspace and `d3d11` again at 28b73c247, the rest at ac36e0044):
+Checked, not run (`cargo check`, all without errors; Windows' and Linux's workspace and `d3d11` again at 6bee7a98f, the rest at ac36e0044):
 
 | | macOS | Windows (x86_64, MSVC) | Linux (x86_64, GNU) |
 | --- | --- | --- | --- |
