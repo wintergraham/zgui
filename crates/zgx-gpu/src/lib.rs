@@ -18,8 +18,8 @@ mod bands;
 mod compile;
 #[cfg(all(windows, feature = "composition"))]
 mod composition;
-pub mod diagnostics;
 mod device_text;
+pub mod diagnostics;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use zgx_text::{
@@ -66,7 +66,6 @@ mod metal_frame;
 #[cfg(target_os = "macos")]
 mod native_surface;
 mod shader_check;
-pub use shader_check::{check_fill_shader, check_layer_shader};
 #[doc(hidden)]
 pub use shader_check::{check_fill_shader_whole, check_is_known, check_layer_shader_whole};
 #[cfg(target_os = "macos")]
@@ -106,8 +105,8 @@ mod planes;
 mod shelves;
 pub use planes::plane_size;
 pub mod present_log;
-pub mod system;
 mod surface;
+pub mod system;
 #[cfg(target_os = "macos")]
 mod trial_energy;
 mod upload;
@@ -209,11 +208,11 @@ fn edge_slivers(clip: Rect, scale: f32) -> Vec<Rect> {
     }
     out
 }
-#[doc(hidden)]
-pub use zgx_text::{set_family_fallbacks, set_text_locale};
 /// Pauses the shaders compiling ahead while it's held (`warm::Hold`).
 #[cfg(target_os = "macos")]
 pub use warm::{Hold as CompilesAheadHeld, hold as hold_compiles_ahead};
+#[doc(hidden)]
+pub use zgx_text::{set_family_fallbacks, set_text_locale};
 
 /// The corner radius of find's marks behind text.
 const MARK_RADIUS: f32 = 2.;
@@ -4690,10 +4689,16 @@ impl LayerPresent {
             return false;
         };
         #[cfg(windows)]
-        if self.chain.as_ref().is_none_or(|chain| chain.current() == shown) {
+        if self
+            .chain
+            .as_ref()
+            .is_none_or(|chain| chain.current() == shown)
+        {
             return false;
         }
-        self.buffers.get(shown).is_some_and(|(_, held)| *held == Some(self.frame))
+        self.buffers
+            .get(shown)
+            .is_some_and(|(_, held)| *held == Some(self.frame))
     }
     /// What surface `index` lacks of the latest frame before a frame draws
     /// into it: the changes of every frame since the one it holds (all of it
@@ -4959,6 +4964,7 @@ static OWN_CHAINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 pub fn stop_own_swap_chains() {
     #[cfg(windows)]
     OWN_CHAINS.store(false, std::sync::atomic::Ordering::Relaxed);
+}
 /// `ZGX_PRESENT_DRAWABLE`: full-rate frames draw into `CAMetalLayer`
 /// drawables, which Metal presents (`layer_present::Layer::next_drawable`),
 /// instead of surfaces of the renderer's own shown as tiles.
@@ -5438,9 +5444,7 @@ pub(crate) fn fallback_adapter_forced() -> bool {
 #[doc(hidden)]
 pub fn software_only() -> bool {
     static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ONLY.get_or_init(|| {
-        software_asked() || fallback_adapter_forced() || no_hardware_adapter()
-    })
+    *ONLY.get_or_init(|| software_asked() || fallback_adapter_forced() || no_hardware_adapter())
 }
 #[cfg(target_os = "linux")]
 fn no_hardware_adapter() -> bool {
@@ -5994,9 +5998,8 @@ fn compile_made_shaders(
             let mut seen = 0;
             let mut sent = std::collections::HashSet::new();
             loop {
-                let made = zgx::decoration::made_shaders::wait_after(seen, || {
-                    alive.strong_count() == 0
-                });
+                let made =
+                    zgx::decoration::made_shaders::wait_after(seen, || alive.strong_count() == 0);
                 seen += made.len();
                 for (source, layer) in made {
                     // One reading the backdrop only ever draws blended, and
@@ -6117,8 +6120,7 @@ impl GpuContext {
             &[wgpu::Backends::PRIMARY]
         };
         let software = cfg!(target_os = "linux")
-            && (SOFTWARE.load(std::sync::atomic::Ordering::Relaxed)
-                || software_asked());
+            && (SOFTWARE.load(std::sync::atomic::Ordering::Relaxed) || software_asked());
         #[cfg(windows)]
         let software = software || software_asked();
         keep_compiled_shaders();
@@ -6343,8 +6345,7 @@ impl GpuContext {
             .filter(|shared| shared.adapter.get_info() == info)
             .filter(|shared| shared.lost.lock().is_ok_and(|lost| lost.is_none()));
         #[cfg(windows)]
-        let reusable =
-            reusable.filter(|shared| dxgi_present::removed(&shared.device).is_none());
+        let reusable = reusable.filter(|shared| dxgi_present::removed(&shared.device).is_none());
         let made = reusable.is_none();
         let shared = match reusable {
             Some(shared) => shared,
@@ -6524,7 +6525,7 @@ impl GpuContext {
                     texture_layout,
                     viewport_layout,
                     linear_sampler,
-                            quad_layout,
+                    quad_layout,
                     mapped_uploads,
                     vertex_ring,
                     shaders,
@@ -6559,10 +6560,7 @@ impl GpuContext {
     /// being updated, when only WARP opened.
     #[cfg(windows)]
     pub fn could_use_gpu(&self) -> bool {
-        self.is_software()
-            && !software_asked()
-            && !fallback_adapter_forced()
-            && system::lists_gpu()
+        self.is_software() && !software_asked() && !fallback_adapter_forced() && system::lists_gpu()
     }
     /// Lose the device, as a driver reset would: for tests of recovery. On
     /// Direct3D 12's shared device (`WARP_DEVICE`, `D3D12_DEVICE`), which
@@ -14267,8 +14265,9 @@ impl GpuRenderer {
                             canvas_clip = Some(bounds);
                             stats.canvas_quads += quads.len() - start as usize;
                         } else if self.canvases.tiled(item.id) {
-                            canvas_tiled = self.canvas_tiles(&item, canvas, view, &mut quads, &mut stats)?;
-                            } else {
+                            canvas_tiled =
+                                self.canvas_tiles(&item, canvas, view, &mut quads, &mut stats)?;
+                        } else {
                             let before = self.canvases.rasterizations();
                             let (width, height, scale) = (bounds.width, bounds.height, self.scale);
                             // Drawn to be panned: where the view puts it. A
@@ -14353,7 +14352,10 @@ impl GpuRenderer {
                                             quads.push(quad);
                                         }
                                         Err(error) => {
-                                            self.warn(&format!("an outline doesn't draw: {}", error.0));
+                                            self.warn(&format!(
+                                                "an outline doesn't draw: {}",
+                                                error.0
+                                            ));
                                         }
                                     }
                                 } else {
@@ -14773,16 +14775,16 @@ impl GpuRenderer {
                                 // (One that won't raster shows its shadows alone.)
                                 canvas_image = raster;
                                 if canvas_image.is_some() {
-                                quads.push(Quad {
-                                    rect: fade,
-                                    uv: [0., 0., 1., 1.],
-                                    color: [1., 1., 1., opacity],
-                                    fade,
-                                    options: [edge_fade, 2., 0., 0.],
-                                    shape: [0.; 4],
-                                    border: [0.; 4],
-                                    mask: NO_MASK,
-                                });
+                                    quads.push(Quad {
+                                        rect: fade,
+                                        uv: [0., 0., 1., 1.],
+                                        color: [1., 1., 1., opacity],
+                                        fade,
+                                        options: [edge_fade, 2., 0., 0.],
+                                        shape: [0.; 4],
+                                        border: [0.; 4],
+                                        mask: NO_MASK,
+                                    });
                                 }
                             } else {
                                 push_panel(
@@ -14839,12 +14841,9 @@ impl GpuRenderer {
                         // smear (Ask's ASK-2).
                         let fade = match transformed {
                             true => fade,
-                            false => snapped_raster(
-                                bounds,
-                                image.width(),
-                                image.height(),
-                                self.scale,
-                            ),
+                            false => {
+                                snapped_raster(bounds, image.width(), image.height(), self.scale)
+                            }
                         };
                         // Its tint, over the mask it rasterizes as (`get_mask`).
                         let color = match svg.tint() {
@@ -15365,18 +15364,22 @@ impl GpuRenderer {
         // must not force every unrelated quad into its own render pass.
         let has_damaged_blur = has_blur
             && draws.iter().any(|draw| {
-                draw.blur.as_deref().is_some_and(|&(bounds, _, _, _, fade)| {
-                    let Some(active) = fade.active_bounds(bounds) else {
-                        return false;
-                    };
-                    damage.iter().any(|region| {
-                        region
-                            .intersection(draw.clip)
-                            .and_then(|rect| rect.intersection(active))
-                            .and_then(|output| scissor(output, self.scale, self.width, self.height))
-                            .is_some()
+                draw.blur
+                    .as_deref()
+                    .is_some_and(|&(bounds, _, _, _, fade)| {
+                        let Some(active) = fade.active_bounds(bounds) else {
+                            return false;
+                        };
+                        damage.iter().any(|region| {
+                            region
+                                .intersection(draw.clip)
+                                .and_then(|rect| rect.intersection(active))
+                                .and_then(|output| {
+                                    scissor(output, self.scale, self.width, self.height)
+                                })
+                                .is_some()
+                        })
                     })
-                })
             });
         // The part of a filter's output inside `region`, if it reaches it.
         let filtered = |draw: &Draw, region: &Rect| {
@@ -18849,7 +18852,10 @@ impl GpuRenderer {
             }
         }
         if !kept {
-            stats.blur_slots += slots.iter().filter(|(_, (w, h), _)| *w > 0 && *h > 0).count();
+            stats.blur_slots += slots
+                .iter()
+                .filter(|(_, (w, h), _)| *w > 0 && *h > 0)
+                .count();
         }
         stats.render_passes += passes.len();
         stats.blur_passes += passes.len();
@@ -19957,9 +19963,7 @@ impl GpuRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(
-                        &self.context.inner.linear_sampler,
-                    ),
+                    resource: wgpu::BindingResource::Sampler(&self.context.inner.linear_sampler),
                 },
             ],
         });
@@ -20744,8 +20748,8 @@ impl GpuRenderer {
         >,
     ) -> Result<Option<AtlasEntry>, GpuError> {
         if self.entries.len() >= 8192 {
-        self.warn("more than 8192 glyphs in a frame: the rest aren't drawn");
-        return Ok(None);
+            self.warn("more than 8192 glyphs in a frame: the rest aren't drawn");
+            return Ok(None);
         }
         // A colour glyph has one image wherever it falls between pixels: its
         // cell, under the key with no subpixel offset, serves all four bins.
@@ -21612,9 +21616,7 @@ impl GpuRenderer {
                     let busy = present.busy();
                     (0..present.buffers.len())
                         .filter(|&i| {
-                            Some(i) != present.shown
-                                && !busy[i]
-                                && !present.buffers[i].0.gpu_busy()
+                            Some(i) != present.shown && !busy[i] && !present.buffers[i].0.gpu_busy()
                         })
                         .max_by_key(|&i| present.buffers[i].1)
                 };
@@ -22157,17 +22159,11 @@ impl GpuRenderer {
     /// what wgpu drew of it, pace (`before_present`), and make sure the
     /// window server waits for the pixels, or wait for them here.
     #[cfg(target_os = "macos")]
-    fn sync_tile(
-        &mut self,
-        present: &LayerPresent,
-        index: usize,
-        before_present: impl FnOnce(),
-    ) {
+    fn sync_tile(&mut self, present: &LayerPresent, index: usize, before_present: impl FnOnce()) {
         *self.wgpu_inflight.get_mut() = None;
         // Direct Metal frames are already committed; wgpu frames may have been
         // submitted ahead via `submit_layer_frame` (base + overlay concurrency).
-        let direct =
-            self.pending.get_mut().is_none() && self.metal_inflight.get_mut().is_some();
+        let direct = self.pending.get_mut().is_none() && self.metal_inflight.get_mut().is_some();
         let submission = if let Some(submission) = self.pending_submission.get_mut().take() {
             Some(submission)
         } else if direct {
@@ -23199,8 +23195,6 @@ impl GpuRenderer {
             let plane = "none";
             format!("{plane} trim")
         });
-        #[cfg(target_os = "macos")]
-        self.finish_all_direct();
         self.flush_pending();
         if let Some(kept) = &mut self.kept {
             kept.upload.trim();
@@ -23216,10 +23210,6 @@ impl GpuRenderer {
         self.font_cache_checked = true;
         font_cache_check();
         self.blur_scratch = None;
-<<<<<<< HEAD #134
-        self.backdrops.clear();
-||||||| d919995ea
-=======
         self.blur_halves = None;
         // The bind groups kept for the frame's regions, made again as needed.
         self.regions_groups = Vec::new();
@@ -23227,7 +23217,6 @@ impl GpuRenderer {
         if let Some(state) = &mut self.d3d11 {
             state.blur_records = Vec::new();
         }
->>>>>>> v0.4.1
         // A frame's quads and draws: the next frame makes them again.
         self.frame_quads = Vec::new();
         self.frame_points = Vec::new();
@@ -23250,39 +23239,16 @@ impl GpuRenderer {
         self.ramps.retain(|_, ramp| images.contains_key(&ramp.id()));
         self.spare = None;
         self.layers.retain(|_, cache| !cache.parked);
-<<<<<<< HEAD #135
-        // Shrink peak vertex buffer and reset staging belt so Intel/AMD/NVIDIA
-        // GPUs do not permanently pin peak staging/vertex VRAM.
-        if self.vertices.size() > 64 * 1024 {
-            self.vertices = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("retained frame vertices"),
-                size: 4096,
-                usage: wgpu::BufferUsages::VERTEX
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            if self.mapped.is_none() {
-                self.vertex_capacity = 4096;
-            }
-        }
-        self.belt = RefCell::new(wgpu::util::StagingBelt::new(
-            self.device.clone(),
-            256 * 1024,
-        ));
-||||||| d919995ea
-=======
         // Surfaces the last frame took out: no frame may come to let them go.
         #[cfg(target_os = "macos")]
         if let Some(cache) = &mut self.native_surfaces {
             cache.rest();
         }
         self.retain_views();
->>>>>>> v0.4.1
         // Idle: only the shown surface is needed; the next frame makes another.
         #[cfg(target_os = "macos")]
         {
-            self.finish_direct();
+            self.finish_all_direct();
             if let Some(present) = &mut self.layer_present
                 && present.current.is_none()
                 && let Some(shown) = present.shown
@@ -23307,27 +23273,12 @@ impl GpuRenderer {
                 }
             }
         }
-<<<<<<< HEAD #136
-        // Poll before `mapped.trim()` so completed GPU callbacks mark the last
-        // `MappedRing` slot droppable, and poll again after dropping transient
-        // resources so wgpu-core releases D3D12/Vulkan/Metal heaps at idle.
-        let _ = self.device.poll(wgpu::PollType::Poll);
-||||||| d919995ea
-=======
         // Vertex memory, from the largest frame drawn (a long list scrolled,
         // a big page): back to a small frame's. The ring drops the buffers
         // the GPU is done with (their mapping callbacks run first); the
         // plain path's buffer goes back to its first size, and its staging
         // belt's chunks go with the belt. The next frame makes what it needs.
->>>>>>> v0.4.1
         if let Some(mapped) = &mut self.mapped {
-<<<<<<< HEAD #137
-            let mapped = mapped.get_mut();
-            mapped.trim();
-            self.vertex_capacity = mapped.bytes();
-||||||| d919995ea
-            mapped.get_mut().trim();
-=======
             let _ = self.device.poll(wgpu::PollType::Poll);
             let ring = mapped.get_mut();
             ring.trim();
@@ -23351,8 +23302,9 @@ impl GpuRenderer {
         if let Some(state) = &mut self.d3d11 {
             state.ring.trim();
             state.spare = None;
->>>>>>> v0.4.1
         }
+        // Again, now that all of it is let go of: wgpu frees what was dropped
+        // when it next polls, and an idle window may not for hours.
         let _ = self.device.poll(wgpu::PollType::Poll);
         // Word shapes kept for the next frame, and the table they peaked in
         // (streaming fills it): the next frame shapes what it needs again.
@@ -23378,20 +23330,15 @@ impl GpuRenderer {
             self.idle = true;
         }
     }
-<<<<<<< HEAD #138
     /// Release additional GPU memory when a window has been hidden, minimized,
     /// or occluded for a grace period: trims transient buffers plus drops the
-    /// kept-frame cache, all isolated layer textures, and backdrop copies.
+    /// kept-frame cache and all isolated layer textures.
     pub fn trim_hidden(&mut self) {
         self.trim();
         self.kept = None;
-        self.kept_upload = None;
-        self.kept_ordered = 0;
         self.layers.clear();
-        self.backdrops.clear();
         let _ = self.device.poll(wgpu::PollType::Poll);
-||||||| d919995ea
-=======
+    }
     /// Metal's queue let go of, for a window at rest a while (`rest_queue`'s
     /// caller waits `QUEUE_REST_DELAY` past `trim`): the driver's memory for it,
     /// up to 174 MB, given back. A queue idle that long is as slow to start
@@ -23459,7 +23406,6 @@ impl GpuRenderer {
                 .retain_app_shaders(|id| fills.contains_key(&id) || filters.contains_key(&id));
             state.chains.retain(|id, _| filters.contains_key(id));
         }
->>>>>>> v0.4.1
     }
     /// Input arrived: if the window idled (`trim`) and has drawn nothing
     /// since, wake the GPU now with a trivial pass, committed without
@@ -24150,12 +24096,6 @@ struct Swizzle {
 #[cfg(target_os = "macos")]
 pub struct ShownFrame {
     surface: objc2_core_foundation::CFRetained<objc2_io_surface::IOSurfaceRef>,
-<<<<<<< HEAD #140
-    /// Direct Metal command buffer that wrote this surface, if still in flight
-    /// when `shown_frame()` was taken: waited on before CPU readback.
-    inflight: Option<metal_frame::CommandBuffer>,
-||||||| d919995ea
-=======
     /// The frame's work, if it may still run: a drawable's frame is not
     /// waited for as it presents (`render_direct`), so reading waits.
     pending: Option<metal_frame::CommandBuffer>,
@@ -24163,7 +24103,6 @@ pub struct ShownFrame {
     wgpu_pending: Option<(wgpu::Device, wgpu::SubmissionIndex)>,
     /// What layers show over it: a read shows what the window does.
     pub(crate) over: Vec<loops::OverFrame>,
->>>>>>> v0.4.1
 }
 #[cfg(target_os = "macos")]
 impl ShownFrame {
@@ -24177,12 +24116,6 @@ impl ShownFrame {
     /// to it) as premultiplied BGRA rows, with its size; `None` for a region
     /// outside it.
     pub fn read(&self, x: u32, y: u32, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
-<<<<<<< HEAD #141
-        if let Some(cmd) = &self.inflight {
-            use objc2_metal::MTLCommandBuffer;
-            cmd.waitUntilCompleted();
-||||||| d919995ea
-=======
         if let Some(pending) = &self.pending {
             use objc2_metal::MTLCommandBuffer;
             pending.waitUntilCompleted();
@@ -24192,7 +24125,6 @@ impl ShownFrame {
                 submission_index: Some(submission.clone()),
                 timeout: None,
             });
->>>>>>> v0.4.1
         }
         let surface = objc2_core_foundation::CFRetained::as_ptr(&self.surface)
             .as_ptr()
@@ -24398,7 +24330,11 @@ fn band_sides(
         (r[0] < r[2] && r[1] < r[3]).then_some(r)
     };
     let within = meet(area, inset(near_t))?;
-    let Some(hole) = far_t.is_finite().then(|| meet(within, inset(far_t))).flatten() else {
+    let Some(hole) = far_t
+        .is_finite()
+        .then(|| meet(within, inset(far_t)))
+        .flatten()
+    else {
         return Some((within, None));
     };
     // `within` less `hole`: the strips above, below and beside it.
@@ -24843,13 +24779,6 @@ fn glyph_quad(
             a.width as f32 / atlas_size as f32,
             a.height as f32 / atlas_size as f32,
         ],
-<<<<<<< HEAD #145
-        color: glyph_color(glyph.color, a.color),
-        paint: glyph_paint(a.color),
-||||||| d919995ea
-        color: glyph.color.map_or([0.; 4], |c| rgba(c, 1.)),
-        paint: [0., 1., 0., 0.],
-=======
         color,
         paint: [
             0.,
@@ -24966,7 +24895,6 @@ fn untile_shadows(quads: &mut [Quad]) {
         if quad.shape[2] > 0. && quad.shape[1] > 0. {
             quad.shape[1] = 0.;
         }
->>>>>>> v0.4.1
     }
 }
 /// A glyph quad's colour: a colour glyph takes only the text's alpha, its
@@ -25039,19 +24967,6 @@ pub(crate) fn fill_source(user: &str) -> String {
 /// (`shader_check`).
 pub(crate) fn fill_source_of(draw: &str, user: &str) -> String {
     format!(
-<<<<<<< HEAD #146
-        "{}\nstruct FillInput {{ p:vec2<f32>, size:vec2<f32>, time:f32, scale:f32, params:array<vec4<f32>,4> }}
-// The node's image (`Background::ShadedImage`), straight alpha, at `uv` (0
-// to 1 across the box). Without one it reads whatever texture the draw has.
-fn zgx_image(uv:vec2<f32>)->vec4<f32> {{
- let t=textureSampleLevel(atlas,tex_sampler,uv,0.);
- return select(vec4(0.),vec4(t.rgb/t.a,t.a),t.a>0.);
-}}\n{user}\n{}",
-        include_str!("draw.wgsl"),
-||||||| d919995ea
-        "{}\nstruct FillInput {{ p:vec2<f32>, size:vec2<f32>, time:f32, scale:f32, params:array<vec4<f32>,4> }}\n{user}\n{}",
-        include_str!("draw.wgsl"),
-=======
         "{}\nstruct FillInput {{ p:vec2<f32>, size:vec2<f32>, time:f32, scale:f32, params:array<vec4<f32>,4> }}\n{}\n{user}\n{}",
         draw,
         "var<private> zgx_pixel:vec2<u32>;
@@ -25060,8 +24975,13 @@ fn zgx_dither(c:vec4<f32>)->vec4<f32> {
  let m=((y&1u)<<5u)|((x&1u)<<4u)|((y&2u)<<2u)|((x&2u)<<1u)|((y&4u)>>1u)|((x&4u)>>2u);
  let d=(floor((f32(m)/64.+1./128.)*255.+.5)/255.-.5)/255.;
  return vec4(clamp(c.rgb+d,vec3(0.),vec3(c.a)),c.a);
+}
+// The node's image (`Background::ShadedImage`), straight alpha, at `uv` (0
+// to 1 across the box). Without one it reads whatever texture the draw has.
+fn zgx_image(uv:vec2<f32>)->vec4<f32> {
+ let t=textureSampleLevel(atlas,tex_sampler,uv,0.);
+ return select(vec4(0.),vec4(t.rgb/t.a,t.a),t.a>0.);
 }",
->>>>>>> v0.4.1
         "@fragment fn zgx_fill(input:Out)->@location(0) vec4<f32> {
  if input.mask.y<.5||input.shape.z>0. {return shade(input);}
  zgx_pixel=vec2<u32>(input.position.xy);
@@ -25297,31 +25217,39 @@ pub(crate) fn blend_source() -> String {
 }"
     )
 }
-<<<<<<< HEAD #147
-/// Checks a layer shader's source (the user's part) as the renderer will
-/// compile it, as `check_fill_shader` does a fill's.
-pub fn check_layer_shader(user: &str) -> Result<(), String> {
-    check_module(user, filter_source)
-}
-/// Checks a shader fill's source (the user's part, as `FillShader` holds
-/// it) as the renderer will compile it: `Err` reads like a compiler
-/// message, with lines counted in `user`, for an app or script to show.
+/// Checks a shader fill's source as the renderer will compile it
+/// ([`shader_check::check_fill_shader`]), or has it checked on the thread
+/// [`check_shaders_in_background`] started.
 pub fn check_fill_shader(user: &str) -> Result<(), String> {
-    check_module(user, fill_source)
+    match queue_check(user, shader_check::check_fill_shader) {
+        true => Ok(()),
+        false => shader_check::check_fill_shader(user),
+    }
 }
+/// Checks a layer shader's source, as [`check_fill_shader`] does a fill's.
+pub fn check_layer_shader(user: &str) -> Result<(), String> {
+    match queue_check(user, shader_check::check_layer_shader) {
+        true => Ok(()),
+        false => shader_check::check_layer_shader(user),
+    }
+}
+type ShaderCheck = (String, fn(&str) -> Result<(), String>);
+static BACKGROUND_CHECKS: std::sync::OnceLock<
+    std::sync::Mutex<std::sync::mpsc::Sender<ShaderCheck>>,
+> = std::sync::OnceLock::new();
 /// Checks shaders on another thread from here on, for an app whose shaders
-/// ship with it and were checked as it was developed: `check_fill_shader` and
-/// `check_layer_shader` return at once, and one that doesn't compile is
+/// ship with it and were checked as it was developed: [`check_fill_shader`]
+/// and [`check_layer_shader`] return at once, and one that doesn't compile is
 /// reported on stderr instead. Parsing and validating takes a millisecond or
 /// more each, on the thread an app's scripts load on.
 pub fn check_shaders_in_background() {
     BACKGROUND_CHECKS.get_or_init(|| {
-        let (queue, jobs) = std::sync::mpsc::channel::<(String, fn(&str) -> String)>();
+        let (queue, jobs) = std::sync::mpsc::channel::<ShaderCheck>();
         let _ = std::thread::Builder::new()
             .name("zgx shader checks".into())
             .spawn(move || {
-                for (user, module) in jobs {
-                    if let Err(error) = check_module_now(&user, module) {
+                for (user, check) in jobs {
+                    if let Err(error) = check(&user) {
                         eprintln!("zgx: a shader does not compile: {error}");
                     }
                 }
@@ -25329,132 +25257,24 @@ pub fn check_shaders_in_background() {
         std::sync::Mutex::new(queue)
     });
 }
-static BACKGROUND_CHECKS: std::sync::OnceLock<
-    std::sync::Mutex<std::sync::mpsc::Sender<(String, fn(&str) -> String)>>,
-> = std::sync::OnceLock::new();
-
-/// Checks `user` in the module `module` builds around it, now or on the
-/// thread `check_shaders_in_background` started.
-fn check_module(user: &str, module: fn(&str) -> String) -> Result<(), String> {
-    if let Some(queue) = BACKGROUND_CHECKS.get() {
+/// Whether the background thread took the check of `user`.
+fn queue_check(user: &str, check: fn(&str) -> Result<(), String>) -> bool {
+    BACKGROUND_CHECKS.get().is_some_and(|queue| {
         let queue = queue.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.send((user.to_owned(), module)).is_ok() {
-            return Ok(());
-        }
-    }
-    check_module_now(user, module)
+        queue.send((user.to_owned(), check)).is_ok()
+    })
 }
-fn check_module_now(user: &str, module: fn(&str) -> String) -> Result<(), String> {
-    let source = module(user);
-    // Lines before the user's code in the module `module` builds.
-    let template = module("\u{1}");
-    let before = template[..template.find('\u{1}').unwrap_or(0)]
-        .matches('\n')
-        .count();
-    let place = |location: Option<wgpu::naga::SourceLocation>| match location {
-        Some(at) if at.line_number as usize > before => {
-            format!("line {}: ", at.line_number as usize - before)
-        }
-        Some(_) => "in zgx's part of the module (a reserved name?): ".to_owned(),
-        None => String::new(),
-    };
-    let module = wgpu::naga::front::wgsl::parse_str(&source)
-        .map_err(|e| format!("{}{}", place(e.location(&source)), e.message()))?;
-||||||| d919995ea
-/// Checks a layer shader's source (the user's part) as the renderer will
-/// compile it, as `check_fill_shader` does a fill's.
-pub fn check_layer_shader(user: &str) -> Result<(), String> {
-    check_module(user, filter_source)
-}
-/// Checks a shader fill's source (the user's part, as `FillShader` holds
-/// it) as the renderer will compile it: `Err` reads like a compiler
-/// message, with lines counted in `user`, for an app or script to show.
-pub fn check_fill_shader(user: &str) -> Result<(), String> {
-    check_module(user, fill_source)
-}
-/// Checks `user` in the module `module` builds around it.
-fn check_module(user: &str, module: fn(&str) -> String) -> Result<(), String> {
-    let source = module(user);
-    // Lines before the user's code in the module `module` builds.
-    let template = module("\u{1}");
-    let before = template[..template.find('\u{1}').unwrap_or(0)]
-        .matches('\n')
-        .count();
-    let place = |location: Option<wgpu::naga::SourceLocation>| match location {
-        Some(at) if at.line_number as usize > before => {
-            format!("line {}: ", at.line_number as usize - before)
-        }
-        Some(_) => "in zgx's part of the module (a reserved name?): ".to_owned(),
-        None => String::new(),
-    };
-    let module = wgpu::naga::front::wgsl::parse_str(&source)
-        .map_err(|e| format!("{}{}", place(e.location(&source)), e.message()))?;
-=======
 /// `source` (a shader fill's whole module) parsed by naga, if valid WGSL:
 /// what `single_use_module` hands wgpu, which then doesn't parse it again.
 pub(crate) fn validated_module(source: &str) -> Option<wgpu::naga::Module> {
     let module = wgpu::naga::front::wgsl::parse_str(source).ok()?;
->>>>>>> v0.4.1
     wgpu::naga::valid::Validator::new(
         wgpu::naga::valid::ValidationFlags::all(),
         wgpu::naga::valid::Capabilities::empty(),
     )
     .validate(&module)
-<<<<<<< HEAD #148
-    .map(|_| ())
-    .map_err(|e| format!("{}{}", place(e.location(&source)), e.as_inner()))
-}
-/// Whether `source` (a shader fill's whole module) is valid WGSL. The ones
-/// that are stay known by hash: each is asked about by a thread compiling
-/// ahead and again by every window's first frame with it, and parsing one
-/// takes milliseconds.
-pub(crate) fn fill_validates(source: &str) -> bool {
-    static VALID: std::sync::Mutex<std::collections::BTreeSet<(u64, usize)>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let key = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::hash::DefaultHasher::new();
-        source.hash(&mut hasher);
-        (hasher.finish(), source.len())
-    };
-    if VALID.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
-        return true;
-    }
-    let valid = validates(source);
-    if valid {
-        VALID.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
-    }
-    valid
-}
-fn validates(source: &str) -> bool {
-    let Ok(module) = wgpu::naga::front::wgsl::parse_str(source) else {
-        return false;
-    };
-    wgpu::naga::valid::Validator::new(
-        wgpu::naga::valid::ValidationFlags::all(),
-        wgpu::naga::valid::Capabilities::empty(),
-    )
-    .validate(&module)
-    .is_ok()
-||||||| d919995ea
-    .map(|_| ())
-    .map_err(|e| format!("{}{}", place(e.location(&source)), e.as_inner()))
-}
-/// Whether `source` (a shader fill's whole module) is valid WGSL.
-pub(crate) fn fill_validates(source: &str) -> bool {
-    let Ok(module) = wgpu::naga::front::wgsl::parse_str(source) else {
-        return false;
-    };
-    wgpu::naga::valid::Validator::new(
-        wgpu::naga::valid::ValidationFlags::all(),
-        wgpu::naga::valid::Capabilities::empty(),
-    )
-    .validate(&module)
-    .is_ok()
-=======
     .ok()
     .map(|_| module)
->>>>>>> v0.4.1
 }
 /// A background `image` placed in `bounds` as `fit` has it (centred), the
 /// part inside them, cut to `style`'s rounded corners (the quad shader's
@@ -29650,20 +29470,10 @@ mod copy_blocker_tests {
         widgets::Ui,
     };
 
-<<<<<<< HEAD #149
-    /// A node painting over a scroll view keeps its scroll from being a copy
-    /// of the pixels drawn, and devtools' note names it; with nothing over
-    /// it, or a box that draws nothing, the same scroll copies.
-||||||| d919995ea
-    /// A node painting over a scroll view keeps its scroll from being a copy
-    /// of the pixels drawn, and devtools' note names it; with nothing over
-    /// it, the same scroll copies.
-=======
     /// Which paint items lie within a node, asked in paint order as the copy
     /// asks of its content's, say what `Scene::is_within` says, for every
     /// item and whatever node, with raised rows and border passes among them;
     /// and within a scroll view's content none is walked up the tree.
->>>>>>> v0.4.1
     #[test]
     fn items_within_a_node_in_paint_order_without_a_walk_each() {
         let mut ui = Ui::new(200., 300.);
@@ -29776,35 +29586,6 @@ mod copy_blocker_tests {
             .h(100.)
             .p(8.)
             .bg(rgb(0x101820));
-<<<<<<< HEAD #150
-            let empty = div().absolute().left(0.).top(0.).size(160., 120.).rounded(8.);
-            let mut root = overlay()
-                .w(160.)
-                .h(120.)
-                .bg(rgb(0x000000))
-                .child(rows)
-                .child(empty);
-            if covered {
-                root = root.child(
-                    div()
-                        .absolute()
-                        .left(40.)
-                        .top(20.)
-                        .size(80., 60.)
-                        .bg(rgba(0xffffff80)),
-                );
-||||||| d919995ea
-            let mut root = overlay().w(160.).h(120.).bg(rgb(0x000000)).child(rows);
-            if covered {
-                root = root.child(
-                    div()
-                        .absolute()
-                        .left(40.)
-                        .top(40.)
-                        .size(30., 30.)
-                        .bg(rgba(0xffffff80)),
-                );
-=======
             let mut root = overlay().w(160.).h(120.).bg(rgb(0x000000)).child(rows);
             if let Some(blurred) = cover {
                 let mut square = div()
@@ -29817,7 +29598,6 @@ mod copy_blocker_tests {
                     square = square.backdrop_blur(6.);
                 }
                 root = root.child(square);
->>>>>>> v0.4.1
             }
             ui.mount(root);
             ui.prepare_frame();
@@ -29827,21 +29607,6 @@ mod copy_blocker_tests {
             let damage = ui.scene.borrow_mut().flush().damage;
             let scene = ui.scene.borrow();
             let scroll = scene.scroll_moves().last().expect("it moved").clone();
-<<<<<<< HEAD #151
-            let blocker = copy_blocker(&scene, &scroll, &damage, 1., &mut Vec::new());
-            if covered {
-                let Some(blocker @ CopyBlocker::Over(_)) = blocker else {
-                    panic!("the square over the list keeps it from copying: {blocker:?}");
-                };
-                let said = blocker.describe(&scene);
-||||||| d919995ea
-            let blocker = copy_blocker(&scene, &scroll, &damage, 1.);
-            if covered {
-                let Some(blocker @ CopyBlocker::Over(_)) = blocker else {
-                    panic!("the square over the list keeps it from copying: {blocker:?}");
-                };
-                let said = blocker.describe(&scene);
-=======
             let mut carried = Vec::new();
             let blocker = copy_blocker(&scene, &scroll, &damage, 1., &mut carried, &mut None);
             match cover {
@@ -30000,7 +29765,6 @@ mod copy_blocker_tests {
             let mut carried = Vec::new();
             let blocker = copy_blocker(&scene, &scroll, &damage, 1., &mut carried, &mut None);
             if marked {
->>>>>>> v0.4.1
                 assert!(
                     matches!(blocker, Some(CopyBlocker::Under(_))),
                     "the square under the list keeps it from copying: {blocker:?}"
@@ -30052,11 +29816,7 @@ mod copy_blocker_tests {
             let damage = ui.scene.borrow_mut().flush().damage;
             let scene = ui.scene.borrow();
             let scroll = scene.scroll_moves().last().expect("it moved").clone();
-            assert_eq!(
-                copy_blocker(&scene, &scroll, &damage, 1., &mut Vec::new()),
-                None
-            );
-            let corners = still_corners(&scene, &scroll, 1.).expect("not feathered");
+            let corners = scroll_copy_repaints(&scene, &scroll, &damage, 1.).expect("it copies");
             if radius == 0. {
                 assert!(corners.is_empty(), "{corners:?}");
                 continue;
@@ -30146,9 +29906,7 @@ mod copy_blocker_tests {
                 let damage = ui.scene.borrow_mut().flush().damage;
                 let scene = ui.scene.borrow();
                 let scroll = scene.scroll_moves().last().expect("it moved").clone();
-                let mut cuts = still_corners(&scene, &scroll, 1.).expect("not feathered");
-                let blocker = copy_blocker(&scene, &scroll, &damage, 1., &mut cuts);
-                assert_eq!(blocker, None);
+                let cuts = scroll_copy_repaints(&scene, &scroll, &damage, 1.).expect("it copies");
                 drop(scene);
                 let after = fresh(&ui);
                 // The previous frame moved, then repainted where the flush
