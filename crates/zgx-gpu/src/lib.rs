@@ -17227,9 +17227,6 @@ impl GpuRenderer {
         for flag in self.metal_inflight_ready.borrow_mut().drain(..) {
             flag.store(true, std::sync::atomic::Ordering::Release);
         }
-        if let Some(mapped) = &self.mapped {
-            mapped.borrow_mut().completed();
-        }
         true
     }
     /// Wait for every directly encoded frame (unpresented and already
@@ -17251,9 +17248,6 @@ impl GpuRenderer {
         drop(submitted);
         for flag in self.metal_inflight_ready.borrow_mut().drain(..) {
             flag.store(true, std::sync::atomic::Ordering::Release);
-        }
-        if let Some(mapped) = &self.mapped {
-            mapped.borrow_mut().completed();
         }
     }
     /// The spare retained texture (single-pass presentation's other target),

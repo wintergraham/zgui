@@ -140,6 +140,24 @@ fn a_read_of_the_frame_shows_the_loop_as_the_window_does() {
     assert_eq!(pixels[(30 * width as usize + 22) * 4 + 1], 0, "hidden");
 }
 
+/// A loop baked right after a frame presented without waiting for the GPU:
+/// that frame's upload buffer, taken by one of the first cells, was let go a
+/// second time and written over before the cell was drawn, a blank in the loop.
+#[cfg(target_os = "macos")]
+fn every_frame_of_a_loop_is_drawn() {
+    for _ in 0..10 {
+        let window = Window::plain(40., 40.);
+        // Waits for the GPU.
+        window.gpu.shown_pixels().unwrap();
+        let sheets = window.gpu.debug_loop_cells();
+        assert_eq!(sheets[0].len(), 30);
+        for (at, cell) in sheets[0].iter().enumerate() {
+            let red = 255. * (1. - at as f32 / 60.);
+            assert!((cell[2] as f32 - red).abs() <= 2., "cell {at}: {cell:?}");
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn what_a_layer_would_show_wrongly_stays_in_the_frames() {
     // A clip cutting it.
@@ -1045,6 +1063,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         a_loop_leaves_the_frames_and_nothing_presents_while_it_plays();
+        every_frame_of_a_loop_is_drawn();
         a_read_of_the_frame_shows_the_loop_as_the_window_does();
         what_a_layer_would_show_wrongly_stays_in_the_frames();
         a_new_look_or_scale_draws_the_sheet_again();

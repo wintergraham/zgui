@@ -24,7 +24,9 @@ struct Slot {
     buffer: wgpu::Buffer,
     capacity: u64,
     /// The CPU may write the buffer: mapped, or (written in place) the GPU
-    /// has finished the submission that read it.
+    /// has finished the submission that read it. Its own for each time the
+    /// buffer is written (`Slot::written`): whoever lets go of one use late,
+    /// or twice, can't let go of the next.
     mapped: Arc<AtomicBool>,
     /// Written for the coming submission; released once it completes.
     remap: bool,
@@ -61,6 +63,22 @@ impl Slot {
         return self.contents;
         #[cfg(not(any(target_os = "macos", windows)))]
         None
+    }
+    /// It was just written, for the coming submission. A flag someone still
+    /// holds for the last one (Metal's completion handler, which may run
+    /// after the wait for its frame, or `metal_inflight_ready`) stays theirs:
+    /// set for that frame once this one is written, it had the next write go
+    /// over what the GPU had yet to draw.
+    fn written(&mut self) {
+        match Arc::get_mut(&mut self.mapped) {
+            Some(mapped) => *mapped.get_mut() = false,
+            None => self.mapped = Arc::new(AtomicBool::new(false)),
+        }
+        self.remap = true;
+        #[cfg(target_os = "macos")]
+        {
+            self.reader = None;
+        }
     }
 }
 
@@ -320,8 +338,7 @@ impl MappedRing {
                 // the buffer (on macOS, with `slot.metal`), `capacity` bytes,
                 // at least `len`, so every part fits from `at`; Rust holds no
                 // other reference into it. The slot is ready: no submission
-                // still reads it (`submitted`, or `completed` after a direct
-                // frame was waited for).
+                // still reads it (`Slot::mapped`).
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         part.as_ptr(),
@@ -342,12 +359,7 @@ impl MappedRing {
             }
             slot.buffer.unmap();
         }
-        slot.mapped.store(false, Ordering::Release);
-        slot.remap = true;
-        #[cfg(target_os = "macos")]
-        {
-            slot.reader = None;
-        }
+        slot.written();
         slot.holds = None;
         self.last = index;
         (slot.buffer.clone(), allocated)
@@ -417,12 +429,7 @@ impl MappedRing {
             copy(at, part);
             at += part.len();
         }
-        slot.mapped.store(false, Ordering::Release);
-        slot.remap = true;
-        #[cfg(target_os = "macos")]
-        {
-            slot.reader = None;
-        }
+        slot.written();
         slot.holds = Some((kept.generation, kept.version, kept_bytes));
         self.last = index;
         (slot.buffer.clone(), false)
@@ -497,15 +504,6 @@ impl MappedRing {
         for slot in self.slots.iter_mut().filter(|slot| slot.taken) {
             slot.taken = false;
             slot.reader = Some((self.committed, buffer.clone()));
-        }
-    }
-    /// The GPU has finished every frame written so far (one encoded with
-    /// Metal directly, waited for): their buffers are writable again.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn completed(&mut self) {
-        for slot in self.slots.iter_mut().filter(|slot| slot.remap) {
-            slot.remap = false;
-            slot.mapped.store(true, Ordering::Release);
         }
     }
     #[cfg(target_os = "macos")]
@@ -1155,6 +1153,24 @@ mod tests {
         let (buffer, allocated) = ring.write_parts(&[&[2; 64]]);
         assert!(!allocated && buffer == first, "the first frame's buffer");
         assert!(!ring.has_room(), "the others are still read");
+    }
+
+    /// A direct frame's buffer, let go, written for the next frame, then let
+    /// go for the first once more: the GPU has yet to read what was written.
+    /// (A loop's first cells were lost so, `tests/baked_loops.rs`.)
+    #[test]
+    fn a_frame_let_go_twice_does_not_let_go_of_the_next() {
+        let Some((mut ring, _)) = full() else {
+            return;
+        };
+        ring.slots.truncate(1);
+        let mapped = ring.slots[0].mapped.clone();
+        mapped.store(true, Ordering::Release);
+        let (first, allocated) = ring.write_parts(&[&[2; 64]]);
+        assert!(!allocated, "its buffer again");
+        mapped.store(true, Ordering::Release);
+        let (next, allocated) = ring.write_parts(&[&[3; 64]]);
+        assert!(allocated && next != first, "written over");
     }
 
     /// A buffer let go but too small for the next frame is replaced, with no
