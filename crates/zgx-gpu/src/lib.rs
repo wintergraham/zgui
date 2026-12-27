@@ -11367,10 +11367,10 @@ impl GpuRenderer {
             // fit the room left turned the window into a smear that stayed
             // (ASK-400).
             let at = self.scale * factor.min(1.);
-            let shown = (area.width * at + 2.) * (area.height * at + 2.) * 1.02;
+            let pixels = (area.width * at + 2.) * (area.height * at + 2.) * 1.02;
             let window = self.width as f32 * self.height as f32;
-            let floor = match shown <= 2. * window {
-                true => (shown * 4.).ceil() as usize,
+            let floor = match pixels <= 2. * window {
+                true => (pixels * 4.).ceil() as usize,
                 false => 0,
             };
             let left = budget.saturating_sub(used - existing);

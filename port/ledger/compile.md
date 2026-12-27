@@ -2,7 +2,7 @@
 
 The joined tree: making it compile, then making zgx's own tests pass.
 
-**State: nothing compiled yet**, and no test has run. All eight areas are in (gpu-rest merged at 839593f05, no conflict markers left). What is below was found by reading, with scripts that compare the merged tree with both parents (section 5). `cargo check` has confirmed none of it.
+**State: `cargo check --workspace` passes on macOS** (aarch64, Rust 1.99.0, default features, libraries and binaries) with one warning: `fetch_update` in zgx-desktop `main_thread.rs:100` is deprecated for `try_update`. Tests, examples, benches, other features, Windows and Linux haven't been compiled, and no test has run. All eight areas are in (gpu-rest merged at 839593f05). Fixes up to the last row of section 1 were found by reading, with scripts that compare the merged tree with both parents (section 5); the last is the one error the compiler found.
 
 ## 1. Fixes
 
@@ -20,6 +20,7 @@ The joined tree: making it compile, then making zgx's own tests pass.
 | zgx-gpu `lib.rs`, `shown_image` | Upstream's count of the images on screen (`prune_images`) didn't know `Background::ShadedImage`, so its texture could be dropped while shown. No compile error would have said so | Counted, as in zgx's `image_id` |
 | zgx-text `text.rs`, `drawn` (Windows) | Nothing called `SwashCache::light_hinted`: upstream's DirectWrite path came in front of where ours tried it, so Geist's horizontal strokes would smear over two rows (ASK-2) | Asked before DirectWrite. It answers only for a font with no hinting of its own |
 | zgx-script `lib.rs` `require_module`, `node.rs` `at_top_level` | Asked for by Ask's side: a module first required in an effect or a component had its timers, effects and cleanups owned by it, and lost them as it ran again or went. Upstream's behaviour, not a merge error | Evaluated untracked and outside the current build and effect, so they're the script's |
+| zgx-gpu `lib.rs` `prepare_layer_planned` | Our local `shown` (a layer's pixels, ASK-400) hid upstream's parameter `shown`, passed on further down: E0308 | Ours is `pixels` |
 
 ## 2. Behaviour changed
 
@@ -59,4 +60,4 @@ Over every `.rs` file of `crates/` and `vendor/{accesskit_macos,cosmic-text,wgpu
 
 To see whether it notices anything, 60 names used across crates were taken away one at a time: 55 were noticed, 4 weren't there to take, 1 was missed.
 
-It can't see types: a method called on the wrong type when another type has one by that name, borrows, trait bounds, `Send`, inference, or what macros make. Those are `cargo check`'s to find.
+It can't see types: a method called on the wrong type when another type has one by that name, borrows, trait bounds, `Send`, inference, or what macros make. Those are `cargo check`'s to find. On macOS they found one: a local that hid a parameter (section 1).
