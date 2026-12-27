@@ -223,6 +223,78 @@ fn disabled_container_marks_native_descendants_disabled() {
     let _consumer = Tree::new(update, true);
 }
 
+/// A button with `pressed_when` (`aria-pressed`) is a toggle button to
+/// assistive technology: a button with its state, which follows.
+#[test]
+fn a_pressed_button_is_a_toggle_button_whose_state_follows() {
+    use accesskit::Toggled;
+    use zgx::compose::prelude::*;
+    let mut ui = Ui::new(500., 200.);
+    let bold = ui.signal(false);
+    let (read, clicked) = (bold.clone(), bold.clone());
+    let mounted = ui.mount(
+        button()
+            .child("Bold")
+            .pressed_when(move || read.get())
+            .on_click(move || {
+                clicked.update(|on| *on = !*on);
+            })
+            .p(12.),
+    );
+    let root = mounted.node();
+    ui.prepare_frame();
+    let mut adapter = AccessibilityTree::new();
+    let initial = adapter.update(
+        &ui.scene.borrow(),
+        &ui.semantics.borrow(),
+        Some(root),
+        "Editor",
+        2.,
+    );
+    let native_id = initial.focus;
+    let native = |nodes: &[(accesskit::NodeId, accesskit::Node)]| {
+        nodes
+            .iter()
+            .find(|(id, _)| *id == native_id)
+            .map(|(_, node)| (node.role(), node.toggled()))
+            .unwrap()
+    };
+    assert_eq!(
+        native(&initial.nodes),
+        (NativeRole::Button, Some(Toggled::False))
+    );
+    let mut consumer = Tree::new(initial, true);
+    let target = adapter.scene_node(native_id).unwrap();
+    ui.input
+        .dispatch_to(&ui.scene, target, InputEvent::Activate);
+    assert!(bold.get());
+    let update = adapter.update(
+        &ui.scene.borrow(),
+        &ui.semantics.borrow(),
+        Some(root),
+        "Editor",
+        2.,
+    );
+    assert_eq!(
+        native(&update.nodes),
+        (NativeRole::Button, Some(Toggled::True))
+    );
+    consumer.update_and_process_changes(update, &mut Changes::default());
+    bold.set(false);
+    let update = adapter.update(
+        &ui.scene.borrow(),
+        &ui.semantics.borrow(),
+        Some(root),
+        "Editor",
+        2.,
+    );
+    assert_eq!(
+        native(&update.nodes),
+        (NativeRole::Button, Some(Toggled::False))
+    );
+    consumer.update_and_process_changes(update, &mut Changes::default());
+}
+
 #[test]
 fn composed_checkbox_exports_live_toggle_state_and_rejects_disabled_activation() {
     use accesskit::Toggled;
@@ -577,11 +649,13 @@ fn focus_reveal_updates_native_descendant_bounds_and_focus() {
         2.,
     );
     let focus = update.focus;
-    let native = update.nodes.iter().find(|(id, _)| *id == focus).unwrap();
-    let bounds = native.1.bounds().unwrap();
-    assert!(bounds.y0 >= 16. && bounds.y1 <= 144.);
     consumer.update_and_process_changes(update, &mut Changes::default());
-    assert_eq!(consumer.state().focus().unwrap().role(), NativeRole::Button);
+    let focused = consumer.state().focus().unwrap();
+    assert_eq!(focused.role(), NativeRole::Button);
+    // Where a client places it (the scroll's offset is its view's transform):
+    // inside the view.
+    let bounds = focused.bounding_box().unwrap();
+    assert!(bounds.y0 >= 16. && bounds.y1 <= 144., "{bounds:?}");
     assert_eq!(adapter.scene_node(focus), Some(target));
 }
 
@@ -741,7 +815,8 @@ fn virtual_keyboard_navigation_exports_offscreen_row_position_with_bounded_work(
     let root = initial
         .nodes
         .iter()
-        .find(|(_, n)| n.role() == NativeRole::ScrollView)
+        // Navigated by its rows, the list is their list.
+        .find(|(_, n)| n.role() == NativeRole::List)
         .unwrap();
     assert_eq!(root.1.size_of_set(), Some(1_000_000));
     assert!(root.1.supports_action(Action::Focus));
@@ -770,7 +845,8 @@ fn virtual_keyboard_navigation_exports_offscreen_row_position_with_bounded_work(
         .find(|(id, _)| *id == update.focus)
         .unwrap();
     assert_eq!(row.1.role(), NativeRole::ListItem);
-    assert_eq!(row.1.position_in_set(), Some(1_000_000));
+    // The last of a million: AccessKit counts from zero.
+    assert_eq!(row.1.position_in_set(), Some(999_999));
     assert!(row.1.supports_action(Action::Focus));
     consumer.update_and_process_changes(update, &mut Changes::default());
     count.set(3);
@@ -793,4 +869,169 @@ fn virtual_keyboard_navigation_exports_offscreen_row_position_with_bounded_work(
         1.,
     );
     consumer.update_and_process_changes(update, &mut Changes::default());
+}
+/// The name assistive technology is given for `ui`'s first node.
+fn projected_name(ui: &Ui) -> String {
+    let update = AccessibilityTree::new().update(
+        &ui.scene.borrow(),
+        &ui.semantics.borrow(),
+        None,
+        "test",
+        1.,
+    );
+    let tree = Tree::new(update, true);
+    tree.state()
+        .root()
+        .children()
+        .next()
+        .unwrap()
+        .label()
+        .unwrap()
+}
+#[test]
+fn overridden_button_role_tracks_child_text() {
+    use zgx::compose::prelude::*;
+    let mut ui = Ui::new(100., 100.);
+    ui.set_assistive_technology(true);
+    let label = ui.signal(String::from("before"));
+    let read = label.clone();
+    ui.mount(
+        button()
+            .role(Role::RadioButton)
+            .child(text_signal(move || read.get())),
+    );
+    ui.prepare_frame();
+    label.set(String::from("after"));
+    ui.prepare_frame();
+    let actual = projected_name(&ui);
+    let mut fresh = Ui::new(100., 100.);
+    fresh.set_assistive_technology(true);
+    fresh.mount(button().role(Role::RadioButton).child(text("after")));
+    fresh.prepare_frame();
+    assert_eq!(actual, projected_name(&fresh));
+    assert_eq!(actual, "after");
+}
+#[test]
+fn overridden_button_role_names_itself_once_a_reader_listens() {
+    use zgx::compose::prelude::*;
+    // Labels wait for a reader (lazy): the radio's too.
+    let mut ui = Ui::new(100., 100.);
+    let label = ui.signal(String::from("before"));
+    let read = label.clone();
+    ui.mount(
+        button()
+            .role(Role::RadioButton)
+            .child(text_signal(move || read.get())),
+    );
+    ui.prepare_frame();
+    label.set(String::from("after"));
+    ui.prepare_frame();
+    ui.set_assistive_technology(true);
+    ui.prepare_frame();
+    assert_eq!(projected_name(&ui), "after");
+}
+
+/// An unnamed popover is named by its trigger (`aria-labelledby`), as the
+/// platform reads it, and follows the trigger's name; a named one keeps
+/// its own.
+#[test]
+fn an_unnamed_popover_is_named_by_its_trigger() {
+    use zgx::compose::prelude::*;
+    let name = |label: &str| {
+        let mut ui = Ui::new(400., 300.);
+        let open = ui.signal(true);
+        let trigger = ui.signal(String::from("Filters"));
+        let shown = trigger.clone();
+        ui.mount(
+            column().w(400.).h(300.).child(
+                popover(
+                    label,
+                    open,
+                    button()
+                        .w(80.)
+                        .h(30.)
+                        .child(text_signal(move || shown.get())),
+                )
+                .w(120.)
+                .h(60.),
+            ),
+        );
+        ui.prepare_frame();
+        let mut adapter = AccessibilityTree::new();
+        let update = adapter.update(&ui.scene.borrow(), &ui.semantics.borrow(), None, "App", 1.);
+        fn find(node: Node<'_>) -> Option<Option<String>> {
+            if node.role() == NativeRole::Dialog {
+                return Some(node.label());
+            }
+            node.children().find_map(find)
+        }
+        let dialog = |tree: &Tree| find(tree.state().root()).flatten();
+        let mut consumer = Tree::new(update, true);
+        let first = dialog(&consumer);
+        trigger.set("Sort".into());
+        ui.prepare_frame();
+        let update = adapter.update(&ui.scene.borrow(), &ui.semantics.borrow(), None, "App", 1.);
+        consumer.update_and_process_changes(update, &mut Changes::default());
+        (first, dialog(&consumer))
+    };
+    assert_eq!(name(""), (Some("Filters".into()), Some("Sort".into())));
+    assert_eq!(
+        name("Options"),
+        (Some("Options".into()), Some("Options".into()))
+    );
+}
+
+/// What names an unnamed popover goes when the popover does.
+#[test]
+fn an_unmounted_popover_leaves_no_name_behind() {
+    use zgx::compose::prelude::*;
+    let mut ui = Ui::new(400., 300.);
+    let open = ui.signal(true);
+    let view = ui.mount(
+        column().w(400.).h(300.).child(
+            popover("", open, button().w(80.).h(30.).child(text("Filters")))
+                .w(120.)
+                .h(60.),
+        ),
+    );
+    ui.prepare_frame();
+    let panel = ui
+        .semantics
+        .borrow()
+        .iter()
+        .find(|(_, s)| s.role == Role::Dialog)
+        .map(|(id, _)| id)
+        .unwrap();
+    assert!(ui.semantics.borrow().labelled_by(panel).is_some());
+    view.unmount();
+    ui.prepare_frame();
+    assert_eq!(ui.semantics.borrow().labelled_by(panel), None);
+}
+
+#[test]
+fn an_accessible_modal_view_reaches_assistive_technology_as_modal() {
+    use zgx::compose::prelude::*;
+    let mut ui = Ui::new(500., 400.);
+    let mounted = ui.mount(
+        column().children([
+            text("Behind"),
+            column()
+                .role(Role::Dialog)
+                .accessible_modal()
+                .children([text("Options")]),
+            column().role(Role::Dialog).children([text("Panel")]),
+        ]),
+    );
+    let _ = mounted.node();
+    ui.prepare_frame();
+    let mut adapter = AccessibilityTree::new();
+    let update = adapter.update(&ui.scene.borrow(), &ui.semantics.borrow(), None, "App", 1.);
+    let dialogs: Vec<bool> = update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == NativeRole::Dialog)
+        .map(|(_, node)| node.is_modal())
+        .collect();
+    // The one that says so is modal (aria-modal); a dialog that doesn't is not.
+    assert_eq!(dialogs, vec![true, false], "{dialogs:?}");
 }

@@ -244,6 +244,34 @@ impl NumberOptions {
     }
 }
 
+/// `n` as `ui.number` formats it: `decimals` digits after the point (none
+/// for whole numbers, else 2), a percent (`n` a fraction), compact (1.2K),
+/// its `sign` (`"auto"`, `"always"`, `"except_zero"`, `"never"`), thousands
+/// separators, and a currency symbol: C and Odin's `number`.
+#[cfg(feature = "native")]
+#[allow(clippy::too_many_arguments)]
+pub fn format_number(
+    n: f64,
+    decimals: Option<usize>,
+    percent: bool,
+    compact: bool,
+    sign: Option<&str>,
+    grouping: bool,
+    currency: Option<&str>,
+) -> String {
+    number(
+        n,
+        &NumberOptions {
+            decimals: decimals.map(|d| d.min(20)),
+            percent,
+            compact,
+            sign: sign.map(str::to_owned),
+            grouping,
+            currency: currency.map(str::to_owned),
+        },
+    )
+}
+
 /// `n` formatted as `o` says.
 fn number(n: f64, o: &NumberOptions) -> String {
     if !n.is_finite() {
@@ -338,15 +366,33 @@ fn encode(_: &Lua, (value, options): (mlua::Value, Option<Table>)) -> mlua::Resu
 /// `ui.json.decode(text)`: the data JSON `text` holds, as tables the script
 /// may change; an error says where JSON that isn't fails.
 fn decode(lua: &Lua, text: mlua::LuaString) -> mlua::Result<mlua::Value> {
-    let parsed = serde_json::from_slice::<serde_json::Value>(&text.as_bytes())
-        .map_err(|e| mlua::Error::runtime(format!("ui.json.decode: {e}")))?;
-    crate::value::to_lua(&crate::node::from_json(parsed), lua, false)
+    crate::json::decode_to_lua(lua, &text.as_bytes()).map_err(|error| match error {
+        crate::json::DecodeError::Json(e) => mlua::Error::runtime(format!("ui.json.decode: {e}")),
+        crate::json::DecodeError::Lua(e) => e,
+    })
 }
 
 pub(crate) fn install(lua: &Lua, ui: &Table) -> mlua::Result<()> {
     let json = lua.create_table()?;
     json.set("encode", lua.create_function(encode)?)?;
     json.set("decode", lua.create_function(decode)?)?;
+    json.set(
+        "data",
+        lua.create_function(|lua, text: mlua::LuaString| {
+            let value = crate::json::parse_bytes(&text.as_bytes())
+                .map_err(|e| mlua::Error::runtime(format!("ui.json.data: {e}")))?;
+            crate::json::data(lua, &value)
+        })?,
+    )?;
+    let load = lua
+        .app_data_ref::<crate::json::Load>()
+        .map(|load| load.0.clone());
+    if let Some(load) = load {
+        json.set(
+            "load",
+            lua.create_function(move |lua, name: String| load(lua, name))?,
+        )?;
+    }
     json.set_readonly(true);
     ui.set("json", json)?;
     let sort_by_keys =
@@ -362,7 +408,7 @@ pub(crate) fn install(lua: &Lua, ui: &Table) -> mlua::Result<()> {
             }
             result.map_err(mlua::Error::runtime)
         })?;
-    let sort: mlua::Function = lua.load(SORT).set_name("=ui.sort").call(sort_by_keys)?;
+    let sort: mlua::Function = crate::lazy::builtin(lua, "=ui.sort", SORT)?.call(sort_by_keys)?;
     ui.set("sort", sort)?;
     ui.set(
         "number",

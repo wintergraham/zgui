@@ -238,3 +238,123 @@ fn atlas_icons_survive_a_change_of_scale_and_back() {
         assert_eq!(row(&got), row(&want), "row {y}");
     }
 }
+
+/// The pixels a 160×60 window at `scale` shows of `mark`, in a padded row at
+/// a fraction of a point, with the artwork `id`ed `"slot"` drawn in that box
+/// by hand at its size (as an icon was once its box had one) if `by_hand`.
+fn icon_pixels(scale: f32, mark: zgx::compose::View, by_hand: Option<Arc<SvgData>>) -> Vec<u8> {
+    use zgx::{compose::prelude::*, widgets::Ui};
+    let (w, h) = (160., 60.);
+    let mut gpu = GpuRenderer::new((w * scale) as u32, (h * scale) as u32).unwrap();
+    gpu.set_scale_factor(scale);
+    let mut ui = Ui::new(w, h);
+    let view = ui.mount(row().pt(7.25).pl(13.5).child(mark));
+    ui.prepare_frame();
+    if let Some(artwork) = by_hand {
+        let slot = view.find("slot").unwrap();
+        let size = ui.scene.borrow().layout_bounds(slot);
+        ui.scene.borrow_mut().append(
+            slot,
+            zgx::scene::NodeKind::Svg(artwork),
+            zgx::scene::Style {
+                absolute: true,
+                width: Some(size.width),
+                height: Some(size.height),
+                ..Default::default()
+            },
+        );
+        ui.prepare_frame();
+    }
+    ui.scene.borrow_mut().flush();
+    gpu.render(&ui.scene.borrow(), &[zgx::scene::Rect::new(0., 0., w, h)])
+        .unwrap();
+    gpu.readback().unwrap()
+}
+
+/// An icon draws as its artwork drawn in its box at its size: a square, a
+/// non-square one, and a square one kept square in a wide box, at 1x and 2x.
+#[test]
+fn an_icon_draws_as_its_artwork_at_its_boxs_size() {
+    use zgx::compose::prelude::*;
+    let artwork = |w: u32, h: u32| {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}"><rect width="{w}" height="{h}" fill="#2050e0"/><circle cx="{}" cy="{}" r="{}" fill="#e04020"/></svg>"##,
+            w as f32 * 0.3,
+            h as f32 * 0.6,
+            w.min(h) as f32 * 0.3,
+        );
+        Arc::new(SvgData::new(svg.into_bytes()).unwrap())
+    };
+    let cases = [
+        ("square", artwork(16, 16), (24., 24.)),
+        ("non-square", artwork(32, 16), (40., 20.)),
+        ("square in a wide box", artwork(16, 16), (120., 24.)),
+    ];
+    for scale in [1., 2.] {
+        for (name, art, (width, height)) in &cases {
+            let icon = icon_pixels(scale, svg("Icon", art.clone()).size(*width, *height), None);
+            let by_hand = icon_pixels(
+                scale,
+                div().id("slot").size(*width, *height),
+                Some(art.clone()),
+            );
+            let inked = icon
+                .chunks(4)
+                .filter(|p| p[3] > 0 && (p[0] > 100 || p[2] > 100))
+                .count();
+            assert!(inked > 0, "{name} at {scale}x draws");
+            assert!(
+                icon == by_hand,
+                "{name} at {scale}x draws as its artwork at its box's size"
+            );
+        }
+    }
+}
+
+/// An SVG between device pixels lies on the ones Blink snaps its box to,
+/// rasterized at that size: at 1.25x, a 37-point icon 10 points in spans
+/// 12.5 to 58.75 pixels, painted on 13 to 59 as an icon laid out on exactly
+/// those pixels is (it was rasterized 47 pixels wide, for 46.25, and drawn
+/// resampled).
+#[test]
+fn an_svg_between_pixels_paints_as_one_on_the_pixels_it_snaps_to() {
+    let icon = Arc::new(
+        SvgData::new(&br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="#111827" stroke-width="1.5"/><path d="M8 12.5l2.5 2.5L16 9.5" fill="none" stroke="#16a34a" stroke-width="2"/></svg>"##[..]).unwrap(),
+    );
+    let scale = 1.25;
+    let draw = |at: f32, size: f32| {
+        let mut scene = Scene::new(80., 80.);
+        scene.set_pixel_scale(scale);
+        let root = scene.root();
+        scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+        let mut style = scene.style(root);
+        style.padding_edges = Some(Insets {
+            top: at,
+            right: 0.,
+            bottom: 0.,
+            left: at,
+        });
+        scene.set_style(root, style);
+        scene.append(
+            root,
+            NodeKind::Svg(icon.clone()),
+            Style {
+                width: Some(size),
+                height: Some(size),
+                ..Default::default()
+            },
+        );
+        let mut gpu = GpuRenderer::new(100, 100).unwrap();
+        gpu.set_scale_factor(scale);
+        scene.flush();
+        gpu.render(&scene, &[Rect::new(0., 0., 80., 80.)]).unwrap();
+        gpu.readback().unwrap()
+    };
+    let (between, on) = (draw(10., 37.), draw(10.4, 36.8));
+    let differs = between
+        .iter()
+        .zip(&on)
+        .filter(|(a, b)| a.abs_diff(**b) > 2)
+        .count();
+    assert_eq!(differs, 0, "{differs} channels differ");
+}

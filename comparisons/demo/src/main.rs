@@ -55,7 +55,7 @@ fn label(
         scene,
         parent,
         NodeKind::Text {
-            text: text.into(),
+            text: Into::<std::sync::Arc<str>>::into(text).into(),
             color: FG,
             font_size: size,
         },
@@ -245,7 +245,7 @@ impl Demo {
         let removed: Vec<_> = self
             .rows
             .keys()
-            .filter(|i| !range.contains(i))
+            .filter(|i| !range.contains(*i))
             .copied()
             .collect();
         for i in removed {

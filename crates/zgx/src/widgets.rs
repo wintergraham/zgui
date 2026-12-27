@@ -1,11 +1,18 @@
 //! Retained widgets with reactive values, keyboard input and accessibility semantics.
+use crate::time::Instant;
 use crate::{
     input::{EventPhase, InputBinding, InputDispatcher, InputEvent, Key, PointerButton},
     reactive::{Effect, Runtime, Signal},
     scene::{Color, Insets, Layout, NodeId, NodeKind, Rect, Scene, Style, Transform},
     semantics::{Role, SemanticNode, Semantics},
     text::{Text, TextValue},
+<<<<<<< HEAD
     text_edit::{HistoryStep, TextEditor},
+||||||| d919995ea
+    text_edit::TextEditor,
+=======
+    text_edit::{ClauseStyle, TextEditor},
+>>>>>>> v0.4.1
     text_layout::{FontStyle, TextAffinity, TextLayout, TextPosition},
     theme::{ColorToken, ThemeScope, Themes, tok},
 };
@@ -13,11 +20,27 @@ use std::{
     any::Any,
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-pub use crate::editor_lines::{Highlighter, LineColors};
+pub use crate::editor_lines::{
+    GroupFrame, Highlighter, KeptLineMarks, LineColors, LineInset, LineInsets, LineMark, LineMarks,
+    LineSpans, MarkImage, MarkLook, SpanHighlighter, SpanStyle, SpanText,
+};
+use crate::editor_lines::{MarksGiver, MarksOf};
+
+/// What had keyboard focus, and a text field's selection there, when it
+/// was taken (`Ui::focus_snapshot`), to put back (`Ui::restore_focus`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusSnapshot {
+    /// The focused node.
+    pub node: NodeId,
+    /// A text field's selection, `(anchor, focus)` in UTF-8 bytes of its
+    /// own text.
+    pub selection: Option<(usize, usize)>,
+}
 
 #[derive(Default)]
 struct Owned {
@@ -26,8 +49,9 @@ struct Owned {
     bindings: Vec<InputBinding>,
     resources: Vec<Box<dyn Any>>,
 }
-/// An editor's box size, style, shaper revision and content insets.
-type EditorGeometry = (Rect, Style, u64, Insets);
+/// An editor's box size, style, shaper revision and content insets, and the
+/// pixel scale its lines were measured at.
+type EditorGeometry = (Rect, Style, u64, Insets, f32);
 /// What an editor is bound to: a string, or a [`TextValue`] (which holds a
 /// long document once, shared with the editor, and which an edit updates
 /// without copying it). Either converts from its signal.
@@ -81,23 +105,95 @@ impl EditorValue {
             EditorValue::Text(value) => value.with_untracked(TextValue::clone),
         }
     }
+    fn version(&self) -> u64 {
+        match self {
+            EditorValue::String(value) => value.version(),
+            EditorValue::Text(value) => value.version(),
+        }
+    }
     /// What `editor` holds now, after an edit (its borrow released before
-    /// the value's subscribers run: the editor's own binding is one).
+    /// the value's subscribers run: the editor's own binding is one). The
+    /// value unchanged since it last held the editor's text, and the editor
+    /// changed once since, a short text takes just that change: a keystroke
+    /// copies the keystroke, not the document.
     fn write(&self, editor: &RefCell<TextEditor>) {
+        let version = self.version();
+        let (edit, revision) = {
+            let mut editor = editor.borrow_mut();
+            let edit = editor
+                .bound()
+                .filter(|(bound, _)| *bound == version)
+                .and_then(|(_, revision)| editor.edit_after(revision))
+                .map(|(start, replaced, put)| {
+                    (
+                        start,
+                        replaced,
+                        editor.slice(start..start + put).into_owned(),
+                    )
+                });
+            // The version the write makes (a change adds one), so the
+            // binding's effect, running as it is written, knows its text.
+            let revision = editor.revision();
+            editor.set_bound(version.wrapping_add(1), revision);
+            (edit, revision)
+        };
+        let splice = |text: &mut String| match &edit {
+            Some((start, replaced, put)) if start + replaced <= text.len() => {
+                text.replace_range(*start..start + replaced, put);
+                true
+            }
+            _ => false,
+        };
         match self {
             EditorValue::String(value) => {
-                let next = editor.borrow().text().into_owned();
-                value.set(next);
+                if !value.mutate(|text| splice(text)) {
+                    let next = editor.borrow().text().into_owned();
+                    value.set(next);
+                }
             }
             EditorValue::Text(value) => {
-                let next = editor.borrow().value();
-                value.set(next);
+                let spliced = value.mutate(|text| match text {
+                    TextValue::Flat(text) => splice(text),
+                    TextValue::Long(_) => false,
+                });
+                if !spliced {
+                    let next = editor.borrow().value();
+                    value.set(next);
+                }
             }
+        }
+        let mut editor = editor.borrow_mut();
+        if editor.revision() == revision {
+            editor.set_bound(self.version(), revision);
         }
     }
     /// Its text (tracked) into `editor`, in canonical form: whether the
     /// editor's changed, and the canonical text if it isn't the value's.
+    /// The value as the editor last wrote it or read it is not read again.
+    /// Whether the value's only return is its last byte. Out of line: a
+    /// value the editor changed is rare.
+    #[cold]
+    #[inline(never)]
+    fn ends_with_lone_return(&self) -> bool {
+        let lone = |text: &str| text.ends_with('\r') && !text[..text.len() - 1].contains('\r');
+        match self {
+            EditorValue::String(value) => value.with_untracked(|text| lone(text)),
+            EditorValue::Text(value) => value.with_untracked(|text| match text {
+                TextValue::Flat(text) => lone(text),
+                TextValue::Long(text) => lone(&text.to_cow()),
+            }),
+        }
+    }
     fn apply(&self, editor: &RefCell<TextEditor>, multiline: bool) -> (bool, Option<String>) {
+        let version = self.version();
+        let synced = {
+            let editor = editor.borrow();
+            editor.bound() == Some((version, editor.revision()))
+        };
+        if synced {
+            self.track();
+            return (false, None);
+        }
         let flat = |current: &str| {
             let canonical = normalize_text(current, multiline);
             let changed = editor.borrow_mut().set_text_ref(canonical.as_ref());
@@ -106,20 +202,203 @@ impl EditorValue {
                 std::borrow::Cow::Borrowed(_) => (changed, None),
             }
         };
-        match self {
+        let (changed, canonical) = match self {
             EditorValue::String(value) => value.with(|current| flat(current)),
             EditorValue::Text(value) => value.with(|current| match current {
                 TextValue::Flat(current) => flat(current),
                 TextValue::Long(text) if !is_canonical(text, multiline) => flat(&text.to_cow()),
-                TextValue::Long(_) => (editor.borrow_mut().set_value(current), None),
+                TextValue::Long(text) => (follow(&mut editor.borrow_mut(), text, current), None),
             }),
+        };
+        // A return the value ends with (a stream's token "...\r") shows as
+        // a break, but is not written back as one: the next token may be
+        // the "\n" that makes it one break with it. Asked only of a value
+        // the editor changed (most are canonical).
+        let pending = canonical.is_some() && multiline && self.ends_with_lone_return();
+        let canonical = canonical.filter(|_| !pending);
+        // Only a value already canonical holds the editor's text.
+        if canonical.is_none() && !pending {
+            let mut editor = editor.borrow_mut();
+            let revision = editor.revision();
+            editor.set_bound(version, revision);
         }
+        (changed, canonical)
     }
 }
-/// Whether a long text needs no `normalize_text`.
+/// A canonical long `text` into `editor`: the edits that made it from the
+/// one the editor last took, applied where they are (`apply_external`),
+/// when its log reaches back to that one; else taken whole (`set_value`).
+/// A token streamed into a long document then costs the token, not the
+/// document. Its edits are canonical as it is. Out of line: only a long
+/// text bound to an editor comes here.
+#[inline(never)]
+fn follow(editor: &mut TextEditor, text: &Text, current: &TextValue) -> bool {
+    let edits = editor.taken().and_then(|id| text.edits_since(id));
+    let Some(edits) = edits else {
+        // Changed from outside: from now on its edits are kept, and the
+        // next ones come as they are. (Typing alone never comes here: an
+        // editor's own text keeps no edits until something follows it.)
+        text.keep_edits();
+        return editor.set_value(current);
+    };
+    let edits: smallvec::SmallVec<[_; 2]> = edits.collect();
+    // One insert (a token): the step recorded, the value's text held, the
+    // editor's own not edited first only to be dropped.
+    if let [edit] = edits[..]
+        && edit.old_len == 0
+        && editor.insert_shared(edit.start, &edit.inserted, text)
+    {
+        editor.set_taken(text.id());
+        return true;
+    }
+    let mut changed = false;
+    for edit in edits {
+        changed |= editor.apply_external(edit.start..edit.start + edit.old_len, &edit.inserted);
+    }
+    // One text for both, as taking it whole would leave them.
+    editor.share(text);
+    editor.set_taken(text.id());
+    changed
+}
+/// Whether a long text needs no `normalize_text`, from the counts its
+/// chunks keep: a keystroke in a long document no longer reads all of it.
 fn is_canonical(text: &Text, multiline: bool) -> bool {
-    text.chunks()
-        .all(|chunk| !chunk.contains('\r') && (multiline || !chunk.contains('\n')))
+    !text.has_returns() && (multiline || text.line_count() == 1)
+}
+/// Exact content metrics in local points, excluding placeholder, padding,
+/// borders and line-number gutter. Includes the displayed IME composition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditorTextMetrics {
+    /// Requested wrapping width, independent of the editor viewport.
+    pub width: f32,
+    /// Width of the widest hard line without wrapping.
+    pub unwrapped_width: f32,
+    /// Height at `width`, including a final empty line.
+    pub wrapped_height: f32,
+    /// The editor's base line height.
+    pub line_height: f32,
+    /// Changes with displayed content or typography, not focus/selection/scroll.
+    pub revision: u64,
+}
+#[derive(PartialEq)]
+struct NaturalMetricsKey {
+    text: u64,
+    composition: Option<(String, std::ops::Range<usize>)>,
+    size: f32,
+    font: FontStyle,
+    shaper: u64,
+    spans: u64,
+}
+struct NaturalMetrics {
+    /// Something has asked for metrics: until then an edit tracks nothing
+    /// (most editors are never measured, and their refreshes stay as cheap
+    /// as before).
+    wanted: Cell<bool>,
+    key: RefCell<Option<NaturalMetricsKey>>,
+    revision: Cell<u64>,
+    published: Signal<u64>,
+    /// A query took the key before the refresh that would have: that refresh
+    /// tells of the change.
+    early: Cell<bool>,
+    queued: Cell<bool>,
+    spans: Cell<u64>,
+    /// Its line caches, made the first time it is measured: most editors
+    /// never are, and a line cache's maps are made and dropped with it.
+    caches: std::cell::OnceCell<NaturalCaches>,
+    sample: Cell<Option<EditorTextMetrics>>,
+}
+/// `NaturalMetrics`' line caches: one for its lines wrapped at the width
+/// asked, one for them unwrapped (a query doesn't evict the other's).
+struct NaturalCaches {
+    wrapped: Rc<crate::editor_lines::LineCache>,
+    unwrapped: Rc<crate::editor_lines::LineCache>,
+}
+impl NaturalCaches {
+    /// Two line caches styling lines as `lines` (the editor's own) does:
+    /// with its highlighter and its lines' room, given before these were
+    /// made.
+    #[cold]
+    #[inline(never)]
+    fn new(lines: Option<&crate::editor_lines::LineCache>) -> Self {
+        let caches = Self {
+            wrapped: Rc::default(),
+            unwrapped: Rc::default(),
+        };
+        if let Some(lines) = lines {
+            for cache in [&caches.wrapped, &caches.unwrapped] {
+                cache.set_highlighter(lines.highlighter());
+                cache.set_insets(lines.insets());
+            }
+        }
+        caches
+    }
+}
+impl NaturalMetrics {
+    fn new(runtime: &Runtime) -> Self {
+        Self {
+            wanted: Cell::new(false),
+            key: RefCell::new(None),
+            revision: Cell::new(0),
+            published: runtime.signal(0),
+            early: Cell::new(false),
+            queued: Cell::new(false),
+            spans: Cell::new(0),
+            caches: std::cell::OnceCell::new(),
+            sample: Cell::new(None),
+        }
+    }
+    fn invalidate_spans(&self) {
+        self.spans.set(self.spans.get().wrapping_add(1));
+        self.sample.set(None);
+    }
+    /// What the metrics depend on, as the editor shows it now; `None` while
+    /// `root` isn't in the scene. Selection counts only while an IME
+    /// composition replaces it.
+    fn key_of(
+        &self,
+        editor: &TextEditor,
+        scene: &Scene,
+        root: NodeId,
+        typography: &(Color, f32, FontStyle),
+        secure: bool,
+    ) -> Option<NaturalMetricsKey> {
+        if !scene.contains(root) {
+            return None;
+        }
+        let (_, size, font) = typography;
+        let mut font = editor_font(scene, root, font).into_owned();
+        font.masked = secure;
+        Some(NaturalMetricsKey {
+            text: editor.revision(),
+            composition: editor
+                .preedit()
+                .map(|p| (p.text.clone(), editor.selection().range())),
+            size: *size,
+            font,
+            shaper: scene.text_shaper_revision(),
+            spans: self.spans.get(),
+        })
+    }
+    /// Takes `key` as the current one: a change starts a new revision.
+    /// Whether it changed.
+    fn take_key(&self, key: NaturalMetricsKey) -> bool {
+        if self.key.borrow().as_ref() == Some(&key) {
+            return false;
+        }
+        *self.key.borrow_mut() = Some(key);
+        self.revision.set(self.revision.get().wrapping_add(1));
+        self.sample.set(None);
+        true
+    }
+}
+impl Drop for NaturalMetrics {
+    fn drop(&mut self) {
+        // Each line cache and its last layout hold each other.
+        if let Some(caches) = self.caches.get() {
+            caches.wrapped.forget_last();
+            caches.unwrapped.forget_last();
+        }
+    }
 }
 /// A mounted text editor (a `text_input` or `text_area`): its editing
 /// model and the value it is bound to, for hosts, tests and commands.
@@ -139,13 +418,49 @@ pub struct EditorHandle {
     line_numbers: Rc<Cell<bool>>,
     preferred_x: Rc<Cell<Option<f32>>>,
     text: NodeId,
-    scene: Rc<RefCell<Scene>>,
+    pub(crate) scene: Rc<RefCell<Scene>>,
     /// What the last refresh laid the text out for: the box's size, its
     /// style, the shaper revision and its content insets (which a border
     /// in its kind changes too).
     geometry: Rc<RefCell<Option<EditorGeometry>>>,
     position: Rc<Cell<TextPosition>>,
     hint: Rc<EditorHint>,
+    natural: Rc<NaturalMetrics>,
+}
+/// A text area's scrollbar (`View::scrollbar`): what `compose_scrollbar`
+/// reads and writes, set as the editor draws.
+struct EditorScrollbar {
+    /// How far down the text is scrolled: the bar's drag writes it.
+    offset: Signal<f32>,
+    /// The editor's whole box, the bar's track as tall, at its edge.
+    size: Signal<(f32, f32)>,
+    /// What scrolls in that box: the text's height and the box's room
+    /// around its viewport.
+    extent: Signal<f32>,
+    /// The bar's corner, moved from the editor's content corner to its box's.
+    holder: NodeId,
+    origin: Cell<(f32, f32)>,
+    /// What the last draw gave it: the editor's box size, its content's
+    /// corner in it, and its viewport's height and its text's.
+    drawn: Cell<ScrollDrawn>,
+}
+/// What an editor's last draw scrolled, as its scrollbar reads it.
+#[derive(Clone, Copy, Default)]
+struct ScrollDrawn {
+    node: (f32, f32),
+    origin: (f32, f32),
+    view: f32,
+    content: f32,
+}
+/// An editor's selection as its view styles it (CSS's `::selection` on a
+/// field: `View::selection_color`, `selection_text_color`,
+/// `selection_radius`): its highlight, its glyphs' colour (transparent:
+/// their own) and its corners, each `None` for the theme's.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SelectionLook {
+    pub(crate) background: Option<Color>,
+    pub(crate) text: Option<Color>,
+    pub(crate) radius: Option<f32>,
 }
 /// What an editor shows while it is empty, whether focus selects all, and
 /// the value it is bound to (here, once, for its handle and handlers).
@@ -153,12 +468,41 @@ struct EditorHint {
     value: EditorValue,
     /// The placeholder and its colour (`None`: the theme's `muted`).
     placeholder: RefCell<Option<(std::sync::Arc<str>, Option<Color>)>>,
+    /// The caret's colour and width, if not the text's and the app's
+    /// (`EditorHandle::set_caret_style`).
+    caret: Cell<(Option<Color>, Option<f32>)>,
+    /// The selection's look where its view sets one, each part in place of
+    /// the theme's (`EditorHandle::set_selection_look`).
+    selection: Cell<SelectionLook>,
     select_on_focus: Cell<bool>,
+    /// A text area: once its text holds a line break, it is laid out a line
+    /// at a time at any length (`editor_lines`), so an edit shapes the line
+    /// it touched alone (a single line is shaped whole either way).
+    lines: bool,
+    /// A wheel over it stays with it at its edges (`View::overscroll_contain`).
+    contain: Cell<bool>,
+    /// Text dragged over it leaves its caret and selection where they are
+    /// (`View::drop_caret(false)`): the app shows where it would drop.
+    no_drop_caret: Cell<bool>,
+    /// What it scrolls itself in, how far its text is scrolled and how far
+    /// it can be: a drag held near its edge scrolls it (`drag_scroll`), as a
+    /// scroll view's.
+    scrolled: Scrolled,
     /// A password field: its text shows masked and never leaves it.
     secure: Cell<bool>,
+    /// What kind of text it takes (`View::input_mode`).
+    input_mode: Cell<crate::text_edit::InputMode>,
+    /// Whether its spelling is checked (`View::spellcheck`, as last read)
+    /// and whether it is corrected (`View::autocorrect`): an input method is
+    /// told it may check and correct it too (`EditorHandle::spelling_checked`).
+    spellchecked: Cell<bool>,
+    corrected: Cell<bool>,
     /// Misspelled words (`View::spellcheck`), as byte ranges: marked with a
     /// dotted line. Usually none.
     misspelled: RefCell<Vec<std::ops::Range<usize>>>,
+    /// Checks the text again from scratch (`EditorHandle::recheck_spelling`): set
+    /// while it is spellchecked.
+    respell: RefCell<Option<Rc<dyn Fn()>>>,
     /// The clause an input method is converting (its composition's cursor
     /// range), in the composition layer's points, and that layer: where its
     /// candidates show.
@@ -167,22 +511,236 @@ struct EditorHint {
     /// A selection set by the program shows the next time it is drawn,
     /// focused or not (a search's match, chosen from its field).
     reveal: Cell<bool>,
+    /// The next draw leaves the view scrolled as it is, wherever the caret
+    /// lies: a wheel's or a drag's scroll, focus put back
+    /// (`Ui::restore_focus`). Drawn focused otherwise, the caret is
+    /// scrolled into view.
+    hold: Cell<bool>,
+    /// Mounting, its draws wait for its options (`EditorHandle::finish_mount`):
+    /// 0 drawn as asked, 1 held, 2 held with a draw owed.
+    mount_held: Cell<u8>,
+    /// Another editor was just refreshed for its new size, in the same step
+    /// of a frame (`refresh_if_resized`): the next draw takes its size from
+    /// the layout that one made, not laying out what that one's draw dirtied.
+    laid_out: Cell<bool>,
     /// A place to scroll into view the next time it is drawn, its caret and
-    /// selection left as they are (find in page's match in a field).
-    reveal_at: Cell<Option<usize>>,
+    /// selection left as they are (find in page's match in a field), and
+    /// where in the view (`scroll_to_line`).
+    reveal_at: Cell<Option<(usize, crate::compose::RowAlign)>>,
+    /// The byte at a point (`EditorHandle::offset_at`).
+    point: std::cell::OnceCell<Rc<dyn Fn(f32, f32) -> usize>>,
     /// What a code editor adds (`CodeHint`), made when first used: an
     /// editor without it carries a pointer's room.
     code: std::cell::OnceCell<Box<CodeHint>>,
+    /// The theme colours its default placeholder, gutter or marks have
+    /// shown in (`THEMED_*`), and what redraws it when one changes, made
+    /// when the first shows.
+    themed: Cell<u8>,
+    theme_watch: Cell<Option<Box<(u8, Effect)>>>,
 }
+/// Stops an editor's theme watch (`EditorHint::watch_theme`) with its node.
+struct ThemeUnwatch(Weak<EditorHint>);
+impl Drop for ThemeUnwatch {
+    fn drop(&mut self) {
+        if let Some(hint) = self.0.upgrade() {
+            drop(hint.theme_watch.take());
+        }
+    }
+}
+/// Theme colours an editor draws in only for what it may not have: a
+/// default placeholder (`text.tertiary`), line numbers (and
+/// `text.secondary`), a composition's underline and spelling marks.
+const THEMED_TERTIARY: u8 = 1;
+const THEMED_SECONDARY: u8 = 2;
+const THEMED_ACCENT: u8 = 4;
+const THEMED_DANGER: u8 = 8;
 /// What a code editor adds to an editor's hint: its long text's lines,
 /// marks behind its selection, its current line, Tab's indent, and who is
+<<<<<<< HEAD
 /// told where its caret is (and, an app keeping steps of its own in the
 /// editor's undo, when one is undone or redone).
+||||||| d919995ea
+/// told where its caret is.
+=======
+/// told where its caret is.
+/// What an underline's node shows: its width in quarter points, its colour
+/// and how it is drawn.
+type UnderlineDrawn = (u32, Color, crate::rich_text::LineStyle);
+/// A range of a text area's text underlined (`View::underlines`): a spelling
+/// mistake's or a diagnostic's wave.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditorUnderline {
+    /// Its UTF-8 byte range.
+    pub range: std::ops::Range<usize>,
+    /// Its colour.
+    pub color: Color,
+    /// How it is drawn.
+    pub line: crate::rich_text::LineStyle,
+}
+/// A row's underline, `width` points long, as what a canvas draws: shapes
+/// and lines, drawn without a raster.
+fn underline_canvas(
+    width: f32,
+    color: Color,
+    line: crate::rich_text::LineStyle,
+) -> crate::canvas::Canvas {
+    use crate::{
+        canvas::{Canvas, Path, Stroke},
+        rich_text::LineStyle,
+    };
+    let mut canvas = Canvas::new();
+    let rect = |canvas: &mut Canvas, x: f32, y: f32, width: f32, height: f32| {
+        canvas.fill(Path::rectangle(Rect::new(x, y, width, height)), color);
+    };
+    match line {
+        LineStyle::Double => {
+            rect(&mut canvas, 0., 0., width, 1.);
+            rect(&mut canvas, 0., 2., width, 1.);
+        }
+        LineStyle::Dotted => {
+            for k in 0..(width / 2.).ceil() as u32 {
+                if let Ok(dot) = Path::ellipse(Rect::new(k as f32 * 2., 0.5, 1.2, 1.2)) {
+                    canvas.fill(dot, color);
+                }
+            }
+        }
+        LineStyle::Dashed => {
+            for k in 0..(width / 5.).ceil() as u32 {
+                let x = k as f32 * 5.;
+                rect(&mut canvas, x, 1., 3f32.min(width - x), 1.);
+            }
+        }
+        LineStyle::Wavy => {
+            let mut wave = Path::builder();
+            wave.move_to(0., 1.5);
+            for k in 1..=(width / 1.5).ceil() as u32 {
+                let x = (k as f32 * 1.5).min(width);
+                wave.line_to(x, 1.5 + (x * std::f32::consts::TAU / 6.).sin());
+            }
+            if let Ok(wave) = wave.build() {
+                canvas.stroke(
+                    wave,
+                    color,
+                    Stroke {
+                        width: 1.,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        _ => rect(&mut canvas, 0., 1., width, 1.),
+    }
+    canvas
+}
+/// An editor's decorations (`shaped`, each shape's marks ending at one of
+/// `ends`) as marks on a node of their own, last in their layer, over the
+/// current line; made when the first shows. Each shape rounded by its own
+/// of `radii` (a text area's atoms and chips), else all by `radius`.
+#[cold]
+#[inline(never)]
+fn show_decorations(
+    s: &mut crate::scene::Scene,
+    code: &CodeHint,
+    (width, height): (f32, f32),
+    (shaped, ends): (Vec<crate::scene::TextMark>, Vec<usize>),
+    (radius, radii): (f32, Vec<f32>),
+) {
+    let Some(layer) = code.decoration_layer.get() else {
+        return;
+    };
+    let id = match code.decoration_text.get() {
+        Some(id) => id,
+        None => {
+            let kind = NodeKind::Text {
+                text: "".into(),
+                color: Color(0, 0, 0, 0),
+                font_size: 1.,
+            };
+            let id = s.append(layer, kind, Style::default());
+            code.decoration_text.set(Some(id));
+            id
+        }
+    };
+    if s.children(layer).last() != Some(&id) {
+        let mut order = s.children(layer).to_vec();
+        order.retain(|child| *child != id);
+        order.push(id);
+        s.reorder_children(layer, &order);
+    }
+    // Padded: flush takes its ink from its box, shaping nothing.
+    let mut style = fixed(width, height);
+    style.padding = 1.;
+    s.set_style(id, style);
+    if radii.is_empty() {
+        s.set_text_mark_shapes(id, shaped, ends, radius);
+    } else {
+        s.set_text_mark_shapes_rounded(id, shaped, ends, radii);
+    }
+}
+#[doc(hidden)]
+pub use crate::editor_atom_clipboard::{
+    ATOMS_TYPE, AtomCodec, PlacedAtoms, copied as copied_atoms, forget_copied_atoms,
+    pasted as pasted_atoms,
+};
+pub use crate::editor_atom_pointer::{AtomHover, AtomPress};
+pub use crate::editor_atom_style::{AtomIcon, AtomStyle, AtomSvg, AtomUnderline};
+/// What is told of an editor's atoms: what happened to them, then all of
+/// them as they are.
+pub type AtomListener = Box<dyn FnMut(&AtomEvent<'_>)>;
+/// What an editor tells of its atoms (`EditorHandle::on_atoms`).
+pub struct AtomEvent<'a> {
+    /// What happened to them, in order.
+    pub changes: &'a [crate::text_edit::AtomChange],
+    /// All of them as they are, by start.
+    pub atoms: &'a [crate::text_edit::Atom],
+    /// Why they changed: "edit", "undo", "redo" or "set".
+    pub reason: &'a str,
+    text: &'a str,
+}
+impl<'a> AtomEvent<'a> {
+    /// What happened to atoms over `text` (a text area's on another target,
+    /// the DOM's): `changes`, all of them as they are, and why.
+    #[doc(hidden)]
+    pub fn new(
+        changes: &'a [crate::text_edit::AtomChange],
+        atoms: &'a [crate::text_edit::Atom],
+        reason: &'a str,
+        text: &'a str,
+    ) -> Self {
+        Self {
+            changes,
+            atoms,
+            reason,
+            text,
+        }
+    }
+    /// Byte offset `byte` of the text as it is now, in characters.
+    pub fn chars(&self, byte: usize) -> usize {
+        let mut at = byte.min(self.text.len());
+        while !self.text.is_char_boundary(at) {
+            at -= 1;
+        }
+        self.text[..at].chars().count()
+    }
+    /// The character offset `chars` as a byte of the text as it is now.
+    pub fn byte(&self, chars: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(chars)
+            .map_or(self.text.len(), |(at, _)| at)
+    }
+}
+>>>>>>> v0.4.1
 #[derive(Default)]
 struct CodeHint {
     /// Ranges of the text marked with a colour behind them (a search's
     /// matches), by where they start.
     decorations: RefCell<Vec<(std::ops::Range<usize>, Color)>>,
+    /// Ranges of the text underlined, by where they start.
+    underlines: RefCell<Vec<EditorUnderline>>,
+    /// What draws them: a node a row of each, what each shows, and so
+    /// only what changed is made again.
+    underline_nodes: RefCell<Vec<(NodeId, UnderlineDrawn)>>,
     /// The colour behind the caret's row (a code editor's current line).
     current_line: Cell<Option<Color>>,
     /// How long the caret glides to where an edit puts it
@@ -195,39 +753,296 @@ struct CodeHint {
     lines: RefCell<Option<Rc<crate::editor_lines::LineCache>>>,
     line_layer: Cell<Option<NodeId>>,
     line_nodes: RefCell<Vec<(usize, NodeId)>>,
+    /// Shapes beside the lines in view (`EditorHandle::set_line_marks`):
+    /// layers under and over the lines' (`LineMark::over_text`), and their
+    /// nodes. Made when the first mark shows.
+    marks_drawn: RefCell<Option<Box<MarksDrawn>>>,
+    /// Its scroll groups' layers (`LineInset::scroll_group`) and their
+    /// scrollbar (`View::group_scrollbar`), made as the first shows.
+    groups_drawn: RefCell<Option<Box<GroupsDrawn>>>,
+    /// Its scrollbar (`View::scrollbar`), if it has one.
+    scrollbar: RefCell<Option<Box<EditorScrollbar>>>,
+    /// The lines last given assistive technology (`Semantics::set_text_lines`).
+    told_lines: RefCell<Vec<(usize, NodeId)>>,
     /// Marks behind the selection (the current line, decorations), made
     /// when the first shows.
     decoration_layer: Cell<Option<NodeId>>,
     decoration_nodes: RefCell<Vec<NodeId>>,
-    /// Told where the caret is when it moves (`EditorHandle::on_caret`).
+    /// Carries the decorations as marks drawn as shapes, made when one
+    /// first shows.
+    decoration_text: Cell<Option<NodeId>>,
+    /// Told where the caret is when it moves (`EditorHandle::on_caret`),
+    /// and whether one listens (the slot is empty while it runs).
     on_caret: RefCell<Option<CaretListener>>,
+    caret_listened: Cell<bool>,
     /// Where it was last drawn, and last told.
     caret_drawn: Cell<Option<Caret>>,
     caret_told: Cell<Option<Caret>>,
+<<<<<<< HEAD
     /// Told when undo or redo reaches an app's step
     /// (`EditorHandle::on_history`).
     on_history: RefCell<Option<HistoryListener>>,
+||||||| d919995ea
+=======
+    /// What its atoms need (`CodeAtoms`): made as the first is set or listened to; most text areas never do.
+    atoms: std::cell::OnceCell<Box<CodeAtoms>>,
+    /// Told the first line in view when it changes
+    /// (`EditorHandle::on_top_line`), as `on_caret`.
+    on_top_line: RefCell<Option<TopLineListener>>,
+    top_line_listened: Cell<bool>,
+    top_line_drawn: Cell<Option<usize>>,
+    top_line_told: Cell<Option<usize>>,
+    /// Its spans' edges the caret tells apart (`EditorHandle::
+    /// set_caret_edges`), made when the app first sets them; most text
+    /// areas never do.
+    edge: std::cell::OnceCell<Box<crate::editor_edge::EdgeHint>>,
+    /// Its gap cursor (`EditorHandle::set_gaps`), made when the app first
+    /// sets or listens to one; most text areas never do.
+    gap: std::cell::OnceCell<Box<crate::editor_gap::GapHint>>,
+}
+/// What a text area's atoms need (`CodeHint::atoms`).
+#[derive(Default)]
+struct CodeAtoms {
+    /// The wash behind atoms (`EditorHandle::set_atom_wash`) that have none of
+    /// their own.
+    atom_wash: Cell<Option<Color>>,
+    /// Told when its atoms are made, lost or moved (`EditorHandle::on_atoms`),
+    /// as `on_caret`, and the revision of them it last told.
+    on_atoms: RefCell<Option<AtomListener>>,
+    atoms_told: Cell<u64>,
+    /// Called after each draw (`EditorHandle::on_drawn`): what follows its
+    /// atoms under the pointer as a scroll or a new layout moves them.
+    on_drawn: RefCell<Option<Box<dyn FnMut()>>>,
+    /// How its atoms show (`EditorHandle::set_atom_style`), the atoms' and
+    /// text's revisions the line cache's atom spans are of, and whether they
+    /// were mapped for an active IME composition.
+    atom_style: RefCell<Option<std::sync::Arc<crate::editor_atom_style::AtomStyle>>>,
+    atom_spans_of: Cell<Option<(u64, u64)>>,
+    atom_spans_preedit: Cell<bool>,
+    /// Its atoms' icons, shown: each node (Svg or Panel well wrapping Svg) and what it shows.
+    atom_icons: RefCell<Vec<ShownAtomIcon>>,
+    /// How its atoms go on the clipboard beyond the app and come back
+    /// (`EditorHandle::set_atom_codec`).
+    codec: RefCell<Option<crate::editor_atom_clipboard::Codec>>,
+    /// The atoms' and text's revisions its semantics' atoms are of.
+    semantic_units: Cell<Option<(u64, u64)>>,
+}
+struct ShownAtomIcon {
+    node: NodeId,
+    svg: std::sync::Arc<crate::svg::SvgData>,
+    well: Option<(Color, f32, f32)>,
+}
+impl CodeHint {
+    /// What its atoms need, if any has been set.
+    fn atoms(&self) -> Option<&CodeAtoms> {
+        self.atoms.get().map(|atoms| &**atoms)
+    }
+    /// What its atoms need, made the first time.
+    fn atoms_made(&self) -> &CodeAtoms {
+        self.atoms.get_or_init(Box::default)
+    }
+}
+impl Drop for CodeHint {
+    /// A long text's last layout and its line cache hold each other.
+    fn drop(&mut self) {
+        if let Some(lines) = self.lines.get_mut().take() {
+            lines.forget_last();
+        }
+    }
+}
+/// An editor's viewport, how far its text is scrolled in it, across and
+/// down, and how far it can be.
+struct Scrolled {
+    viewport: NodeId,
+    offset: Rc<RefCell<(f32, f32)>>,
+    limit: Rc<Cell<(f32, f32)>>,
+}
+/// A text area that scrolls itself, as `drag_scroll` reads it.
+pub(crate) struct EditorScroll {
+    pub(crate) viewport: NodeId,
+    pub(crate) offset: (f32, f32),
+    pub(crate) limit: (f32, f32),
+    /// It scrolls across: it doesn't wrap.
+    pub(crate) across: bool,
+>>>>>>> v0.4.1
 }
 impl EditorHint {
-    fn new(value: EditorValue) -> Self {
+    fn new(value: EditorValue, lines: bool, scrolled: Scrolled) -> Self {
         Self {
             value,
+            scrolled,
             placeholder: RefCell::default(),
+            caret: Cell::default(),
+            selection: Cell::default(),
             select_on_focus: Cell::default(),
+            lines,
+            contain: Cell::default(),
+            no_drop_caret: Cell::default(),
             secure: Cell::default(),
+            input_mode: Cell::default(),
+            spellchecked: Cell::default(),
+            corrected: Cell::default(),
             misspelled: RefCell::default(),
+            respell: RefCell::default(),
             clause: Cell::default(),
             composition_layer: Cell::default(),
             reveal: Cell::default(),
+            hold: Cell::default(),
+            mount_held: Cell::default(),
+            laid_out: Cell::default(),
             reveal_at: Cell::default(),
+            point: std::cell::OnceCell::new(),
             code: std::cell::OnceCell::default(),
+            themed: Cell::default(),
+            theme_watch: Cell::default(),
         }
+    }
+    /// Tell its scroll groups' scrollbar what the last draw showed (after
+    /// the draw, as `publish_scroll`): nothing while no group shown moved.
+    #[cold]
+    #[inline(never)]
+    fn publish_group_bar(&self, code: &CodeHint) {
+        let lines = code.lines.borrow().clone();
+        if let Some(lines) = lines {
+            lines.tell_settled();
+        }
+        let (offset, size, extent, shown) = {
+            let drawn = code.groups_drawn.borrow();
+            let Some(bar) = drawn.as_ref().and_then(|drawn| drawn.bar.as_ref()) else {
+                return;
+            };
+            (
+                bar.offset.clone(),
+                bar.size.clone(),
+                bar.extent.clone(),
+                bar.shown.get(),
+            )
+        };
+        match shown {
+            Some((_, frame, content, at)) => {
+                size.set(frame);
+                extent.set(content);
+                offset.set(at);
+            }
+            // Nothing to scroll: no bar.
+            None => {
+                extent.set(0.);
+            }
+        }
+    }
+    /// Tell its scrollbar what the last draw scrolled (after the draw:
+    /// nothing is borrowed, and what follows the signals may draw).
+    fn publish_scroll(&self, scene: &RefCell<Scene>) {
+        let Some(code) = self.code() else {
+            return;
+        };
+        if code.groups_drawn.borrow().is_some() {
+            self.publish_group_bar(code);
+        }
+        let (offset, size, extent, drawn) = {
+            let bar = code.scrollbar.borrow();
+            let Some(bar) = bar.as_ref() else {
+                return;
+            };
+            let drawn = bar.drawn.get();
+            if bar.origin.replace(drawn.origin) != drawn.origin {
+                let mut scene = scene.borrow_mut();
+                if scene.contains(bar.holder) {
+                    scene.set_transform(
+                        bar.holder,
+                        Transform {
+                            x: -drawn.origin.0,
+                            y: -drawn.origin.1,
+                        },
+                    );
+                }
+            }
+            (
+                bar.offset.clone(),
+                bar.size.clone(),
+                bar.extent.clone(),
+                drawn,
+            )
+        };
+        size.set(drawn.node);
+        extent.set((drawn.content - drawn.view).max(0.) + drawn.node.1);
+        offset.set(self.scrolled.offset.borrow().1);
+    }
+    /// Redraw `root` when a theme colour it has shown in changes: one
+    /// effect, made again only when it shows in another, and stopped when
+    /// `root` goes (a handle may outlive it).
+    fn watch_theme(
+        hint: &Rc<Self>,
+        storage: &Weak<UiStorage>,
+        root: NodeId,
+        theme: &Rc<ThemeScope>,
+    ) {
+        let themed = hint.themed.get();
+        if themed == 0 {
+            return;
+        }
+        let watch = hint.theme_watch.take();
+        if watch.as_ref().is_some_and(|watch| watch.0 == themed) {
+            hint.theme_watch.set(watch);
+            return;
+        }
+        let Some(strong) = storage.upgrade() else {
+            return;
+        };
+        if watch.is_none() {
+            let mut owned = strong.owned.borrow_mut();
+            let Some(owned) = owned.get_mut(&root) else {
+                return;
+            };
+            owned
+                .resources
+                .push(Box::new(ThemeUnwatch(Rc::downgrade(hint))));
+        }
+        drop(watch);
+        let runtime = strong.runtime.clone();
+        drop(strong);
+        let (storage, theme) = (storage.clone(), theme.clone());
+        let mut first = true;
+        let effect = runtime.effect(move || {
+            for (bit, token) in [
+                (THEMED_TERTIARY, tok::TEXT_TERTIARY),
+                (THEMED_SECONDARY, tok::TEXT_SECONDARY),
+                (THEMED_ACCENT, tok::ACCENT),
+                (THEMED_DANGER, tok::DANGER),
+            ] {
+                if themed & bit != 0 {
+                    theme.color(token);
+                }
+            }
+            if std::mem::take(&mut first) {
+                return;
+            }
+            let Some(storage) = storage.upgrade() else {
+                return;
+            };
+            let handle = storage.editors.borrow().get(&root).cloned();
+            if let Some(handle) = handle {
+                storage.runtime.untracked(|| handle.refresh());
+            }
+        });
+        hint.theme_watch.set(Some(Box::new((themed, effect))));
     }
     fn code(&self) -> Option<&CodeHint> {
         self.code.get().map(|code| &**code)
     }
     fn code_made(&self) -> &CodeHint {
         self.code.get_or_init(Default::default)
+    }
+    /// Its edges' state, if the app ever set them.
+    fn edge(&self) -> Option<&crate::editor_edge::EdgeHint> {
+        self.code()?.edge.get().map(|edge| &**edge)
+    }
+    /// Its gap cursor's state, if the app ever set one.
+    fn gap(&self) -> Option<&crate::editor_gap::GapHint> {
+        self.code()?.gap.get().map(|gap| &**gap)
+    }
+    fn gap_made(&self) -> &crate::editor_gap::GapHint {
+        self.code_made().gap.get_or_init(Default::default)
     }
     /// Its long text's line cache, made the first time it is needed.
     fn line_cache(&self) -> Rc<crate::editor_lines::LineCache> {
@@ -237,12 +1052,275 @@ impl EditorHint {
             .get_or_insert_with(Default::default)
             .clone()
     }
+    /// The lines it shows apart, if it does (`editor_lines`): each one's
+    /// bytes in the text it shows, and the node showing it, top to bottom.
+    fn shown_lines(&self) -> Option<Vec<(std::ops::Range<usize>, NodeId)>> {
+        let code = self.code()?;
+        let pool = code.line_nodes.borrow();
+        if pool.is_empty() {
+            return None;
+        }
+        let layout = code.lines.borrow().as_ref()?.last_layout()?;
+        let mut lines: Vec<_> = pool
+            .iter()
+            .filter(|(i, _)| *i < layout.line_count())
+            .map(|(i, node)| (layout.line_range(*i), *node))
+            .collect();
+        lines.sort_by_key(|(range, _)| range.start);
+        Some(lines)
+    }
     fn highlighted(&self) -> bool {
         self.code()
             .and_then(|code| code.lines.borrow().clone())
             .is_some_and(|lines| lines.highlighted())
     }
 }
+/// `hit`, where a pointer at `x` lands, out of any atom it falls inside to
+/// the edge nearer `x` on screen: a press on a picture's right half lands
+/// after it, whatever its text (the bytes inside an atom have no place).
+fn hit_out_of_atoms(
+    edit: &TextEditor,
+    layout: &dyn TextLayout,
+    hit: TextPosition,
+    x: f32,
+) -> TextPosition {
+    let at = hit.byte_offset;
+    let Some(atom) = edit
+        .atoms()
+        .iter()
+        .find(|atom| atom.range.start < at && at < atom.range.end)
+    else {
+        return hit;
+    };
+    let edge = |byte_offset| {
+        layout
+            .caret_position(TextPosition {
+                byte_offset,
+                affinity: TextAffinity::After,
+            })
+            .x
+    };
+    let after = (x - edge(atom.range.end)).abs() < (x - edge(atom.range.start)).abs();
+    TextPosition {
+        byte_offset: if after {
+            atom.range.end
+        } else {
+            atom.range.start
+        },
+        affinity: TextAffinity::After,
+    }
+}
+/// Where a selection made by the pointer from `anchor` ends: `hit` (out of
+/// atoms, `hit_out_of_atoms`) while it is the anchor (a press, a pointer that
+/// stays by the edge it pressed at), else the place under the pointer
+/// itself (`raw`), so a selection into an atom takes it whole
+/// (`TextEditor::set_selection`).
+fn pointer_focus(anchor: usize, raw: TextPosition, hit: TextPosition) -> usize {
+    if hit.byte_offset == anchor {
+        hit.byte_offset
+    } else {
+        raw.byte_offset
+    }
+}
+/// A mark behind a text area's text: its range, colour, padding down (a
+/// chip's: its height hugs the text) and corners (none: the theme's).
+type Washed = (std::ops::Range<usize>, Color, Option<f32>, Option<f32>);
+/// `plain` decorations (a search's matches) with `e`'s atoms' washes and
+/// its chip spans (`chips`, as `LineCache::chips_between` gives them) among
+/// them, by start: an atom's wash its own or the text area's `wash`, each
+/// with its own padding down (an atom's `padding[2]`, a chip's) and corners
+/// (an atom's own, else the text area's atom style's; a chip's).
+/// An atom's byte range in committed text mapped into display text while an
+/// IME preedit replaces `selection` with `preedit_len` bytes; `None` if the
+/// composition overlaps the atom.
+#[inline]
+fn display_atom_range(
+    atom: &std::ops::Range<usize>,
+    selection: &std::ops::Range<usize>,
+    preedit_len: Option<usize>,
+) -> Option<std::ops::Range<usize>> {
+    let Some(preedit_len) = preedit_len else {
+        return Some(atom.clone());
+    };
+    if atom.end <= selection.start {
+        Some(atom.clone())
+    } else if atom.start >= selection.end {
+        let base = selection.start + preedit_len;
+        Some(base + (atom.start - selection.end)..base + (atom.end - selection.end))
+    } else {
+        None
+    }
+}
+#[cold]
+#[inline(never)]
+fn washed_atoms(
+    e: &TextEditor,
+    wash: Option<Color>,
+    base_style: Option<&crate::editor_atom_style::AtomStyle>,
+    plain: &[(std::ops::Range<usize>, Color)],
+    chips: Vec<(std::ops::Range<usize>, Color, f32, f32)>,
+) -> Vec<Washed> {
+    let selection = e.selection().range();
+    let preedit_len = e.preedit().map(|preedit| preedit.text.len());
+    let mut marked: Vec<Washed> = e
+        .atoms()
+        .iter()
+        .filter_map(|atom| {
+            let color = atom.wash.or(wash)?;
+            let range = display_atom_range(&atom.range, &selection, preedit_len)?;
+            let own = atom.style.as_deref();
+            let py = own
+                .and_then(|own| own.padding)
+                .or_else(|| base_style.and_then(|b| b.padding))
+                .map(|p| p[2].max(0.));
+            let radius = own
+                .and_then(|own| own.radius)
+                .or_else(|| base_style.and_then(|b| b.radius));
+            Some((range, color, py, radius))
+        })
+        .collect();
+    marked.extend(
+        chips
+            .into_iter()
+            .map(|(range, color, py, radius)| (range, color, Some(py), Some(radius))),
+    );
+    if marked.is_empty() {
+        return plain
+            .iter()
+            .map(|(r, c)| (r.clone(), *c, None, None))
+            .collect();
+    }
+    marked.extend(plain.iter().map(|(r, c)| (r.clone(), *c, None, None)));
+    marked.sort_by_key(|(range, ..)| range.start);
+    marked
+}
+/// After a text area's draw: what happened to its atoms told to its
+/// `on_atoms` (or let go, with none to tell), then its `on_drawn`. Asked
+/// only of one that has either, or changes waiting.
+#[cold]
+#[inline(never)]
+fn tell_atoms(code: &CodeHint, editor: &Rc<RefCell<TextEditor>>) {
+    let code = code.atoms_made();
+    for _ in 0..4 {
+        let revision = editor.borrow().atoms_revision();
+        let listening = code.on_atoms.borrow().is_some();
+        if !listening {
+            // Nothing to tell: what happened is not kept.
+            editor.borrow_mut().take_atom_changes();
+            break;
+        }
+        let idle = !editor.borrow().atom_changes_pending();
+        if revision == code.atoms_told.get() && idle {
+            break;
+        }
+        let Some(mut callback) = code.on_atoms.borrow_mut().take() else {
+            break;
+        };
+        let (changes, atoms, reason, text) = {
+            let mut e = editor.borrow_mut();
+            (
+                e.take_atom_changes(),
+                e.atoms().to_vec(),
+                e.atom_reason(),
+                e.text().into_owned(),
+            )
+        };
+        code.atoms_told.set(revision);
+        callback(&AtomEvent {
+            changes: &changes,
+            atoms: &atoms,
+            reason,
+            text: &text,
+        });
+        let mut slot = code.on_atoms.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(callback);
+        }
+    }
+    // Taken while it runs: one it draws again skips it.
+    let drawn = code.on_drawn.borrow_mut().take();
+    if let Some(mut drawn) = drawn {
+        drawn();
+        let mut slot = code.on_drawn.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(drawn);
+        }
+    }
+}
+/// The line cache's atom spans (`AtomStyle`), made again when its atoms,
+/// its text or their style changed; none while no atom is styled.
+#[inline(never)]
+fn follow_atom_styles(code: &CodeHint, hint: &EditorHint, e: &TextEditor) {
+    let code = code.atoms_made();
+    let style = code.atom_style.borrow().clone();
+    let atoms = e.atoms();
+    if style.is_none() && !atoms.iter().any(|atom| atom.style.is_some()) {
+        if code.atom_spans_of.replace(None).is_some() {
+            code.atom_spans_preedit.set(false);
+            hint.line_cache().set_atom_spans(None);
+        }
+        return;
+    }
+    let selection = e.selection().range();
+    let preedit_len = e.preedit().map(|preedit| preedit.text.len());
+    let key = (e.atoms_revision(), e.revision());
+    if preedit_len.is_none()
+        && !code.atom_spans_preedit.get()
+        && code.atom_spans_of.get() == Some(key)
+    {
+        return;
+    }
+    code.atom_spans_of.set(Some(key));
+    code.atom_spans_preedit.set(preedit_len.is_some());
+    let base = style.as_deref().cloned().unwrap_or_default();
+    let text = e.text();
+    let mut spans = Vec::new();
+    let lines = hint.line_cache();
+    let mut name = |look| lines.look(look);
+    for atom in atoms {
+        let Some(display_range) = display_atom_range(&atom.range, &selection, preedit_len) else {
+            continue;
+        };
+        let from = spans.len();
+        base.under(atom.style.as_deref())
+            .spans(&text, atom.range.clone(), &mut spans, &mut name);
+        if display_range.start != atom.range.start {
+            for (range, _) in &mut spans[from..] {
+                range.start = display_range.start + (range.start - atom.range.start);
+                range.end = display_range.start + (range.end - atom.range.start);
+            }
+        }
+    }
+    spans.sort_by_key(|(range, _)| range.start);
+    hint.line_cache()
+        .set_atom_spans((!spans.is_empty()).then_some(spans));
+}
+/// An editor's blur (`build_text_input_inner`): none, its window going to
+/// the back, or a context menu taking its focus (`context_menu_holds`).
+const AWAY_NOT: u8 = 0;
+const AWAY_WINDOW: u8 = 1;
+const AWAY_MENU: u8 = 2;
+/// Whether a context menu that took `editor`'s focus as it opened shows
+/// (`Ui::set_context_menu`): its own, or the app's on it or on a view
+/// holding it. The selection it opened on stays drawn while it shows, as
+/// AppKit's does. `tracked`: a draw reading it is drawn again as the menu
+/// closes.
+fn context_menu_holds(storage: &std::rc::Weak<UiStorage>, editor: NodeId, tracked: bool) -> bool {
+    let Some(storage) = storage.upgrade() else {
+        return false;
+    };
+    let Some((from, shown)) = storage.context_menu.borrow().clone() else {
+        return false;
+    };
+    from == editor
+        && if tracked {
+            shown.get()
+        } else {
+            shown.with_untracked(|shown| *shown)
+        }
+}
+/// What an editor tells its first line in view (`EditorHandle::on_top_line`).
+type TopLineListener = Box<dyn FnMut(usize)>;
 /// What an editor tells where its caret is (`EditorHandle::on_caret`).
 type CaretListener = Box<dyn FnMut(Caret)>;
 /// What an editor tells of an app's step undone or redone
@@ -271,7 +1349,262 @@ pub struct Caret {
     /// Where the caret is.
     pub focus: usize,
 }
+/// The span whose edges the caret tells apart at an offset
+/// (`EditorHandle::set_caret_edges`).
+#[doc(hidden)]
+pub type CaretEdges = Rc<dyn Fn(usize) -> Option<std::ops::Range<usize>>>;
+/// Which side of a span's edge the caret is at (`EditorHandle::
+/// set_caret_edges`): one offset, inside the span or outside it.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaretSide {
+    /// Outside the span: what is typed is not of it.
+    #[default]
+    Outside,
+    /// Just inside it.
+    Inside,
+}
+/// How the caret comes to a gap (`EditorHandle::set_gaps`): by which arrow,
+/// or a press on its boundary.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GapDir {
+    /// ← at the start of the line after it.
+    Left,
+    /// → at the end of the line before it.
+    Right,
+    /// ↑ from the first row of the line after it.
+    Up,
+    /// ↓ from the last row of the line before it.
+    Down,
+    /// A press within a few points of its boundary: no direction, the app
+    /// decides (true for every `GapDir` keeps a press going in wherever an
+    /// arrow may).
+    Press,
+}
+/// What was typed with the caret at a gap (`EditorHandle::on_gap_input`):
+/// nothing of it went into the text, for the app to add a paragraph there.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GapInput {
+    /// Text typed (or committed by an input method).
+    Text(String),
+    /// Return.
+    Enter,
+    /// Backspace (`backward`) or forward Delete.
+    Delete {
+        /// Backspace.
+        backward: bool,
+    },
+    /// Text pasted.
+    Paste(String),
+}
 impl EditorHandle {
+    /// The spans whose edges the caret tells apart (a note's inline code):
+    /// `edges(offset)` gives the span the offset is in or at an end of. At
+    /// such an edge the caret is inside the span or outside it
+    /// (`caret_side`); the first ← or → there moves to the other side
+    /// without moving over a character, and the caret shows a hair inside
+    /// or outside the edge. An arrow reaching an edge from within the span
+    /// is inside; an edit, a press or `set_selection` puts it outside.
+    /// `None`: no such spans.
+    #[doc(hidden)]
+    pub fn set_caret_edges(&self, edges: Option<CaretEdges>) {
+        let edge = self.hint.code_made().edge.get_or_init(Default::default);
+        *edge.edges.borrow_mut() = edges;
+        edge.side.set(CaretSide::Outside);
+        self.refresh();
+    }
+    /// Which side of an edge the caret is at (`Outside` away from any).
+    #[doc(hidden)]
+    pub fn caret_side(&self) -> CaretSide {
+        self.hint
+            .edge()
+            .map_or(CaretSide::Outside, |edge| edge.side.get())
+    }
+    /// Put the caret on `side` of the edge it is at (after `set_selection`,
+    /// which puts it outside).
+    #[doc(hidden)]
+    pub fn set_caret_side(&self, side: CaretSide) {
+        if let Some(edge) = self.hint.edge() {
+            edge.side.set(side);
+            self.refresh();
+        }
+    }
+    /// Where the caret may sit between lines rather than in one (a gap
+    /// cursor): `gaps(n, dir)` says whether before line `n` (`n` the line
+    /// count: after the last) is such a place for the caret coming as `dir`
+    /// says (so ← and → may go into a gap beside an atom block that ↑ and ↓
+    /// pass, selecting the atom as the web does), where no text is to put a caret in
+    /// (between two tables, an image and a rule, before a table at the
+    /// start). The arrows go into such a boundary from the line beside it,
+    /// as does a press on it; there the caret shows as a short bar along it,
+    /// and what is typed goes to `on_gap_input`, not into the text. `None`:
+    /// none (the caret leaves the one it is in).
+    #[doc(hidden)]
+    pub fn set_gaps(&self, gaps: Option<Rc<dyn Fn(usize, GapDir) -> bool>>) {
+        let gap = self.hint.gap_made();
+        let none = gaps.is_none();
+        *gap.gaps.borrow_mut() = gaps;
+        if none {
+            gap.go(None);
+        }
+        self.refresh();
+    }
+    /// Put the caret at the gap before line `at` (`None`: back in the text,
+    /// where its selection is), whether or not `set_gaps` allows it there.
+    #[doc(hidden)]
+    pub fn set_gap(&self, at: Option<usize>) {
+        self.hint.gap_made().go(at);
+        self.refresh();
+    }
+    /// The gap the caret is at, if it is at one.
+    #[doc(hidden)]
+    pub fn gap(&self) -> Option<usize> {
+        self.hint.gap().and_then(|gap| gap.at.get())
+    }
+    /// Call `told` when the caret goes into a gap (`Some(line)`: before
+    /// that line) or out of one (`None`), by the arrows, a press or the app.
+    #[doc(hidden)]
+    pub fn on_gap(&self, told: impl FnMut(Option<usize>) + 'static) {
+        *self.hint.gap_made().on_gap.borrow_mut() = Some(Box::new(told));
+    }
+    /// Call `told` with what is typed while the caret is at a gap (the gap's
+    /// line, and what), which doesn't go into the text: the app adds a
+    /// paragraph there and puts the caret in it (`set_gap(None)`,
+    /// `set_selection`).
+    #[doc(hidden)]
+    pub fn on_gap_input(&self, told: impl FnMut(usize, GapInput) + 'static) {
+        *self.hint.gap_made().on_input.borrow_mut() = Some(Box::new(told));
+    }
+    /// Exact natural metrics at a finite, positive content width. A reactive
+    /// reader follows content, IME and typography changes after layout settles.
+    /// Asked in an edit's own turn (the value's effect, `on_change`), it
+    /// measures the edited text. A value the app sets is measured once the
+    /// editor takes it: an effect on the value that runs before then measures
+    /// the text before, and again with the new one after layout.
+    /// Asked from inside the editor's own callbacks (a highlighter,
+    /// `line_insets`, caret edges), it may be the last measured, or `None` at
+    /// a width not measured yet.
+    /// Passwords and unmounted editors return `None`.
+    ///
+    /// The first query per revision/width visits every hard line, shaping via
+    /// the editor's line caches. Repeated queries are O(1); this opt-in API does
+    /// not turn a virtualized long editor's viewport into a full-document layout.
+    /// Consumers should keep the requested width stable during animations.
+    pub fn text_metrics(&self, width: f32) -> Option<EditorTextMetrics> {
+        self.natural.published.get();
+        if !width.is_finite() || width <= 0. || self.hint.secure.get() {
+            return None;
+        }
+        // The first query starts tracking, and every refresh then keeps its
+        // key current. Asked before the refresh of an edit (an effect on the
+        // text that runs first), the key is taken here: what it measures is
+        // the editor's text as it is now, and the refresh still tells those
+        // who read it before.
+        let key = {
+            // Asked by a callback that runs inside a key or a press (a line
+            // asked for its room, laid out for the caret): what was kept.
+            let Ok(e) = self.editor.try_borrow() else {
+                return self.kept_metrics(width);
+            };
+            let scene = self.scene.borrow();
+            self.natural.key_of(
+                &e,
+                &scene,
+                self.node,
+                &self.typography.borrow(),
+                self.hint.secure.get(),
+            )
+        };
+        let tracked = self.natural.wanted.replace(true);
+        if self.natural.take_key(key?) && tracked {
+            self.natural.early.set(true);
+        }
+        let revision = self.natural.revision.get();
+        if let Some(sample) = self.natural.sample.get()
+            && sample.revision == revision
+            && sample.width == width
+        {
+            return Some(sample);
+        }
+        // The layouts are made with the scene and model borrowed, and their
+        // lines shaped with neither: a script highlighter runs as a line is,
+        // and may edit or measure this editor.
+        let caches = (self.natural.caches).get_or_init(|| {
+            NaturalCaches::new(
+                self.hint
+                    .code()
+                    .and_then(|c| c.lines.borrow().clone())
+                    .as_deref(),
+            )
+        });
+        let (unwrapped, wrapped) = {
+            let scene = self.scene.borrow();
+            let e = self.editor.borrow();
+            let mut source = e
+                .long_text()
+                .cloned()
+                .unwrap_or_else(|| caches.wrapped.text_of(&e.text()));
+            if let Some(preedit) = e.preedit() {
+                source.replace_range(e.selection().range(), &preedit.text);
+            }
+            drop(e);
+            let (_, size, font) = self.typography.borrow().clone();
+            let font = editor_font(&scene, self.node, &font);
+            // Separate width caches keep a query from evicting viewport shaping.
+            // Both use the editor's rich/plain shapers and span highlighter.
+            let unwrapped = long_layout(
+                &caches.unwrapped,
+                &scene,
+                || source.clone(),
+                Some(revision),
+                size,
+                None,
+                &font,
+            );
+            let wrapped = long_layout(
+                &caches.wrapped,
+                &scene,
+                || source,
+                Some(revision),
+                size,
+                Some(width),
+                &font,
+            );
+            (unwrapped, wrapped)
+        };
+        let mut unwrapped_width = 0f32;
+        for i in 0..unwrapped.line_count() {
+            caches.unwrapped.spans(&unwrapped, i);
+            unwrapped_width = unwrapped_width.max(unwrapped.line(i).size().0);
+        }
+        let mut wrapped_height = 0.;
+        for i in 0..wrapped.line_count() {
+            caches.wrapped.spans(&wrapped, i);
+            wrapped.line(i);
+            wrapped_height += wrapped.height(i);
+        }
+        let sample = EditorTextMetrics {
+            width,
+            unwrapped_width,
+            wrapped_height,
+            line_height: wrapped.height(0).min(unwrapped.height(0)),
+            revision,
+        };
+        self.natural.sample.set(Some(sample));
+        Some(sample)
+    }
+    /// The metrics kept at `width`, while its model is borrowed.
+    #[cold]
+    fn kept_metrics(&self, width: f32) -> Option<EditorTextMetrics> {
+        if !self.scene.borrow().contains(self.node) {
+            return None;
+        }
+        let revision = self.natural.revision.get();
+        (self.natural.sample.get()).filter(|kept| kept.revision == revision && kept.width == width)
+    }
     /// The value it is bound to; edits set it.
     pub fn value(&self) -> &EditorValue {
         &self.hint.value
@@ -284,14 +1617,29 @@ impl EditorHandle {
             return false;
         }
         let start = self.editor.borrow().selection().range().start;
-        let Some((at, size)) = self.scene.borrow().text_baseline(self.text, start) else {
+        let Some((at, size)) = self.baseline_at(start) else {
             return false;
         };
         platform.0.look_up(&text, at, size)
     }
+    /// Where the text's baseline is at byte `at`, in the window's points,
+    /// and the text's size there (`Scene::text_baseline`). An editor shown a
+    /// line at a time (`editor_lines`) takes it from the line node holding
+    /// `at`, as `text_area` takes its pieces.
+    fn baseline_at(&self, at: usize) -> Option<((f32, f32), f32)> {
+        let scene = self.scene.borrow();
+        let Some(lines) = self.hint.shown_lines() else {
+            return scene.text_baseline(self.text, at);
+        };
+        let (line, node) = lines
+            .into_iter()
+            .find(|(line, _)| line.start <= at && at <= line.end)?;
+        scene.text_baseline(node, at - line.start)
+    }
     /// Where an input method's candidate window goes: under the clause it
     /// is converting (Japanese, Chinese), as a native field puts it, in the
-    /// window's points; `None` while there is none (the caret, then).
+    /// window's points (through any transform or zoom the editor shows
+    /// under); `None` while there is none (the caret, then).
     pub fn composition_area(&self) -> Option<Rect> {
         let clause = self.hint.clause.get()?;
         let layer = self.hint.composition_layer.get()?;
@@ -300,12 +1648,69 @@ impl EditorHandle {
             return None;
         }
         let at = scene.bounds(layer);
-        Some(Rect::new(
-            at.x + clause.x,
-            at.y + clause.y,
-            clause.width,
-            clause.height,
+        Some(scene.window_rect(
+            layer,
+            Rect::new(
+                at.x + clause.x,
+                at.y + clause.y,
+                clause.width,
+                clause.height,
+            ),
         ))
+    }
+    /// Where an input method's candidates go, in the window's points: under
+    /// the clause it converts (`composition_area`), else at the caret; an
+    /// empty rect once the editor is gone from the scene (Windows' input
+    /// method may still ask, before it hears focus moved).
+    pub fn input_method_area(&self) -> Rect {
+        self.composition_area().unwrap_or_else(|| {
+            let scene = self.scene.borrow();
+            if scene.contains(self.caret) {
+                scene.transformed_bounds(self.caret)
+            } else {
+                Rect::default()
+            }
+        })
+    }
+    /// Where the editor shows, in the window's points: its box after any
+    /// transform, unclipped (Windows' `GetScreenExt`, the view an input
+    /// method's text is in). `None` once it is gone from the scene.
+    #[doc(hidden)]
+    pub fn view_area(&self) -> Option<Rect> {
+        let scene = self.scene.borrow();
+        scene
+            .contains(self.node)
+            .then(|| scene.transformed_bounds(self.node))
+    }
+    /// Where bytes `range` of the text it shows (its committed text with
+    /// any composition in place of the selection) are, in the window's
+    /// points: the box around them across every line they run on, a
+    /// caret's place for an empty range. `None` where its text has no
+    /// lines to ask (a password's). Shapes the text: for an input method
+    /// asking where a range is (Windows' `GetTextExt`), not every frame.
+    pub fn text_area(&self, range: std::ops::Range<usize>) -> Option<Rect> {
+        let scene = self.scene.borrow();
+        let Some(lines) = self.hint.shown_lines() else {
+            return scene.text_range_area(self.text, range);
+        };
+        // Shown a line at a time: each line it runs on gives its piece.
+        let (start, end) = (range.start, range.end.max(range.start));
+        let mut area: Option<Rect> = None;
+        for (line, node) in lines {
+            let on = if start == end {
+                line.start <= start && start <= line.end
+            } else {
+                line.start < end && start < line.end
+            };
+            if !on {
+                continue;
+            }
+            let local = start.max(line.start) - line.start..end.min(line.end) - line.start;
+            if let Some(piece) = scene.text_range_area(node, local) {
+                area = Some(area.map_or(piece, |area| area.union(piece)));
+            }
+        }
+        area
     }
     /// The selection as UTF-8 byte offsets into the committed text,
     /// `(anchor, focus)`: equal for a caret, `focus` where the caret is.
@@ -316,12 +1721,25 @@ impl EditorHandle {
     /// Scroll byte `at` into view the next time it is drawn, its caret and
     /// selection left as they are.
     pub(crate) fn reveal_offset(&self, at: usize) {
-        self.hint.reveal_at.set(Some(at));
+        self.hint
+            .reveal_at
+            .set(Some((at, crate::compose::RowAlign::Nearest)));
         self.refresh();
     }
     /// Select from `anchor` to `focus` (UTF-8 byte offsets, clamped to the
     /// text and moved back to a grapheme boundary), as a drag would.
     pub fn set_selection(&self, anchor: usize, focus: usize) {
+        self.select(anchor, focus, true);
+    }
+    /// `set_selection`, the caret scrolled into view (`reveal`) or left
+    /// where it is (`Ui::restore_focus`).
+    fn select(&self, anchor: usize, focus: usize, reveal: bool) {
+        if let Some(edge) = self.hint.edge() {
+            edge.side.set(CaretSide::Outside);
+        }
+        if let Some(gap) = self.hint.gap() {
+            gap.go(None);
+        }
         let focus = {
             let mut editor = self.editor.borrow_mut();
             editor.set_selection(anchor, focus);
@@ -332,7 +1750,13 @@ impl EditorHandle {
             affinity: TextAffinity::After,
         });
         self.preferred_x.set(None);
-        self.hint.reveal.set(true);
+        // Its draw scrolls the caret into view, or leaves the view as it is
+        // even while it is focused.
+        if reveal {
+            self.hint.reveal.set(true);
+        } else {
+            self.hint.hold.set(true);
+        }
         self.refresh();
     }
     /// Select the whole text.
@@ -344,16 +1768,47 @@ impl EditorHandle {
         *self.hint.misspelled.borrow_mut() = ranges;
         self.refresh();
     }
-    /// The misspelled word the selection is in (or the caret touches).
+    /// The misspelled word the selection is in (or the caret touches), not
+    /// one in an atom (which is not marked).
     pub(crate) fn misspelling_at_selection(&self) -> Option<std::ops::Range<usize>> {
         let (anchor, focus) = self.selection();
         let (start, end) = (anchor.min(focus), anchor.max(focus));
+        let editor = self.editor.borrow();
         self.hint
             .misspelled
             .borrow()
             .iter()
-            .find(|range| range.start <= start && end <= range.end)
+            .find(|range| {
+                range.start <= start && end <= range.end && !in_an_atom(editor.atoms(), range)
+            })
             .cloned()
+    }
+    /// Checks the spelling of the whole text again, forgetting what was
+    /// checked before: after the system's checker learns or ignores a word
+    /// (`Platform::learn_spelling`, `ignore_spelling`) the underline under it
+    /// goes, as it does from zgx's own context menu. Nothing happens while the
+    /// editor isn't spellchecked (`View::spellcheck`).
+    pub fn recheck_spelling(&self) {
+        let recheck = self.hint.respell.borrow().clone();
+        if let Some(recheck) = recheck {
+            recheck();
+        }
+    }
+    /// Whether its spelling is checked or corrected as it is typed
+    /// (`View::spellcheck`, `View::autocorrect`): what a Wayland input method
+    /// is told (text-input-v3's spellcheck hint, as Chrome's text fields say).
+    #[doc(hidden)]
+    pub fn spelling_checked(&self) -> bool {
+        self.hint.spellchecked.get() || self.hint.corrected.get()
+    }
+    pub(crate) fn set_spellchecked(&self, on: bool) {
+        self.hint.spellchecked.set(on);
+    }
+    pub(crate) fn set_corrected(&self, on: bool) {
+        self.hint.corrected.set(on);
+    }
+    pub(crate) fn set_spell_recheck(&self, recheck: Rc<dyn Fn()>) {
+        *self.hint.respell.borrow_mut() = Some(recheck);
     }
     pub(crate) fn misspellings(&self) -> Vec<std::ops::Range<usize>> {
         self.hint.misspelled.borrow().clone()
@@ -381,7 +1836,21 @@ impl EditorHandle {
     /// that character's place, so carets and selections work), and copying
     /// or cutting it gives nothing.
     pub fn set_secure(&self, secure: bool) {
-        self.hint.secure.set(secure);
+        // Shown again and told again: masked or not, and to assistive
+        // technology as a password field or not.
+        if self.hint.secure.replace(secure) != secure {
+            self.refresh();
+        }
+    }
+    /// What kind of text it takes, as HTML's `inputmode` says it: a hint
+    /// to the platform's input (Windows' touch keyboard and input scope, a
+    /// Wayland input method's content purpose), not a check of the text.
+    pub fn set_input_mode(&self, mode: crate::text_edit::InputMode) {
+        self.hint.input_mode.set(mode);
+    }
+    /// `set_input_mode`'s; `InputMode::Text` until set.
+    pub fn input_mode(&self) -> crate::text_edit::InputMode {
+        self.hint.input_mode.get()
     }
     /// Text shown, never edited, while the editor is empty: in its own
     /// typography, coloured `color` (`None`: the theme's `muted`). It is
@@ -410,6 +1879,167 @@ impl EditorHandle {
     /// Whether user editing is blocked. Selection, copying and model writes remain available.
     pub fn is_read_only(&self) -> bool {
         self.read_only.get()
+    }
+    /// How far its text is scrolled within it, across and down, as the
+    /// next draw shows it.
+    #[doc(hidden)]
+    pub fn scroll_offset(&self) -> (f32, f32) {
+        *self.hint.scrolled.offset.borrow()
+    }
+    /// Its viewport's height and its text's, as last drawn, for an editor
+    /// with a scrollbar (`View::scrollbar`; none: zero): it scrolls by as
+    /// much as the text is the taller.
+    #[doc(hidden)]
+    pub fn scroll_extent(&self) -> (f32, f32) {
+        self.hint
+            .code()
+            .and_then(|code| code.scrollbar.borrow().as_ref().map(|bar| bar.drawn.get()))
+            .map_or((0., 0.), |drawn| (drawn.view, drawn.content))
+    }
+    /// Scroll its text `y` points down (clamped to what it has), its caret
+    /// and selection left as they are.
+    #[doc(hidden)]
+    pub fn set_scroll_offset(&self, y: f32) {
+        if !self.multiline || !y.is_finite() {
+            return;
+        }
+        let y = y.clamp(0., self.hint.scrolled.limit.get().1.max(0.));
+        if self.hint.scrolled.offset.borrow().1 == y {
+            return;
+        }
+        self.hint.scrolled.offset.borrow_mut().1 = y;
+        self.hint.hold.set(true);
+        self.refresh();
+    }
+    /// Show a scrollbar at its right edge (`View::scrollbar` on a text
+    /// area): the one scroll views show, over its box (it takes no room from
+    /// the text), following and moving its scroll.
+    pub(crate) fn mount_scrollbar(&self, ui: &mut Ui) {
+        if !self.multiline
+            || self
+                .hint
+                .code()
+                .is_some_and(|code| code.scrollbar.borrow().is_some())
+        {
+            return;
+        }
+        let mut style = fixed(0., 0.);
+        style.absolute = true;
+        let holder = ui.container(self.node, Layout::Overlay, style);
+        if let Some(style) = ui.take_scrollbar_style(self.node) {
+            ui.keep_scrollbar_style(holder, style);
+        }
+        let (offset, size, extent) = (
+            ui.signal(0_f32),
+            ui.signal((0_f32, 0_f32)),
+            ui.signal(0_f32),
+        );
+        *self.hint.code_made().scrollbar.borrow_mut() = Some(Box::new(EditorScrollbar {
+            offset: offset.clone(),
+            size: size.clone(),
+            extent: extent.clone(),
+            holder,
+            origin: Cell::new((0., 0.)),
+            drawn: Cell::default(),
+        }));
+        crate::compose_scrollbar::mount(ui, holder, offset.clone(), size, extent, false);
+        // The bar's drag, its track's press and its keys write the offset:
+        // the text follows.
+        let (editor, runtime) = (self.clone(), ui.runtime.clone());
+        ui.bind(self.node, move || {
+            let wanted = offset.get();
+            runtime.untracked(|| {
+                editor.set_scroll_offset(wanted);
+                // Past what it has: the bar shows where the text stopped.
+                let at = editor.scroll_offset().1;
+                if at != wanted {
+                    offset.set(at);
+                }
+            });
+        });
+        self.refresh();
+    }
+    /// Show its scroll groups' scrollbar (`View::group_scrollbar`): the one
+    /// scroll views show, across the bottom of the group that moved last (a
+    /// code block's), over its lines; its drag scrolls the group.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn mount_group_scrollbar(&self, ui: &mut Ui) {
+        let mounted = (self.hint.code()).is_some_and(|code| {
+            (code.groups_drawn.borrow().as_ref()).is_some_and(|d| d.bar.is_some())
+        });
+        if !self.multiline || mounted {
+            return;
+        }
+        let Some(viewport) = self.scene.borrow().parent(self.text) else {
+            return;
+        };
+        let mut style = fixed(0., 0.);
+        style.absolute = true;
+        let holder = ui.container(viewport, Layout::Overlay, style);
+        let (offset, size, extent) = (
+            ui.signal(0_f32),
+            ui.signal((0_f32, 0_f32)),
+            ui.signal(0_f32),
+        );
+        let bar = GroupBar {
+            offset: offset.clone(),
+            size: size.clone(),
+            extent: extent.clone(),
+            holder,
+            shown: Cell::new(None),
+        };
+        self.hint
+            .code_made()
+            .groups_drawn
+            .borrow_mut()
+            .get_or_insert_default()
+            .bar = Some(Box::new(bar));
+        crate::compose_scrollbar::mount(ui, holder, offset.clone(), size, extent, true);
+        // The bar's drag, its track's press and its keys write the offset:
+        // the group shown follows.
+        let (editor, runtime) = (self.clone(), ui.runtime.clone());
+        ui.bind(self.node, move || {
+            let wanted = offset.get();
+            runtime.untracked(|| {
+                let group = (editor.hint.code())
+                    .and_then(|code| {
+                        code.groups_drawn
+                            .borrow()
+                            .as_ref()?
+                            .bar
+                            .as_ref()?
+                            .shown
+                            .get()
+                    })
+                    .map(|(group, ..)| group);
+                if let Some(group) = group
+                    && editor.group_scroll(group) != wanted
+                {
+                    editor.set_group_scroll(group, wanted);
+                }
+            });
+        });
+        self.refresh();
+    }
+    /// Keep a wheel gesture that starts over it at its edges, as CSS's
+    /// `overscroll-behavior: contain`: the scroll views around it don't
+    /// take what it can't scroll (`View::overscroll_contain`).
+    pub fn set_overscroll_contain(&self, contain: bool) {
+        self.hint.contain.set(contain);
+    }
+    /// Whether text dragged over it moves its caret to where it would drop
+    /// (on until set). Off, the drag is still taken and drops where it is
+    /// let go, its caret and selection staying where they were meanwhile:
+    /// the app shows where it would drop. (Pin line.)
+    #[doc(hidden)]
+    pub fn set_drop_caret(&self, shows: bool) {
+        self.hint.no_drop_caret.set(!shows);
+    }
+    /// `set_drop_caret`'s. (Pin line.)
+    #[doc(hidden)]
+    pub fn shows_drop_caret(&self) -> bool {
+        !self.hint.no_drop_caret.get()
     }
     /// Change editing policy without moving focus or changing committed text/history.
     /// Entering read-only mode cancels an existing composition.
@@ -446,15 +2076,207 @@ impl EditorHandle {
     /// only for those that change (see [`Highlighter`]). Its colours change
     /// no metrics, so carets and selections stay where they were.
     pub fn set_highlighter(&self, highlighter: Option<Highlighter>) {
+        self.set_span_highlighter(highlighter.map(crate::editor_lines::span_highlighter));
+    }
+    /// Style a multiline editor's lines with `highlighter`, as
+    /// `set_highlighter` colours them, with weights, italics, strikes and
+    /// washes too (see [`SpanStyle`]). A line whose spans set a weight or
+    /// italics is shaped with them, so its carets, hits and wrapping follow
+    /// what shows; other lines are shaped as their plain text.
+    pub fn set_span_highlighter(&self, highlighter: Option<SpanHighlighter>) {
         if !self.multiline {
             return;
         }
+        if let Some(caches) = self.natural.caches.get() {
+            caches.wrapped.set_highlighter(highlighter.clone());
+            caches.unwrapped.set_highlighter(highlighter.clone());
+        }
+        // (Caches made later take it from this one: `NaturalCaches::new`.)
         self.hint.line_cache().set_highlighter(highlighter);
+        self.natural.invalidate_spans();
+        self.refresh();
+    }
+    /// Room around each line of a multiline editor (a note's list item's
+    /// indent, a heading's space above), by line index: each line wraps in
+    /// what its indent leaves, and its carets, hits, selection and the lines
+    /// below follow. `None`: none. Only an editor given some keeps them.
+    #[doc(hidden)]
+    pub fn set_line_insets(&self, insets: Option<LineInsets>) {
+        if !self.multiline {
+            return;
+        }
+        if insets.is_none() {
+            self.release_groups();
+        }
+        if let Some(caches) = self.natural.caches.get() {
+            caches.wrapped.set_insets(insets.clone());
+            caches.unwrapped.set_insets(insets.clone());
+        }
+        self.hint.line_cache().set_insets(insets);
+        self.natural.invalidate_spans();
+        self.refresh();
+    }
+    /// Its lines have no insets now, so none is in a scroll group: their
+    /// groups' layers go, with the line nodes in them, and its group
+    /// scrollbar shows none (the draw of an area without insets looks for
+    /// no group).
+    #[cold]
+    #[inline(never)]
+    fn release_groups(&self) {
+        let Some(code) = self.hint.code() else {
+            return;
+        };
+        let mut drawn = code.groups_drawn.borrow_mut();
+        let Some(drawn) = drawn.as_mut() else {
+            return;
+        };
+        let mut s = self.scene.borrow_mut();
+        for (_, (clip, _)) in drawn.layers.drain(..) {
+            if s.contains(clip) {
+                s.remove(clip);
+            }
+        }
+        (code.line_nodes.borrow_mut()).retain(|(_, node)| s.contains(*node));
+        drawn.moved.clear();
+        if let Some(bar) = &drawn.bar {
+            bar.shown.set(None);
+        }
+    }
+    /// Shapes drawn beside each line of a text area laid out by its lines
+    /// (`LineMark`: a list item's number, a quote's rule, a code block's
+    /// wash), given each line's index, text and highlighter state: they
+    /// scroll with their lines. `None`: none.
+    #[doc(hidden)]
+    pub fn set_line_marks(&self, marks: Option<LineMarks>) {
+        if !self.multiline {
+            return;
+        }
+        self.hint
+            .line_cache()
+            .set_marks(marks.map(MarksGiver::Each));
+        self.refresh();
+    }
+    /// `set_line_marks`, however its marks are given.
+    pub(crate) fn set_marks_giver(&self, marks: Option<MarksGiver>) {
+        if !self.multiline {
+            return;
+        }
+        self.hint.line_cache().set_marks(marks);
+        self.refresh();
+    }
+    /// Scroll the lines of scroll group `group` (`LineInset::scroll_group`)
+    /// sideways to `x`, clamped to 0 through how far its lines reach past
+    /// its frame (`group_extent`). Nothing is laid out again: its lines move
+    /// as they are. Its listener hears of a move (`on_group_scroll`).
+    #[doc(hidden)]
+    pub fn set_group_scroll(&self, group: u32, x: f32) {
+        if !self.multiline {
+            return;
+        }
+        let lines = self.hint.line_cache();
+        let limit = lines
+            .last_layout()
+            .and_then(|layout| layout.group(group))
+            .map_or(f32::INFINITY, |frame| frame.limit());
+        let x = if x.is_finite() {
+            x.clamp(0., limit)
+        } else {
+            0.
+        };
+        if lines.set_group_scroll(group, x) {
+            self.hint.hold.set(true);
+            self.refresh();
+        }
+    }
+    /// How far scroll group `group` is scrolled sideways (`set_group_scroll`).
+    #[doc(hidden)]
+    pub fn group_scroll(&self, group: u32) -> f32 {
+        match self
+            .hint
+            .code()
+            .and_then(|code| code.lines.borrow().clone())
+        {
+            Some(lines) => lines.group_scroll(group),
+            None => 0.,
+        }
+    }
+    /// Scroll group `group`'s width shown and its lines' width, from its
+    /// frame's left (for a scrollbar the app draws), once laid out; none
+    /// before, or with no line in it.
+    #[doc(hidden)]
+    pub fn group_extent(&self, group: u32) -> Option<(f32, f32)> {
+        let lines = self.hint.code()?.lines.borrow().clone()?;
+        let frame = lines.last_layout()?.group(group)?;
+        Some((frame.view, frame.content))
+    }
+    /// Be told each time a scroll group moves (`set_group_scroll`, a
+    /// sideways wheel over it, a caret revealed in it): its id and offset.
+    #[doc(hidden)]
+    pub fn on_group_scroll(&self, listener: impl Fn(u32, f32) + 'static) {
+        if !self.multiline {
+            return;
+        }
+        self.hint
+            .line_cache()
+            .on_group_scroll(Some(Rc::new(listener)));
+    }
+    /// Set scroll group `group`'s frame (`GroupFrame`): where it starts, how
+    /// wide it shows and how far its lines reach, each part `None` as its
+    /// lines say. It applies at once, laying nothing out again, and an
+    /// offset past its new limit is brought back to it (its listener hears).
+    #[doc(hidden)]
+    pub fn set_group_frame(&self, group: u32, frame: GroupFrame) {
+        if !self.multiline {
+            return;
+        }
+        let lines = self.hint.line_cache();
+        lines.set_group_frame(group, frame);
+        if let Some(limit) = lines
+            .last_layout()
+            .and_then(|layout| layout.group(group))
+            .map(|frame| frame.limit())
+            && lines.group_scroll(group) > limit
+        {
+            lines.set_group_scroll(group, limit);
+        }
+        self.refresh();
+    }
+    /// The caret's colour (`None`: the text's, as by default) and width in
+    /// points (`None`: the app's, `Ui::set_caret_width`).
+    pub fn set_caret_style(&self, color: Option<Color>, width: Option<f32>) {
+        let width = width.filter(|w| w.is_finite() && *w >= 0.);
+        if self.hint.caret.replace((color, width)) != (color, width) {
+            self.refresh();
+        }
+    }
+    /// The selection's look, as its view styles it (`SelectionLook`).
+    pub(crate) fn set_selection_look(&self, look: SelectionLook) {
+        if self.hint.selection.replace(look) != look {
+            self.refresh();
+        }
+    }
+    /// The theme changed: ask the highlighter for its colours anew, the
+    /// lines otherwise as they were (`rehighlight` asks for what they leave
+    /// the next too).
+    pub(crate) fn recolor(&self) {
+        if let Some(caches) = self.natural.caches.get() {
+            caches.wrapped.recolor();
+            caches.unwrapped.recolor();
+        }
+        self.natural.invalidate_spans();
+        if let Some(lines) = self.hint.code().and_then(|c| c.lines.borrow().clone()) {
+            lines.recolor();
+        }
         self.refresh();
     }
     /// Ask the highlighter for the lines anew (what it gives changed: a
     /// theme's colours).
     pub fn rehighlight(&self) {
+        if let Some(caches) = self.natural.caches.get() {
+            caches.wrapped.rehighlight();
+            caches.unwrapped.rehighlight();
+        }
+        self.natural.invalidate_spans();
         if let Some(lines) = self.hint.code().and_then(|c| c.lines.borrow().clone()) {
             lines.rehighlight();
         }
@@ -471,15 +2293,28 @@ impl EditorHandle {
         *code.decorations.borrow_mut() = ranges;
         self.refresh();
     }
+    /// Underline `ranges` of the text (a diagnostic's wave): only those in
+    /// view are drawn.
+    pub fn set_underlines(&self, mut ranges: Vec<EditorUnderline>) {
+        ranges.sort_by_key(|underline| underline.range.start);
+        let code = self.hint.code_made();
+        if *code.underlines.borrow() == ranges {
+            return;
+        }
+        *code.underlines.borrow_mut() = ranges;
+        self.refresh();
+    }
     /// Call `told` with where the caret is whenever it moves or the
     /// selection changes (a status bar's line and column), after the
     /// editor is drawn: it may change what it likes.
     pub fn on_caret(&self, told: impl FnMut(Caret) + 'static) {
         let code = self.hint.code_made();
         *code.on_caret.borrow_mut() = Some(Box::new(told));
+        code.caret_listened.set(true);
         code.caret_told.set(None);
         self.refresh();
     }
+<<<<<<< HEAD
     /// Record an app's own step in the editor's undo history, between the
     /// edits of its text (an attachment added beside a message being
     /// typed): see `TextEditor::push_app_step`. When the editor's undo or
@@ -492,6 +2327,208 @@ impl EditorHandle {
     /// handled (nothing borrowed): the app undoes or redoes its change.
     pub fn on_history(&self, told: impl FnMut(u64, HistoryDirection) + 'static) {
         *self.hint.code_made().on_history.borrow_mut() = Some(Box::new(told));
+||||||| d919995ea
+=======
+    /// Its atoms (`TextEditor::atoms`), by start.
+    pub fn atoms(&self) -> Vec<crate::text_edit::Atom> {
+        self.editor.borrow().atoms().to_vec()
+    }
+    /// Make `label` an atom at the caret (over the selection), or over
+    /// `range` where given (the trigger text typed for it): one undo step,
+    /// the caret after it. Its id. None for a read-only editor or a range
+    /// that isn't text.
+    pub fn insert_atom(
+        &self,
+        label: &str,
+        range: Option<std::ops::Range<usize>>,
+        wash: Option<Color>,
+        payload: Option<std::sync::Arc<dyn crate::text_edit::AtomPayload>>,
+    ) -> Option<u64> {
+        if self.is_read_only() {
+            return None;
+        }
+        self.preferred_x.set(None);
+        let id = self
+            .editor
+            .borrow_mut()
+            .insert_atom(label, range, wash, payload)?;
+        self.hint.code_made();
+        self.hint.value.write(&self.editor);
+        self.refresh();
+        Some(id)
+    }
+    /// What assistive technology reads for atom `id` instead of its text
+    /// (`Atom::name`). Whether it has that atom.
+    #[doc(hidden)]
+    pub fn set_atom_name(&self, id: u64, name: Option<std::sync::Arc<str>>) -> bool {
+        let found = self.editor.borrow_mut().set_atom_name(id, name);
+        if found {
+            self.refresh();
+        }
+        found
+    }
+    /// Set its atoms (a draft's): see `TextEditor::set_atoms`.
+    pub fn set_atoms(&self, atoms: Vec<crate::text_edit::Atom>) {
+        self.hint.code_made();
+        // Unchanged, nothing draws: a binding that follows a list calls this
+        // from an effect, and drawing there would follow what it reads.
+        if self.editor.borrow_mut().set_atoms(atoms) {
+            self.refresh();
+        }
+    }
+    /// The name `svg` at `extents` (`[width, height, descent]` in EM) has as
+    /// a picture in its text (`SpanStyle::inline_svg`, set by a highlighter):
+    /// over U+FFFC characters each one its box, over other text the span one
+    /// box. The same picture at the same size has the same name.
+    #[doc(hidden)]
+    pub fn inline_svg(
+        &self,
+        svg: std::sync::Arc<crate::svg::SvgData>,
+        extents: [f32; 3],
+    ) -> std::num::NonZeroU32 {
+        self.hint.line_cache().picture(svg, extents)
+    }
+    /// How its atoms show beyond a wash (a mention's colour, weight,
+    /// underline and leading icon), under each atom's own `Atom::style`.
+    #[doc(hidden)]
+    pub fn set_atom_style(&self, style: Option<crate::editor_atom_style::AtomStyle>) {
+        let code = self.hint.code_made().atoms_made();
+        *code.atom_style.borrow_mut() = style.filter(|s| !s.is_empty()).map(std::sync::Arc::new);
+        code.atom_spans_of.set(None);
+        self.refresh();
+    }
+    /// The wash behind atoms that have none of their own (`Atom::wash`).
+    pub fn set_atom_wash(&self, color: Option<Color>) {
+        self.hint.code_made().atoms_made().atom_wash.set(color);
+        self.refresh();
+    }
+    /// A new atom's id, for one made by `set_atoms`.
+    pub fn new_atom_id(&self) -> u64 {
+        self.editor.borrow_mut().new_atom_id()
+    }
+    /// The box of each line bytes `range` of its text run on, in the
+    /// window's points, in order: an atom wrapped across lines has one on
+    /// each. Shapes the text: for a pointer over it, not every frame.
+    pub fn range_boxes(&self, range: std::ops::Range<usize>) -> Vec<Rect> {
+        let scene = self.scene.borrow();
+        let Some(lines) = self.hint.shown_lines() else {
+            return scene.text_range_rects(self.text, range);
+        };
+        // Shown a line at a time: each line it runs on gives its piece.
+        let (start, end) = (range.start, range.end.max(range.start));
+        let mut boxes = Vec::new();
+        for (line, node) in lines {
+            if !(line.start < end && start < line.end) {
+                continue;
+            }
+            let local = start.max(line.start) - line.start..end.min(line.end) - line.start;
+            boxes.extend(scene.text_range_rects(node, local));
+        }
+        boxes
+    }
+    /// The atom drawn under `x`, `y` (the window's points), and its box on
+    /// the line there: none between atoms, or past a line's end beside one.
+    pub fn atom_at(&self, x: f32, y: f32) -> Option<(crate::text_edit::Atom, Rect)> {
+        let at = self.offset_at(x, y)?;
+        let atoms = self.atoms();
+        // The byte a point lands on is a caret's place: an atom it starts,
+        // ends or lies inside.
+        atoms
+            .into_iter()
+            .filter(|atom| atom.range.start <= at && at <= atom.range.end)
+            .find_map(|atom| {
+                let hit = self
+                    .range_boxes(atom.range.clone())
+                    .into_iter()
+                    .find(|piece| {
+                        (piece.x..=piece.x + piece.width).contains(&x)
+                            && (piece.y..=piece.y + piece.height).contains(&y)
+                    })?;
+                Some((atom, hit))
+            })
+    }
+    /// Call `drawn` after each time it is drawn: a scroll, a new layout or
+    /// an edit (what is under the pointer may have moved).
+    pub fn on_drawn(&self, drawn: impl FnMut() + 'static) {
+        *self.hint.code_made().atoms_made().on_drawn.borrow_mut() = Some(Box::new(drawn));
+    }
+    /// Call `told` with what happened to its atoms, and all of them as they
+    /// are, whenever they are made, lost or moved (an edit, an undo): after
+    /// the editor is drawn, so it may change what it likes.
+    pub fn on_atoms(&self, told: impl FnMut(&AtomEvent<'_>) + 'static) {
+        let code = self.hint.code_made().atoms_made();
+        *code.on_atoms.borrow_mut() = Some(Box::new(told));
+        code.atoms_told.set(self.editor.borrow().atoms_revision());
+        self.refresh();
+    }
+    /// How its atoms go on the clipboard beyond the app, and come back from
+    /// it (`AtomCodec`): a script's names, data and looks. Within the app a
+    /// copy's atoms come back as they were without one.
+    #[doc(hidden)]
+    pub fn set_atom_codec(&self, codec: AtomCodec) {
+        *self.hint.code_made().atoms_made().codec.borrow_mut() = Some(Rc::new(codec));
+    }
+    /// Whether a paste makes atoms in it (`ATOMS_TYPE`): a text area that
+    /// has atoms, or listens to them, or shows them. A plain one takes the
+    /// text alone, and its host need not read the type.
+    #[doc(hidden)]
+    pub fn takes_atoms(&self) -> bool {
+        self.hint.code().and_then(CodeHint::atoms).is_some() || self.editor.borrow().has_atoms()
+    }
+    /// Its atom codec, if it has one.
+    fn atom_codec(&self) -> Option<crate::editor_atom_clipboard::Codec> {
+        let atoms = self.hint.code()?.atoms()?;
+        atoms.codec.borrow().clone()
+    }
+    /// What goes on the clipboard beside its selection's text (`text`, from
+    /// byte `start`) for its atoms: `ATOMS_TYPE`'s JSON, or none.
+    fn copied_atoms(&self, text: &str, start: usize) -> Option<String> {
+        let e = self.editor.borrow();
+        if !e.has_atoms() {
+            return None;
+        }
+        let codec = self.atom_codec();
+        crate::editor_atom_clipboard::copied(text, start, e.atoms(), codec.as_deref())
+    }
+    /// `paste`, with the atoms the clipboard's `ATOMS_TYPE` (`atoms`) holds
+    /// made over the pasted text where it is that text: one undo step.
+    #[doc(hidden)]
+    pub fn paste_with_atoms(&self, text: &str, atoms: Option<&str>) {
+        let Some(json) = atoms.filter(|_| {
+            self.takes_atoms() && self.hint.gap().is_none_or(|gap| gap.at.get().is_none())
+        }) else {
+            return self.paste(text);
+        };
+        if self.is_read_only() {
+            return;
+        }
+        let text = normalize_text(text, self.multiline);
+        let codec = self.atom_codec();
+        let made = {
+            let e = self.editor.borrow();
+            crate::editor_atom_clipboard::pasted(&text, json, e.atoms(), codec.as_deref())
+        };
+        self.preferred_x.set(None);
+        self.editor.borrow_mut().insert_pasted_atoms(&text, made);
+        self.hint.value.write(&self.editor);
+        self.refresh();
+    }
+    /// Call `told` with the first line in view, from 1, whenever it changes
+    /// (an outline following the text), after the editor is drawn.
+    pub fn on_top_line(&self, told: impl FnMut(usize) + 'static) {
+        let code = self.hint.code_made();
+        *code.on_top_line.borrow_mut() = Some(Box::new(told));
+        code.top_line_listened.set(true);
+        code.top_line_told.set(None);
+        self.refresh();
+    }
+    /// Scroll line `line` (from 0) to `align` of the view, its caret and
+    /// selection left as they are; past the last line, the end.
+    pub fn scroll_to_line(&self, line: usize, align: crate::compose::RowAlign) {
+        let at = self.editor.borrow().line_start(line);
+        self.hint.reveal_at.set(Some((at, align)));
+        self.refresh();
+>>>>>>> v0.4.1
     }
     /// A colour behind the caret's row (a code editor's current line).
     pub fn set_current_line(&self, color: Option<Color>) {
@@ -521,25 +2558,35 @@ impl EditorHandle {
     pub fn set_typography(&self, color: Color, size: f32, font: FontStyle) {
         self.set_text_style(color, size, font, self.wrap.get());
     }
-    pub(crate) fn set_text_style(&self, color: Color, size: f32, mut font: FontStyle, wrap: bool) {
+    /// Whether it changed anything (false: the style it had).
+    pub(crate) fn set_text_style(
+        &self,
+        color: Color,
+        size: f32,
+        mut font: FontStyle,
+        wrap: bool,
+    ) -> bool {
         let wrap = wrap && self.multiline;
         let wrap_changed = self.wrap.replace(wrap) != wrap;
         font.weight = font.weight.clamp(1, 1000);
         let next = (color, size.max(1.), font);
         let previous = self.typography.borrow().clone();
         if previous == next && !wrap_changed {
-            return;
+            return false;
         }
         let metrics_changed = wrap_changed || previous.1 != next.1 || previous.2 != next.2;
         *self.typography.borrow_mut() = next;
         // A placeholder showing keeps its own colour: draw it again.
         if metrics_changed || self.hint.placeholder.borrow().is_some() {
             self.preferred_x.set(None);
-            self.refresh();
+            // A mount drawing this editor later draws it in this style.
+            if !input_draw_pending(self.node, &self.scene) {
+                self.refresh();
+            }
         } else {
             let mut scene = self.scene.borrow_mut();
             if !scene.contains(self.text) {
-                return;
+                return true;
             }
             if let NodeKind::Text {
                 text, font_size, ..
@@ -556,30 +2603,54 @@ impl EditorHandle {
             }
             scene.set_kind(self.caret, NodeKind::Rect(color));
         }
+        true
     }
-    fn refresh_if_resized(&self) {
+    /// Refresh it if its size changed; whether it did. `laid_out`: another
+    /// was refreshed in this step of the frame, which laid out all but what
+    /// its own draw dirtied, which the frame's next pass lays out.
+    // Inlined: both preparations (a frame's, one ahead of it) call it, and
+    // the frame's inlined it while it had the one caller.
+    #[inline(always)]
+    fn refresh_if_resized(&self, laid_out: bool) -> bool {
         let scene = self.scene.borrow();
         if !scene.contains(self.node) {
-            return;
+            return false;
         }
         let bounds = scene.bounds(self.node);
-        let next = (
-            Rect::new(0., 0., bounds.width, bounds.height),
-            scene.style(self.node),
-            scene.text_shaper_revision(),
-            scene.content_insets(self.node),
+        let style = scene.style(self.node);
+        let shaper = scene.text_shaper_revision();
+        let insets = scene.content_insets(self.node);
+        let scale = scene.pixel_scale();
+        let changed = self.geometry.borrow().as_ref().is_none_or(
+            |(prev_rect, prev_style, prev_shaper, prev_insets, prev_scale)| {
+                resized(
+                    (prev_rect.width, prev_rect.height),
+                    (bounds.width, bounds.height),
+                ) || *prev_style != style
+                    || *prev_shaper != shaper
+                    || *prev_insets != insets
+                    || *prev_scale != scale
+            },
         );
-        let changed = self.geometry.borrow().as_ref() != Some(&next);
         drop(scene);
         if changed {
             self.preferred_x.set(None);
+            self.hint.laid_out.set(laid_out);
             self.refresh();
         }
+        changed
     }
 
     /// Lay out and repaint the editor from its model again.
     pub fn refresh(&self) {
         (self.refresh)();
+    }
+    /// A mount set its options: the draw they held (`text_input_styled`)
+    /// happens now, once, unless the mount draws it later.
+    pub(crate) fn finish_mount(&self) {
+        if self.hint.mount_held.replace(0) == 2 && !input_draw_pending(self.node, &self.scene) {
+            self.refresh();
+        }
     }
     /// The selected text, for the clipboard; empty in a password field.
     pub fn copy(&self) -> String {
@@ -603,6 +2674,7 @@ impl EditorHandle {
         }
         text
     }
+<<<<<<< HEAD
     /// Keep what an input method is composing in it, committed to its value
     /// (focus leaving it does this); the host resets the input method.
     /// Whether the text changed.
@@ -613,11 +2685,130 @@ impl EditorHandle {
         self.hint.value.write(&self.editor);
         self.refresh();
         true
+||||||| d919995ea
+=======
+    /// Copy the selection to `platform`'s clipboard as the person would
+    /// (`Ui::copy_from`): what `View::on_copy` gives, else its text.
+    /// Whether the clipboard took it. (Pin line.)
+    #[doc(hidden)]
+    pub fn copy_to_clipboard(&self, ui: &Ui, platform: &crate::platform::PlatformService) -> bool {
+        ui.copy_from(self, false, |content| write_clipboard(platform, content))
+    }
+    /// Cut the selection to `platform`'s clipboard as the person would
+    /// (`Ui::copy_from`). Whether the clipboard took it. (Pin line.)
+    #[doc(hidden)]
+    pub fn cut_to_clipboard(&self, ui: &Ui, platform: &crate::platform::PlatformService) -> bool {
+        ui.copy_from(self, true, |content| write_clipboard(platform, content))
+    }
+    /// Replace the selection with `text`, as typed: what a text service
+    /// (Windows' emoji panel, dictation, touch keyboard) inserts. A
+    /// single-line editor joins its lines; a read-only one ignores it.
+    pub fn insert_text(&self, text: &str) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
+        self.preferred_x.set(None);
+        let composing = self.editor.borrow().preedit().is_some();
+        let changed = self
+            .editor
+            .borrow_mut()
+            .insert(&normalize_text(text, self.multiline));
+        self.edited(changed, composing);
+        changed
+    }
+    /// Replace the committed text in `range` (UTF-8 byte offsets) with
+    /// `text`, one undo step, the caret after it: an input method converting
+    /// text again, or correcting it. A read-only editor ignores it.
+    pub fn replace_text(&self, range: std::ops::Range<usize>, text: &str) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
+        self.preferred_x.set(None);
+        let composing = self.editor.borrow().preedit().is_some();
+        let changed = self
+            .editor
+            .borrow_mut()
+            .replace_range(range, &normalize_text(text, self.multiline));
+        self.edited(changed, composing);
+        changed
+    }
+    /// `replace_text`, the caret staying where typing left it: the system's
+    /// substitution of what was typed (`View::autocorrect`).
+    pub(crate) fn substitute(&self, range: std::ops::Range<usize>, text: &str) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
+        let changed = self
+            .editor
+            .borrow_mut()
+            .substitute(range, &normalize_text(text, self.multiline));
+        self.edited(changed, false);
+        changed
+    }
+    /// After an edit (`composing`: a composition showed before it): the
+    /// model told and the editor drawn again if its text changed, or drawn
+    /// again alone if only its composition ended (the same text put in).
+    fn edited(&self, changed: bool, composing: bool) {
+        if changed {
+            self.hint.value.write(&self.editor);
+            self.refresh();
+        } else if composing && self.editor.borrow().preedit().is_none() {
+            self.refresh();
+        }
+    }
+    /// Show `text` as the input method's composition at the selection, as
+    /// `TextEditor::set_preedit_clauses` does (empty clears it). A read-only
+    /// editor shows none.
+    pub fn set_composition(
+        &self,
+        text: &str,
+        cursor: Option<(usize, usize)>,
+        clauses: &[(std::ops::Range<usize>, crate::text_edit::ClauseStyle)],
+    ) {
+        if self.is_read_only() {
+            return;
+        }
+        self.editor
+            .borrow_mut()
+            .set_preedit_clauses(text, cursor, clauses);
+        self.refresh();
+    }
+    /// End the composition, inserting `text` (what the input method
+    /// committed) as typed. False when nothing changed.
+    pub fn commit_composition(&self, text: &str) -> bool {
+        if self.is_read_only() {
+            self.editor.borrow_mut().cancel_preedit();
+            return false;
+        }
+        let changed = self
+            .editor
+            .borrow_mut()
+            .commit_preedit(&normalize_text(text, self.multiline));
+        if changed {
+            self.hint.value.write(&self.editor);
+        }
+        self.refresh();
+        changed
+    }
+    /// Drop the composition, inserting nothing.
+    pub fn cancel_composition(&self) {
+        self.editor.borrow_mut().cancel_preedit();
+        self.refresh();
+>>>>>>> v0.4.1
     }
     /// Replace the selection with `text`, as the person pasting it would. A
     /// single-line editor joins its lines; a read-only one ignores it.
     pub fn paste(&self, text: &str) {
         if self.is_read_only() {
+            return;
+        }
+        if let Some(gap) = self.hint.gap()
+            && let Some(at) = gap.at.get()
+        {
+            gap.input(
+                at,
+                GapInput::Paste(normalize_text(text, self.multiline).into_owned()),
+            );
             return;
         }
         self.preferred_x.set(None);
@@ -628,7 +2819,57 @@ impl EditorHandle {
         self.hint.value.write(&self.editor);
         self.refresh();
     }
+    /// Undo its last step, as ⌘Z does; whether there was one to undo.
+    pub fn undo(&self) -> bool {
+        self.step(TextEditor::undo)
+    }
+    /// Redo the last step undone, as ⌘⇧Z does; whether there was one.
+    pub fn redo(&self) -> bool {
+        self.step(TextEditor::redo)
+    }
+    /// Run `edit` as its key would, a move extending the selection with
+    /// `extend` (a read-only field moves, never changes): whether the
+    /// selection or the text changed.
+    #[doc(hidden)]
+    pub fn edit(&self, edit: crate::text_edit::EditAction, extend: bool) -> bool {
+        if edit.changes_text() && self.is_read_only() {
+            return false;
+        }
+        if let Some(gap) = self.hint.gap() {
+            gap.go(None);
+        }
+        if !self.editor.borrow_mut().apply(edit, extend) {
+            return false;
+        }
+        self.position.set(TextPosition {
+            byte_offset: self.editor.borrow().selection().focus,
+            affinity: TextAffinity::After,
+        });
+        self.preferred_x.set(None);
+        if edit.changes_text() {
+            self.hint.value.write(&self.editor);
+        }
+        self.hint.reveal.set(true);
+        self.refresh();
+        true
+    }
+    fn step(&self, step: fn(&mut TextEditor) -> bool) -> bool {
+        if self.is_read_only() || !step(&mut self.editor.borrow_mut()) {
+            return false;
+        }
+        self.preferred_x.set(None);
+        self.hint.value.write(&self.editor);
+        self.hint.reveal.set(true);
+        self.refresh();
+        true
+    }
+    /// The byte the text has at `x`, `y` (the window's points): where a
+    /// click there would put the caret.
+    pub fn offset_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.hint.point.get().map(|point| point(x, y))
+    }
 }
+<<<<<<< HEAD
 /// How many layout passes run before sizes within [`SETTLED`] of what was published count as settled.
 const SETTLE_PASSES: usize = 8;
 /// Points: less than any display shows, and more than the float noise of a flex allocation.
@@ -641,6 +2882,185 @@ fn settled(was: f32, now: f32) -> bool {
 /// How a [`LayoutFeedbackError`] reads: hosts recognise it by this start and carry on with the last allocation rather
 /// than treating it as fatal.
 pub const LAYOUT_FEEDBACK: &str = "layout allocation did not settle";
+||||||| d919995ea
+=======
+/// What `View::on_paste` gives an editor: handed what the person pasted
+/// (none where the clipboard holds no text: an image, say), true if it took
+/// the paste.
+pub(crate) type PasteHook = Rc<dyn Fn(Option<&str>) -> bool>;
+/// A copy or a cut out of an editor, as `View::on_copy` hears it.
+/// (Pin line.)
+#[doc(hidden)]
+pub struct CopyRequest<'a> {
+    /// A cut: the selection goes once the clipboard has it.
+    pub cut: bool,
+    /// What is selected, in bytes of the editor's text.
+    pub range: std::ops::Range<usize>,
+    /// What is selected.
+    pub text: &'a str,
+}
+/// An Edit menu item that works on what has focus or is selected
+/// (`Ui::edit_command`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditCommand {
+    /// Copy the selection.
+    Copy,
+    /// Copy the selection, then delete it.
+    Cut,
+    /// Paste the clipboard's text in place of the selection.
+    Paste,
+    /// Select all the text there is to select.
+    SelectAll,
+}
+/// What goes on the clipboard: text, and HTML beside it where given, and
+/// types of the app's own beside them. (Pin line.)
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipboardContent {
+    pub text: String,
+    pub html: Option<String>,
+    /// MIME types of the app's own and their text
+    /// (`Platform::set_clipboard_typed`), in one change with the text and
+    /// HTML; none writes them as ever.
+    pub types: Vec<(String, String)>,
+}
+impl ClipboardContent {
+    /// `text`, with `html` beside it where given, and no types.
+    #[doc(hidden)]
+    pub fn new(text: String, html: Option<String>) -> Self {
+        Self {
+            text,
+            html,
+            types: Vec::new(),
+        }
+    }
+    /// Put it on `platform`'s clipboard: its types, where it has some, in
+    /// one change with the text and HTML; else the text, and the HTML
+    /// beside it, as ever. Whether the clipboard took it.
+    #[doc(hidden)]
+    pub fn write(self, platform: &dyn crate::platform::Platform) -> bool {
+        if !self.types.is_empty() {
+            return platform.set_clipboard_typed(self.text, self.html, &self.types);
+        }
+        match self.html {
+            Some(html) => platform.set_clipboard_rich_text(self.text, html),
+            None => platform.set_clipboard_text(self.text),
+        }
+    }
+}
+/// What `View::on_copy` gives an editor: what goes on the clipboard for a
+/// copy or a cut, or none for the selection's plain text.
+pub(crate) type CopyHook = Rc<dyn Fn(&CopyRequest) -> Option<ClipboardContent>>;
+/// A copy out of a selectable region (`View::selectable`), as its
+/// `View::on_selection_copy` hears it: the selection's text and HTML, as
+/// they would go on the clipboard, and the text nodes it spans, in order.
+/// (Pin line.)
+#[doc(hidden)]
+pub struct SelectionCopyRequest<'a> {
+    pub text: &'a str,
+    pub html: &'a str,
+    pub leaves: &'a [NodeId],
+    /// The rows of each virtual list it spans (`ui.list`), mounted or not,
+    /// in document order: a Select All over rows scrolled away names them.
+    pub rows: &'a [SelectedRows],
+    /// The region's node: the one `on_selection_copy` was given to.
+    pub region: NodeId,
+    /// The UI it is copied from, nothing of it borrowed: to read what the
+    /// leaves are in.
+    pub ui: &'a Ui,
+}
+/// A virtual list's rows a selection spans: the node holding its rows, and
+/// the first and last row's index (from 0).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectedRows {
+    pub list: NodeId,
+    pub first: usize,
+    pub last: usize,
+}
+/// What `View::on_selection_copy` gives a region: what goes on the
+/// clipboard, or none for the selection's own text and HTML.
+pub(crate) type SelectionCopyHook = Rc<dyn Fn(&SelectionCopyRequest) -> Option<ClipboardContent>>;
+/// `content` on `platform`'s clipboard (`ClipboardContent::write`).
+pub(crate) fn write_clipboard(
+    platform: &crate::platform::PlatformService,
+    content: ClipboardContent,
+) -> bool {
+    content.write(&*platform.0)
+}
+/// A text area's text, atoms and undo, as scripts edit it on every target
+/// (`NodeHandle::text_edits`): the desktop's `EditorHandle`, or a DOM text
+/// area with atoms over its own model. (Pin line.)
+#[doc(hidden)]
+pub trait TextEdits {
+    /// Its committed text.
+    fn text(&self) -> String;
+    /// Its atoms, by start.
+    fn atoms(&self) -> Vec<crate::text_edit::Atom>;
+    /// `EditorHandle::insert_atom`: `label` an atom over the selection or
+    /// `range` (bytes), one undo step; its id, or none.
+    fn insert_atom(
+        &self,
+        label: &str,
+        range: Option<std::ops::Range<usize>>,
+        wash: Option<Color>,
+        payload: Option<std::sync::Arc<dyn crate::text_edit::AtomPayload>>,
+    ) -> Option<u64>;
+    /// What a reader reads for atom `id` (`Atom::name`); whether it has it.
+    fn set_atom_name(&self, id: u64, name: Option<std::sync::Arc<str>>) -> bool;
+    /// Undo its last step; whether there was one.
+    fn undo(&self) -> bool;
+    /// Redo the last step undone; whether there was one.
+    fn redo(&self) -> bool;
+    fn can_undo(&self) -> bool;
+    fn can_redo(&self) -> bool;
+}
+impl TextEdits for EditorHandle {
+    fn text(&self) -> String {
+        self.editor.borrow().text().into_owned()
+    }
+    fn atoms(&self) -> Vec<crate::text_edit::Atom> {
+        EditorHandle::atoms(self)
+    }
+    fn insert_atom(
+        &self,
+        label: &str,
+        range: Option<std::ops::Range<usize>>,
+        wash: Option<Color>,
+        payload: Option<std::sync::Arc<dyn crate::text_edit::AtomPayload>>,
+    ) -> Option<u64> {
+        EditorHandle::insert_atom(self, label, range, wash, payload)
+    }
+    fn set_atom_name(&self, id: u64, name: Option<std::sync::Arc<str>>) -> bool {
+        EditorHandle::set_atom_name(self, id, name)
+    }
+    fn undo(&self) -> bool {
+        EditorHandle::undo(self)
+    }
+    fn redo(&self) -> bool {
+        EditorHandle::redo(self)
+    }
+    fn can_undo(&self) -> bool {
+        self.editor.borrow().can_undo()
+    }
+    fn can_redo(&self) -> bool {
+        self.editor.borrow().can_redo()
+    }
+}
+/// The layout and notification passes a frame takes to settle.
+const LAYOUT_PASSES: usize = 64;
+/// How much of a point a size or a position may differ by and be the same
+/// (`resized`, `moved`).
+const SIZE_NOISE: f32 = 1. / 1024.;
+/// The passes it takes once layout has failed to settle
+/// (`Ui::contain_layout_feedback`): each change is tried again, cheaply.
+const RETRY_LAYOUT_PASSES: usize = 16;
+/// Marks a geometry revision (`UiStorage::bounds_geometry_revision`) that a
+/// preparation ahead of the frame's settled on but left its observations
+/// of to the frame's. Revisions count from zero by one: none reaches it.
+const SEEN_AHEAD: u64 = 1 << 63;
+>>>>>>> v0.4.1
 /// Layout notifications repeatedly changed their own allocation without settling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayoutFeedbackError {
@@ -698,6 +3118,25 @@ impl Drop for FramePreparationGuard<'_> {
     }
 }
 
+/// A menu's own scroller (`compose_menu_scroll`), kept with its viewport
+/// (`Ui::retain`) for `Ui::scroll_report`: its offset, and its viewport's
+/// and content's sizes.
+pub(crate) struct MenuScroll {
+    pub offset: Signal<f32>,
+    pub size: Signal<(f32, f32)>,
+    pub extent: Signal<(f32, f32)>,
+}
+
+/// An open popup: where its window is, in window coordinates, and what it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)]
+pub struct PopupInfo {
+    /// Its window's rectangle.
+    pub rect: Rect,
+    /// A menu, a popover or a tooltip, if it says.
+    pub role: Option<crate::scene::PopupRole>,
+}
+
 /// One retained document. Application code keeps returned node IDs as stable widget handles.
 pub struct Ui {
     /// The reactive runtime its signals and effects live in.
@@ -746,9 +3185,58 @@ fn memchr_count(byte: u8, bytes: &[u8]) -> usize {
     bytes.iter().filter(|&&b| b == byte).count()
 }
 
+/// A focused field's caret bar at (`cx`, `cy`) in its text, `width` wide:
+/// centred on its place, as Blink's (`caret_left -= caret_width / 2`), no
+/// further back than the line's start, on a whole device pixel of the
+/// line's box (`ClampAndRound`): the text's own, plus how far an aligned
+/// line lies into the field (its lead, a negative `scroll`), as Blink's
+/// line offset is in the caret's rect before it rounds (a right-to-left
+/// field's caret a device pixel from the text's start at 2x and 1.25x
+/// otherwise). A gap's bar as it is placed; within the field's `inner`
+/// width (Blink's clamp: a right-aligned line's start keeps its bar inside),
+/// moved by its `scroll` unless it wraps; then on whole device pixels where it
+/// lies, as Blink's caret rect is (placed by its translation, which paint
+/// adds unsnapped). Out of line: one field a window has focused, so every
+/// other's draw runs none of it.
+#[cold]
+#[inline(never)]
+fn place_caret(
+    scene: &Scene,
+    caret: NodeId,
+    (cx, cy): (f32, f32),
+    width: f32,
+    gap: bool,
+    (inner, wraps): (f32, bool),
+    scroll: (f32, f32),
+) -> Transform {
+    let lead = match wraps {
+        true => 0.,
+        false => (-scroll.0).max(0.),
+    };
+    let left = match gap {
+        true => cx,
+        // Rounded, then no further back than the line's start.
+        false => {
+            crate::scene::device_pixel(cx - width / 2. + lead, scene.pixel_scale()).max(0.) - lead
+        }
+    };
+    let at = Transform {
+        x: match wraps {
+            true => left,
+            false => left - scroll.0,
+        }
+        .min((inner - width).max(0.)),
+        y: cy - scroll.1,
+    };
+    scene.translation_on_pixels(caret, at)
+}
+
 /// An editor's text style as its text shows: `Start` is its right when the
 /// editor runs right to left. Its inner nodes lay out left to right (they
 /// are placed from this layout), so the scene doesn't resolve it for them.
+/// A normal line is the scene's at its pixel scale (`LineHeight::normal_at`),
+/// as its text node's is: the caret and the line's centre in a field are
+/// placed from this layout.
 fn editor_font<'a>(
     scene: &Scene,
     node: NodeId,
@@ -756,55 +3244,35 @@ fn editor_font<'a>(
 ) -> std::borrow::Cow<'a, FontStyle> {
     use crate::text_layout::TextAlign;
     let rtl = || scene.contains(node) && scene.direction(node) == crate::scene::Direction::Rtl;
+    let scale = scene.pixel_scale();
     let align = match font.align {
         TextAlign::Start if rtl() => TextAlign::Right,
         TextAlign::End if rtl() => TextAlign::Left,
         TextAlign::End => TextAlign::Right,
-        _ => return std::borrow::Cow::Borrowed(font),
+        // A normal line at 1x (or no scale) is the font's own.
+        _ if !(font.line_height.is_normal() && scale > 0. && scale != 1.) => {
+            return std::borrow::Cow::Borrowed(font);
+        }
+        align => align,
     };
-    std::borrow::Cow::Owned(FontStyle {
+    std::borrow::Cow::Owned(editor_font_as(font, align, scale))
+}
+/// `font` aligned to `align`, a normal line at `scale` (`editor_font`): out
+/// of line, as most editors' fonts are their own.
+#[cold]
+#[inline(never)]
+fn editor_font_as(font: &FontStyle, align: crate::text_layout::TextAlign, scale: f32) -> FontStyle {
+    FontStyle {
         align,
+        line_height: if font.line_height.is_normal() {
+            crate::text_layout::LineHeight::normal_at(scale)
+        } else {
+            font.line_height
+        },
         ..font.clone()
-    })
+    }
 }
 
-/// `line` in runs of the colours `colors` give it, the rest `color`: a
-/// highlighted line (`None` if it has none to give).
-fn line_runs(
-    line: &str,
-    colors: &LineColors,
-    color: Color,
-    size: f32,
-    font: &FontStyle,
-) -> Option<crate::rich_text::RichText> {
-    if line.is_empty() {
-        return None;
-    }
-    let run = |range: std::ops::Range<usize>, color| crate::rich_text::TextRun {
-        range,
-        font: font.clone(),
-        font_size: size,
-        color,
-        ..Default::default()
-    };
-    let mut runs = Vec::with_capacity(colors.len() * 2 + 1);
-    let mut at = 0;
-    for (range, shade) in colors {
-        let start = range.start.max(at);
-        if start >= range.end {
-            continue;
-        }
-        if start > at {
-            runs.push(run(at..start, color));
-        }
-        runs.push(run(start..range.end, *shade));
-        at = range.end;
-    }
-    if at < line.len() {
-        runs.push(run(at..line.len(), color));
-    }
-    crate::rich_text::RichText::new(line, runs).ok()
-}
 /// A long text's layout by its lines, the editor's last if the text is the
 /// same.
 #[allow(clippy::too_many_arguments)]
@@ -824,8 +3292,186 @@ fn long_layout(
         width,
         font,
         scene.text_shaper_revision(),
-        || scene.line_shaper(size, font),
+        || (scene.line_shaper(size, font), scene.rich_line_shaper()),
     )
+}
+/// Where the boundary before line `n` of `text` lies in `layout`: the top
+/// of that line, or the bottom of the last for `n` past it.
+fn gap_boundary_y(layout: &dyn TextLayout, text: &str, n: usize) -> f32 {
+    match crate::editor_gap::line_start(text, n) {
+        Some(start) => {
+            layout
+                .caret_position(TextPosition {
+                    byte_offset: start,
+                    affinity: TextAffinity::After,
+                })
+                .y
+        }
+        None => {
+            let end = layout.caret_position(TextPosition {
+                byte_offset: text.len(),
+                affinity: TextAffinity::Before,
+            });
+            end.y + end.height
+        }
+    }
+}
+/// What a text area's gap cursor does with `event` (`EditorHandle::set_gaps`):
+/// the caret at a gap takes the arrows out of it and what is typed (to the
+/// app); the arrows or a press beside a boundary the app allows take it in.
+/// True if the event was its. `layout` lays the text out; `point` turns a
+/// press's point into the text's.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn gap_event(
+    gap: &crate::editor_gap::GapHint,
+    event: &InputEvent,
+    editor: &RefCell<TextEditor>,
+    position: &Cell<TextPosition>,
+    layout: &dyn Fn(&TextEditor) -> Rc<dyn TextLayout>,
+    point: &dyn Fn(f32, f32) -> (f32, f32),
+    single_press: bool,
+) -> bool {
+    use crate::editor_gap::{line_end, line_of, line_start};
+    let at = gap.at.get();
+    match event {
+        InputEvent::KeyDown { key, modifiers, .. } => {
+            let arrow = matches!(
+                key,
+                Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown
+            );
+            let back = matches!(key, Key::ArrowLeft | Key::ArrowUp);
+            if let Some(n) = at {
+                match key {
+                    // Out, to the text beside it; at the text's very start or
+                    // end it stays.
+                    _ if arrow => {
+                        let to = {
+                            let e = editor.borrow();
+                            let text = e.text();
+                            match back {
+                                true => n.checked_sub(1).and_then(|m| line_end(&text, m)),
+                                false => line_start(&text, n),
+                            }
+                        };
+                        if let Some(to) = to {
+                            let focus = {
+                                let mut e = editor.borrow_mut();
+                                e.set_selection(to, to);
+                                e.selection().focus
+                            };
+                            position.set(TextPosition {
+                                byte_offset: focus,
+                                affinity: TextAffinity::After,
+                            });
+                            gap.go(None);
+                        }
+                    }
+                    Key::Enter => gap.input(n, GapInput::Enter),
+                    Key::Backspace => gap.input(n, GapInput::Delete { backward: true }),
+                    Key::Delete => gap.input(n, GapInput::Delete { backward: false }),
+                    // Moving by more leaves the gap, from the caret it had.
+                    Key::Home | Key::End | Key::PageUp | Key::PageDown => {
+                        gap.go(None);
+                        return false;
+                    }
+                    _ => return false,
+                }
+                return true;
+            }
+            if !arrow || modifiers.shift || modifiers.meta || modifiers.control || modifiers.alt {
+                return false;
+            }
+            // In, from the edge of the line beside the boundary.
+            let target = {
+                let e = editor.borrow();
+                let selection = e.selection();
+                if !selection.range().is_empty() {
+                    return false;
+                }
+                let (text, focus) = (e.text(), selection.focus);
+                let line = line_of(&text, focus);
+                let (Some(start), Some(end)) = (line_start(&text, line), line_end(&text, line))
+                else {
+                    return false;
+                };
+                match key {
+                    Key::ArrowLeft => (focus == start).then_some((line, GapDir::Left)),
+                    Key::ArrowRight => (focus == end).then_some((line + 1, GapDir::Right)),
+                    _ => {
+                        // Up from its first row, down from its last.
+                        let layout = layout(&e);
+                        let shown = position.get();
+                        let current = match shown.byte_offset == focus {
+                            true => shown,
+                            false => TextPosition {
+                                byte_offset: focus,
+                                affinity: TextAffinity::After,
+                            },
+                        };
+                        let edge = TextPosition {
+                            byte_offset: if back { start } else { end },
+                            affinity: if back {
+                                TextAffinity::After
+                            } else {
+                                TextAffinity::Before
+                            },
+                        };
+                        let row = |p| layout.caret_position(p).y;
+                        ((row(current) - row(edge)).abs() < 0.5).then_some(if back {
+                            (line, GapDir::Up)
+                        } else {
+                            (line + 1, GapDir::Down)
+                        })
+                    }
+                }
+            };
+            match target {
+                Some((n, dir)) if gap.allows(n, dir) => {
+                    gap.go(Some(n));
+                    true
+                }
+                _ => false,
+            }
+        }
+        InputEvent::Text(text) | InputEvent::ImeCommit(text) => match at {
+            Some(n) => {
+                gap.input(n, GapInput::Text(text.clone()));
+                true
+            }
+            None => false,
+        },
+        InputEvent::PointerDown {
+            x,
+            y,
+            button: PointerButton::Primary,
+        } => {
+            // A press on a boundary the app allows (a line's top or bottom,
+            // within a few points): the caret goes into its gap.
+            let pressed = single_press.then(|| {
+                let (x, y) = point(*x, *y);
+                let e = editor.borrow();
+                let layout = layout(&e);
+                let text = e.text();
+                let line = line_of(&text, layout.hit_position(x, y).byte_offset);
+                [line, line + 1].into_iter().find(|&n| {
+                    (y - gap_boundary_y(&*layout, &text, n)).abs() <= crate::editor_gap::PRESS_SLOP
+                })
+            });
+            match pressed.flatten() {
+                Some(n) if gap.allows(n, GapDir::Press) => {
+                    gap.go(Some(n));
+                    true
+                }
+                _ => {
+                    gap.go(None);
+                    false
+                }
+            }
+        }
+        _ => false,
+    }
 }
 /// `e`'s committed text laid out (`editor_layout`): a long one by its
 /// lines, from the chunks it shares, known by its revision (a pointer's
@@ -843,7 +3489,8 @@ fn committed_layout(
     let lines = storage.upgrade().and_then(|s| {
         let editors = s.editors.borrow();
         let hint = &editors.get(&node)?.hint;
-        (e.long_text().is_some() || hint.highlighted()).then(|| hint.line_cache())
+        (e.long_text().is_some() || (hint.lines && e.text().contains('\n')) || hint.highlighted())
+            .then(|| hint.line_cache())
     });
     match lines {
         Some(lines) => {
@@ -982,6 +3629,8 @@ impl EditorDrag {
 }
 /// The host's picture of a region of what the window last showed.
 type Snapshotter = Rc<dyn Fn(Rect, u32) -> Option<std::sync::Arc<crate::image::ImageData>>>;
+type PopupSnapshotter =
+    Rc<dyn Fn(NodeId, Rect, u32) -> Option<std::sync::Arc<crate::image::ImageData>>>;
 /// The host's recorder and player of wheel input (`Ui::on_wheel_tape`).
 type WheelTaper = Rc<dyn Fn(WheelTape) -> Result<String, String>>;
 /// What devtools ask of the host's wheel input (`Ui::wheel_tape`): to record
@@ -996,6 +3645,25 @@ pub enum WheelTape {
     /// Play `tape` back, its events at their times, at `at` (in points).
     Play { tape: String, at: (f32, f32) },
 }
+/// An observed node's bounds (`observe_bounds`) or visibility
+/// (`observe_visibility`), and what of the work behind it holds while only
+/// scroll content moves (`Scene::world_bounds_kept`,
+/// `Scene::shows_within_kept`): kept from one scroll's frame to the next,
+/// in the entry itself (a box of its own made every observed node mounted
+/// allocate), going with the observation.
+struct Observed<T, K> {
+    signal: Signal<T>,
+    kept: Cell<Option<K>>,
+}
+impl<T, K> Observed<T, K> {
+    fn new(signal: Signal<T>) -> Self {
+        Self {
+            signal,
+            kept: Cell::new(None),
+        }
+    }
+}
+
 pub(crate) struct UiStorage {
     runtime: Runtime,
     pub(crate) themes: Rc<Themes>,
@@ -1003,6 +3671,10 @@ pub(crate) struct UiStorage {
     mount_theme: RefCell<Option<Rc<ThemeScope>>>,
     text_geometry_revision: Signal<u64>,
     presented: Signal<bool>,
+    /// Whether the window is the active one, as a signal, made the first
+    /// time something observes it (`Ui::observe_window_active`): an app
+    /// that never does pays nothing. The selection keeps the flag itself.
+    window_active: RefCell<Option<Signal<bool>>>,
     /// Where popups may show (`Ui::set_popup_screens`).
     popup_screens: Signal<Vec<Rect>>,
     /// The sizes the platform cut popups to, by their roots
@@ -1014,12 +3686,27 @@ pub(crate) struct UiStorage {
     /// Open signals of anchored popups, by their popup roots
     /// (`Ui::dismiss_popups`).
     popups: RefCell<Vec<(NodeId, Signal<bool>)>>,
+    /// What each of those is (`register_popup`).
+    popup_kinds: RefCell<Vec<(NodeId, crate::scene::PopupRole)>>,
+    /// Portals' owners and overlays, in the order they mounted (`Ui::portals`).
+    portals: RefCell<Vec<(NodeId, NodeId)>>,
+    /// The context menu opened last: the node it took the focus from, and
+    /// whether it shows. An editor it took the focus from keeps its
+    /// selection drawn while it does.
+    context_menu: RefCell<Option<(NodeId, Signal<bool>)>>,
     /// The host's hook for a popup about to open (`Ui::on_popup_soon`), and
     /// whether it was called and not yet heard (`popup_soon_heard`).
     popup_soon: RefCell<Option<Rc<dyn Fn()>>>,
     popup_soon_sent: Cell<bool>,
     /// The host's way to picture what the window last showed (`Ui::on_snapshot`).
     snapshotter: RefCell<Option<Snapshotter>>,
+    popup_snapshotter: RefCell<Option<PopupSnapshotter>>,
+    /// Until when the host shows no new frame (`Ui::hold_frames`).
+    pub(crate) frames_held: Cell<Option<Instant>>,
+    /// The first hold since the host drew a frame (`Ui::held_frame_drawn`).
+    pub(crate) held_since: Cell<Option<Instant>>,
+    /// Whether the host has drawn one: none is held before.
+    pub(crate) frame_drawn: Cell<bool>,
     /// The window's zoom (`zoom`), 1 at 100%.
     pub(crate) zoom: Cell<f64>,
     /// The app turned zoom off (`set_zoomable`).
@@ -1028,10 +3715,17 @@ pub(crate) struct UiStorage {
     pub(crate) zoom_host: RefCell<Vec<Rc<dyn Fn()>>>,
     /// A Control-wheel's notches short of a whole one (`zoom_wheel`).
     pub(crate) zoom_wheel: Cell<f32>,
+    /// Nodes kept at their own size whatever zooms are around them
+    /// (`Ui::set_zoom_fixed`).
+    pub(crate) fixed_zooms: RefCell<Vec<NodeId>>,
     /// The host's wheel recorder and player (`Ui::on_wheel_tape`).
     wheel_taper: RefCell<Option<WheelTaper>>,
     /// The display's refresh period (`Ui::set_refresh_interval`).
     refresh_interval: Cell<std::time::Duration>,
+    /// When the most recent non-zero wheel/trackpad scroll event was dispatched;
+    /// cleared on clicks/key presses so explicit toggles still animate smoothly
+    /// while virtualized height corrections during scroll snap cleanly.
+    last_scroll_at: Cell<Option<Instant>>,
     /// The host shows drag previews in windows of their own (`set_popup_previews`).
     popup_previews: Cell<bool>,
     pub(crate) scene: Rc<RefCell<Scene>>,
@@ -1044,25 +3738,84 @@ pub(crate) struct UiStorage {
     dying: RefCell<std::collections::VecDeque<NodeId>>,
     /// A large subtree was removed since the last frame was prepared.
     removed: Cell<bool>,
+    /// What spare time is for (`crate::spare`).
+    spare: crate::spare::SpareWork,
     editors: RefCell<crate::scene::NodeMap<EditorHandle>>,
+    /// Subtrees moved rather than built again (`compose::portable`).
+    pub(crate) portables: crate::portable::Portables,
+    /// What takes a person's paste, for the few editors asked to (`View::on_paste`).
+    paste_hooks: RefCell<crate::scene::NodeMap<PasteHook>>,
+    /// What decides what a copy or cut puts on the clipboard, for the few
+    /// editors asked to (`View::on_copy`).
+    copy_hooks: RefCell<crate::scene::NodeMap<CopyHook>>,
     editor_layout: RefCell<Option<EditorLayoutEntry>>,
     editor_layout_revision: Cell<Option<u64>>,
+    /// The geometry revision observed bounds and visibility were last
+    /// gathered at, or (`SEEN_AHEAD`) one a preparation ahead of the frame
+    /// settled on, owed to the frame's; `None`: gather at the next.
     bounds_geometry_revision: Cell<Option<u64>>,
     preparing_frame: Cell<bool>,
+    /// A host keeps going past layout that doesn't settle
+    /// (`Ui::contain_layout_feedback`).
+    contains_layout: Cell<bool>,
+    /// Layout that didn't settle, held as it was: the scene's layout and
+    /// geometry revisions then (`Ui::hold_layout`).
+    unsettled: Cell<Option<(u64, u64)>>,
     /// Where focus falls once the frame settles, if nothing took it: the
     /// nearest focusable ancestor of a removed focused node (`Ui::remove`).
     refocus: Cell<Option<NodeId>>,
+    /// Focus to find again in what replaced the subtree it was in, once the
+    /// frame settles (`switch_keeping_focus`): the new subtree's root, and
+    /// where focus was.
+    refocus_trail: RefCell<Option<Box<(NodeId, Refocus)>>>,
+    /// Tab going on into a list's row, while the key is handled
+    /// (`tab_into_next_row`).
+    row_focus: Cell<Option<RowFocus>>,
     content_sizes: RefCell<crate::scene::NodeMap<Signal<(f32, f32)>>>,
+    /// Bumped as any of those is published resized, once a measured list asks
+    /// for it (`Ui::content_size_revision`).
+    content_revision: RefCell<Option<Signal<u64>>>,
     /// Nodes' laid-out sizes (`observe_size`): read only when layout runs.
     observed_sizes: RefCell<crate::scene::NodeMap<Signal<(f32, f32)>>>,
+<<<<<<< HEAD
     observed_bounds: RefCell<crate::scene::NodeMap<Signal<Rect>>>,
     observed_visibility: RefCell<crate::scene::NodeMap<Signal<bool>>>,
     moved_above: RefCell<MovedAbove>,
+||||||| d919995ea
+    observed_bounds: RefCell<crate::scene::NodeMap<Signal<Rect>>>,
+    observed_visibility: RefCell<crate::scene::NodeMap<Signal<bool>>>,
+=======
+    observed_bounds: RefCell<crate::scene::NodeMap<Observed<Rect, crate::scene::ScrollAnchor>>>,
+    observed_visibility: RefCell<crate::scene::NodeMap<Observed<bool, crate::scene::ShownAnchor>>>,
+    /// Of those, the ones observed since the frame last told them: a
+    /// preparation ahead of the frame's (spare time building rows) tells
+    /// these alone (`prepare_frame_once`), so a row built ahead knows
+    /// whether it is near the view by the frame that shows it.
+    fresh_visibility: RefCell<Vec<NodeId>>,
+    /// Of those, the ones that count as shown within a margin of the view
+    /// (`observe_visibility_within`): only nodes asked so are here.
+    visibility_margins: RefCell<crate::scene::NodeMap<f32>>,
+    /// How many nodes were observed when those margins were last checked
+    /// against them (`forget_unobserved_margins`): fewer since, one went.
+    margins_checked: Cell<usize>,
+    /// Scroll views' insets kept clear scrolling into view
+    /// (`set_scroll_padding`).
+    scroll_padding: RefCell<crate::scene::NodeMap<crate::scene::Insets>>,
+>>>>>>> v0.4.1
     /// Run once after the next frame preparation's layout.
     after_layout: RefCell<Vec<Box<dyn FnOnce()>>>,
+<<<<<<< HEAD
     after_settled: RefCell<Vec<Box<dyn FnOnce()>>>,
+||||||| d919995ea
+=======
+    /// The open popups' windows, once something observes them
+    /// (`Ui::observe_popups`).
+    popups_observed: RefCell<Option<Signal<Vec<PopupInfo>>>>,
+>>>>>>> v0.4.1
     /// Run after every layout pass that changes the layout, by owning node.
     layout_listeners: RefCell<crate::scene::NodeMap<Vec<LayoutListener>>>,
+    /// Boxes views' container queries read (`View::container`).
+    pub(crate) containers: RefCell<crate::scene::NodeMap<crate::container_query::Container>>,
     mount_initialization: RefCell<Option<Rc<MountInitialization>>>,
     /// Views mounting now, nested (`Ui::mounting`).
     mounting: Cell<u32>,
@@ -1086,11 +3839,19 @@ pub(crate) struct UiStorage {
     pub(crate) find_off: Cell<bool>,
     /// Virtual lists' rows' indices from their places, by list.
     pub(crate) list_rows: RefCell<std::collections::HashMap<NodeId, crate::find::RowIndex>>,
+    /// How far a wheel's line scrolls each list, by its root: a row's height.
+    pub(crate) wheel_lines: RefCell<std::collections::HashMap<NodeId, f32>>,
     /// What the last primary press went to: the keyboard scrolls the scroll
     /// view around it (`scroll_keys`).
     last_pressed: Cell<Option<NodeId>>,
     /// Elastic scrolling (`Ui::set_elastic_scrolling`): off, never read.
     elastic: RefCell<crate::elastic::State>,
+    /// Scroll views that page (`View::paging`): none, never more than a look.
+    paging: RefCell<crate::paging::State>,
+    /// Scroll views easing to where `NodeHandle::scroll_into_view` asked.
+    scroll_reveals: RefCell<crate::scroll_reveal::State>,
+    /// A scroll view a drag holds near its edge scrolling.
+    drag_scroll: RefCell<crate::drag_scroll::State>,
     /// Scrollbars hide until their view scrolls (`Ui::set_overlay_scrollbars`).
     overlay_scrollbars: Signal<bool>,
     /// Editors' caret width in points (`Ui::set_caret_width`).
@@ -1101,16 +3862,45 @@ pub(crate) struct UiStorage {
     caret_glide: Rc<crate::caret_glide::Glide>,
     /// Assistive technology reads the semantics (`Ui::set_assistive_technology`).
     assistive: Signal<bool>,
+<<<<<<< HEAD
     /// What the trackpad is doing (`Ui::trackpad`): the runtime's, shared
     /// with its other windows.
     trackpad: Signal<Option<crate::input::Trackpad>>,
+||||||| d919995ea
+=======
+    /// The scene's pixel scale as frames last found it (`Ui::pixel_scale`),
+    /// and the same in a cell: what a frame compares, borrowing nothing.
+    pixel_scale: Signal<f32>,
+    pixel_scale_seen: Cell<f32>,
+    /// Text nodes whose labels (and the buttons they name) wait for
+    /// assistive technology: changed while none read the semantics.
+    pending_labels: RefCell<crate::scene::NodeMap<()>>,
+    /// At how many pending labels the removed nodes' are dropped: twice as
+    /// many as were left last time, so they stay as many as text nodes live.
+    pending_prune: Cell<usize>,
+    /// `assistive`'s value, read where a text changes (`defer_label`).
+    listening: Cell<bool>,
+>>>>>>> v0.4.1
     /// Overlay scrollbars shown, to fade once their view stops scrolling.
     scrollbar_fades: RefCell<Vec<std::rc::Weak<crate::compose_scrollbar::Fade>>>,
+    /// Scroll views' and lists' own scrollbar styles, by the node their bar
+    /// mounts on, until it does (`View::scrollbar_style`).
+    scrollbar_styles:
+        RefCell<rustc_hash::FxHashMap<NodeId, Rc<crate::compose_scrollbar::ScrollbarStyle>>>,
+    /// The style of the scroll view or list opening now, until its node is
+    /// known (`compose::hold_scrollbar_style`).
+    held_scrollbar_style: RefCell<Option<Rc<crate::compose_scrollbar::ScrollbarStyle>>>,
     /// Input is being dispatched: what scrolls now, the user scrolled.
     dispatching: Cell<bool>,
+<<<<<<< HEAD
     /// When the input a coming frame answers last arrived, and whether it
     /// asks to draw at once (`input_stamp_of`, `Ui::last_input_stamp`).
     input_stamp: Cell<Option<(Instant, bool)>>,
+||||||| d919995ea
+=======
+    /// A platform's wheel is being dispatched (`Ui::wheel_in_window`).
+    wheel_in_window: Cell<bool>,
+>>>>>>> v0.4.1
     /// What hears every event the document gets (`Ui::on_document_event`):
     /// usually nothing.
     document_listeners: RefCell<Vec<(u64, DocumentListener)>>,
@@ -1150,6 +3940,10 @@ pub struct WeakUi {
     storage: Weak<UiStorage>,
 }
 impl WeakUi {
+    /// Whether `other` is the same `Ui`'s (a window's, as nodes are).
+    pub(crate) fn same(&self, other: &WeakUi) -> bool {
+        Weak::ptr_eq(&self.storage, &other.storage)
+    }
     /// The `Ui`, if it still exists.
     pub fn upgrade(&self) -> Option<Ui> {
         self.storage.upgrade().map(Ui::from_storage)
@@ -1234,7 +4028,7 @@ impl Drop for InitialBindingGuard {
         // User resource destructors can mount new siblings during cleanup.
         // They must not inherit the failed initialization scope.
         drop(self.scope.take());
-        if !self.completed && std::thread::panicking() {
+        if !self.completed && crate::reactive::unwinding() {
             self.token.fail();
         }
     }
@@ -1280,6 +4074,99 @@ fn input_stamp_of(event: &InputEvent) -> Option<bool> {
     })
 }
 impl Ui {
+    /// The interface's lines of a memory report: its scene's, its reactive
+    /// runtime's, its semantics', and what it keeps per node beside them
+    /// (effects, input bindings and resources each node owns; editors,
+    /// observers and listeners). Worked out only as a report asks.
+    #[cold]
+    pub fn memory(&self, report: &mut crate::memory::Report) {
+        use crate::memory::{map_bytes, vec_bytes};
+        self.scene.borrow().memory(report);
+        self.runtime.memory(report);
+        self.input.memory(report);
+        if let Ok(semantics) = self.semantics.try_borrow() {
+            semantics.memory(report);
+        }
+        let storage = &self.storage;
+        let Ok(owned) = storage.owned.try_borrow() else {
+            return;
+        };
+        let held: usize = owned
+            .values()
+            .map(|owned| {
+                let effects = if owned.effects.spilled() {
+                    owned.effects.capacity() * size_of::<Effect>()
+                } else {
+                    0
+                };
+                effects
+                    + vec_bytes(&owned.bindings)
+                    + vec_bytes(&owned.resources)
+                    + owned
+                        .resources
+                        .iter()
+                        .map(|resource| size_of_val(&**resource))
+                        .sum::<usize>()
+            })
+            .sum();
+        report.add(
+            "interface",
+            "what nodes own",
+            Some(owned.len()),
+            Some(map_bytes(&owned) + held),
+        );
+        let listeners = storage
+            .layout_listeners
+            .try_borrow()
+            .map_or(0, |listeners| {
+                map_bytes(&listeners) + listeners.values().map(vec_bytes).sum::<usize>()
+            });
+        let tables = storage.editors.try_borrow().map_or(0, |m| map_bytes(&m))
+            + storage
+                .paste_hooks
+                .try_borrow()
+                .map_or(0, |m| map_bytes(&m))
+            + storage
+                .content_sizes
+                .try_borrow()
+                .map_or(0, |m| map_bytes(&m))
+            + storage
+                .observed_sizes
+                .try_borrow()
+                .map_or(0, |m| map_bytes(&m))
+            + storage
+                .observed_bounds
+                .try_borrow()
+                .map_or(0, |m| map_bytes(&m))
+            + storage
+                .observed_visibility
+                .try_borrow()
+                .map_or(0, |m| map_bytes(&m))
+            + storage
+                .visibility_margins
+                .try_borrow()
+                .map_or(0, |m| map_bytes(&m))
+            + storage
+                .scroll_padding
+                .try_borrow()
+                .map_or(0, |m| map_bytes(&m))
+            + storage.containers.try_borrow().map_or(0, |m| map_bytes(&m))
+            + storage
+                .list_reveals
+                .try_borrow()
+                .map_or(0, |m| map_bytes(&m))
+            + storage.list_rows.try_borrow().map_or(0, |m| map_bytes(&m))
+            + storage
+                .wheel_lines
+                .try_borrow()
+                .map_or(0, |m| map_bytes(&m))
+            + storage
+                .pending_labels
+                .try_borrow()
+                .map_or(0, |m| map_bytes(&m))
+            + listeners;
+        report.add("interface", "tables", None, Some(tables));
+    }
     /// A `width` by `height` document on a runtime of its own.
     pub fn new(width: f32, height: f32) -> Self {
         Self::with_runtime(Runtime::new(), width, height)
@@ -1288,30 +4175,54 @@ impl Ui {
     /// windows share one, so the state one shows the others follow (a
     /// settings window's switch, every window's theme).
     pub fn with_runtime(runtime: Runtime, width: f32, height: f32) -> Self {
+        // `ZGX_ASSISTIVE=0`: headless as a desktop starts, no reader (the
+        // gate's scenes, which measure what users get).
+        let listening = crate::env::var_os("ZGX_ASSISTIVE").is_none_or(|v| v != "0");
         let storage = Rc::new(UiStorage {
             themes: Themes::of(&runtime),
             mount_theme: RefCell::new(None),
             text_geometry_revision: runtime.signal(0),
             presented: runtime.signal(true),
+            window_active: RefCell::default(),
             overlay_scrollbars: runtime.signal(false),
             caret_width: Rc::new(Cell::new(1.)),
             caret_blink: Rc::default(),
+<<<<<<< HEAD
             caret_glide: Rc::default(),
             assistive: runtime.signal(true),
             trackpad: crate::input::Trackpad::signal(&runtime),
+||||||| d919995ea
+            assistive: runtime.signal(true),
+=======
+            assistive: runtime.signal(listening),
+            pixel_scale: runtime.signal(0.),
+            pixel_scale_seen: Cell::new(0.),
+            pending_labels: RefCell::default(),
+            pending_prune: Cell::new(1024),
+            listening: Cell::new(listening),
+>>>>>>> v0.4.1
             popup_screens: runtime.signal(Vec::new()),
             popup_limits: runtime.signal(Vec::new()),
             popup_flips: runtime.signal(Vec::new()),
             popups: RefCell::new(Vec::new()),
+            popup_kinds: RefCell::new(Vec::new()),
+            portals: RefCell::new(Vec::new()),
+            context_menu: RefCell::new(None),
             popup_soon: RefCell::new(None),
             popup_soon_sent: Cell::new(false),
             snapshotter: RefCell::new(None),
+            popup_snapshotter: RefCell::new(None),
+            frames_held: Cell::new(None),
+            held_since: Cell::new(None),
+            frame_drawn: Cell::new(false),
             zoom: Cell::new(1.),
             zoom_off: Cell::new(false),
             zoom_host: RefCell::new(Vec::new()),
             zoom_wheel: Cell::new(0.),
+            fixed_zooms: RefCell::new(Vec::new()),
             wheel_taper: RefCell::new(None),
             refresh_interval: Cell::new(std::time::Duration::from_micros(16_667)),
+            last_scroll_at: Cell::new(None),
             popup_previews: Cell::new(false),
             runtime,
             scene: Rc::new(RefCell::new(Scene::new(width, height))),
@@ -1320,20 +4231,43 @@ impl Ui {
             owned: RefCell::default(),
             dying: RefCell::default(),
             removed: Cell::new(false),
+            spare: Default::default(),
             editors: RefCell::default(),
+            portables: Default::default(),
+            paste_hooks: RefCell::default(),
+            copy_hooks: RefCell::default(),
             editor_layout: RefCell::new(None),
             editor_layout_revision: Cell::new(None),
             bounds_geometry_revision: Cell::new(None),
             preparing_frame: Cell::new(false),
+            contains_layout: Cell::new(false),
+            unsettled: Cell::new(None),
             refocus: Cell::new(None),
+            refocus_trail: RefCell::new(None),
+            row_focus: Cell::new(None),
             content_sizes: RefCell::default(),
+            content_revision: RefCell::default(),
             observed_sizes: RefCell::default(),
             observed_bounds: RefCell::default(),
             observed_visibility: RefCell::default(),
+<<<<<<< HEAD
             moved_above: RefCell::default(),
+||||||| d919995ea
+=======
+            fresh_visibility: RefCell::default(),
+            visibility_margins: RefCell::default(),
+            margins_checked: Cell::new(0),
+            scroll_padding: RefCell::default(),
+>>>>>>> v0.4.1
             after_layout: RefCell::new(Vec::new()),
+<<<<<<< HEAD
             after_settled: RefCell::new(Vec::new()),
+||||||| d919995ea
+=======
+            popups_observed: RefCell::default(),
+>>>>>>> v0.4.1
             layout_listeners: RefCell::default(),
+            containers: RefCell::default(),
             mount_initialization: RefCell::new(None),
             mounting: Cell::new(0),
             open_elements: RefCell::default(),
@@ -1348,14 +4282,30 @@ impl Ui {
             find: RefCell::new(None),
             find_off: Cell::new(false),
             list_rows: Default::default(),
+            wheel_lines: Default::default(),
             last_pressed: Cell::new(None),
             elastic: Default::default(),
+            paging: Default::default(),
+            scroll_reveals: Default::default(),
+            drag_scroll: Default::default(),
             scrollbar_fades: RefCell::new(Vec::new()),
+            scrollbar_styles: Default::default(),
+            held_scrollbar_style: Default::default(),
             dispatching: Cell::new(false),
+            wheel_in_window: Cell::new(false),
             document_listeners: RefCell::new(Vec::new()),
         });
         storage.input.set_semantics(&storage.semantics);
-        Self::from_storage(storage)
+        let ui = Self::from_storage(storage);
+        // Tab out of a list's row goes on to the row next to it, built if
+        // the list hasn't yet (`tab_into_next_row`).
+        let weak = ui.downgrade();
+        ui.input
+            .set_tab_hook(Rc::new(move |focused, backward, next| {
+                weak.upgrade()
+                    .is_some_and(|ui| ui.tab_into_next_row(focused, backward, next))
+            }));
+        ui
     }
     pub(crate) fn from_storage(storage: Rc<UiStorage>) -> Self {
         Self {
@@ -1365,6 +4315,13 @@ impl Ui {
             semantics: storage.semantics.clone(),
             storage,
         }
+    }
+    /// The modifier keys held now, as a state: reading it in an effect or a
+    /// binding re-runs it as one goes down or up, a modifier alone included
+    /// (Command held to show shortcut hints). Cleared as the window loses
+    /// focus. Until something asks for it the host writes nothing.
+    pub fn modifiers(&self) -> Signal<crate::input::Modifiers> {
+        crate::input::held_modifiers(&self.runtime)
     }
     /// The runtime's themes: switch, load and register themes, declare app
     /// tokens (see [`crate::theme`]).
@@ -1468,6 +4425,7 @@ impl Ui {
         self.scene.borrow().root()
     }
     /// A signal holding `value`, on this document's runtime.
+    #[cfg_attr(feature = "trace", track_caller)]
     pub fn signal<T: 'static>(&self, value: T) -> Signal<T> {
         self.runtime.signal(value)
     }
@@ -1483,12 +4441,17 @@ impl Ui {
     /// Append a line of text under `parent`, in the theme's text colour and
     /// size, which assistive technology reads as a label.
     pub fn label(&mut self, parent: NodeId, text: impl Into<String>, style: Style) -> NodeId {
-        let text = text.into();
+        self.label_text(parent, text.into().into(), style)
+    }
+    /// [`Ui::label`] of text as a node holds it.
+    #[doc(hidden)]
+    pub fn label_text(&mut self, parent: NodeId, text: crate::TextStr, style: Style) -> NodeId {
         let theme = self.theme_scope();
         let n = self.scene.borrow_mut().append(
             parent,
             NodeKind::Text {
-                text: text.as_str().into(),
+                // One text for both: its scene entry and its name.
+                text: text.clone(),
                 color: theme.color_untracked(tok::TEXT_PRIMARY),
                 font_size: theme.number_untracked(tok::FONT_SIZE_MD),
             },
@@ -1496,7 +4459,7 @@ impl Ui {
         );
         self.semantics
             .borrow_mut()
-            .set(n, SemanticNode::new(Role::Label, text));
+            .set(n, SemanticNode::of_text(Role::Label, text));
         self.storage.owned.borrow_mut().entry(n).or_default();
         n
     }
@@ -1507,22 +4470,43 @@ impl Ui {
         let a = self.semantics.clone();
         self.bind(n, move || {
             value.with(|v| {
-                scene.borrow_mut().set_text(n, v.as_str());
-                a.borrow_mut().set_label(n, v);
+                let text = crate::TextStr::from(v.as_str());
+                scene.borrow_mut().set_text_str(n, text.clone());
+                a.borrow_mut().set_label_text(n, text);
             });
         });
         n
     }
     /// Run `f` now and whenever what it reads changes, for as long as `owner`
     /// is mounted.
-    pub fn bind(&mut self, owner: NodeId, mut f: impl FnMut() + 'static) {
+    #[track_caller]
+    pub fn bind(&mut self, owner: NodeId, f: impl FnMut() + 'static) {
+        self.bind_marked(owner, false, f);
+    }
+    /// [`Ui::bind`]. `mount_pure`: `f` reads no layout, so a mount's
+    /// deferred input draws need not be made before it runs
+    /// (`watch_geometry`).
+    #[inline]
+    // Traced builds name a binding by where in zgx it was made.
+    #[cfg_attr(feature = "trace", track_caller)]
+    pub(crate) fn bind_marked(
+        &mut self,
+        owner: NodeId,
+        mount_pure: bool,
+        mut f: impl FnMut() + 'static,
+    ) {
         assert!(
             self.scene.borrow().contains(owner),
             "cannot bind a removed UI node"
         );
         let mut initial = self.storage.mount_initialization.borrow().clone();
-        self.runtime.clone().batch(|| {
-            let effect = self.runtime.effect(move || {
+        // Its place made first and the callback built in it: `f` holds what
+        // the binding renders from (a node's styles, hundreds of bytes), moved
+        // again otherwise by `Rc::new`.
+        let mut callback = Rc::new_uninit();
+        Rc::get_mut(&mut callback)
+            .expect("just made")
+            .write(RefCell::new(move || {
                 let Some(token) = initial.take() else {
                     f();
                     return;
@@ -1543,10 +4527,32 @@ impl Ui {
                 };
                 f();
                 guard.completed = true;
-            });
+            }));
+        // SAFETY: written just above.
+        let callback: Rc<RefCell<dyn FnMut()>> = unsafe { callback.assume_init() };
+        self.add_binding(owner, mount_pure, callback);
+    }
+    /// `bind_marked`'s effect, kept by `owner`: apart, so what is generic
+    /// over the callback stays small enough to inline where it is built.
+    #[cfg_attr(feature = "trace", track_caller)]
+    fn add_binding(&mut self, owner: NodeId, mount_pure: bool, callback: Rc<RefCell<dyn FnMut()>>) {
+        // Read here: a closure below is no `track_caller` function.
+        #[cfg(feature = "trace")]
+        let at = std::panic::Location::caller();
+        self.runtime.clone().batch(|| {
+            let effect = self.runtime.effect_callback(mount_pure, callback);
             #[cfg(feature = "trace")]
             if crate::trace::enabled() {
-                crate::trace::name(effect.number(), format!("@{} binding", owner.number()));
+                // Where in zgx the binding was made says which prop or feature it is.
+                crate::trace::name(
+                    effect.number(),
+                    format!(
+                        "@{} binding {}:{}",
+                        owner.number(),
+                        at.file().rsplit('/').next().unwrap_or(at.file()),
+                        at.line()
+                    ),
+                );
             }
             self.storage
                 .owned
@@ -1555,6 +4561,19 @@ impl Ui {
                 .or_default()
                 .effects
                 .push(effect);
+        });
+    }
+    /// [`Ui::bind`] for a text input's model or typography: `mount_pure`,
+    /// as it reads no geometry before its draw lays out (`watch_geometry`).
+    #[cfg_attr(feature = "trace", track_caller)]
+    pub(crate) fn bind_input(&mut self, owner: NodeId, f: impl FnMut() + 'static) {
+        self.bind_marked(owner, true, f);
+        INPUT_DRAWS.with_borrow_mut(|draws| {
+            if let Some(draws) = &mut **draws
+                && draws.storage.as_ptr() == Rc::as_ptr(&self.storage)
+            {
+                draws.bound = true;
+            }
         });
     }
     /// Listen for input at `node` for as long as it is mounted. `focusable`
@@ -2063,6 +5082,29 @@ impl Ui {
         self.storage.editor_layout_revision.set(None);
         signal
     }
+    /// `content_size_revision` bumped, if a measured list asked for it: out of
+    /// line, as most apps have none.
+    #[inline(never)]
+    fn content_sizes_published(&self) {
+        let revision = self.storage.content_revision.borrow().clone();
+        if let Some(revision) = revision {
+            revision.mutate(|serial| {
+                *serial = serial.wrapping_add(1);
+                true
+            });
+        }
+    }
+    /// A revision bumped after each publication of content sizes in which any
+    /// changed: what reads many nodes' sizes (a measured list's rows) reads
+    /// it, and theirs untracked, rather than tracking each one.
+    pub(crate) fn content_size_revision(&self) -> Signal<u64> {
+        if let Some(revision) = &*self.storage.content_revision.borrow() {
+            return revision.clone();
+        }
+        let revision = self.signal(0_u64);
+        *self.storage.content_revision.borrow_mut() = Some(revision.clone());
+        revision
+    }
     /// Observe the node's laid-out size (its border box), published after
     /// each layout that runs: unlike `observe_bounds`, nothing an ancestor
     /// does (scrolling, translating) costs it anything. The registration
@@ -2077,6 +5119,12 @@ impl Ui {
             self.storage.observed_bounds.borrow().len(),
             self.storage.observed_visibility.borrow().len(),
         ]
+    }
+    /// How many nodes are observed with a margin (`observe_visibility_within`):
+    /// for tests that what unmounts lets go.
+    #[doc(hidden)]
+    pub fn visibility_margin_count(&self) -> usize {
+        self.storage.visibility_margins.borrow().len()
     }
     pub(crate) fn observe_size(&self, node: NodeId) -> Signal<(f32, f32)> {
         if let Some(signal) = self.storage.observed_sizes.borrow().get(&node) {
@@ -2094,8 +5142,8 @@ impl Ui {
     /// Observe world bounds, including ancestor translations without layout work.
     /// Like content-size observations, registrations are owned by their nodes.
     pub(crate) fn observe_bounds(&self, node: NodeId) -> Signal<Rect> {
-        if let Some(signal) = self.storage.observed_bounds.borrow().get(&node) {
-            return signal.clone();
+        if let Some(observed) = self.storage.observed_bounds.borrow().get(&node) {
+            return observed.signal.clone();
         }
         // Current bounds, possibly before this frame's layout: the frame's
         // layout publishes them. Laying out here, mid-mount, would measure
@@ -2104,7 +5152,7 @@ impl Ui {
         self.storage
             .observed_bounds
             .borrow_mut()
-            .insert(node, signal.clone());
+            .insert(node, Observed::new(signal.clone()));
         self.storage.bounds_geometry_revision.set(None);
         signal
     }
@@ -2128,6 +5176,7 @@ impl Ui {
             .or_default()
             .push(Rc::new(RefCell::new(f)));
     }
+<<<<<<< HEAD
     /// Whether any after-settled work ran.
     fn run_after_settled(&self) -> bool {
         let pending = std::mem::take(&mut *self.storage.after_settled.borrow_mut());
@@ -2140,9 +5189,87 @@ impl Ui {
             }
         });
         true
+||||||| d919995ea
+=======
+    /// `(offset, range)` of the first scroll view in `root`'s subtree (itself
+    /// included), depth first, if any.
+    #[doc(hidden)]
+    pub fn scroll_within(&self, scene: &Scene, root: NodeId) -> Option<(f32, f32)> {
+        // The root itself may be inside one (its content), which the report
+        // finds from there.
+        if let Some((offset, range, _)) = self.scroll_report(root) {
+            return Some((offset, range));
+        }
+        let mut stack = vec![(root, 0_usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if let Some((offset, range, _)) = self.scroll_report(node) {
+                return Some((offset, range));
+            }
+            if depth < 4 {
+                stack.extend(
+                    scene
+                        .children(node)
+                        .iter()
+                        .rev()
+                        .map(|child| (*child, depth + 1)),
+                );
+            }
+        }
+        None
+    }
+    fn popup_infos(&self) -> Vec<PopupInfo> {
+        let scene = self.scene.borrow();
+        let kinds = self.storage.popup_kinds.borrow();
+        self.storage
+            .popups
+            .borrow()
+            .iter()
+            .filter(|(root, open)| scene.contains(*root) && open.with_untracked(|open| *open))
+            .map(|(root, _)| PopupInfo {
+                rect: scene.transformed_bounds(*root),
+                role: kinds
+                    .iter()
+                    .find(|(node, _)| node == root)
+                    .map(|(_, role)| *role),
+            })
+            .collect()
+    }
+    /// The open popups' windows, menus, popovers and tooltips, in window
+    /// coordinates, as of the last layout.
+    #[doc(hidden)]
+    pub fn observe_popups(&self) -> Signal<Vec<PopupInfo>> {
+        let existing = self.storage.popups_observed.borrow().clone();
+        existing.unwrap_or_else(|| {
+            let signal = self.signal(self.popup_infos());
+            *self.storage.popups_observed.borrow_mut() = Some(signal.clone());
+            signal
+        })
+    }
+    /// Out of line: only an app that reads `ui.window.popups` observes them,
+    /// and every layout of the others passes by.
+    #[cold]
+    #[inline(never)]
+    fn publish_popups(&self) {
+        let Some(signal) = self.storage.popups_observed.borrow().clone() else {
+            return;
+        };
+        let now = self.popup_infos();
+        if signal.with_untracked(|was| {
+            was.len() != now.len()
+                || was
+                    .iter()
+                    .zip(&now)
+                    .any(|(a, b)| a.role != b.role || moved(a.rect, b.rect))
+        }) {
+            signal.set(now);
+        }
+>>>>>>> v0.4.1
     }
     /// Whether any after-layout work ran.
     fn run_after_layout(&self) -> bool {
+        if self.storage.popups_observed.borrow().is_some() {
+            self.publish_popups();
+        }
         let pending = std::mem::take(&mut *self.storage.after_layout.borrow_mut());
         if pending.is_empty() {
             return false;
@@ -2154,7 +5281,10 @@ impl Ui {
         });
         true
     }
-    fn run_layout_listeners(&self) {
+    // One for each preparation (a frame's, one ahead of it), with closures
+    // of its own: the frame's copy keeps the one caller each, inlined as it
+    // was.
+    fn run_layout_listeners<const AHEAD: bool>(&self) {
         let listeners: Vec<(NodeId, LayoutListener)> = {
             let listeners = self.storage.layout_listeners.borrow();
             if listeners.is_empty() {
@@ -2226,13 +5356,23 @@ impl Ui {
     }
     /// Whether assistive technology (a screen reader, a switch control)
     /// reads this document's semantics. While none does, the names and
-    /// values views give it as functions of state (`label`, `value`) are not
-    /// worked out as that state changes: they are only ever read by it.
+    /// values views give it as functions of state (`label`, `value`), and
+    /// the labels of changing text, are not worked out as that state
+    /// changes: they are only ever read by it.
     /// Turned on, they are worked out at once, from the state as it is, as
     /// the effects run (before the tree is read). On by default (tests and
-    /// headless documents read the semantics); a desktop host turns it off
+    /// headless documents read the semantics; `ZGX_ASSISTIVE=0` starts one
+    /// off, as the perf gate runs); a desktop host turns it off
     /// until a reader asks for its tree, and off again when it leaves.
     pub fn set_assistive_technology(&self, listening: bool) {
+        if listening {
+            // Before the tree is read: what text changed while none listened.
+            let pending = std::mem::take(&mut *self.storage.pending_labels.borrow_mut());
+            for (id, ()) in pending {
+                crate::compose::label_from_text(self, id);
+            }
+        }
+        self.storage.listening.set(listening);
         self.storage.assistive.set(listening);
         if listening {
             self.refresh_names();
@@ -2245,6 +5385,40 @@ impl Ui {
     pub fn refresh_names(&self) {
         crate::compose::name_deferred(self);
     }
+    /// Whether text node `id`'s label waits for assistive technology: none
+    /// reads the semantics, so it is worked out once one does
+    /// (`set_assistive_technology`).
+    #[inline(always)]
+    pub(crate) fn defer_label(&self, id: crate::scene::NodeId) -> bool {
+        if self.storage.listening.get() {
+            return false;
+        }
+        self.pend_label(id);
+        true
+    }
+    /// How many text nodes' labels wait for a reader (`defer_label`): for
+    /// tests.
+    #[doc(hidden)]
+    pub fn pending_label_count(&self) -> usize {
+        self.storage.pending_labels.borrow().len()
+    }
+    /// `defer_label` with no reader: out of line, the listening path stays
+    /// a load.
+    #[cold]
+    #[inline(never)]
+    fn pend_label(&self, id: crate::scene::NodeId) {
+        let mut pending = self.storage.pending_labels.borrow_mut();
+        pending.insert(id, ());
+        // A long session with no reader removes many (a list's rows): drop
+        // theirs, now and then.
+        if pending.len() >= self.storage.pending_prune.get() {
+            let scene = self.scene.borrow();
+            pending.retain(|id, ()| scene.contains(*id));
+            self.storage
+                .pending_prune
+                .set((pending.len() * 2).max(1024));
+        }
+    }
     /// Whether assistive technology reads the semantics (see
     /// `set_assistive_technology`).
     pub fn assistive_technology(&self) -> bool {
@@ -2255,9 +5429,52 @@ impl Ui {
     pub(crate) fn assistive(&self) -> Signal<bool> {
         self.storage.assistive.clone()
     }
+    /// The scene's pixel scale as this frame found it: what places scroll
+    /// content on whole device pixels reads it, to place it again from the
+    /// offset it was asked for when the scale changes (the scene alone
+    /// keeps only where it put it).
+    pub(crate) fn pixel_scale(&self) -> Signal<f32> {
+        self.storage.pixel_scale.clone()
+    }
     /// Whether input is being dispatched, so a scroll now is the user's.
-    pub(crate) fn is_dispatching(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_dispatching(&self) -> bool {
         self.storage.dispatching.get()
+    }
+    /// Hold the style of the element opening now (`None`: it has none).
+    pub(crate) fn hold_scrollbar_style(
+        &self,
+        style: Option<Rc<crate::compose_scrollbar::ScrollbarStyle>>,
+    ) {
+        *self.storage.held_scrollbar_style.borrow_mut() = style;
+    }
+    /// The style held for the element just opened, taken.
+    pub(crate) fn held_scrollbar_style(
+        &self,
+    ) -> Option<Rc<crate::compose_scrollbar::ScrollbarStyle>> {
+        self.storage.held_scrollbar_style.borrow_mut().take()
+    }
+    /// Keep `style` for the scrollbar that mounts on `node`.
+    pub(crate) fn keep_scrollbar_style(
+        &self,
+        node: NodeId,
+        style: Rc<crate::compose_scrollbar::ScrollbarStyle>,
+    ) {
+        self.storage
+            .scrollbar_styles
+            .borrow_mut()
+            .insert(node, style);
+    }
+    /// The style kept for the scrollbar mounting on `node`, if any.
+    pub(crate) fn take_scrollbar_style(
+        &self,
+        node: NodeId,
+    ) -> Option<Rc<crate::compose_scrollbar::ScrollbarStyle>> {
+        let mut styles = self.storage.scrollbar_styles.borrow_mut();
+        if styles.is_empty() {
+            return None;
+        }
+        styles.remove(&node)
     }
     pub(crate) fn scrollbar_fades(
         &self,
@@ -2327,6 +5544,7 @@ impl Ui {
     pub fn set_elastic_scrolling(&self, elastic: bool) {
         self.storage.elastic.borrow_mut().enabled = elastic;
     }
+<<<<<<< HEAD
     /// What the trackpad is doing in a scroll gesture: its fingers on it,
     /// its momentum after they lift, or nothing. Followed: read in an
     /// effect, it runs again as the phase changes, so a scroll can come to
@@ -2336,12 +5554,147 @@ impl Ui {
     /// runtime's windows share it (`Trackpad::of`).
     pub fn trackpad(&self) -> Option<crate::input::Trackpad> {
         self.storage.trackpad.get()
+||||||| d919995ea
+=======
+    /// For devtools (`zgx inspect`): `id`'s scroll view's offset, how far
+    /// it can scroll, and its elastic stretch (0 unless a trackpad pushed it
+    /// past an edge), when `id` is a scroll view (its root, or the viewport
+    /// or content inside). An offset past its range and a stretch left
+    /// behind look alike on screen; these tell them apart.
+    pub fn scroll_report(&self, id: NodeId) -> Option<(f32, f32, f32)> {
+        if let Some(report) = crate::elastic::report(self, id) {
+            return Some(report);
+        }
+        let scene = self.scene.borrow();
+        let owned = self.storage.owned.borrow();
+        // A menu's, from its viewport, its content, or just inside.
+        std::iter::once(id)
+            .chain(scene.ancestors(id).take(3))
+            .find_map(|node| {
+                let resources = &owned.get(&node)?.resources;
+                resources
+                    .iter()
+                    .find_map(|r| r.downcast_ref::<MenuScroll>())
+            })
+            .map(|menu| {
+                let range = (menu.extent.with_untracked(|e| e.1)
+                    - menu.size.with_untracked(|s| s.1))
+                .max(0.);
+                (menu.offset.with_untracked(|o| *o), range, 0.)
+            })
+    }
+    /// Take a trackpad's swipe between pages as navigation, as Safari does:
+    /// a gesture that starts across where nothing under it scrolls that way
+    /// (each scroll view at its edge), over a view that takes navigation
+    /// (`View::on_navigate`), stretches and scrolls nothing. The host hears
+    /// of it (`take_navigation_swipe`), has the platform track it, and
+    /// steps back or forward as it completes (`InputDispatcher::navigate`).
+    /// It reads elastic scrolling's gesture phases (`set_elastic_scrolling`).
+    /// The host turns it on (macOS's, with the system's "Swipe between
+    /// pages" set to two fingers); off (the default), nothing of it runs.
+    pub fn set_navigation_swipes(&self, swipes: bool) {
+        self.storage.elastic.borrow_mut().swipes = swipes;
+    }
+    /// Whether a trackpad gesture just became a swipe between pages
+    /// (`set_navigation_swipes`), once: the host has the platform track it.
+    pub fn take_navigation_swipe(&self) -> bool {
+        std::mem::take(&mut self.storage.elastic.borrow_mut().asked)
+    }
+    /// How far a wheel's line scrolls what is under (`x`, `y`), if it says:
+    /// a list's row height (the innermost list there), as a table's rows set
+    /// an `NSTableView`'s line. None elsewhere: the platform's line.
+    pub fn wheel_line_at(&self, x: f32, y: f32) -> Option<f32> {
+        let lines = self.storage.wheel_lines.borrow();
+        if lines.is_empty() {
+            return None;
+        }
+        let scene = self.scene.borrow();
+        let hit = scene.hit_test(x, y)?;
+        std::iter::once(hit)
+            .chain(scene.ancestors(hit))
+            .find_map(|node| lines.get(&node).copied())
+    }
+    /// The size (width, height, logical points) of the innermost scroll view
+    /// at (`x`, `y`): what GTK's wheel step is worked out from (a notch scrolls
+    /// pow(page, 2/3), the page its view's size that way). `None` over no
+    /// scroll view. Walked once a notch, from what is under the pointer: a
+    /// scroll view keeps nothing for it.
+    #[doc(hidden)]
+    #[cold]
+    pub fn wheel_page_at(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let scene = self.scene.borrow();
+        let hit = scene.hit_test(x, y)?;
+        let content = std::iter::once(hit)
+            .chain(scene.ancestors(hit))
+            .find(|node| scene.is_scroll_content(*node))?;
+        let viewport = scene.world_bounds(scene.parent(content)?);
+        Some((viewport.width, viewport.height))
+    }
+    /// A touch pan's phase, for scroll views that page: they follow a pan as a
+    /// trackpad's gesture, not as a wheel's notches. Nothing else hears of it, so
+    /// a pan of any other view is what it would be without this.
+    #[doc(hidden)]
+    pub fn paging_gesture(&self, phase: crate::input::ScrollGesture) {
+        crate::paging::gesture(self, phase);
+    }
+    /// When the platform says the scroll being dispatched happened (its
+    /// event's own time, on this thread's clock), until set again; `None`:
+    /// when it arrives. Paged views measure how fast the fingers lifted by
+    /// it, as `UIScrollView` does by its touches' times: an app busy drawing
+    /// takes a swipe's events together, so when they arrive says little.
+    #[doc(hidden)]
+    pub fn set_scroll_time(&self, at: Option<Instant>) {
+        crate::paging::set_scroll_time(at);
+    }
+    pub(crate) fn paging_state(&self) -> &RefCell<crate::paging::State> {
+        &self.storage.paging
+    }
+    pub(crate) fn scroll_reveal_state(&self) -> &RefCell<crate::scroll_reveal::State> {
+        &self.storage.scroll_reveals
+    }
+    pub(crate) fn drag_scroll_state(&self) -> &RefCell<crate::drag_scroll::State> {
+        &self.storage.drag_scroll
+>>>>>>> v0.4.1
     }
     pub(crate) fn elastic_state(&self) -> &RefCell<crate::elastic::State> {
         &self.storage.elastic
     }
     pub(crate) fn observe_presentation(&self) -> Signal<bool> {
         self.storage.presented.clone()
+    }
+    /// Whether the window shows (`Ui::set_presented`: not hidden, minimized
+    /// or covered), as it changes: an app tells someone of what arrives
+    /// while they can't see it.
+    pub fn observe_shown(&self) -> Signal<bool> {
+        self.storage.presented.clone()
+    }
+    /// The app came forward or went to the back (any of its windows active,
+    /// or none; not a window of it giving way to another): a popup wanted
+    /// while it is at the back stays wanted, not shown, and shows as it comes
+    /// forward (`Scene::set_popups_held`). What is open as it goes closes as
+    /// ever (`Ui::dismiss_popups`). The host's to tell, as focus changes.
+    pub fn set_app_active(&self, active: bool) {
+        self.scene.borrow_mut().set_popups_held(!active);
+    }
+    /// Whether the window is the active one now, its keys going to it
+    /// (`Ui::set_window_active`).
+    #[doc(hidden)]
+    pub fn window_is_active(&self) -> bool {
+        !self.storage.selection.borrow().inactive
+    }
+    /// Whether the window is the active one, its keys going to it
+    /// (`Ui::set_window_active`), as it changes.
+    pub fn observe_window_active(&self) -> Signal<bool> {
+        let active = !self.storage.selection.borrow().inactive;
+        self.storage
+            .window_active
+            .borrow_mut()
+            .get_or_insert_with(|| self.runtime.signal(active))
+            .clone()
+    }
+    /// The window's activity signal, if something observes it.
+    pub(crate) fn window_active_observed(&self) -> Option<Signal<bool>> {
+        self.storage.window_active.borrow().clone()
     }
     /// Whether the window can present now (`Ui::set_presented`), untracked:
     /// a hidden, minimized or covered window draws no frames.
@@ -2450,6 +5803,16 @@ impl Ui {
     ) {
         *self.storage.snapshotter.borrow_mut() = Some(Rc::new(take));
     }
+    /// How the host pictures a popup shown in a surface of its own: of
+    /// popup root `root`, `Rect` in the scene's points, as `on_snapshot`
+    /// does the window. `None` where it shows no such surface: the window's
+    /// picture has it then.
+    pub fn on_popup_snapshot(
+        &self,
+        take: impl Fn(NodeId, Rect, u32) -> Option<std::sync::Arc<crate::image::ImageData>> + 'static,
+    ) {
+        *self.storage.popup_snapshotter.borrow_mut() = Some(Rc::new(take));
+    }
     /// A picture of `node` as the window last showed it (a thumbnail of a
     /// pane, say): its box, at most `max_width` pixels wide. Native views
     /// in it (a page, a terminal) are the platform's to draw and show as
@@ -2468,10 +5831,54 @@ impl Ui {
             }
             scene.bounds(node)
         };
-        if bounds.width <= 0. || bounds.height <= 0. {
+        self.snapshot_of(Some(node), take, bounds, max_width)
+    }
+    /// A picture of `rect` (in the window's points) as the window last
+    /// showed it, at most `max_width` pixels wide: only that area is read
+    /// and scaled, so a row's picture costs a row, not the window. What
+    /// lies past the window's edges is left out. `None` if the host takes
+    /// no pictures, or none of `rect` is in the window.
+    #[doc(hidden)]
+    pub fn snapshot_area(
+        &self,
+        rect: Rect,
+        max_width: u32,
+    ) -> Option<std::sync::Arc<crate::image::ImageData>> {
+        let take = self.storage.snapshotter.borrow().clone()?;
+        self.snapshot_of(None, take, rect, max_width)
+    }
+    /// `rect` (the window's points) of what shows `node`'s popup's surface
+    /// if it is in one that has a picture, else of the window's.
+    pub(crate) fn snapshot_of(
+        &self,
+        node: Option<NodeId>,
+        take: Snapshotter,
+        rect: Rect,
+        max_width: u32,
+    ) -> Option<std::sync::Arc<crate::image::ImageData>> {
+        if rect.width <= 0. || rect.height <= 0. {
             return None;
         }
-        take(bounds, max_width.max(1))
+        // In a popup past the window: what its own surface shows.
+        let root = node.and_then(|node| {
+            let scene = self.scene.borrow();
+            scene
+                .popups()
+                .iter()
+                .copied()
+                .find(|root| scene.is_within(node, *root))
+        });
+        let popup = self.storage.popup_snapshotter.borrow().clone();
+        if let (Some(root), Some(popup)) = (root, popup)
+            && let Some(picture) = popup(root, rect, max_width.max(1))
+        {
+            return Some(picture);
+        }
+        take(rect, max_width.max(1))
+    }
+    /// The host's picture taker (`on_snapshot`), if it has one.
+    pub(crate) fn snapshotter(&self) -> Option<Snapshotter> {
+        self.storage.snapshotter.borrow().clone()
     }
     /// The display's refresh period, as the host knows it (60 Hz until
     /// told): what the engine times itself steps by (a stretched view
@@ -2552,11 +5959,50 @@ impl Ui {
         });
         self.retain(node, binding);
     }
-    pub(crate) fn register_popup(&self, root: NodeId, open: Signal<bool>) {
+    pub(crate) fn register_popup(
+        &self,
+        root: NodeId,
+        open: Signal<bool>,
+        role: crate::scene::PopupRole,
+    ) {
         let scene = self.scene.borrow();
         let mut popups = self.storage.popups.borrow_mut();
         popups.retain(|(node, _)| scene.contains(*node));
         popups.push((root, open));
+        let mut kinds = self.storage.popup_kinds.borrow_mut();
+        kinds.retain(|(node, _)| scene.contains(*node));
+        kinds.push((root, role));
+    }
+    /// A context menu opening, showing while `shown` is
+    /// (`compose_context_menu`): it takes the focus from what has it.
+    pub(crate) fn set_context_menu(&self, shown: Signal<bool>) {
+        *self.storage.context_menu.borrow_mut() = self.input.focused().map(|from| (from, shown));
+    }
+    pub(crate) fn add_portal(&self, owner: NodeId, overlay: NodeId) {
+        self.storage.portals.borrow_mut().push((owner, overlay));
+    }
+    pub(crate) fn remove_portal(&self, overlay: NodeId) {
+        self.storage
+            .portals
+            .borrow_mut()
+            .retain(|(_, other)| *other != overlay);
+    }
+    /// Whether `node` keeps a `T` (`NodeHandle::retain`).
+    #[doc(hidden)]
+    pub fn retains<T: Any>(&self, node: NodeId) -> bool {
+        self.storage
+            .owned
+            .borrow()
+            .get(&node)
+            .is_some_and(|owned| owned.resources.iter().any(|r| r.is::<T>()))
+    }
+    /// Each portal's owner and overlay, in the order they mounted: a
+    /// modal's, popover's or menu's panel shows in an overlay under the
+    /// document root (or an outer portal's), outside the subtree of the
+    /// node that owns it. Tools reading a view as it was written (an
+    /// agent's targets, its tree) find the panel under its owner here.
+    pub fn portals(&self) -> Vec<(NodeId, NodeId)> {
+        self.storage.portals.borrow().clone()
     }
     /// Close every open popup shown past the window, as AppKit closes menus
     /// and transient popovers when the app or its window loses focus.
@@ -2577,18 +6023,112 @@ impl Ui {
             }
         }
     }
+    /// Close every open anchored popup (popover, menu, submenu; in the
+    /// window or in a popup window of its own) that isn't inside `inside`:
+    /// a modal opening over them, as AppKit closes menus and popovers when a
+    /// sheet opens. Popups opened from inside the modal stay.
+    pub(crate) fn dismiss_popups_outside(&self, inside: NodeId) {
+        let open: Vec<Signal<bool>> = {
+            let scene = self.scene.borrow();
+            self.storage
+                .popups
+                .borrow()
+                .iter()
+                .filter(|(node, _)| scene.contains(*node) && !scene.is_within(*node, inside))
+                .map(|(_, open)| open.clone())
+                .collect()
+        };
+        for open in open {
+            if open.with_untracked(|open| *open) {
+                open.set(false);
+            }
+        }
+    }
+    /// As `observe_visibility`, but shown when any of the node's box grown
+    /// by `margin` on every side would show (`Scene::shows_within`): true
+    /// as it comes within `margin` of the view, before it shows.
+    pub(crate) fn observe_visibility_within(&self, node: NodeId, margin: f32) -> Signal<bool> {
+        let margin = margin.max(0.);
+        let changed = self
+            .storage
+            .visibility_margins
+            .borrow_mut()
+            .insert(node, margin)
+            .is_none_or(|was| was != margin);
+        if changed {
+            // Judged again at the next frame, with this margin.
+            self.storage.bounds_geometry_revision.set(None);
+        }
+        self.observe_visibility(node)
+    }
+    /// Lets go of the margins of nodes no longer observed (removed).
+    #[cold]
+    #[inline(never)]
+    fn forget_unobserved_margins(&self) {
+        let observed = self.storage.observed_visibility.borrow();
+        if observed.len() < self.storage.margins_checked.get() {
+            self.storage
+                .visibility_margins
+                .borrow_mut()
+                .retain(|node, _| observed.contains_key(node));
+        }
+        self.storage.margins_checked.set(observed.len());
+    }
+    /// Whether each node observed since the frame last told them shows now
+    /// (`fresh_visibility`), told, for a preparation ahead of the frame's.
+    /// Out of line: only spare time building observed rows comes here.
+    #[cold]
+    #[inline(never)]
+    fn tell_fresh_visibility(&self) {
+        let fresh = std::mem::take(&mut *self.storage.fresh_visibility.borrow_mut());
+        let changed: Vec<_> = {
+            let scene = self.scene.borrow();
+            let observed = self.storage.observed_visibility.borrow();
+            let margins = self.storage.visibility_margins.borrow();
+            fresh
+                .into_iter()
+                .filter_map(|node| {
+                    let observed = observed.get(&node).filter(|_| scene.contains(node))?;
+                    // The full walk, as `shows_within_kept` would take it:
+                    // what it keeps (and its one call, inlined in the
+                    // frame's gather) stays the frame's.
+                    let now = match margins.get(&node) {
+                        Some(margin) => scene.shows_within(node, *margin),
+                        None => scene.visible_bounds(node).is_some(),
+                    };
+                    let signal = &observed.signal;
+                    signal
+                        .with_untracked(|told| *told != now)
+                        .then(|| (node, signal.clone(), now))
+                })
+                .collect()
+        };
+        // Outside every borrow, as the frame's: what hears it may mount.
+        self.runtime.batch(|| {
+            for (node, signal, now) in changed {
+                if self.scene.borrow().contains(node) {
+                    signal.mutate(|told| {
+                        *told = now;
+                        true
+                    });
+                }
+            }
+        });
+    }
     pub(crate) fn observe_visibility(&self, node: NodeId) -> Signal<bool> {
-        if let Some(signal) = self.storage.observed_visibility.borrow().get(&node) {
-            return signal.clone();
+        if let Some(observed) = self.storage.observed_visibility.borrow().get(&node) {
+            return observed.signal.clone();
         }
         let signal = self.signal(false);
         self.storage
             .observed_visibility
             .borrow_mut()
-            .insert(node, signal.clone());
+            .insert(node, Observed::new(signal.clone()));
+        self.storage.fresh_visibility.borrow_mut().push(node);
         self.storage.bounds_geometry_revision.set(None);
         signal
     }
+<<<<<<< HEAD
     /// Whether anything in this UI (reclaiming removals, dirty scene nodes,
     /// or deferred layout callbacks) needs a frame pass.
     pub fn has_pending_frame_work(&self) -> bool {
@@ -2606,6 +6146,233 @@ impl Ui {
             && self.storage.bounds_geometry_revision.get() == Some(scene.geometry_revision())
             && self.storage.after_layout.borrow().is_empty()
             && self.storage.after_settled.borrow().is_empty()
+||||||| d919995ea
+=======
+    #[cold]
+    #[inline(never)]
+    fn take_paste_hooks(&self, ids: &[NodeId]) -> Vec<PasteHook> {
+        let mut hooks = self.storage.paste_hooks.borrow_mut();
+        ids.iter().filter_map(|id| hooks.remove(id)).collect()
+    }
+    /// `hook` hears pastes into editor `node` (only an editor: a hook goes
+    /// as its editor does).
+    pub(crate) fn set_paste_hook(&self, node: NodeId, hook: PasteHook) {
+        debug_assert!(self.is_editor(node), "on_paste is for editors");
+        if self.is_editor(node) {
+            self.storage.paste_hooks.borrow_mut().insert(node, hook);
+        }
+    }
+    /// Whether `node` has `View::on_paste`: it may want a paste with no
+    /// text in it.
+    pub(crate) fn takes_paste(&self, node: NodeId) -> bool {
+        self.storage.paste_hooks.borrow().contains_key(&node)
+    }
+    /// The person pasted into `editor` (a key, a menu, a middle click):
+    /// its `View::on_paste` hears first, and unless it takes the paste,
+    /// `text` goes in. A read-only editor takes none. Hosts call this with
+    /// no text where the clipboard holds something else (an image), and
+    /// nothing borrowed that the hook may use: it may read the clipboard.
+    pub fn paste_into(&self, editor: &EditorHandle, text: Option<&str>) {
+        self.paste_into_with(editor, text, None);
+    }
+    /// `paste_into`, with what the clipboard holds of `ATOMS_TYPE` (`atoms`):
+    /// a copy's atoms made again over the pasted text, where the editor
+    /// takes atoms (`EditorHandle::takes_atoms`; hosts read the type only
+    /// for one that does).
+    #[doc(hidden)]
+    pub fn paste_into_with(&self, editor: &EditorHandle, text: Option<&str>, atoms: Option<&str>) {
+        if editor.is_read_only() {
+            return;
+        }
+        let hook = self.storage.paste_hooks.borrow().get(&editor.node).cloned();
+        if hook.is_some_and(|hook| hook(text)) {
+            return;
+        }
+        if let Some(text) = text {
+            editor.paste_with_atoms(text, atoms);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn take_copy_hooks(&self, ids: &[NodeId]) -> Vec<CopyHook> {
+        let mut hooks = self.storage.copy_hooks.borrow_mut();
+        ids.iter().filter_map(|id| hooks.remove(id)).collect()
+    }
+    /// `hook` decides what copies and cuts out of editor `node` put on the
+    /// clipboard (only an editor: a hook goes as its editor does).
+    pub(crate) fn set_copy_hook(&self, node: NodeId, hook: CopyHook) {
+        debug_assert!(self.is_editor(node), "on_copy is for editors");
+        if self.is_editor(node) {
+            self.storage.copy_hooks.borrow_mut().insert(node, hook);
+        }
+    }
+    /// The person copied (or, with `cut`, cut) out of `editor` (a key, the
+    /// Edit menu, its context menu, `EditorHandle::copy_to_clipboard`,
+    /// `clipboard_shortcut`): its
+    /// `View::on_copy` says what goes on the clipboard, else its selection's
+    /// text, and `write` puts it there (text, HTML and types beside it). A
+    /// password field gives nothing and asks no hook; nor does an empty
+    /// selection. A cut the clipboard took deletes the selection, one undo
+    /// step, unless the editor is read-only (a cut there is a copy).
+    /// Whether the clipboard took it. (Pin line.)
+    #[doc(hidden)]
+    pub fn copy_from(
+        &self,
+        editor: &EditorHandle,
+        cut: bool,
+        write: impl FnOnce(ClipboardContent) -> bool,
+    ) -> bool {
+        if editor.is_secure() {
+            return false;
+        }
+        let (range, text) = {
+            let e = editor.editor.borrow();
+            (e.selection().range(), e.selected_text().into_owned())
+        };
+        if text.is_empty() {
+            return false;
+        }
+        let cut = cut && !editor.is_read_only();
+        // Nothing borrowed: the hook may read the editor.
+        let hook = self.storage.copy_hooks.borrow().get(&editor.node).cloned();
+        let request = CopyRequest {
+            cut,
+            range,
+            text: &text,
+        };
+        let start = request.range.start;
+        let content = hook.and_then(|hook| hook(&request)).unwrap_or_else(|| {
+            // Its atoms beside the text, where it has some in the selection.
+            let atoms = editor.copied_atoms(&text, start);
+            let mut content = ClipboardContent::new(text, None);
+            if let Some(atoms) = atoms {
+                content.types.push((ATOMS_TYPE.to_owned(), atoms));
+            }
+            content
+        });
+        if !write(content) {
+            return false;
+        }
+        if cut {
+            editor.cut();
+        }
+        true
+    }
+    /// What a desktop window does with ⌘C, ⌘X and ⌘V (Ctrl elsewhere) that
+    /// nothing in the view took: [`Ui::edit_command`]'s copy, cut or paste.
+    /// For what sends keys straight to the view (`zgx inspect key`, tests)
+    /// to reach the paths a window's keys do. Whether it took the key.
+    #[doc(hidden)]
+    pub fn clipboard_shortcut(
+        &self,
+        key: &Key,
+        modifiers: crate::input::Modifiers,
+        platform: &dyn crate::platform::Platform,
+    ) -> bool {
+        let Key::Character(k) = key else {
+            return false;
+        };
+        if !modifiers.primary_shortcut() || modifiers.alt {
+            return false;
+        }
+        let command = match k.to_ascii_lowercase().as_str() {
+            "c" => EditCommand::Copy,
+            "x" => EditCommand::Cut,
+            "v" => EditCommand::Paste,
+            _ => return false,
+        };
+        self.edit_command(command, platform)
+    }
+    /// What the Edit menu's item does, as its shortcut does it, through
+    /// `platform`'s clipboard. In the focused editor: copy and cut through
+    /// its `View::on_copy` (`Ui::copy_from`), paste with its `View::on_paste`
+    /// hearing it first, Select All of its text. With none focused: copy the
+    /// selected display text, through its region's `View::on_selection_copy`,
+    /// with its HTML, and Select All of the region last selected in
+    /// ([`Ui::select_all`]). Whether anything took it.
+    #[doc(hidden)]
+    pub fn edit_command(
+        &self,
+        command: EditCommand,
+        platform: &dyn crate::platform::Platform,
+    ) -> bool {
+        let write = |content: ClipboardContent| content.write(platform);
+        if command == EditCommand::SelectAll {
+            return self.select_all();
+        }
+        let Some(editor) = self.focused_editor() else {
+            if command != EditCommand::Copy || !self.has_text_selection() {
+                return false;
+            }
+            self.copy_selection_from(write);
+            return true;
+        };
+        match command {
+            EditCommand::Paste => {
+                let text = platform.clipboard_text();
+                let atoms = editor
+                    .takes_atoms()
+                    .then(|| platform.clipboard_typed(ATOMS_TYPE))
+                    .flatten();
+                self.paste_into_with(&editor, text.as_deref(), atoms.as_deref());
+            }
+            EditCommand::Copy | EditCommand::Cut => {
+                self.copy_from(&editor, command == EditCommand::Cut, write);
+            }
+            EditCommand::SelectAll => {}
+        }
+        true
+    }
+    /// What has keyboard focus, and a text field's selection in it, to put
+    /// back later (`restore_focus`): a guide that takes the user elsewhere
+    /// and returns them where they were. None if nothing has focus. Taking
+    /// one moves neither focus nor selection.
+    #[doc(hidden)]
+    pub fn focus_snapshot(&self) -> Option<FocusSnapshot> {
+        let node = self.input.focused()?;
+        let selection = self.editor(node).map(|editor| editor.selection());
+        Some(FocusSnapshot { node, selection })
+    }
+    /// Focus back where `snapshot` found it and, for a text field, its
+    /// selection (anchor and caret), nothing scrolled. False if its node
+    /// is gone, or the field's text no longer holds its offsets.
+    #[doc(hidden)]
+    pub fn restore_focus(&mut self, snapshot: &FocusSnapshot) -> bool {
+        if !self.scene.borrow().contains(snapshot.node) {
+            return false;
+        }
+        let editor = match snapshot.selection {
+            Some((anchor, focus)) => {
+                let Some(editor) = self.editor(snapshot.node) else {
+                    return false;
+                };
+                let fits = {
+                    let model = editor.editor.borrow();
+                    let text = model.text();
+                    [anchor, focus].iter().all(|at| text.is_char_boundary(*at))
+                };
+                if !fits {
+                    return false;
+                }
+                Some((editor, anchor, focus))
+            }
+            None => None,
+        };
+        if let Some((editor, ..)) = &editor {
+            // The draw focus brings leaves the view where the user left it.
+            editor.hint.hold.set(true);
+        }
+        if !self.input.focus_in_place(&self.scene, Some(snapshot.node)) {
+            if let Some((editor, ..)) = &editor {
+                editor.hint.hold.set(false);
+            }
+            return false;
+        }
+        if let Some((editor, anchor, focus)) = editor {
+            editor.select(anchor, focus, false);
+        }
+        true
+>>>>>>> v0.4.1
     }
     /// Prepare allocated control geometry before rendering a frame or dispatching input.
     /// Native hosts call this automatically. Headless hosts should call it before `Scene::flush`.
@@ -2619,20 +6386,582 @@ impl Ui {
     /// `Ok` with the last pass's allocation.
     /// Reentrant calls defer notifications to the active outer preparation.
     /// An error does not roll back application mutations; correct the dependency
-    /// and call again. Native window hosts propagate this error to `Application::run`.
+    /// and call again. Under [`contain_layout_feedback`](Self::contain_layout_feedback),
+    /// as in a window, this is reported and the frame goes on instead.
     pub fn try_prepare_frame(&self) -> Result<(), LayoutFeedbackError> {
+        self.prepare_for::<false>()
+    }
+    /// `try_prepare_frame` ahead of the frame's own (a host's spare-time
+    /// work before it draws): it lays out and settles, and leaves observed
+    /// bounds and visibility for the frame's to deliver. Renderer and host
+    /// plumbing, not a stable API.
+    #[doc(hidden)]
+    pub fn try_prepare_frame_ahead(&self) -> Result<(), LayoutFeedbackError> {
+        self.prepare_for::<true>()
+    }
+    /// `try_prepare_frame`, for a frame or (`AHEAD`) ahead of the frame's own
+    /// (dispatching input, spare-time work): that one leaves observed bounds
+    /// and visibility to the frame's.
+    fn prepare_for<const AHEAD: bool>(&self) -> Result<(), LayoutFeedbackError> {
         if self.storage.preparing_frame.get() {
             return Ok(());
         }
-        self.prepare_frame_once()?;
+        // Portables taken out and not mounted again since go now.
+        if self.storage.portables.any_parked.get() {
+            self.remove_parked();
+        }
+        // Drain any folded-row drag-end notifications deferred during a caught
+        // panic unwind before settling geometry for the next frame or event.
+        self.input.flush_deferred_drag_end();
+        // A new pixel scale (the window moved to another display) places
+        // scroll content afresh from the offsets it was scrolled to.
+        let scale = self.scene.borrow().pixel_scale();
+        if self.storage.pixel_scale_seen.get() != scale {
+            self.storage.pixel_scale_seen.set(scale);
+            self.storage.pixel_scale.set(scale);
+        }
+        self.prepare_frame_once::<AHEAD>()?;
         // Find in page's marks where text mounted or moved, and what its
-        // bar asked for.
+        // bar asked for: ahead of the frame too, as each ask waits in one
+        // slot (a character typed, then Enter, in one turn: the search
+        // first). Ahead, out of line, so the frame's inlines it as it did.
         if self.storage.find.borrow().is_some() {
-            crate::find::sync(self);
+            match AHEAD {
+                false => crate::find::sync(self),
+                true => self.sync_find_ahead(),
+            }
+        }
+        // Whether the host draws the caret, now that it is laid out: the
+        // frame's alone, as nothing reads it before the frame paints.
+        if !AHEAD {
+            crate::caret_blink::settle(self);
         }
         Ok(())
     }
-    fn prepare_frame_once(&self) -> Result<(), LayoutFeedbackError> {
+    /// `find::sync` for a preparation ahead of the frame's (see
+    /// `prepare_for`).
+    #[cold]
+    #[inline(never)]
+    fn sync_find_ahead(&self) {
+        crate::find::sync(self);
+    }
+    /// Keep `padding` clear inside scroll view `viewport` (its root) when
+    /// something scrolls into view there (focus, find, `scroll_into_view`),
+    /// as CSS's `scroll-padding`: a bar floating over its edge (a composer
+    /// at its bottom) covers that much. Zero insets remove it.
+    pub fn set_scroll_padding(&self, viewport: NodeId, padding: crate::scene::Insets) {
+        // The node scrolling its content: `viewport`, or the one inside it
+        // (an element's scroll keeps a viewport within its box).
+        let viewport = {
+            let scene = self.scene.borrow();
+            let scrolls = |id: NodeId| {
+                scene.contains(id)
+                    && scene
+                        .children(id)
+                        .iter()
+                        .any(|child| scene.is_scroll_content(*child))
+            };
+            match scrolls(viewport) {
+                true => viewport,
+                false => scene
+                    .children(viewport)
+                    .iter()
+                    .copied()
+                    .find(|child| scrolls(*child))
+                    .unwrap_or(viewport),
+            }
+        };
+        let mut paddings = self.storage.scroll_padding.borrow_mut();
+        if padding == crate::scene::Insets::default() {
+            paddings.remove(&viewport);
+            return;
+        }
+        // Those of removed views go as more are set: none holds one alive.
+        if paddings.len() >= 16 && paddings.len().is_power_of_two() {
+            let scene = self.scene.borrow();
+            paddings.retain(|id, _| scene.contains(*id));
+        }
+        paddings.insert(viewport, padding);
+    }
+    /// What `set_scroll_padding` keeps clear in `viewport`.
+    pub(crate) fn scroll_padding(&self, viewport: NodeId) -> crate::scene::Insets {
+        let paddings = self.storage.scroll_padding.borrow();
+        match paddings.is_empty() {
+            true => crate::scene::Insets::default(),
+            false => paddings.get(&viewport).copied().unwrap_or_default(),
+        }
+    }
+    /// Go on past layout that doesn't settle, rather than return
+    /// [`LayoutFeedbackError`]: the layout stands as the last pass left it,
+    /// nothing hears its geometry until something else changes it (so the
+    /// feedback stops, and idle stays idle), and [`issues::on_issue`]
+    /// hears of it once, naming the nodes that still moved. Then a frame
+    /// tries again, with fewer passes, whenever the layout has changed.
+    /// Window hosts call this: a layout that doesn't converge never ends an
+    /// app.
+    ///
+    /// [`issues::on_issue`]: crate::issues::on_issue
+    pub fn contain_layout_feedback(&self) {
+        self.storage.contains_layout.set(true);
+    }
+    /// Where focus is inside `root`, and where each modal scope gives it
+    /// back to as it closes, if any is there: to find again in what
+    /// replaces `root` (`refocus_trail`).
+    pub(crate) fn focus_trail(&self, root: NodeId) -> Option<Refocus> {
+        let inside = |node: NodeId| {
+            let scene = self.scene.borrow();
+            scene.contains(node) && (node == root || scene.ancestors(node).any(|a| a == root))
+        };
+        let focus = (self.input.focused())
+            .filter(|node| inside(*node))
+            .and_then(|node| self.trail_of(root, node));
+        // Scopes in `root` (built again, as a modal open across a reload),
+        // and those that give focus back to a node in it.
+        let mut scopes = Vec::new();
+        for (scope, previous, trigger) in self.input.scope_returns() {
+            let gone = |node: Option<NodeId>| node.is_some_and(inside);
+            if !inside(scope) && !gone(previous) && !gone(trigger) {
+                continue;
+            }
+            let at = scope;
+            let back = |node: Option<NodeId>| match node {
+                Some(node) if inside(node) => {
+                    self.trail_of(root, node).map_or(Back::Nowhere, Back::Trail)
+                }
+                Some(node) => Back::Kept(node),
+                None => Back::Nowhere,
+            };
+            scopes.push(ScopeTrail {
+                at,
+                previous: back(previous),
+                trigger: back(trigger),
+            });
+        }
+        (focus.is_some() || !scopes.is_empty()).then_some(Refocus { focus, scopes })
+    }
+    /// Where `focused`, inside `root`, is: its place, its row if in a
+    /// list's, its role and name.
+    fn trail_of(&self, root: NodeId, focused: NodeId) -> Option<FocusTrail> {
+        let scene = self.scene.borrow();
+        let path = index_path(&scene, root, focused)?;
+        // In a list's row: the row by its index in the list (its place
+        // among the mounted rows is the order they were built in).
+        let row = {
+            let lists = self.storage.list_rows.borrow();
+            let mut at = focused;
+            let mut found = None;
+            while at != root && found.is_none() {
+                let content = scene.parent(at)?;
+                let list = scene
+                    .parent(content)
+                    .and_then(|viewport| scene.parent(viewport));
+                if let Some(list) = list
+                    && let Some(index) = lists.get(&list)
+                    && let Some(row) = index(scene.transform(at).y)
+                {
+                    found = Some(RowStep {
+                        list: index_path(&scene, root, list)?,
+                        row,
+                        inner: index_path(&scene, at, focused)?,
+                    });
+                }
+                at = content;
+            }
+            found
+        };
+        let semantics = self.semantics.borrow();
+        let (role, label) = semantics.get(focused).map_or((None, String::new()), |s| {
+            (Some(s.role), s.label.as_str().to_owned())
+        });
+        Some(FocusTrail {
+            role,
+            label,
+            path,
+            row,
+            tries: 0,
+        })
+    }
+    /// Once the frame settles (lists have built their rows), focus what in
+    /// `root` stands where `trail` says focus was: in a list's row, the
+    /// row with the same index (scrolled to if the list hasn't built it),
+    /// at the same place in it; else the one focusable node of the same
+    /// role and accessible name, if only one has them; else the node at
+    /// the same place.
+    /// Each modal scope's node to give focus back to, found again the
+    /// same way.
+    pub(crate) fn refocus_trail(&self, root: NodeId, trail: Refocus) {
+        *self.storage.refocus_trail.borrow_mut() = Some(Box::new((root, trail)));
+    }
+    #[cold]
+    #[inline(never)]
+    fn follow_focus_trail(&self) {
+        let Some(pending) = self.storage.refocus_trail.borrow_mut().take() else {
+            return;
+        };
+        let (root, mut refocus) = *pending;
+        if !self.scene.borrow().contains(root) {
+            return;
+        }
+        // Where scopes give focus back, at once (a row not built: by name
+        // or place).
+        // A scope whose root is gone was built again (a modal open across
+        // the reload, wherever it shows): the scopes opened since, in the
+        // order they were.
+        let mut built = {
+            let returns = self.input.scope_returns();
+            let before: Vec<NodeId> = refocus.scopes.iter().map(|scope| scope.at).collect();
+            (returns.into_iter().map(|(scope, ..)| scope))
+                .filter(|scope| !before.contains(scope))
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        for scope in std::mem::take(&mut refocus.scopes) {
+            let at = match self.scene.borrow().contains(scope.at) {
+                true => Some(scope.at),
+                false => built.next(),
+            };
+            let back = |back: &Back| match back {
+                Back::Kept(node) => Some(*node),
+                Back::Trail(trail) => self.find_trail(root, trail, false).ok().flatten(),
+                Back::Nowhere => None,
+            };
+            if let Some(at) = at {
+                let (previous, trigger) = (back(&scope.previous), back(&scope.trigger));
+                self.input.set_scope_returns(at, previous, trigger);
+            }
+        }
+        let Some(trail) = refocus.focus.as_mut() else {
+            return;
+        };
+        let found = match self.find_trail(root, trail, trail.tries < 3) {
+            Ok(found) => found,
+            // Not built: shown, and looked for again as it is.
+            Err((list, row)) => {
+                self.reveal_row(list, row);
+                trail.tries += 1;
+                *self.storage.refocus_trail.borrow_mut() = Some(Box::new((root, refocus)));
+                return;
+            }
+        };
+        if let Some(node) = found {
+            self.storage.refocus.set(None);
+            self.input.focus(&self.scene, Some(node));
+        }
+    }
+    /// What in `root` stands where `trail` says: in a list's row, the row
+    /// with the same index, at the same place in it; else the one
+    /// focusable node of the same role and accessible name, if only one
+    /// has them; else the node at the same place. A row not built is
+    /// `Err` (its list and index) if `wait`, else passed over.
+    fn find_trail(
+        &self,
+        root: NodeId,
+        trail: &FocusTrail,
+        wait: bool,
+    ) -> Result<Option<NodeId>, (NodeId, usize)> {
+        let focusable = |id: NodeId| self.input.options(id).is_some_and(|o| o.focusable);
+        let found = match &trail.row {
+            Some(step) => match self.find_row(root, step) {
+                Ok(found) => found.filter(|id| focusable(*id)),
+                Err(list) if wait => return Err((list, step.row)),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        Ok(found.or_else(|| {
+            let scene = self.scene.borrow();
+            // Named alike by no other: that one.
+            if !trail.label.is_empty() {
+                let semantics = self.semantics.borrow();
+                let mut alike = None;
+                let mut count = 0;
+                let mut stack = vec![root];
+                while let Some(node) = stack.pop() {
+                    if let Some(s) = semantics.get(node)
+                        && Some(s.role) == trail.role
+                        && s.label == trail.label
+                        && focusable(node)
+                    {
+                        count += 1;
+                        alike = Some(node);
+                    }
+                    stack.extend(scene.children(node).iter().copied());
+                }
+                if count == 1 {
+                    return alike;
+                }
+            }
+            // Else the node at the same place.
+            follow_path(&scene, root, &trail.path).filter(|id| focusable(*id))
+        }))
+    }
+    /// Tab from `focused` would go to `next`, out of the list `focused` is
+    /// in a row of: if the list has a row on that side it hasn't built (or
+    /// has, past what Tab sees), it is shown and, once built, its first
+    /// control (its last, backward) takes focus, as a page's Tab goes on
+    /// down a list it holds whole. Whether it took the move.
+    #[cold]
+    #[inline(never)]
+    fn tab_into_next_row(&self, focused: NodeId, backward: bool, next: Option<NodeId>) -> bool {
+        let scene = self.scene.borrow();
+        // A list whose rows are one Tab stop (the keyboard's, arrows
+        // within: a focus group) is left by Tab, as it means to be.
+        if self.input.group_of(&scene, focused).is_some() {
+            return false;
+        }
+        let lists = self.storage.list_rows.borrow();
+        // The row focus is in, and its list.
+        let mut at = focused;
+        let (list, row, index) = loop {
+            let content = match scene.parent(at) {
+                Some(content) => content,
+                None => {
+                    drop((scene, lists));
+                    return self.tab_into_list(focused, backward, next);
+                }
+            };
+            let list = scene
+                .parent(content)
+                .and_then(|viewport| scene.parent(viewport));
+            if let Some(list) = list
+                && let Some(index) = lists.get(&list)
+            {
+                break (list, at, index.clone());
+            }
+            at = content;
+        };
+        // Tab stays in the list: as ever.
+        if next.is_some_and(|next| {
+            let mut up = Some(next);
+            while let Some(id) = up {
+                if id == list {
+                    return true;
+                }
+                up = scene.parent(id);
+            }
+            false
+        }) {
+            return false;
+        }
+        let top = scene.transform(row).y;
+        // (The lookup rounds half a point in, as find in page reads it.)
+        let Some(here) = index(top) else {
+            return false;
+        };
+        let probe = match backward {
+            true => top - 1.,
+            false => top + scene.layout_box(row).height + 1.,
+        };
+        let Some(there) = index(probe).filter(|there| *there != here) else {
+            drop((scene, lists));
+            return self.tab_into_list(focused, backward, next);
+        };
+        drop((scene, lists));
+        self.tab_to_row(list, there, backward, next)
+    }
+    /// Tab from `focused`, outside the list `next` is in a row of, would
+    /// enter it at a built row: it enters at the list's first row (its last,
+    /// backward), shown and built if it isn't, as a page's Tab enters a
+    /// list it holds whole. Whether it took the move.
+    #[cold]
+    #[inline(never)]
+    fn tab_into_list(&self, focused: NodeId, backward: bool, next: Option<NodeId>) -> bool {
+        let Some(next) = next else {
+            return false;
+        };
+        let scene = self.scene.borrow();
+        // Rows that are one Tab stop (a focus group) are entered as ever.
+        if self.input.group_of(&scene, next).is_some() {
+            return false;
+        }
+        let lists = self.storage.list_rows.borrow();
+        // The row Tab would enter at, and its list.
+        let mut at = next;
+        let (list, content, row, index) = loop {
+            let Some(content) = scene.parent(at) else {
+                return false;
+            };
+            let list = scene
+                .parent(content)
+                .and_then(|viewport| scene.parent(viewport));
+            if let Some(list) = list
+                && let Some(index) = lists.get(&list)
+            {
+                break (list, content, at, index.clone());
+            }
+            at = content;
+        };
+        // From inside the same list: not an entry.
+        let mut up = Some(focused);
+        while let Some(id) = up {
+            if id == list {
+                return false;
+            }
+            up = scene.parent(id);
+        }
+        let end = match backward {
+            true => scene.layout_box(content).height - 1.,
+            false => 0.,
+        };
+        let (Some(here), Some(end)) = (index(scene.transform(row).y), index(end.max(0.))) else {
+            return false;
+        };
+        if here == end {
+            return false;
+        }
+        drop((scene, lists));
+        self.tab_to_row(list, end, backward, Some(next))
+    }
+    /// Focus row `row` of `list` with this key: shown, built and laid out
+    /// now, then its first control (its last, backward); else where Tab
+    /// went otherwise.
+    fn tab_to_row(&self, list: NodeId, row: usize, backward: bool, next: Option<NodeId>) -> bool {
+        self.storage.row_focus.set(Some(RowFocus {
+            list,
+            row,
+            backward,
+            otherwise: next,
+        }));
+        // Shown and laid out now: a row it builds takes focus with this
+        // key, not a frame later.
+        self.reveal_row(list, row);
+        self.prepare_frame();
+        if self.storage.row_focus.get().is_some() {
+            self.focus_built_row();
+        }
+        // Not focused with this key (the row not built, or nothing in it
+        // focused): Tab goes where it went, never held where it was.
+        if let Some(wanted) = self.storage.row_focus.take() {
+            self.input.focus(&self.scene, wanted.otherwise);
+        }
+        true
+    }
+    fn reveal_row(&self, list: NodeId, row: usize) {
+        let Some(reveal) = self.storage.list_reveals.borrow().get(&list).cloned() else {
+            return;
+        };
+        let serial = reveal.with_untracked(|r| r.0).wrapping_add(1);
+        reveal.set((serial, row, crate::compose::RowAlign::Nearest));
+    }
+    /// Focus what `tab_into_next_row` asked for, once its row is built: its
+    /// first focusable node, its last backward; a row with none, the next
+    /// one that way; past the list's last row, where Tab went otherwise.
+    #[cold]
+    #[inline(never)]
+    fn focus_built_row(&self) {
+        let Some(mut wanted) = self.storage.row_focus.take() else {
+            return;
+        };
+        // A few rows with nothing to focus at once, then the rest as built.
+        for _ in 0..8 {
+            let step = {
+                let scene = self.scene.borrow();
+                if !scene.contains(wanted.list) {
+                    return;
+                }
+                let lists = self.storage.list_rows.borrow();
+                let Some(index) = lists.get(&wanted.list).cloned() else {
+                    return;
+                };
+                let content = scene
+                    .children(wanted.list)
+                    .first()
+                    .and_then(|viewport| scene.children(*viewport).first().copied());
+                let built = content.and_then(|content| {
+                    scene
+                        .children(content)
+                        .iter()
+                        .copied()
+                        .find(|r| index(scene.transform(*r).y) == Some(wanted.row))
+                });
+                match built {
+                    None => None,
+                    Some(built) => {
+                        // Its focusable nodes in document order.
+                        let mut focusable = Vec::new();
+                        let mut stack = vec![built];
+                        while let Some(node) = stack.pop() {
+                            if self.input.options(node).is_some_and(|o| o.focusable)
+                                && self.input.enabled(&scene, node)
+                            {
+                                focusable.push(node);
+                            }
+                            stack.extend(scene.children(node).iter().rev().copied());
+                        }
+                        let chosen = match wanted.backward {
+                            true => focusable.last().copied(),
+                            false => focusable.first().copied(),
+                        };
+                        // None in it: the row after it that way, if any.
+                        let top = scene.transform(built).y;
+                        let probe = match wanted.backward {
+                            true => top - 1.,
+                            false => top + scene.layout_box(built).height + 1.,
+                        };
+                        let beyond = index(probe).filter(|r| *r != wanted.row);
+                        Some((chosen, beyond))
+                    }
+                }
+            };
+            match step {
+                // Not built: left to `tab_into_next_row`, which goes on.
+                None => {
+                    self.storage.row_focus.set(Some(wanted));
+                    return;
+                }
+                Some((Some(node), _)) => {
+                    self.input.focus(&self.scene, Some(node));
+                    return;
+                }
+                Some((None, Some(beyond))) => {
+                    wanted.row = beyond;
+                    self.reveal_row(wanted.list, beyond);
+                    self.prepare_frame();
+                }
+                // The list's end that way: where Tab went otherwise.
+                Some((None, None)) => {
+                    self.input.focus(&self.scene, wanted.otherwise);
+                    return;
+                }
+            }
+        }
+        self.storage.row_focus.set(Some(wanted));
+    }
+    /// The node at `step`'s place in its list's row: `Err(list)` if the
+    /// list holds no such row built.
+    fn find_row(&self, root: NodeId, step: &RowStep) -> Result<Option<NodeId>, NodeId> {
+        let scene = self.scene.borrow();
+        let Some(list) = follow_path(&scene, root, &step.list) else {
+            return Ok(None);
+        };
+        let lists = self.storage.list_rows.borrow();
+        let Some(index) = lists.get(&list) else {
+            return Ok(None);
+        };
+        let content = scene
+            .children(list)
+            .first()
+            .and_then(|viewport| scene.children(*viewport).first().copied());
+        let row = content.and_then(|content| {
+            scene
+                .children(content)
+                .iter()
+                .copied()
+                .find(|r| index(scene.transform(*r).y) == Some(step.row))
+        });
+        match row {
+            Some(row) => Ok(follow_path(&scene, row, &step.inner)),
+            None => Err(list),
+        }
+    }
+    /// One preparation. `AHEAD` (one made ahead of the frame's: to dispatch
+    /// input, for spare-time work): observed bounds and visibility are left
+    /// for the frame's, which delivers them once, as
+    /// the web delivers resize and intersection observations once a frame
+    /// before paint. Gathered before each dispatch too, a scroll's every
+    /// notch walked each observed node to the root again (232 of them, 30
+    /// levels deep, in a transcript under glass: ~1 ms a frame).
+    fn prepare_frame_once<const AHEAD: bool>(&self) -> Result<(), LayoutFeedbackError> {
         if self.storage.preparing_frame.replace(true) {
             return Ok(());
         }
@@ -2645,6 +6974,7 @@ impl Ui {
         } else {
             self.reclaim(RECLAIM_BUDGET);
         }
+<<<<<<< HEAD
         // What the last pass still changed, for `report_unsettled`.
         let mut changing = String::new();
         let passes = if keeps_unsettled() && WAS_UNSETTLED.with(|was| was.get()) {
@@ -2653,6 +6983,27 @@ impl Ui {
             64
         };
         for pass in 0..passes {
+||||||| d919995ea
+        for _ in 0..64 {
+=======
+        let held = self.storage.unsettled.get();
+        if let Some(held) = held
+            && self.layout_still_held(held)
+        {
+            return Ok(());
+        }
+        let passes = if held.is_some() {
+            RETRY_LAYOUT_PASSES
+        } else {
+            LAYOUT_PASSES
+        };
+        // What the resting pointer is over, found once the passes settle (as a
+        // browser updates hover once a frame): asked in each pass that moved
+        // geometry, it walked the scene each time for what the next pass
+        // moved again (a scrolled list's rows mounting).
+        let mut hover_due = false;
+        for _ in 0..passes {
+>>>>>>> v0.4.1
             self.scene.borrow_mut().prepare_layout();
             self.input.validate_drag(&self.scene);
             let (layout_revision, geometry_revision) = {
@@ -2660,23 +7011,76 @@ impl Ui {
                 (scene.layout_revision(), scene.geometry_revision())
             };
             let layout_changed = self.storage.editor_layout_revision.get() != Some(layout_revision);
-            let geometry_changed =
-                self.storage.bounds_geometry_revision.get() != Some(geometry_revision);
+            // Geometry a preparation ahead of the frame's settled on left
+            // unpublished (`SEEN_AHEAD`): not new to the next ahead, and the
+            // frame's to publish, as any geometry it has not.
+            let geometry_changed = self.storage.bounds_geometry_revision.get()
+                != Some(geometry_revision)
+                && (!AHEAD
+                    || self.storage.bounds_geometry_revision.get()
+                        != Some(geometry_revision | SEEN_AHEAD));
             if !layout_changed && !geometry_changed {
+<<<<<<< HEAD
                 if !self.run_after_layout() && !self.run_after_settled() {
                     WAS_UNSETTLED.with(|was| was.set(false));
                     self.finish_settling();
+||||||| d919995ea
+                if !self.run_after_layout() {
+                    // Settled: a removed focused node's focus falls to its
+                    // ancestor, unless something (a list revealing a row)
+                    // focused since.
+                    if let Some(id) = self.storage.refocus.take()
+                        && self.input.focused().is_none()
+                        && self.scene.borrow().contains(id)
+                    {
+                        self.input.focus(&self.scene, Some(id));
+                    }
+                    self.sync_selection();
+=======
+                // Settled: hover found once, where things came to rest. A new
+                // hover's style can move layout: one more pass lays that out,
+                // hover not asked again for it.
+                if std::mem::take(&mut hover_due) && self.refresh_hover_moved() {
+                    continue;
+                }
+                if !self.run_after_layout() {
+                    // Settled: a removed focused node's focus falls to its
+                    // ancestor, unless something (a list revealing a row)
+                    // focused since.
+                    if self.storage.refocus_trail.borrow().is_some() {
+                        self.follow_focus_trail();
+                    }
+                    if let Some(id) = self.storage.refocus.take()
+                        && self.input.focused().is_none()
+                        && self.scene.borrow().contains(id)
+                    {
+                        self.input.focus(&self.scene, Some(id));
+                    }
+                    self.sync_selection();
+                    self.storage.unsettled.set(None);
+>>>>>>> v0.4.1
                     return Ok(());
                 }
                 continue;
             }
-            let hidden_focus = self
-                .input
-                .focused()
-                .is_some_and(|id| !self.scene.borrow().layout_visible(id));
-            if hidden_focus {
-                self.input.focus(&self.scene, None);
+            // Unless a preparation ahead did, for this geometry: found again,
+            // what the pointer is over sets off restyling (a hover style) for
+            // nothing.
+            if AHEAD
+                || layout_changed
+                || self.storage.bounds_geometry_revision.get()
+                    != Some(geometry_revision | SEEN_AHEAD)
+            {
+                let hidden_focus = self
+                    .input
+                    .focused()
+                    .is_some_and(|id| !self.scene.borrow().layout_visible(id));
+                if hidden_focus {
+                    self.input.focus(&self.scene, None);
+                }
+                hover_due = true;
             }
+<<<<<<< HEAD
             let hovered_gone = self
                 .input
                 .hovered()
@@ -2694,19 +7098,47 @@ impl Ui {
             if refresh {
                 self.input.refresh_hover(&self.scene);
             }
+||||||| d919995ea
+            self.input.refresh_hover(&self.scene);
+=======
+>>>>>>> v0.4.1
             self.storage
                 .editor_layout_revision
                 .set(Some(layout_revision));
+<<<<<<< HEAD
             self.storage
                 .bounds_geometry_revision
                 .set(Some(geometry_revision));
             // What each observer is told, if it isn't what it was told last: a scroll moves a few of the hundreds a long
             // list keeps, and the rest need no copy of their signal nor a write that changes nothing.
+||||||| d919995ea
+            self.storage
+                .bounds_geometry_revision
+                .set(Some(geometry_revision));
+=======
+            match AHEAD {
+                false => self
+                    .storage
+                    .bounds_geometry_revision
+                    .set(Some(geometry_revision)),
+                true if geometry_changed => self
+                    .storage
+                    .bounds_geometry_revision
+                    .set(Some(geometry_revision | SEEN_AHEAD)),
+                true => {}
+            }
+            let gather = geometry_changed && !AHEAD;
+>>>>>>> v0.4.1
             let (sizes, bounds): (Vec<_>, Vec<_>) = {
                 let scene = self.scene.borrow();
+                // Only those resized, as the bounds below: most observed
+                // nodes keep their size as something else lays out (each of
+                // a terminal's rows, a line streaming in). Published below
+                // if still resized then.
                 let sizes = if layout_changed {
                     let content = self.storage.content_sizes.borrow();
                     let own = self.storage.observed_sizes.borrow();
+<<<<<<< HEAD
                     content
                         .iter()
                         .filter(|(node, _)| scene.contains(**node))
@@ -2735,11 +7167,81 @@ impl Ui {
                         .filter(|(_, signal, now)| signal.with_untracked(|was| was != now))
                         .map(|(node, signal, now)| (*node, signal.clone(), now))
                         .collect()
+||||||| d919995ea
+                    content
+                        .iter()
+                        .filter(|(node, _)| scene.contains(**node))
+                        .map(|(node, signal)| {
+                            (*node, signal.clone(), allocated_content_size(&scene, *node))
+                        })
+                        .chain(own.iter().filter(|(node, _)| scene.contains(**node)).map(
+                            |(node, signal)| {
+                                let b = scene.layout_bounds(*node);
+                                (*node, signal.clone(), (b.width, b.height))
+                            },
+                        ))
+                        .collect()
                 } else {
                     Vec::new()
                 };
+                let bounds = if geometry_changed {
+                    self.storage
+                        .observed_bounds
+                        .borrow()
+                        .iter()
+                        .filter(|(node, _)| scene.contains(**node))
+                        .map(|(node, signal)| (*node, signal.clone(), scene.bounds(*node)))
+                        .collect()
+=======
+                    let mut sizes = Vec::new();
+                    for (node, signal) in content.iter() {
+                        if scene.contains(*node) {
+                            let size = allocated_content_size(&scene, *node);
+                            if signal.with_untracked(|told| resized(*told, size)) {
+                                sizes.push((*node, signal.clone(), size));
+                            }
+                        }
+                    }
+                    for (node, signal) in own.iter() {
+                        if scene.contains(*node) {
+                            let b = scene.layout_box(*node);
+                            let size = (b.width, b.height);
+                            if signal.with_untracked(|told| resized(*told, size)) {
+                                sizes.push((*node, signal.clone(), size));
+                            }
+                        }
+                    }
+                    sizes
+>>>>>>> v0.4.1
+                } else {
+                    Vec::new()
+                };
+                // Only those that moved: most observed nodes stay where they
+                // were as something else changes (a reply's last paragraph
+                // growing, the others not).
+                let mut bounds = Vec::new();
+                if gather {
+                    for (node, observed) in self.storage.observed_bounds.borrow().iter() {
+                        if scene.contains(*node) {
+                            let mut kept = observed.kept.get();
+                            let now = scene.world_bounds_kept(*node, &mut kept);
+                            observed.kept.set(kept);
+                            let signal = &observed.signal;
+                            if signal.with_untracked(|told| moved(*told, now)) {
+                                // Room for all at the first that moved: a
+                                // scroll moves most, and grown from empty
+                                // the list took some seven allocations.
+                                if bounds.capacity() == 0 {
+                                    bounds.reserve(self.storage.observed_bounds.borrow().len());
+                                }
+                                bounds.push((*node, signal.clone(), now));
+                            }
+                        }
+                    }
+                }
                 (sizes, bounds)
             };
+<<<<<<< HEAD
             // Past the passes real feedback needs, what only rounds differently isn't a change: flex fractions can flip
             // between two neighbouring floats forever, and telling anyone would lay out again.
             if pass >= SETTLE_PASSES
@@ -2791,7 +7293,19 @@ impl Ui {
                 }
             }
             let visibility: Vec<_> = if geometry_changed {
+||||||| d919995ea
+            let visibility: Vec<_> = if geometry_changed {
+=======
+            let mut visibility = Vec::new();
+            if gather {
+                // Margins of nodes no longer observed go here, not as each
+                // node is removed: removal stays as it is for every node.
+                if !self.storage.visibility_margins.borrow().is_empty() {
+                    self.forget_unobserved_margins();
+                }
+>>>>>>> v0.4.1
                 let scene = self.scene.borrow();
+<<<<<<< HEAD
                 self.storage
                     .observed_visibility
                     .borrow()
@@ -2807,36 +7321,104 @@ impl Ui {
             } else {
                 Vec::new()
             };
+||||||| d919995ea
+                self.storage
+                    .observed_visibility
+                    .borrow()
+                    .iter()
+                    .filter(|(node, _)| scene.contains(**node))
+                    .map(|(node, signal)| {
+                        (*node, signal.clone(), scene.visible_bounds(*node).is_some())
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+=======
+                let margins = self.storage.visibility_margins.borrow();
+                let mut pass = crate::scene::ShownPass::default();
+                for (node, observed) in self.storage.observed_visibility.borrow().iter() {
+                    if scene.contains(*node) {
+                        let margin = match margins.is_empty() {
+                            true => None,
+                            false => margins.get(node).copied(),
+                        };
+                        let mut kept = observed.kept.get();
+                        let now = scene.shows_within_kept(*node, margin, &mut kept, &mut pass);
+                        observed.kept.set(kept);
+                        let signal = &observed.signal;
+                        if signal.with_untracked(|told| *told != now) {
+                            visibility.push((*node, signal.clone(), now));
+                        }
+                    }
+                }
+                // All told from here: none is new to a preparation ahead.
+                let mut fresh = self.storage.fresh_visibility.borrow_mut();
+                if !fresh.is_empty() {
+                    fresh.clear();
+                }
+            }
+>>>>>>> v0.4.1
             // Publish outside every storage/scene borrow: geometry subscribers can
             // mount, dispose, translate, or reenter frame preparation.
             self.runtime.batch(|| {
+                let mut any = false;
                 for (node, signal, size) in sizes {
-                    if self.scene.borrow().contains(node) {
+                    if self.scene.borrow().contains(node)
+                        && signal.with_untracked(|told| resized(*told, size))
+                    {
                         signal.set(size);
+                        any = true;
                     }
                 }
-                for (node, signal, visible) in visibility {
-                    if self.scene.borrow().contains(node) {
-                        signal.set(visible);
-                    }
+                if any {
+                    self.content_sizes_published();
                 }
-                for (node, signal, bounds) in bounds {
-                    if self.scene.borrow().contains(node) {
-                        signal.set(bounds);
+                // Changed, as gathered above (what reads them runs after
+                // the batch): set without comparing again. The frame's alone
+                // (none are gathered ahead of it), which keeps what it calls
+                // the frame's alone, inlined as it was.
+                if !AHEAD {
+                    for (node, signal, visible) in visibility {
+                        if self.scene.borrow().contains(node) {
+                            signal.mutate(|told| {
+                                *told = visible;
+                                true
+                            });
+                        }
+                    }
+                    for (node, signal, bounds) in bounds {
+                        if self.scene.borrow().contains(node) {
+                            signal.mutate(|told| {
+                                *told = bounds;
+                                true
+                            });
+                        }
                     }
                 }
             });
+            // Ahead of the frame's, those observed since it last told them
+            // (rows spare time just built) are told: one coming into view
+            // knows it by the frame that shows it. The rest wait for the
+            // frame's, as every observer does.
+            if AHEAD && !self.storage.fresh_visibility.borrow().is_empty() {
+                self.tell_fresh_visibility();
+            }
             if layout_changed {
                 let editors: Vec<_> = self.storage.editors.borrow().values().cloned().collect();
+                // One layout for all a size change reached: the first's draw
+                // lays out what hearing the geometry above dirtied.
+                let mut refreshed = false;
                 for editor in editors {
-                    editor.refresh_if_resized();
+                    refreshed |= editor.refresh_if_resized(refreshed);
                 }
-                self.run_layout_listeners();
+                self.run_layout_listeners::<AHEAD>();
             }
             self.run_after_layout();
             // Internal geometry bindings are constrained by their viewport.
             // A second pass also prepares editors mounted by virtual rows.
         }
+<<<<<<< HEAD
         let error = LayoutFeedbackError { passes };
         if keeps_unsettled() {
             WAS_UNSETTLED.with(|was| was.set(true));
@@ -2860,10 +7442,130 @@ impl Ui {
             self.refresh_names();
         }
         self.sync_selection();
+||||||| d919995ea
+        Err(LayoutFeedbackError { passes: 64 })
+=======
+        // Unsettled: hover where it came to, all the same.
+        if hover_due {
+            self.input.refresh_hover(&self.scene);
+        }
+        if self.storage.contains_layout.get() {
+            self.hold_layout(passes, held.is_some());
+            return Ok(());
+        }
+        Err(LayoutFeedbackError { passes })
+    }
+    /// Hover what the resting pointer is over now (`refresh_hover`): whether
+    /// that changed layout, a hover style's restyle, which another pass lays
+    /// out.
+    /// Nothing without a pointer over the window (most layout passes: a
+    /// scene scrolled, typed into, animated with no pointer known).
+    #[inline(never)]
+    fn refresh_hover_moved(&self) -> bool {
+        if self.input.pointer().is_none() {
+            return false;
+        }
+        let before = self.input.hovered();
+        self.input.refresh_hover(&self.scene);
+        if self.input.hovered() == before {
+            return false;
+        }
+        let laid_out = self.scene.borrow().layout_revision();
+        self.scene.borrow_mut().prepare_layout();
+        self.scene.borrow().layout_revision() != laid_out
+    }
+    /// Whether layout held unsettled (`hold_layout`) stands: laid out, as a
+    /// frame needs, it is as it was held.
+    #[cold]
+    fn layout_still_held(&self, held: (u64, u64)) -> bool {
+        self.scene.borrow_mut().prepare_layout();
+        self.input.validate_drag(&self.scene);
+        let scene = self.scene.borrow();
+        (scene.layout_revision(), scene.geometry_revision()) == held
+    }
+    /// Layout didn't settle in `passes`: keep what the last one left, and
+    /// let what hears geometry wait, which ends the feedback. Reported
+    /// unless this was already a retry of the same trouble.
+    #[cold]
+    #[inline(never)]
+    fn hold_layout(&self, passes: usize, retry: bool) {
+        self.scene.borrow_mut().prepare_layout();
+        self.input.validate_drag(&self.scene);
+        let moved = self.nodes_still_moving();
+        let held = {
+            let scene = self.scene.borrow();
+            (scene.layout_revision(), scene.geometry_revision())
+        };
+        self.storage.unsettled.set(Some(held));
+        self.sync_selection();
+        if retry {
+            return;
+        }
+        let error = LayoutFeedbackError { passes };
+        let what = if moved.is_empty() {
+            "layout callbacks kept asking for another pass".to_string()
+        } else {
+            let nodes: Vec<String> = moved.iter().map(|n| format!("@{}", n.number())).collect();
+            format!("still moving: {}", nodes.join(" "))
+        };
+        // The app goes on, and the cause can be the engine's (#1027): a
+        // developer's to see, not an end user's.
+        crate::issues::report_kind(
+            &self.runtime,
+            crate::issues::IssueKind::Degraded,
+            &format!("{error} ({what}); the layout stays as it is until something changes it"),
+        );
+    }
+    /// The nodes whose geometry differs from what was last told of it, at
+    /// most eight: those the last pass moved, and what reads them moved it.
+    fn nodes_still_moving(&self) -> Vec<NodeId> {
+        let scene = self.scene.borrow();
+        let sizes = {
+            let content = self.storage.content_sizes.borrow();
+            let own = self.storage.observed_sizes.borrow();
+            let content = content.iter().filter(|(node, signal)| {
+                scene.contains(**node)
+                    && signal.with_untracked(|told| {
+                        resized(*told, allocated_content_size(&scene, **node))
+                    })
+            });
+            let own = own.iter().filter(|(node, signal)| {
+                scene.contains(**node)
+                    && signal.with_untracked(|told| {
+                        let bounds = scene.layout_box(**node);
+                        resized(*told, (bounds.width, bounds.height))
+                    })
+            });
+            content
+                .chain(own)
+                .map(|(node, _)| *node)
+                .collect::<Vec<_>>()
+        };
+        let bounds = self.storage.observed_bounds.borrow();
+        let bounds = bounds.iter().filter(|(node, observed)| {
+            scene.contains(**node)
+                && observed
+                    .signal
+                    .with_untracked(|told| moved(*told, scene.world_bounds(**node)))
+        });
+        let mut moving = sizes;
+        moving.extend(bounds.map(|(node, _)| *node));
+        moving.sort_by_key(|node| node.number());
+        moving.dedup();
+        moving.truncate(8);
+        moving
+>>>>>>> v0.4.1
     }
     /// Recompute editor geometry after changing the font backend or display scale.
     pub(crate) fn observe_text_geometry_revision(&self) -> Signal<u64> {
         self.storage.text_geometry_revision.clone()
+    }
+    /// Text's lines moved in a box that did not (`Scene::set_text_balance`):
+    /// what follows text geometry (`observe_text_geometry_revision`) looks
+    /// again.
+    pub(crate) fn text_geometry_moved(&self) {
+        (self.storage.text_geometry_revision)
+            .update(|revision| *revision = revision.wrapping_add(1));
     }
     /// Lay out every editor's text again, after the font backend or display
     /// scale changed.
@@ -2892,6 +7594,34 @@ impl Ui {
     /// The editor whose root is `node`, if it is one.
     pub fn editor(&self, node: NodeId) -> Option<EditorHandle> {
         self.storage.editors.borrow().get(&node).cloned()
+    }
+    /// For a text area whose root is `node`, which scrolls itself (not in a
+    /// scroll view): its viewport, how far its text is scrolled and how far
+    /// it can be, and whether it scrolls across (it doesn't wrap). None for
+    /// any other node, a one-line field's included (`drag_scroll`).
+    pub(crate) fn editor_scroll(&self, node: NodeId) -> Option<EditorScroll> {
+        let editors = self.storage.editors.borrow();
+        let editor = editors.get(&node).filter(|editor| editor.multiline)?;
+        let scrolled = &editor.hint.scrolled;
+        Some(EditorScroll {
+            viewport: scrolled.viewport,
+            offset: *scrolled.offset.borrow(),
+            limit: scrolled.limit.get(),
+            across: !editor.wrap.get(),
+        })
+    }
+    /// The editor whose root is `node` or inside it, if there is one.
+    pub fn editor_within(&self, node: NodeId) -> Option<EditorHandle> {
+        if let Some(editor) = self.editor(node) {
+            return Some(editor);
+        }
+        let scene = self.scene.borrow();
+        self.storage
+            .editors
+            .borrow()
+            .values()
+            .find(|editor| scene.contains(editor.node) && scene.is_within(editor.node, node))
+            .cloned()
     }
     /// What the last press in a `View::window_drag` region asked of the
     /// window, once: the desktop host takes it after each pointer press.
@@ -2934,16 +7664,27 @@ impl Ui {
         &mut self,
         event: InputEvent,
     ) -> Result<crate::input::DispatchResult, LayoutFeedbackError> {
+<<<<<<< HEAD
         if !matches!(event, InputEvent::PointerMove { .. }) || !self.layout_clean_for_pointer_move()
         {
             self.try_prepare_frame()?;
         }
+||||||| d919995ea
+        self.try_prepare_frame()?;
+=======
+        self.prepare_for::<true>()?;
+>>>>>>> v0.4.1
         let _span = crate::profile::span(crate::profile::Phase::Input);
+<<<<<<< HEAD
         if let Some(immediate) = input_stamp_of(&event) {
             self.storage
                 .input_stamp
                 .set(Some((Instant::now(), immediate)));
         }
+||||||| d919995ea
+=======
+        crate::profile::input_event();
+>>>>>>> v0.4.1
         let after = (
             crate::selection::SelectionEvent::of(&event, Default::default()),
             crate::scroll_keys::ScrollKey::of(&event),
@@ -2978,6 +7719,20 @@ impl Ui {
         self.try_dispatch_with_modifiers(event, modifiers)
             .unwrap_or_else(|error| panic!("{error}"))
     }
+    /// The pointer passed `x, y` on its way to its next move, which a host
+    /// heard in one turn with it and handles alone (a platform's moves,
+    /// folded): hover goes there, so what it enters and leaves hears it, as
+    /// it would from a move of its own; nothing else does (no move is
+    /// dispatched there). A cell crossed between two moves of a turn is
+    /// entered and left.
+    pub fn try_pointer_passed(&mut self, x: f32, y: f32) -> Result<(), LayoutFeedbackError> {
+        self.prepare_for::<true>()?;
+        let _span = crate::profile::span(crate::profile::Phase::Input);
+        self.storage.dispatching.set(true);
+        self.input.pointer_passed(&self.scene, x, y);
+        self.storage.dispatching.set(false);
+        Ok(())
+    }
     /// Fallible counterpart of `dispatch_with_modifiers`; failed geometry
     /// preparation leaves the event and click sequence unprocessed.
     pub fn try_dispatch_with_modifiers(
@@ -2985,16 +7740,27 @@ impl Ui {
         event: InputEvent,
         modifiers: crate::input::Modifiers,
     ) -> Result<crate::input::DispatchResult, LayoutFeedbackError> {
+<<<<<<< HEAD
         if !matches!(event, InputEvent::PointerMove { .. }) || !self.layout_clean_for_pointer_move()
         {
             self.try_prepare_frame()?;
         }
+||||||| d919995ea
+        self.try_prepare_frame()?;
+=======
+        self.prepare_for::<true>()?;
+>>>>>>> v0.4.1
         let _span = crate::profile::span(crate::profile::Phase::Input);
+<<<<<<< HEAD
         if let Some(immediate) = input_stamp_of(&event) {
             self.storage
                 .input_stamp
                 .set(Some((Instant::now(), immediate)));
         }
+||||||| d919995ea
+=======
+        crate::profile::input_event();
+>>>>>>> v0.4.1
         let after = (
             crate::selection::SelectionEvent::of(&event, modifiers),
             crate::scroll_keys::ScrollKey::of(&event),
@@ -3018,6 +7784,42 @@ impl Ui {
         self.storage.dispatching.set(false);
         Ok(result)
     }
+    /// When input that acts (a press or release, a key, text, an action)
+    /// was last dispatched: the frames it makes answer someone, and a host
+    /// draws each at once and shows it as soon as it's ready, rather than on
+    /// the refresh's tick and the cadence of frames before (zgx-desktop's
+    /// refresh grid). Renderer plumbing, not a stable API.
+    #[doc(hidden)]
+    pub fn acted_at(&self) -> Option<Instant> {
+        let ui = Rc::as_ptr(&self.storage) as usize;
+        ACTED
+            .with(Cell::get)
+            .and_then(|(by, at)| (by == ui).then_some(at))
+    }
+    /// Input that acts is being dispatched (`acted_at`). Cold and out of
+    /// line: `route`'s inlined body stays as it was for every other event.
+    #[cold]
+    #[inline(never)]
+    fn mark_acted(&self) {
+        let ui = Rc::as_ptr(&self.storage) as usize;
+        ACTED.with(|acted| acted.set(Some((ui, Instant::now()))));
+    }
+    /// Whether the wheel being dispatched is a platform's, in the window's
+    /// points, rather than one the engine made in a scroll view's own.
+    pub(crate) fn wheel_in_window(&self) -> bool {
+        self.storage.wheel_in_window.get()
+    }
+    /// Whether a non-zero wheel/trackpad scroll event was dispatched within
+    /// `within` without a subsequent click or key press. Used by size-animated
+    /// boxes (`layout = "height"`) to snap virtualized row height corrections
+    /// during scrolling instead of starting multi-frame layout tweens.
+    #[doc(hidden)]
+    pub fn recently_scrolled(&self, within: std::time::Duration) -> bool {
+        self.storage
+            .last_scroll_at
+            .get()
+            .is_some_and(|at| Instant::now().saturating_duration_since(at) <= within)
+    }
     /// Give `event` to the nodes with `dispatch`, with elastic scrolling
     /// around it when that is on, then what the selection and keyboard
     /// scrolling make of it.
@@ -3031,12 +7833,29 @@ impl Ui {
         ),
         dispatch: impl FnOnce(&Self, InputEvent) -> crate::input::DispatchResult,
     ) -> crate::input::DispatchResult {
+        if acts(&event) {
+            self.mark_acted();
+            self.storage.last_scroll_at.set(None);
+        } else if matches!(
+            event,
+            InputEvent::Scroll {
+                delta_x, delta_y, ..
+            } if delta_x != 0. || delta_y != 0.
+        ) {
+            self.storage.last_scroll_at.set(Some(Instant::now()));
+        }
         let elastic = self.storage.elastic.borrow().enabled;
         let event = match event {
             InputEvent::ScrollGesture(phase) => {
+<<<<<<< HEAD
                 if phase == crate::input::ScrollGesture::Began {
                     self.input.end_scroll_latch();
                 }
+||||||| d919995ea
+=======
+                self.input.scroll_gesture(phase);
+                crate::paging::gesture(self, phase);
+>>>>>>> v0.4.1
                 if elastic {
                     crate::elastic::gesture(self, phase);
                 }
@@ -3065,7 +7884,16 @@ impl Ui {
             (elastic && !crate::zoom::wheel_zooms() && matches!(event, InputEvent::Scroll { .. }))
                 .then(|| event.clone());
         let key = matches!(event, InputEvent::KeyDown { .. }).then(|| event.clone());
+        // A platform's wheel, in the window's points; the engine's own
+        // (`InputDispatcher::dispatch_to`: keys, find, a reveal) are in a
+        // scroll view's.
+        let wheel = matches!(event, InputEvent::Scroll { .. });
+        self.storage.wheel_in_window.set(wheel);
+        if wheel {
+            crate::scroll_reveal::cancel(self);
+        }
         let mut result = dispatch(self, event);
+        self.storage.wheel_in_window.set(false);
         self.after_dispatch(after, &mut result);
         if let Some(key) = key {
             self.find_after_dispatch(&key, &mut result);
@@ -3086,20 +7914,32 @@ impl Ui {
             && self.input.focused() == Some(job.owner)
             && self.input.is_enabled(&self.scene.borrow(), job.owner)
     }
+    /// Whether a scroll animation driven by timed interactions (elastic bounce,
+    /// paging spring, or animated scroll-into-view) is currently active.
+    pub fn has_scroll_animation(&self) -> bool {
+        crate::elastic::next_step(self).is_some()
+            || crate::paging::next_step(self).is_some()
+            || crate::scroll_reveal::next_step(self).is_some()
+    }
     /// Next deadline of a timed interaction: a key sequence waiting, a drag
-    /// resting on a destination toward springing it open, editor drag
-    /// autoscroll. Idle windows schedule nothing.
+    /// resting on a destination toward springing it open, or near a scroll
+    /// view's edge (`drag_scroll`), editor drag autoscroll. Idle windows
+    /// schedule nothing.
     pub fn next_interaction_deadline(&self) -> Option<Instant> {
         [
             self.input.next_key_deadline(),
             self.input.next_spring_deadline(),
+            crate::drag_scroll::next_step(self),
             self.next_editor_interaction_deadline(),
             self.next_selection_deadline(),
             crate::compose_scrollbar::next_fade(self),
             crate::elastic::next_step(self),
+            crate::paging::next_step(self),
+            crate::scroll_reveal::next_step(self),
             crate::caret_blink::next(self),
             crate::caret_glide::next(self),
             crate::find::next_step(self),
+            self.scene.borrow().snaps_settle_at(),
         ]
         .into_iter()
         .flatten()
@@ -3127,14 +7967,16 @@ impl Ui {
     }
     /// Advance due captured-editor interactions using an explicit monotonic time.
     /// Returns whether a tick ran; stalls contribute at most 50 ms of motion.
-    pub fn advance_interactions(&mut self, now: Instant) -> Result<bool, LayoutFeedbackError> {
+    pub fn advance_interactions(&self, now: Instant) -> Result<bool, LayoutFeedbackError> {
         if self.storage.advancing_interaction.get() {
             return Ok(false);
         }
         let keys = self.input.advance_key_sequence(&self.scene, now);
-        if keys {
+        let settled = self.scene.borrow_mut().settle_snaps(now);
+        if keys || settled {
             self.try_prepare_frame()?;
         }
+        let keys = keys || settled;
         // A selection drag held past a scroll viewport's edge.
         let keys = if self.advance_selection_scroll(now) {
             self.try_prepare_frame()?;
@@ -3144,6 +7986,27 @@ impl Ui {
         };
         // A stretched scroll view springing back.
         let keys = if crate::elastic::advance(self, now) {
+            self.try_prepare_frame()?;
+            true
+        } else {
+            keys
+        };
+        // A paged scroll view going to its page.
+        let keys = if crate::paging::advance(self, now) {
+            self.try_prepare_frame()?;
+            true
+        } else {
+            keys
+        };
+        // A scroll view easing to where a reveal asked.
+        let keys = if crate::scroll_reveal::advance(self, now) {
+            self.try_prepare_frame()?;
+            true
+        } else {
+            keys
+        };
+        // A drag held near a scroll view's edge.
+        let keys = if crate::drag_scroll::advance(self, now) {
             self.try_prepare_frame()?;
             true
         } else {
@@ -3236,6 +8099,24 @@ impl Ui {
         drop(old);
         self.input.dispatch(&self.scene, InputEvent::PointerCancel);
     }
+    /// Whether `scope`, a focus scope, shows in a portal owned from within
+    /// `row`: a popover opened from it.
+    pub(crate) fn opened_from(&self, scope: NodeId, row: NodeId) -> bool {
+        let scene = self.scene.borrow();
+        let inside = |node: NodeId, around: NodeId| {
+            node == around || (scene.contains(node) && scene.ancestors(node).any(|up| up == around))
+        };
+        inside(scope, row)
+            || self
+                .storage
+                .portals
+                .borrow()
+                .iter()
+                .any(|(owner, overlay)| inside(scope, *overlay) && inside(*owner, row))
+    }
+    pub(crate) fn spare(&self) -> &crate::spare::SpareWork {
+        &self.storage.spare
+    }
     /// Whether nodes removed (`Ui::remove`) still hold what they held, to
     /// be freed over the next frames: frames call `reclaim` as they are
     /// prepared, so a large removal costs a few of them a little each
@@ -3252,7 +8133,7 @@ impl Ui {
             self.shrink_storage();
             return false;
         }
-        let started = std::time::Instant::now();
+        let started = crate::time::Instant::now();
         loop {
             // A chunk at a time between looks at the clock.
             let chunk: Vec<NodeId> = {
@@ -3269,6 +8150,162 @@ impl Ui {
                 return self.reclaiming();
             }
         }
+    }
+    /// Park the portables in `node`'s subtree, each taken out of the tree
+    /// with its own subtree, for its key's next mount: whether `node` was
+    /// one (nothing left to remove).
+    #[cold]
+    #[inline(never)]
+    fn park_portables(&self, node: NodeId) -> bool {
+        if let Some(from) = self.storage.portables.moved_away(node)
+            && self.scene.borrow().contains(from)
+        {
+            return true;
+        }
+        let ids = {
+            let scene = self.scene.borrow();
+            let mut ids = vec![node];
+            let mut i = 0;
+            while i < ids.len() {
+                ids.extend_from_slice(scene.children(ids[i]));
+                i += 1;
+            }
+            ids
+        };
+        let roots = self.storage.portables.roots_in(&ids);
+        // Outermost first (`ids` is breadth first): one inside another goes
+        // with it.
+        let mut parked: Vec<NodeId> = Vec::new();
+        for root in roots {
+            let inside = {
+                let scene = self.scene.borrow();
+                let mut at = scene.parent(root);
+                let mut inside = false;
+                while let Some(p) = at {
+                    if parked.contains(&p) {
+                        inside = true;
+                        break;
+                    }
+                    if p == node {
+                        break;
+                    }
+                    at = scene.parent(p);
+                }
+                inside
+            };
+            if inside {
+                continue;
+            }
+            self.scene.borrow_mut().detach(root);
+            self.storage.portables.park(root);
+            parked.push(root);
+        }
+        parked.first() == Some(&node)
+    }
+    /// Remove the portables still parked: their key was not mounted again,
+    /// nor any inside them (they go too, at once).
+    #[cold]
+    #[inline(never)]
+    fn remove_parked(&self) {
+        for parked in self.storage.portables.take_parked() {
+            self.remove_parked_one(parked);
+        }
+    }
+    /// Remove the parked portable `parked`, and every portable inside it.
+    fn remove_parked_one(&self, parked: NodeId) {
+        if !self.scene.borrow().contains(parked) {
+            return;
+        }
+        let inside = {
+            let scene = self.scene.borrow();
+            let mut ids = vec![parked];
+            let mut i = 0;
+            while i < ids.len() {
+                ids.extend_from_slice(scene.children(ids[i]));
+                i += 1;
+            }
+            ids
+        };
+        self.storage.portables.forget_in(&inside);
+        let root = self.scene.borrow().root();
+        self.scene.borrow_mut().attach(parked, root);
+        let _held = self.runtime.hold_effects();
+        self.remove_as(parked, usize::MAX);
+    }
+    /// Mount `key`'s portable under `parent`: the one parked or mounted
+    /// elsewhere, moved here (its state kept), if there is one.
+    pub(crate) fn take_portable(&self, key: &str, parent: NodeId) -> Option<NodeId> {
+        if self.storage.portables.live.get() == 0 {
+            return None;
+        }
+        let from = {
+            let scene = self.scene.borrow();
+            let root = self
+                .storage
+                .portables
+                .state
+                .borrow()
+                .keys
+                .get(key)
+                .copied()?;
+            match scene.contains(root) {
+                true => scene.parent(root),
+                false => None,
+            }
+        };
+        // Out of a parked one (`parked_top`), that one goes now: what is
+        // left of it would show a hole if mounted again, and its regions,
+        // live until it goes, would find a child gone.
+        let broken = match from {
+            Some(from) if self.storage.portables.any_parked.get() => self
+                .parked_top(from)
+                .filter(|&top| self.parked_top(parent) != Some(top)),
+            _ => None,
+        };
+        let root = self.storage.portables.take(key, from)?;
+        let mut scene = self.scene.borrow_mut();
+        if !scene.contains(root) {
+            return None;
+        }
+        if from.is_some() {
+            scene.detach(root);
+        }
+        scene.attach(root, parent);
+        drop(scene);
+        if let Some(top) = broken {
+            self.remove_parked_one(top);
+        }
+        Some(root)
+    }
+    /// The parked portable `node` is in (or is), if it is in one.
+    #[cold]
+    #[inline(never)]
+    fn parked_top(&self, node: NodeId) -> Option<NodeId> {
+        let scene = self.scene.borrow();
+        let mut top = node;
+        while let Some(parent) = scene.parent(top) {
+            top = parent;
+        }
+        let parked =
+            top != scene.root() && self.storage.portables.state.borrow().parked.contains(&top);
+        parked.then_some(top)
+    }
+    /// `root`, mounted as no portable, as `key`'s if the key names none.
+    pub(crate) fn adopt_portable(&self, key: &std::rc::Rc<str>, root: NodeId) {
+        let named = self
+            .storage
+            .portables
+            .state
+            .borrow()
+            .keys
+            .contains_key(&**key);
+        if !named && self.scene.borrow().contains(root) {
+            self.storage.portables.mounted(key.clone(), root);
+        }
+    }
+    /// `root`, just mounted as `key`'s portable.
+    pub(crate) fn mounted_portable(&self, key: std::rc::Rc<str>, root: NodeId) {
+        self.storage.portables.mounted(key, root);
     }
     /// Free what `ids`, nodes a large removal took out of the scene, held.
     fn free_removed(&self, ids: &[NodeId]) {
@@ -3375,7 +8412,34 @@ impl Ui {
     /// and what its components keep is dropped), and what else its nodes
     /// held is freed over the next frames (`Ui::reclaim`).
     pub fn remove(&mut self, node: NodeId) {
+        // Its destructors (a listener's captures, a component's resources)
+        // run during it: a write of theirs wakes the subtree's own effects
+        // only once they are gone, as `remove_large` stops them all first.
+        let _held = self.runtime.hold_effects();
+        self.remove_as(node, usize::MAX);
+    }
+    /// `remove` from inside an effect's run, where writes wait already
+    /// (a list's rows going as its effect runs): nothing to hold.
+    pub(crate) fn remove_in_effect(&mut self, node: NodeId) {
+        debug_assert!(
+            self.runtime.deferring(),
+            "remove_in_effect outside an effect"
+        );
+        self.remove_as(node, usize::MAX);
+    }
+    /// `remove_in_effect` of the child at `index` of its parent.
+    pub(crate) fn remove_indexed(&mut self, node: NodeId, index: usize) {
+        debug_assert!(self.runtime.deferring(), "remove_indexed outside an effect");
+        self.remove_as(node, index);
+    }
+    #[inline(never)]
+    fn remove_as(&self, node: NodeId, index: usize) {
         if !self.scene.borrow().contains(node) {
+            return;
+        }
+        // Portables in it are kept, out of the tree, for their key's next
+        // mount (`compose::portable`): only while any is.
+        if self.storage.portables.live.get() != 0 && self.park_portables(node) {
             return;
         }
         let mut ids = vec![node];
@@ -3402,10 +8466,17 @@ impl Ui {
             let mut storage = self.storage.editors.borrow_mut();
             ids.iter().filter_map(|id| storage.remove(id)).collect()
         };
+        // A hook can hold a whole script: it goes with its editor.
+        let paste_hooks = (!editors.is_empty()).then(|| self.take_paste_hooks(&ids));
+        let copy_hooks = (!editors.is_empty()).then(|| self.take_copy_hooks(&ids));
         // Detach geometry before listener captures or cached layouts can run
         // user destructors. Reentrant removal of this owner (or an ancestor)
         // then observes an already removed subtree instead of stale node IDs.
-        self.scene.borrow_mut().remove(node);
+        if index != usize::MAX {
+            self.scene.borrow_mut().remove_indexed(node, index);
+        } else {
+            self.scene.borrow_mut().remove(node);
+        }
         for id in ids {
             self.storage.content_sizes.borrow_mut().remove(&id);
             self.storage.observed_sizes.borrow_mut().remove(&id);
@@ -3423,6 +8494,8 @@ impl Ui {
         self.shrink_storage();
         drop(owned);
         drop(editors);
+        drop(paste_hooks);
+        drop(copy_hooks);
         if refocus.is_some() && self.input.focused().is_none() {
             self.storage.refocus.set(refocus);
         }
@@ -3433,7 +8506,7 @@ impl Ui {
     /// accessibility tree and input at once, and its nodes are freed over
     /// the next frames. Its effects stop now and its components' resources
     /// (tasks, timers, cleanups) drop now, as a small subtree's do.
-    fn remove_large(&mut self, node: NodeId) {
+    fn remove_large(&self, node: NodeId) {
         let (cached_layout, refocus) = self.before_removal(node);
         // No id names its nodes from here: the scene no longer has them.
         let ids = self.scene.borrow_mut().kill(node);
@@ -3463,14 +8536,26 @@ impl Ui {
             let mut storage = self.storage.editors.borrow_mut();
             storage.extract_if(|id, _| !scene.contains(*id)).collect()
         };
+        let paste_hooks: Vec<_> = {
+            let scene = self.scene.borrow();
+            let mut storage = self.storage.paste_hooks.borrow_mut();
+            storage.extract_if(|id, _| !scene.contains(*id)).collect()
+        };
+        let copy_hooks: Vec<_> = {
+            let scene = self.scene.borrow();
+            let mut storage = self.storage.copy_hooks.borrow_mut();
+            storage.extract_if(|id, _| !scene.contains(*id)).collect()
+        };
         self.semantics.borrow_mut().bury(&ids);
-        self.input.forget_removed(&self.scene.borrow());
+        self.input.forget_removed(&self.scene);
         self.storage.dying.borrow_mut().extend(ids);
         self.storage.removed.set(true);
         // User destructors, once nothing names the subtree.
         drop(cached_layout);
         drop(resources);
         drop(editors);
+        drop(paste_hooks);
+        drop(copy_hooks);
         if refocus.is_some() && self.input.focused().is_none() {
             self.storage.refocus.set(refocus);
         }
@@ -3574,7 +8659,10 @@ impl Ui {
         let selection_layer = self.container(viewport, Layout::Overlay, Style::default());
         // Line numbers (`set_line_numbers`): a clipped column beside the
         // viewport, which moves right to make room.
-        let gutter = self.container(root, Layout::Overlay, fixed(0., 0.));
+        let mut gutter_style = fixed(0., 0.);
+        // (From the start: it's only ever laid out within `root`.)
+        gutter_style.absolute = true;
+        let gutter = self.container(root, Layout::Overlay, gutter_style);
         // The text, caret and selection are placed from the text's own
         // layout, which already runs the way the text does (`editor_font`):
         // the scene must not mirror them again.
@@ -3600,10 +8688,15 @@ impl Ui {
         if let Some(canonical) = canonical {
             initial = canonical.into();
         }
-        // A long text's lines show apart (`editor_lines`): its node, never
-        // laid out with all of it, starts empty.
+        // A long text's lines, and a text area's, show apart
+        // (`editor_lines`): its node, never laid out with all of it, starts
+        // empty.
         let shown = match &initial {
-            TextValue::Flat(text) if !crate::editor_lines::is_long(text) => text.clone(),
+            TextValue::Flat(text)
+                if (!multiline || !text.contains('\n')) && !crate::editor_lines::is_long(text) =>
+            {
+                text.clone()
+            }
             _ => String::new(),
         };
         let text = self.label(viewport, shown, fixed(width - 16., height - 12.));
@@ -3621,10 +8714,13 @@ impl Ui {
         );
         let editor = Rc::new(RefCell::new(TextEditor::with_value(initial)));
         let focused = Rc::new(RefCell::new(false));
-        // Blurred only because its window went to the back: still the focused field.
-        let window_blurred = Rc::new(Cell::new(false));
+        // Blurred only because its window went to the back (`AWAY_WINDOW`):
+        // still the focused field. Or blurred by a context menu that took
+        // its focus (`AWAY_MENU`): its selection drawn while that shows.
+        let window_blurred = Rc::new(Cell::new(AWAY_NOT));
         let draw_window_blurred = window_blurred.clone();
         let scroll = Rc::new(RefCell::new((0f32, 0f32)));
+<<<<<<< HEAD
         let selection_nodes = Rc::new(RefCell::new(Vec::new()));
         // A selection showing when the theme (or the system's accent)
         // changes takes the new colour and radius, as one drawn after it would.
@@ -3644,6 +8740,27 @@ impl Ui {
                 }
             });
         }
+||||||| d919995ea
+        let selection_nodes = Rc::new(RefCell::new(Vec::new()));
+        // A selection showing when the theme (or the system's accent)
+        // changes takes the new colour, as one drawn after it would.
+        {
+            let (nodes, scene, theme) =
+                (selection_nodes.clone(), self.scene.clone(), theme.clone());
+            self.bind(root, move || {
+                let color = theme.color(tok::SELECTION);
+                let mut s = scene.borrow_mut();
+                for id in nodes.borrow().iter() {
+                    if s.contains(*id) {
+                        s.set_kind(*id, NodeKind::Rect(color));
+                    }
+                }
+            });
+        }
+=======
+        // Carries the selection's highlight, made when one first shows.
+        let selection_node: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
+>>>>>>> v0.4.1
         self.semantics.borrow_mut().set(
             root,
             SemanticNode::new(
@@ -3664,13 +8781,16 @@ impl Ui {
         let focus = focused.clone();
         let draw_caret_width = self.storage.caret_width.clone();
         let draw_blink = self.storage.caret_blink.clone();
+<<<<<<< HEAD
         let draw_glide = self.storage.caret_glide.clone();
         // The text's revision the caret was last drawn for: a new one is an
         // edit, which may glide it (`EditorHandle::set_caret_glide`).
         let draw_glide_revision: Cell<Option<u64>> = Cell::new(None);
+||||||| d919995ea
+=======
+        let draw_window = Rc::downgrade(&self.storage);
+>>>>>>> v0.4.1
         let scroll_for_draw = scroll.clone();
-        let reveal_caret = Rc::new(Cell::new(true));
-        let draw_reveal_caret = reveal_caret.clone();
         let scroll_limit = Rc::new(Cell::new((0f32, 0f32)));
         let draw_scroll_limit = scroll_limit.clone();
         let typography = Rc::new(RefCell::new((
@@ -3694,13 +8814,56 @@ impl Ui {
         let draw_read_only = read_only.clone();
         let gesture = Rc::new(EditorDrag::default());
         let draw_gesture = gesture.clone();
-        let hint = Rc::new(EditorHint::new(value));
+        let hint = Rc::new(EditorHint::new(
+            value,
+            multiline,
+            Scrolled {
+                viewport,
+                offset: scroll.clone(),
+                limit: scroll_limit.clone(),
+            },
+        ));
+        // A view's editor draws once its mount has set its options.
+        if styled {
+            hint.mount_held.set(1);
+        }
+        let wheel_hint = hint.clone();
         hint.composition_layer.set(Some(preedit_layer));
         let draw_hint = hint.clone();
+        // A selection showing when the theme (or the system's accent)
+        // changes takes the new look, as one drawn after it would; what its
+        // view sets stays.
+        {
+            let (node, scene, theme) = (selection_node.clone(), self.scene.clone(), theme.clone());
+            let hint = hint.clone();
+            self.bind_marked(root, true, move || {
+                let color = theme.color(tok::SELECTION);
+                let own = hint.selection.get();
+                let mut s = scene.borrow_mut();
+                if let Some(id) = node.get()
+                    && let Some(shown) = s.text_highlight(id).cloned()
+                {
+                    let look = crate::scene::TextHighlight {
+                        color: own.background.unwrap_or(color),
+                        radius: own
+                            .radius
+                            .unwrap_or_else(|| theme.number_untracked(tok::SELECTION_RADIUS))
+                            .max(0.),
+                        ..shown
+                    };
+                    s.set_text_highlight(id, Some(look));
+                }
+            });
+        }
+        let reveal_caret = hint.clone();
         // Its text's line count and its semantic value, by the revision of
         // the text they are for.
         let draw_line_count: Cell<Option<(u64, usize)>> = Cell::new(None);
-        let draw_semantic_revision: Cell<Option<u64>> = Cell::new(None);
+        let sized_by_content = Cell::new(false);
+        // The text's revision told to assistive technology, and whether
+        // as a password's.
+        let draw_semantic_revision: Cell<Option<(u64, bool)>> = Cell::new(None);
+        let watched_theme = theme.clone();
         let refresh: Rc<dyn Fn()> = Rc::new(move || {
             let e = edit.borrow();
             let selection = e.selection();
@@ -3737,12 +8900,18 @@ impl Ui {
             let display_len = display_text.as_ref().map_or(display.len(), Text::len);
             let display_cursor = display_cursor.min(display_len);
             // The text the long layout reads, made only if its revision is new.
-            let display_source = || display_text.clone().unwrap_or_else(|| Text::new(&display));
+            let display_source = || {
+                display_text
+                    .clone()
+                    .unwrap_or_else(|| draw_hint.line_cache().text_of(&display))
+            };
             let mut s = scene.borrow_mut();
             if !s.contains(root) {
                 return;
             }
-            s.prepare_layout();
+            if !draw_hint.laid_out.take() && !DRAWS_LAID_OUT.get() {
+                s.prepare_layout();
+            }
             let bounds = s.bounds(root);
             let root_style = s.style(root);
             *draw_geometry.borrow_mut() = Some((
@@ -3750,6 +8919,7 @@ impl Ui {
                 root_style.clone(),
                 s.text_shaper_revision(),
                 s.content_insets(root),
+                s.pixel_scale(),
             ));
             let padding = if styled {
                 s.content_insets(root)
@@ -3769,8 +8939,18 @@ impl Ui {
             // The gutter: as wide as the last line's number (two digits at
             // least, so the text does not move at line 10), and a gap.
             let numbered = draw_numbers.get();
+            // Atoms styled beyond a wash show through the styled lines.
+            if let Some(code) = draw_hint.code()
+                && (e.has_atoms()
+                    || code.atoms().is_some_and(|atoms| {
+                        atoms.atom_spans_of.get().is_some() || atoms.atom_style.borrow().is_some()
+                    }))
+            {
+                follow_atom_styles(code, &draw_hint, &e);
+            }
             // Long, or coloured a line at a time: laid out by its lines.
             let long = display_text.is_some()
+                || (draw_hint.lines && display.contains('\n'))
                 || crate::editor_lines::is_long(&display)
                 || draw_hint.highlighted();
             let (digits, digit) = if numbered {
@@ -3826,7 +9006,18 @@ impl Ui {
             let inner_height = (bounds.height - padding.top - padding.bottom).max(0.);
             let mut viewport_style = fixed(inner_width, inner_height);
             viewport_style.clip = true;
-            s.set_style(viewport, viewport_style);
+            // In an overlay, nothing shrinks it: a boundary for what it holds,
+            // growing or not.
+            viewport_style.flex_shrink = 0.;
+            // A root that knows its size reads nothing from it. One that
+            // doesn't (a percent of a parent sized by what it holds) takes
+            // its natural size from it, in its flow.
+            if s.knows_its_size(root, (true, true), &sized_by_content) {
+                viewport_style.absolute = true;
+                s.set_style_within(viewport, viewport_style, root);
+            } else {
+                s.set_style(viewport, viewport_style);
+            }
             let origin = if styled { (0., 0.) } else { (8., 6.) };
             s.set_transform(
                 viewport,
@@ -3837,7 +9028,8 @@ impl Ui {
             );
             let mut gutter_style = fixed(gutter_width, if numbered { inner_height } else { 0. });
             gutter_style.clip = true;
-            s.set_style(gutter, gutter_style);
+            gutter_style.absolute = true;
+            s.set_style_within(gutter, gutter_style, root);
             s.set_transform(
                 gutter,
                 Transform {
@@ -3846,7 +9038,9 @@ impl Ui {
                 },
             );
             if let Some(bg) = bg {
-                s.set_style(bg, fixed(bounds.width, bounds.height));
+                let mut bg_style = fixed(bounds.width, bounds.height);
+                bg_style.absolute = true;
+                s.set_style_within(bg, bg_style, root);
             }
             // Empty, the text node shows the placeholder instead (laid out
             // as the empty text it stands for: it sizes nothing).
@@ -3855,16 +9049,26 @@ impl Ui {
             let (shown_text, shown_color) = match shown {
                 Some((hint, hint_color)) => (
                     hint.as_ref(),
-                    hint_color.unwrap_or(theme.color_untracked(tok::TEXT_TERTIARY)),
+                    hint_color.unwrap_or_else(|| {
+                        draw_hint
+                            .themed
+                            .set(draw_hint.themed.get() | THEMED_TERTIARY);
+                        theme.color_untracked(tok::TEXT_TERTIARY)
+                    }),
                 ),
                 None => (display.as_ref(), color),
             };
-            // A long text's lines show apart (below): this node holds none.
-            let shown_text = if long { "" } else { shown_text };
+            // A long text's lines show apart (below): this node holds none
+            // but the placeholder, shown for an empty one.
+            let shown_text = if long && shown.is_none() {
+                ""
+            } else {
+                shown_text
+            };
             // Selection and policy changes retain the same immutable paint text.
             let paint_text = match s.kind(text) {
                 NodeKind::Text { text, .. } if text.as_ref() == shown_text => text.clone(),
-                _ => std::sync::Arc::from(shown_text),
+                _ => crate::TextStr::from(shown_text),
             };
             s.set_kind(
                 text,
@@ -3876,7 +9080,8 @@ impl Ui {
             );
             let font = editor_font(&s, root, &font).into_owned();
             s.set_font(text, font.clone());
-            s.set_kind(caret, NodeKind::Rect(color));
+            let caret_color = draw_hint.caret.get().0.unwrap_or(color);
+            s.set_kind(caret, NodeKind::Rect(caret_color));
             let wrap_width = draw_wrap.get().then_some(inner_width.max(1.));
             // The committed text's revision tells its layout it is the same
             // (a scroll), without comparing a long document.
@@ -3906,14 +9111,43 @@ impl Ui {
                         affinity: TextAffinity::After,
                     }
                 };
-            let caret_rect = layout.caret_position(caret_position);
-            let cx = caret_rect.x;
-            let cy = caret_rect.y;
+            let mut caret_rect = layout.caret_position(caret_position);
+            // In a scroll group (`LineInset::scroll_group`): the group moves
+            // to show a caret moved into what its frame cuts, and one
+            // scrolled out of it is hidden. Out of line: one without groups
+            // asks one flag.
+            let mut caret_clipped = false;
+            if let Some(lines) = long_lines.as_ref().filter(|lines| lines.grouped()) {
+                let reveal =
+                    *focus.borrow() && !draw_hint.hold.get() && draw_gesture.mode.get().is_none();
+                (caret_rect, caret_clipped) =
+                    caret_in_group(lines, caret_position, caret_rect, reveal);
+            }
+            // At a gap (`EditorHandle::set_gaps`): a short bar along it;
+            // else a hair inside or outside a span's edge (`set_caret_edges`).
+            let gap_at = draw_hint.gap().and_then(|gap| gap.at.get());
+            let (cx, cy) = match gap_at {
+                Some(n) => (
+                    0.,
+                    gap_boundary_y(&*layout, &e.text(), n) - crate::editor_gap::BAR_HEIGHT / 2.,
+                ),
+                None => (
+                    caret_rect.x
+                        + match draw_hint.edge() {
+                            Some(edge) if selection.range().is_empty() && e.preedit().is_none() => {
+                                edge.nudge(display_cursor)
+                            }
+                            _ => 0.,
+                        },
+                    caret_rect.y,
+                ),
+            };
             let line_height = caret_rect.height;
             let mut scroll = scroll_for_draw.borrow_mut();
-            let reveal = draw_reveal_caret.replace(true) && draw_gesture.mode.get().is_none();
+            let reveal = !draw_hint.hold.replace(false) && draw_gesture.mode.get().is_none();
             // A place asked for (find's match), else the caret.
-            let (rx, ry, rh, asked) = match draw_hint.reveal_at.take() {
+            let (place, align) = draw_hint.reveal_at.take().unzip();
+            let (rx, ry, rh, asked) = match place {
                 Some(at) => {
                     let r = layout.caret_position(TextPosition {
                         byte_offset: at,
@@ -3936,6 +9170,14 @@ impl Ui {
                 if ry < scroll.1 {
                     scroll.1 = ry;
                 }
+                match align {
+                    Some(crate::compose::RowAlign::Start) => scroll.1 = ry,
+                    Some(crate::compose::RowAlign::Center) => {
+                        scroll.1 = ry - (inner_height - rh) / 2.
+                    }
+                    Some(crate::compose::RowAlign::End) => scroll.1 = ry - (inner_height - rh),
+                    _ => {}
+                }
             }
             let (tw, th) = layout.size();
             let limit = (
@@ -3947,17 +9189,29 @@ impl Ui {
                 (th - inner_height).max(0.),
             );
             draw_scroll_limit.set(limit);
+            if let Some(code) = draw_hint.code()
+                && let Some(bar) = code.scrollbar.borrow().as_ref()
+            {
+                bar.drawn.set(ScrollDrawn {
+                    node: (bounds.width, bounds.height),
+                    origin: (padding.left, padding.top),
+                    view: inner_height,
+                    content: th,
+                });
+            }
             // Unwrapped text aligned right (right to left, by default) or
             // centred lies that far into the field while it is narrower:
             // as a scroll before its start, so the caret, selection and
-            // pointer, all placed from the layout, follow it.
+            // pointer, all placed from the layout, follow it. Its end meets
+            // the padding, as Blink's line (no caret's room kept there: an
+            // input's text aligns as a div's does).
             let factor = match font.align {
                 _ if draw_wrap.get() => 0.,
                 crate::text_layout::TextAlign::Right => 1.,
                 crate::text_layout::TextAlign::Center => 0.5,
                 _ => 0.,
             };
-            let lead = (inner_width - 1. - tw).max(0.) * factor;
+            let lead = (inner_width - tw).max(0.) * factor;
             scroll.0 = if lead > 0. {
                 -lead
             } else {
@@ -3969,13 +9223,29 @@ impl Ui {
                 // One line, centred in the box (negative: pushed down).
                 (line_height - inner_height) / 2.
             };
-            let caret_width = draw_caret_width.get();
-            s.set_style(caret, fixed(caret_width, line_height));
+            if let Some(code) = draw_hint.code()
+                && code.top_line_listened.get()
+            {
+                let top = layout.hit_test(0., scroll.1 + line_height / 2.);
+                code.top_line_drawn.set(Some(e.line_of(top) + 1));
+            }
+            let caret_width = draw_hint
+                .caret
+                .get()
+                .1
+                .unwrap_or_else(|| draw_caret_width.get());
+            match gap_at {
+                Some(_) => s.set_style(
+                    caret,
+                    fixed(crate::editor_gap::BAR_WIDTH, crate::editor_gap::BAR_HEIGHT),
+                ),
+                None => s.set_style(caret, fixed(caret_width, line_height)),
+            }
             // Aligned, the text's box is its layout's width, which the text
             // aligns in as the layout does; its placeholder, the field's.
             let aligned_placeholder = factor > 0. && shown.is_some();
             let unwrapped = if aligned_placeholder {
-                (inner_width - 1.).max(1.)
+                inner_width.max(1.)
             } else if factor > 0. {
                 tw + 0.01
             } else {
@@ -3992,13 +9262,19 @@ impl Ui {
             );
             text_style.text_wrap = draw_wrap.get();
             s.set_style(text, text_style);
-            s.set_transform(
-                text,
-                Transform {
-                    x: if aligned_placeholder { 0. } else { -scroll.0 },
-                    y: -scroll.1,
-                },
-            );
+            // A long text's node holds nothing (its lines show apart, in
+            // their layer): moved with each scroll, its box as tall as the
+            // text would repaint all the view shows. It stays, and is placed
+            // again once it shows text.
+            if !(long && shown.is_none()) {
+                s.set_transform(
+                    text,
+                    Transform {
+                        x: if aligned_placeholder { 0. } else { -scroll.0 },
+                        y: -scroll.1,
+                    },
+                );
+            }
             // A long text shows the lines in view, a text node each (by line
             // number: a scroll gives one node a new line, not each of them).
             let shown_lines = match &long_lines {
@@ -4030,6 +9306,12 @@ impl Ui {
                         .map_or(order.len(), |i| i + 1);
                     order.insert(at, layer);
                     s.reorder_children(viewport, &order);
+                    // Scroll content: the lines are placed in it where they
+                    // are in the text, and a scroll moves it alone, by whole
+                    // device pixels (the lines' glyphs snap to them anyway),
+                    // which the renderer copies, painting only what comes
+                    // into view.
+                    s.set_scroll_copy(layer, true);
                     code.line_layer.set(Some(layer));
                     pool.clear();
                 }
@@ -4039,65 +9321,131 @@ impl Ui {
                 let mut free: Vec<NodeId> = free.into_iter().map(|(_, id)| id).collect();
                 pool.extend(kept);
                 if let (Some(lines), Some(layer)) = (&long_lines, code.line_layer.get()) {
-                    for i in shown_lines.clone() {
-                        if pool.iter().any(|(line, _)| *line == i) {
-                            continue;
-                        }
-                        let id = free.pop().unwrap_or_else(|| {
-                            s.append(
-                                layer,
-                                NodeKind::Text {
-                                    text: std::sync::Arc::from(""),
-                                    color,
-                                    font_size: size,
-                                },
-                                Style::default(),
-                            )
-                        });
-                        pool.push((i, id));
+                    // A jump of half the view or more (a page) leaves a copy
+                    // little to keep, and every line shown changes: the view
+                    // repaints whole, damaged first, so what each line damages
+                    // after is held by it at once.
+                    let at = s.transform(layer);
+                    if (scroll.1 + at.y).abs() * 2. >= inner_height
+                        || (scroll.0 + at.x).abs() * 2. >= inner_width
+                    {
+                        s.damage_shown(layer);
                     }
-                    for (i, id) in pool.iter() {
-                        let line = lines.line_text(*i);
-                        let colored = draw_hint
-                            .line_cache()
-                            .colors(lines, *i)
-                            .and_then(|colors| line_runs(&line, &colors, color, size, &font));
-                        match colored {
-                            Some(rich) => {
-                                if !matches!(s.kind(*id), NodeKind::RichText { text } if **text == rich)
-                                {
-                                    s.set_kind(*id, NodeKind::RichText { text: rich.into() });
-                                }
+                    // Lines with room of their own (`set_line_insets`), out
+                    // of line: a text area without places its lines as ever.
+                    if lines.has_insets() {
+                        place_lines_in_room(
+                            &mut s,
+                            lines,
+                            (&mut *pool, &mut free),
+                            layer,
+                            (shown_lines.clone(), *scroll),
+                            code,
+                            &draw_hint.line_cache(),
+                            (color, size, &font),
+                            (wrap_width, draw_wrap.get()),
+                        );
+                    } else {
+                        for i in shown_lines.clone() {
+                            if pool.iter().any(|(line, _)| *line == i) {
+                                continue;
                             }
-                            None => {
-                                let unchanged = matches!(
-                                    s.kind(*id),
-                                    NodeKind::Text { text, color: c, font_size }
-                                        if **text == *line && *c == color && *font_size == size
-                                );
-                                if !unchanged {
-                                    s.set_kind(
-                                        *id,
-                                        NodeKind::Text {
-                                            text: std::sync::Arc::from(&*line),
-                                            color,
-                                            font_size: size,
-                                        },
-                                    );
-                                }
-                            }
+                            let id = free.pop().unwrap_or_else(|| {
+                                s.append(
+                                    layer,
+                                    NodeKind::Text {
+                                        text: crate::TextStr::empty(),
+                                        color,
+                                        font_size: size,
+                                    },
+                                    Style::default(),
+                                )
+                            });
+                            pool.push((i, id));
                         }
-                        s.set_font(*id, font.clone());
-                        let width = wrap_width.unwrap_or_else(|| lines.line(*i).size().0 + 2.);
-                        let mut style = fixed(width, lines.height(*i));
-                        style.text_wrap = draw_wrap.get();
-                        s.set_style(*id, style);
-                        s.set_transform(
-                            *id,
-                            Transform {
-                                x: -scroll.0,
-                                y: lines.top(*i) - scroll.1,
-                            },
+                        for (i, id) in pool.iter() {
+                            let line = lines.line_text(*i);
+                            let cache = draw_hint.line_cache();
+                            let colored = cache.spans(lines, *i).and_then(|spans| {
+                                // Looks are read only where it has any.
+                                let style = |looks: &[crate::editor_lines::SpanLook]| {
+                                    crate::editor_lines::styled_line(
+                                        &line, &spans, color, size, &font, looks,
+                                    )
+                                };
+                                if cache.has_rare() {
+                                    style(&cache.looks())
+                                } else {
+                                    style(&[])
+                                }
+                            });
+                            match colored {
+                                Some(rich) => {
+                                    if !matches!(s.kind(*id), NodeKind::RichText { text } if **text == rich)
+                                    {
+                                        s.set_kind(*id, NodeKind::RichText { text: rich.into() });
+                                    }
+                                }
+                                None => {
+                                    let unchanged = matches!(
+                                        s.kind(*id),
+                                        NodeKind::Text { text, color: c, font_size }
+                                            if **text == *line && *c == color && *font_size == size
+                                    );
+                                    if !unchanged {
+                                        s.set_kind(
+                                            *id,
+                                            NodeKind::Text {
+                                                text: line.to_arc().into(),
+                                                color,
+                                                font_size: size,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            s.set_font(*id, font.clone());
+                            let shaped = lines.line(*i).size();
+                            let width = wrap_width.unwrap_or(shaped.0 + 2.);
+                            let mut style = fixed(width, lines.height(*i));
+                            style.text_wrap = draw_wrap.get();
+                            s.set_style(*id, style);
+                            // The size its line was shaped to here: showing it,
+                            // or moving it, shapes it no more. A node just made is
+                            // asked for its ink in the empty box it had (where it
+                            // painted nothing; a line's box is never empty).
+                            s.know_text_size(*id, wrap_width, shaped);
+                            if s.bounds(*id).width == 0. {
+                                s.know_text_size(*id, Some(0.), shaped);
+                            }
+                            s.set_transform(
+                                *id,
+                                Transform {
+                                    x: 0.,
+                                    y: lines.top(*i),
+                                },
+                            );
+                        }
+                    }
+                    s.set_transform(
+                        layer,
+                        Transform {
+                            x: -scroll.0,
+                            y: -scroll.1,
+                        },
+                    );
+                    // Marks beside the lines (`set_line_marks`), out of line:
+                    // a text area without draws as ever.
+                    if lines.has_marks() || code.marks_drawn.borrow().is_some() {
+                        place_line_marks(
+                            &mut s,
+                            lines,
+                            code,
+                            (viewport, layer, selection_layer),
+                            shown_lines.clone(),
+                            &font,
+                            (inner_width, *scroll),
+                            (&theme, &draw_storage, root),
                         );
                     }
                 }
@@ -4106,12 +9454,47 @@ impl Ui {
                 }
                 drop(pool);
             }
+<<<<<<< HEAD
             let caret_at = (
                 if draw_wrap.get() {
                     cx.min((inner_width - caret_width).max(0.))
                 } else {
                     cx - scroll.0
+||||||| d919995ea
+            s.set_transform(
+                caret,
+                Transform {
+                    x: if draw_wrap.get() {
+                        cx.min((inner_width - caret_width).max(0.))
+                    } else {
+                        cx - scroll.0
+                    },
+                    y: cy - scroll.1,
+=======
+            // Only a focused field shows a caret (`caret_shown`), and focus
+            // draws again: its bar is placed as Blink's (`place_caret`), every
+            // other field's where it was.
+            let focused = *focus.borrow();
+            let placed = match focused {
+                true => place_caret(
+                    &s,
+                    caret,
+                    (cx, cy),
+                    caret_width,
+                    gap_at.is_some(),
+                    (inner_width, draw_wrap.get()),
+                    *scroll,
+                ),
+                false => Transform {
+                    x: if draw_wrap.get() {
+                        cx.min((inner_width - caret_width).max(0.))
+                    } else {
+                        cx - scroll.0
+                    },
+                    y: cy - scroll.1,
+>>>>>>> v0.4.1
                 },
+<<<<<<< HEAD
                 cy - scroll.1,
             );
             let edited = draw_glide_revision.replace(Some(e.revision())) != Some(e.revision());
@@ -4128,41 +9511,71 @@ impl Ui {
                 Instant::now(),
             );
             s.set_transform(caret, Transform { x, y });
+||||||| d919995ea
+            );
+=======
+            };
+            s.set_transform(caret, placed);
+>>>>>>> v0.4.1
             let mut effects = s.effects(caret);
-            // Read-only text shows a selection but no caret.
-            let caret_shown = *focus.borrow()
+            // Read-only text shows a selection but no caret, and a selection
+            // shows no caret beside it, as AppKit's (`shouldDrawInsertionPoint`),
+            // GTK's and Chrome's don't: Windows' edit controls keep theirs.
+            // Untracked: a window's activity changing shows or hides the
+            // caret itself (`caret_blink::window_active_changed`), no draw.
+            let caret_shown = focused
+                && (cfg!(windows) || selection.range().is_empty())
+                && !caret_clipped
+                && draw_window
+                    .upgrade()
+                    .is_none_or(|storage| !storage.selection.borrow().inactive)
                 && !draw_read_only.get()
                 && e.preedit().is_none_or(|preedit| preedit.cursor.is_some());
-            effects.opacity = if caret_shown { 1. } else { 0. };
+            // Shown, it paints unless the host draws it (`Ui::native_caret`).
+            effects.opacity = if caret_shown && !draw_blink.drawn_natively() {
+                1.
+            } else {
+                0.
+            };
             s.set_effects(caret, effects);
             // Drawn again (typed, selected, moved): solid, then blinking.
             if caret_shown {
-                draw_blink.restart(caret, color, Instant::now());
+                // A bare insertion point: no composition, no selection.
+                let bare = e.preedit().is_none() && selection.range().is_empty();
+                draw_blink.restart(caret, caret_color, crate::clock::now(), bare);
             } else {
                 draw_blink.release(caret);
             }
             // An editable field shows its selection only while it has the focus (or its
-            // window merely went to the back), as AppKit's do: the selection is kept, and
-            // shows again when the focus comes back. Read-only text gives its up on blur.
-            let shows_selection =
-                *focus.borrow() || draw_window_blurred.get() || draw_read_only.get();
-            let rects: Vec<_> = if e.preedit().is_none() && shows_selection {
-                layout
-                    .selection_within(selection.range(), scroll.1, scroll.1 + inner_height)
-                    .into_iter()
-                    .filter_map(|r| {
-                        let y = r.y - scroll.1;
-                        (y + r.height > 0. && y < inner_height).then_some((
-                            r.x - scroll.0,
-                            y,
-                            r.width,
-                            r.height,
-                        ))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            // window merely went to the back, or a context menu opened on it has the
+            // focus), as AppKit's do: the selection is kept, and shows again when the
+            // focus comes back. Read-only text gives its up on blur.
+            let away = draw_window_blurred.get();
+            let held =
+                away == AWAY_MENU && !focused && context_menu_holds(&draw_storage, root, true);
+            let shows_selection = focused || away == AWAY_WINDOW || draw_read_only.get() || held;
+            // With a line more each way, so the lines in view know what they
+            // meet: a selection running on past the edge is not rounded off.
+            let rects: Vec<_> =
+                if e.preedit().is_none() && shows_selection {
+                    let (top, bottom) = (
+                        scroll.1 - line_height,
+                        scroll.1 + inner_height + line_height,
+                    );
+                    layout
+                        .selection_within(selection.range(), top, bottom)
+                        .into_iter()
+                        .filter_map(|r| {
+                            let y = r.y - scroll.1;
+                            // (Its edges land on device pixels as it is drawn:
+                            // `TextHighlight::device_rects`.)
+                            (y + r.height > -line_height && y < inner_height + line_height)
+                                .then_some((r.x - scroll.0, y, r.width, r.height))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             // Behind the selection: the caret's row and the marked ranges
             // (a search's matches), those in view.
             if let Some(code) = draw_hint.code() {
@@ -4170,37 +9583,95 @@ impl Ui {
                 if let Some(row) = code.current_line.get() {
                     marks.push((Rect::new(0., cy - scroll.1, inner_width, line_height), row));
                 }
+                // Each range one shape, as a selection is.
+                let mut shaped: Vec<crate::scene::TextMark> = Vec::new();
+                let mut ends = Vec::new();
+                // Each shape's corners (none: the theme's mark radius), for
+                // a text area with atoms or chips; empty for the rest.
+                let mut radii: Vec<Option<f32>> = Vec::new();
                 {
-                    let decorations = code.decorations.borrow();
-                    // Those in the text in view: from where the first line
-                    // shown starts (all of them, if it is short).
+                    let plain = code.decorations.borrow();
                     let shown_from = match &long_lines {
                         Some(lines) => lines.line_range(lines.line_at(scroll.1)).start,
                         None => 0,
                     };
-                    let first = decorations.partition_point(|(range, _)| range.end < shown_from);
-                    for (range, mark) in &decorations[first..] {
-                        let rects = layout.selection_within(
-                            range.clone(),
-                            scroll.1,
-                            scroll.1 + inner_height,
-                        );
-                        if rects.is_empty()
-                            && long_lines.as_ref().is_some_and(|lines| {
-                                lines.top(lines.line_of(range.start)) > scroll.1 + inner_height
-                            })
-                        {
-                            break;
-                        }
-                        marks.extend(rects.into_iter().map(|r| {
-                            (
-                                Rect::new(r.x - scroll.0, r.y - scroll.1, r.width, r.height),
-                                *mark,
+                    // A highlighter's chip spans in view: marks, as atoms' washes.
+                    let chips = match &long_lines {
+                        Some(lines) if draw_hint.highlighted() => {
+                            draw_hint.line_cache().chips_between(
+                                lines,
+                                scroll.1 - line_height,
+                                scroll.1 + inner_height + line_height,
                             )
-                        }));
+                        }
+                        _ => Vec::new(),
+                    };
+                    if e.has_atoms() || !chips.is_empty() {
+                        let base_style = code
+                            .atoms()
+                            .and_then(|atoms| atoms.atom_style.borrow().clone());
+                        let decorations = washed_atoms(
+                            &e,
+                            code.atoms().and_then(|atoms| atoms.atom_wash.get()),
+                            base_style.as_deref(),
+                            &plain,
+                            chips,
+                        );
+                        let first =
+                            decorations.partition_point(|(range, ..)| range.end < shown_from);
+                        for (range, mark, py, radius) in &decorations[first..] {
+                            let rects = layout.selection_within(
+                                range.clone(),
+                                scroll.1,
+                                scroll.1 + inner_height,
+                            );
+                            if rects.is_empty()
+                                && long_lines.as_ref().is_some_and(|lines| {
+                                    lines.top(lines.line_of(range.start)) > scroll.1 + inner_height
+                                })
+                            {
+                                break;
+                            }
+                            shaped.extend(rects.into_iter().map(|r| {
+                                let (y, h) = match py {
+                                    Some(py) => {
+                                        let pill_h = (size * 1.16 + 2. * py.max(0.)).min(r.height);
+                                        (r.y + (r.height - pill_h) / 2., pill_h)
+                                    }
+                                    None => (r.y, r.height),
+                                };
+                                crate::scene::TextMark {
+                                    rect: Rect::new(r.x - scroll.0, y - scroll.1, r.width, h),
+                                    color: *mark,
+                                }
+                            }));
+                            ends.push(shaped.len());
+                            radii.push(*radius);
+                        }
+                    } else {
+                        let first = plain.partition_point(|(range, _)| range.end < shown_from);
+                        for (range, mark) in &plain[first..] {
+                            let rects = layout.selection_within(
+                                range.clone(),
+                                scroll.1,
+                                scroll.1 + inner_height,
+                            );
+                            if rects.is_empty()
+                                && long_lines.as_ref().is_some_and(|lines| {
+                                    lines.top(lines.line_of(range.start)) > scroll.1 + inner_height
+                                })
+                            {
+                                break;
+                            }
+                            shaped.extend(rects.into_iter().map(|r| crate::scene::TextMark {
+                                rect: Rect::new(r.x - scroll.0, r.y - scroll.1, r.width, r.height),
+                                color: *mark,
+                            }));
+                            ends.push(shaped.len());
+                        }
                     }
                 }
-                if !marks.is_empty()
+                if (!marks.is_empty() || !shaped.is_empty())
                     && code
                         .decoration_layer
                         .get()
@@ -4221,6 +9692,7 @@ impl Ui {
                     s.reorder_children(viewport, &order);
                     code.decoration_layer.set(Some(layer));
                     code.decoration_nodes.borrow_mut().clear();
+                    code.decoration_text.set(None);
                 }
                 let mut marked = code.decoration_nodes.borrow_mut();
                 while marked.len() > marks.len() {
@@ -4245,7 +9717,267 @@ impl Ui {
                     }
                 }
                 drop(marked);
+                // Atoms' leading icons, in the room before each one's text.
+                // Pictures in their boxes (`SpanStyle::inline_svg`: an atom's,
+                // a highlighter's), and atoms' leading icons in their room.
+                let pictured = code
+                    .lines
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|lines| lines.pictured());
+                if pictured
+                    || code.atoms().is_some_and(|atoms| {
+                        atoms.atom_spans_of.get().is_some() || !atoms.atom_icons.borrow().is_empty()
+                    })
+                {
+                    let atoms = code.atoms_made();
+                    // Each picture or atom icon to show: where, what, and
+                    // its well (colour, corner radius, padding) if it has one.
+                    type Wanted = (
+                        Rect,
+                        std::sync::Arc<crate::svg::SvgData>,
+                        Option<(Color, f32, f32)>,
+                    );
+                    let mut wanted: Vec<Wanted> = Vec::new();
+                    if pictured && let Some(lines) = &long_lines {
+                        let shown = draw_hint.line_cache().pictures_between(
+                            lines,
+                            scroll.1 - inner_height,
+                            scroll.1 + 2. * inner_height,
+                            size,
+                        );
+                        wanted.extend(shown.into_iter().map(|(r, svg)| {
+                            (
+                                Rect::new(r.x - scroll.0, r.y - scroll.1, r.width, r.height),
+                                svg,
+                                None,
+                            )
+                        }));
+                    }
+                    if atoms.atom_spans_of.get().is_some() {
+                        let base = atoms.atom_style.borrow().clone();
+                        let text = e.text();
+                        let sel_range = selection.range();
+                        let preedit_len = e.preedit().map(|preedit| preedit.text.len());
+                        for atom in e.atoms() {
+                            let icon = atom
+                                .style
+                                .as_deref()
+                                .and_then(|own| own.icon.clone())
+                                .or_else(|| base.as_deref().and_then(|b| b.icon.clone()));
+                            let Some(icon) = icon else {
+                                continue;
+                            };
+                            let Some(display_range) =
+                                display_atom_range(&atom.range, &sel_range, preedit_len)
+                            else {
+                                continue;
+                            };
+                            let Some(first_len) = text
+                                .get(atom.range.clone())
+                                .and_then(|label| label.chars().next())
+                                .map(char::len_utf8)
+                            else {
+                                continue;
+                            };
+                            let Some(r) = layout
+                                .selection_within(
+                                    display_range.start..display_range.start + first_len,
+                                    scroll.1 - inner_height,
+                                    scroll.1 + 2. * inner_height,
+                                )
+                                .into_iter()
+                                .next()
+                            else {
+                                continue;
+                            };
+                            let pad_left = atom
+                                .style
+                                .as_deref()
+                                .and_then(|own| own.padding)
+                                .or_else(|| base.as_deref().and_then(|b| b.padding))
+                                .map_or(0., |p| p[0].max(0.));
+                            let icon_size = icon.size.max(0.);
+                            let well_pad = icon.well_pad();
+                            let side = icon_size + 2. * well_pad;
+                            let well = icon.bg.map(|bg| (bg, icon.radius.max(0.), well_pad));
+                            wanted.push((
+                                Rect::new(
+                                    r.x - scroll.0 + pad_left,
+                                    r.y - scroll.1 + (r.height - side) / 2.,
+                                    side,
+                                    side,
+                                ),
+                                icon.svg,
+                                well,
+                            ));
+                        }
+                    }
+                    let mut shown = atoms.atom_icons.borrow_mut();
+                    while shown.len() > wanted.len() {
+                        s.remove(shown.pop().unwrap().node);
+                    }
+                    for (k, (rect, svg, well)) in wanted.into_iter().enumerate() {
+                        let needs_mount =
+                            k == shown.len() || shown[k].well.is_some() != well.is_some();
+                        if needs_mount {
+                            let node = if let Some((bg, radius, pad)) = well {
+                                let quad = crate::scene::QuadStyle {
+                                    fill: bg,
+                                    radius,
+                                    ..Default::default()
+                                };
+                                let panel = s.append(
+                                    viewport,
+                                    NodeKind::Panel {
+                                        layout: Layout::Overlay,
+                                        quad,
+                                    },
+                                    fixed(rect.width, rect.height),
+                                );
+                                let glyph_size = (rect.width - 2. * pad).max(0.);
+                                let child = s.append(
+                                    panel,
+                                    NodeKind::Svg(svg.clone()),
+                                    fixed(glyph_size, glyph_size),
+                                );
+                                s.set_transform(child, Transform { x: pad, y: pad });
+                                panel
+                            } else {
+                                s.append(
+                                    viewport,
+                                    NodeKind::Svg(svg.clone()),
+                                    fixed(rect.width, rect.height),
+                                )
+                            };
+                            s.set_transform(
+                                node,
+                                Transform {
+                                    x: rect.x,
+                                    y: rect.y,
+                                },
+                            );
+                            let entry = ShownAtomIcon { node, svg, well };
+                            if k == shown.len() {
+                                shown.push(entry);
+                            } else {
+                                let old = std::mem::replace(&mut shown[k], entry);
+                                s.remove(old.node);
+                            }
+                            continue;
+                        }
+                        let entry = &mut shown[k];
+                        if let Some((bg, radius, pad)) = well {
+                            if entry.well != Some((bg, radius, pad)) {
+                                let quad = crate::scene::QuadStyle {
+                                    fill: bg,
+                                    radius,
+                                    ..Default::default()
+                                };
+                                s.set_kind(
+                                    entry.node,
+                                    NodeKind::Panel {
+                                        layout: Layout::Overlay,
+                                        quad,
+                                    },
+                                );
+                                entry.well = Some((bg, radius, pad));
+                            }
+                            if let Some(&child) = s.children(entry.node).first() {
+                                if !std::sync::Arc::ptr_eq(&entry.svg, &svg) {
+                                    s.set_kind(child, NodeKind::Svg(svg.clone()));
+                                    entry.svg = svg;
+                                }
+                                let glyph_size = (rect.width - 2. * pad).max(0.);
+                                s.set_style(child, fixed(glyph_size, glyph_size));
+                                s.set_transform(child, Transform { x: pad, y: pad });
+                            }
+                        } else if !std::sync::Arc::ptr_eq(&entry.svg, &svg) {
+                            s.set_kind(entry.node, NodeKind::Svg(svg.clone()));
+                            entry.svg = svg;
+                        }
+                        s.set_style(entry.node, fixed(rect.width, rect.height));
+                        s.set_transform(
+                            entry.node,
+                            Transform {
+                                x: rect.x,
+                                y: rect.y,
+                            },
+                        );
+                    }
+                }
+                // The decorations, over the current line: a node of their own.
+                if !shaped.is_empty() || code.decoration_text.get().is_some() {
+                    let size = (inner_width, inner_height);
+                    // Each shape its own corners: a chip's or an atom's, else
+                    // the theme's (a search's matches).
+                    let mark_radius = theme.number_untracked(tok::MARK_RADIUS);
+                    let radii = radii
+                        .iter()
+                        .map(|radius| radius.map_or(mark_radius, |r| r.max(0.)))
+                        .collect();
+                    show_decorations(&mut s, code, size, (shaped, ends), (mark_radius, radii));
+                }
+                // Under the text in view, each row of a range a node.
+                let underlines = code.underlines.borrow();
+                let mut rows: Vec<(Rect, Color, crate::rich_text::LineStyle)> = Vec::new();
+                let shown_from = match &long_lines {
+                    Some(lines) => lines.line_range(lines.line_at(scroll.1)).start,
+                    None => 0,
+                };
+                let first = underlines.partition_point(|u| u.range.end < shown_from);
+                for underline in &underlines[first..] {
+                    let found = layout.selection_within(
+                        underline.range.clone(),
+                        scroll.1,
+                        scroll.1 + inner_height,
+                    );
+                    if found.is_empty()
+                        && long_lines.as_ref().is_some_and(|lines| {
+                            lines.top(lines.line_of(underline.range.start))
+                                > scroll.1 + inner_height
+                        })
+                    {
+                        break;
+                    }
+                    rows.extend(found.into_iter().map(|r| {
+                        let at = Rect::new(r.x - scroll.0, r.y - scroll.1, r.width, r.height);
+                        (at, underline.color, underline.line)
+                    }));
+                }
+                let mut drawn = code.underline_nodes.borrow_mut();
+                while drawn.len() > rows.len() {
+                    s.remove(drawn.pop().unwrap().0);
+                }
+                for (k, (rect, color, line)) in rows.into_iter().enumerate() {
+                    let wanted = ((rect.width * 4.) as u32, color, line);
+                    if k == drawn.len() {
+                        let id = s.append(viewport, NodeKind::Container(Layout::Overlay), {
+                            Style::default()
+                        });
+                        drawn.push((id, (u32::MAX, color, line)));
+                    }
+                    let (id, shown) = &mut drawn[k];
+                    if *shown != wanted {
+                        *shown = wanted;
+                        s.set_kind(
+                            *id,
+                            NodeKind::Canvas(std::sync::Arc::new(underline_canvas(
+                                rect.width, color, line,
+                            ))),
+                        );
+                    }
+                    s.set_style(*id, fixed(rect.width.max(1.), 3.));
+                    s.set_transform(
+                        *id,
+                        Transform {
+                            x: rect.x,
+                            y: rect.y + rect.height - 3.,
+                        },
+                    );
+                }
             }
+<<<<<<< HEAD
             let mut nodes = selection_nodes.borrow_mut();
             while nodes.len() > rects.len() {
                 s.remove(nodes.pop().unwrap());
@@ -4263,6 +9995,69 @@ impl Ui {
             for (id, (x, y, w, h)) in nodes.iter().zip(rects) {
                 s.set_style(*id, fixed(w, h));
                 s.set_transform(*id, Transform { x, y });
+||||||| d919995ea
+            let mut nodes = selection_nodes.borrow_mut();
+            while nodes.len() > rects.len() {
+                s.remove(nodes.pop().unwrap());
+            }
+            while nodes.len() < rects.len() {
+                nodes.push(s.append(
+                    selection_layer,
+                    NodeKind::Rect(theme.color_untracked(tok::SELECTION)),
+                    Style::default(),
+                ));
+            }
+            for (id, (x, y, w, h)) in nodes.iter().zip(rects) {
+                s.set_style(*id, fixed(w, h));
+                s.set_transform(*id, Transform { x, y });
+=======
+            // The selection, one shape over the view: its node shows no text
+            // of its own, a long document's lines being nodes apart.
+            if rects.is_empty() {
+                if let Some(id) = selection_node.get() {
+                    s.set_text_highlight(id, None);
+                }
+            } else {
+                let id = selection_node.get().unwrap_or_else(|| {
+                    let id = s.append(
+                        selection_layer,
+                        NodeKind::Text {
+                            text: "".into(),
+                            color: Color(0, 0, 0, 0),
+                            font_size: 1.,
+                        },
+                        Style::default(),
+                    );
+                    selection_node.set(Some(id));
+                    id
+                });
+                // Padded: flush takes its ink from its box, shaping nothing.
+                let mut style = fixed(inner_width, inner_height);
+                style.padding = 1.;
+                s.set_style(id, style);
+                // Its view's look, else the theme's.
+                let own = draw_hint.selection.get();
+                let highlight = crate::scene::TextHighlight {
+                    // In the back while a menu has the focus.
+                    color: own.background.unwrap_or_else(|| {
+                        theme.color_untracked(if held {
+                            tok::SELECTION_INACTIVE
+                        } else {
+                            tok::SELECTION
+                        })
+                    }),
+                    rects: rects
+                        .into_iter()
+                        .map(|(x, y, w, h)| Rect::new(x, y, w, h))
+                        .collect(),
+                    text_color: own.text,
+                    radius: own
+                        .radius
+                        .unwrap_or_else(|| theme.number_untracked(tok::SELECTION_RADIUS))
+                        .max(0.),
+                };
+                s.set_text_highlight(id, Some(highlight));
+>>>>>>> v0.4.1
             }
             // The numbers of the lines in view: found by where each line
             // starts (rows are in order, so the first is a binary search),
@@ -4316,12 +10111,18 @@ impl Ui {
                 numbers.push(s.append(
                     gutter,
                     NodeKind::Text {
-                        text: std::sync::Arc::from(""),
+                        text: crate::TextStr::empty(),
                         color,
                         font_size: size,
                     },
                     Style::default(),
                 ));
+            }
+            if !numbers.is_empty() {
+                let themed = draw_hint.themed.get();
+                draw_hint
+                    .themed
+                    .set(themed | THEMED_TERTIARY | THEMED_SECONDARY);
             }
             let (dim, bright) = (
                 theme.color_untracked(tok::TEXT_TERTIARY),
@@ -4346,7 +10147,7 @@ impl Ui {
                     s.set_kind(
                         *id,
                         NodeKind::Text {
-                            text: std::sync::Arc::from(label),
+                            text: crate::TextStr::from(label),
                             color,
                             font_size: size,
                         },
@@ -4360,30 +10161,54 @@ impl Ui {
             // Marked text, underlined as a native field underlines it: a thin
             // line under all of it, a thick one under the clause the input
             // method is converting (its cursor range), where its candidates
-            // show.
+            // show. Given its clauses (Windows' display attributes), a line
+            // under each, apart from the next, thick under the target.
             let mut clause_area = None;
             let lines: Vec<_> = if let Some(preedit) = e.preedit() {
+                let clauses = e.preedit_clauses();
                 let start = selection.range().start;
                 let line = |r: Rect, thick: f32| {
-                    let y = r.y + r.height - 1. - thick - scroll.1;
+                    let y = mark_y(r, 1. + thick, thick, scroll.1, inner_height);
                     (y >= 0. && y < inner_height).then_some((r.x - scroll.0, y, r.width, thick))
                 };
-                let mut lines: Vec<_> = layout
-                    .selection(start..start + preedit.text.len())
-                    .into_iter()
-                    .filter_map(|r| line(r, 1.))
-                    .collect();
-                if let Some((a, b)) = preedit
-                    .cursor
-                    .filter(|(a, b)| a < b && *b <= preedit.text.len())
-                {
-                    let clause = layout.selection(start + a..start + b);
-                    clause_area = clause
-                        .first()
-                        .map(|r| Rect::new(r.x - scroll.0, r.y - scroll.1, r.width, r.height));
-                    lines.extend(clause.into_iter().filter_map(|r| line(r, 2.)));
+                if !clauses.is_empty() {
+                    let mut lines = Vec::new();
+                    for (range, style) in &clauses {
+                        let rects = layout.selection(start + range.start..start + range.end);
+                        let thick = if *style == ClauseStyle::Target {
+                            2.
+                        } else {
+                            1.
+                        };
+                        if *style == ClauseStyle::Target && clause_area.is_none() {
+                            clause_area = rects.first().map(|r| {
+                                Rect::new(r.x - scroll.0, r.y - scroll.1, r.width, r.height)
+                            });
+                        }
+                        // A pixel apart from the next clause's.
+                        lines.extend(rects.into_iter().filter_map(|r| {
+                            line(Rect::new(r.x, r.y, (r.width - 1.).max(1.), r.height), thick)
+                        }));
+                    }
+                    lines
+                } else {
+                    let mut lines: Vec<_> = layout
+                        .selection(start..start + preedit.text.len())
+                        .into_iter()
+                        .filter_map(|r| line(r, 1.))
+                        .collect();
+                    if let Some((a, b)) = preedit
+                        .cursor
+                        .filter(|(a, b)| a < b && *b <= preedit.text.len())
+                    {
+                        let clause = layout.selection(start + a..start + b);
+                        clause_area = clause
+                            .first()
+                            .map(|r| Rect::new(r.x - scroll.0, r.y - scroll.1, r.width, r.height));
+                        lines.extend(clause.into_iter().filter_map(|r| line(r, 2.)));
+                    }
+                    lines
                 }
-                lines
             } else {
                 Vec::new()
             };
@@ -4392,20 +10217,29 @@ impl Ui {
             while underline.len() > lines.len() {
                 s.remove(underline.pop().unwrap());
             }
-            while underline.len() < lines.len() {
-                underline.push(s.append(
-                    preedit_layer,
-                    surface(&theme, theme.color_untracked(tok::ACCENT)),
-                    Style::default(),
-                ));
-            }
-            for (id, (x, y, w, thick)) in underline.iter().zip(lines) {
-                s.set_style(*id, fixed(w, thick));
-                s.set_transform(*id, Transform { x, y });
+            if !lines.is_empty() {
+                draw_hint.themed.set(draw_hint.themed.get() | THEMED_ACCENT);
+                let accent = theme.color_untracked(tok::ACCENT);
+                while underline.len() < lines.len() {
+                    underline.push(s.append(
+                        preedit_layer,
+                        surface(&theme, accent),
+                        Style::default(),
+                    ));
+                }
+                for (id, (x, y, w, thick)) in underline.iter().zip(lines) {
+                    s.set_style(*id, fixed(w, thick));
+                    s.set_transform(*id, Transform { x, y });
+                    // Drawn before the accent changed: in the new one.
+                    if matches!(s.kind(*id), NodeKind::Quad(q) if q.fill != accent) {
+                        s.set_kind(*id, surface(&theme, accent));
+                    }
+                }
             }
             drop(underline);
             // Misspelled words: a dotted line under each, but not under the
-            // word the caret of a focused editor is in (it is being typed).
+            // word the caret of a focused editor is in (it is being typed),
+            // nor in an atom (a chip's label, which the web's leaves out).
             let caret_at =
                 (*focus.borrow() && selection.anchor == selection.focus).then_some(selection.focus);
             let marks: Vec<_> = draw_hint
@@ -4414,11 +10248,12 @@ impl Ui {
                 .iter()
                 .filter(|range| range.end <= e.len())
                 .filter(|range| caret_at.is_none_or(|at| at < range.start || at > range.end))
+                .filter(|range| !in_an_atom(e.atoms(), range))
                 .flat_map(|range| {
                     layout.selection_within(range.clone(), scroll.1, scroll.1 + inner_height)
                 })
                 .filter_map(|r| {
-                    let y = r.y + r.height - 2. - scroll.1;
+                    let y = mark_y(r, 2., 2., scroll.1, inner_height);
                     (y >= 0. && y < inner_height).then_some((r.x - scroll.0, y, r.width))
                 })
                 .collect();
@@ -4426,19 +10261,22 @@ impl Ui {
             while spelled.len() > marks.len() {
                 s.remove(spelled.pop().unwrap());
             }
-            while spelled.len() < marks.len() {
-                spelled.push(s.append(
-                    preedit_layer,
-                    spelling_mark(theme.color_untracked(tok::DANGER)),
-                    Style::default(),
-                ));
-            }
-            for (id, (x, y, w)) in spelled.iter().zip(marks) {
-                s.set_style(*id, fixed(w, 2.));
-                s.set_transform(*id, Transform { x, y });
+            if !marks.is_empty() {
+                draw_hint.themed.set(draw_hint.themed.get() | THEMED_DANGER);
+                let danger = theme.color_untracked(tok::DANGER);
+                while spelled.len() < marks.len() {
+                    spelled.push(s.append(preedit_layer, spelling_mark(danger), Style::default()));
+                }
+                for (id, (x, y, w)) in spelled.iter().zip(marks) {
+                    s.set_style(*id, fixed(w, 2.));
+                    s.set_transform(*id, Transform { x, y });
+                    if matches!(s.kind(*id), NodeKind::Quad(q) if q.border_color != danger) {
+                        s.set_kind(*id, spelling_mark(danger));
+                    }
+                }
             }
             if let Some(code) = draw_hint.code()
-                && code.on_caret.borrow().is_some()
+                && code.caret_listened.get()
             {
                 let focus = selection.focus.min(e.len());
                 let (line, start) = match &long_lines {
@@ -4460,15 +10298,45 @@ impl Ui {
                 }));
             }
             let mut semantics = sem.borrow_mut();
-            // The text, when it changed (a long document isn't compared on a
-            // scroll); the selection always.
-            if draw_semantic_revision.get() == Some(e.revision()) {
+            // A password's text is a bullet per character to assistive
+            // technology, as a platform's secure field is: never the text.
+            // Otherwise the text, when it changed (a long document isn't
+            // compared on a scroll); the selection always.
+            if draw_hint.secure.get() {
+                secure_semantics(
+                    &mut semantics,
+                    root,
+                    &e,
+                    (selection.anchor, selection.focus),
+                    draw_read_only.get(),
+                    &draw_semantic_revision,
+                );
+            } else if cfg!(any(target_os = "macos", windows))
+                && let Some(preedit) = e.preedit()
+                && compositions_told()
+            {
+                composing_semantics(
+                    &mut semantics,
+                    root,
+                    &e,
+                    preedit,
+                    draw_read_only.get(),
+                    &draw_semantic_revision,
+                );
+            } else if draw_semantic_revision.get() == Some((e.revision(), false)) {
                 semantics.update_text_selection(
                     root,
                     (selection.anchor, selection.focus),
                     draw_read_only.get(),
                 );
             } else {
+                // No longer a password's.
+                if draw_semantic_revision
+                    .get()
+                    .is_some_and(|(_, secure)| secure)
+                {
+                    semantics.set_secure(root, false);
+                }
                 match e.long_text() {
                     // A long text shared, not copied.
                     Some(text) => semantics.update_long_text_input(
@@ -4484,7 +10352,23 @@ impl Ui {
                         draw_read_only.get(),
                     ),
                 }
-                draw_semantic_revision.set(Some(e.revision()));
+                draw_semantic_revision.set(Some((e.revision(), false)));
+            }
+            // Its atoms, each one unit to a reader (a text area with atoms
+            // alone: most never have one).
+            if e.has_atoms() || draw_hint.code().and_then(CodeHint::atoms).is_some() {
+                let atoms = draw_hint.code_made().atoms_made();
+                let told = (e.atoms_revision(), e.revision());
+                if atoms.semantic_units.get() != Some(told) {
+                    let units = (e.atoms().iter())
+                        .map(|atom| crate::semantics::TextUnit {
+                            range: atom.range.clone(),
+                            label: atom.name.as_deref().map(str::to_owned),
+                        })
+                        .collect();
+                    semantics.update_text_units(root, units);
+                    atoms.semantic_units.set(Some(told));
+                }
             }
             // What assistive technology reads of a long text: the lines in
             // view and a page each side, or a page around the caret when it
@@ -4501,30 +10385,136 @@ impl Ui {
                     around.start.saturating_sub(page)..(around.end + page).min(text.line_count());
                 semantics.update_long_lines(root, window);
             }
+            // A short text shown a line at a time: its lines' geometry, as
+            // its text node's would be (a long one's reads as its window).
+            if long_lines.is_some() && e.long_text().is_none() {
+                let lines: Vec<_> = (draw_hint.shown_lines().unwrap_or_default().into_iter())
+                    .map(|(range, node)| (range.start, node))
+                    .collect();
+                let told = &draw_hint.code_made().told_lines;
+                if *told.borrow() != lines {
+                    semantics.set_text_lines(root, lines.clone());
+                    *told.borrow_mut() = lines;
+                }
+            } else if let Some(code) = draw_hint.code()
+                && !code.told_lines.borrow().is_empty()
+            {
+                semantics.set_text_lines(root, Vec::new());
+                code.told_lines.borrow_mut().clear();
+            }
             semantics.set_placeholder(root, placeholder.as_ref().map(|(hint, _)| hint.as_ref()));
         });
         // Geometry refresh may make an existing stationary drag scrollable.
         // The weak callback avoids refresh -> arm -> tick -> refresh ownership cycles.
+        let natural = Rc::new(NaturalMetrics::new(&self.runtime));
         let interaction_refresh: InteractionRefresh = Rc::new(RefCell::new(None));
         let refresh: Rc<dyn Fn()> = {
             let hook = interaction_refresh.clone();
             let told = hint.clone();
+            let metrics = natural.clone();
+            let metric_editor = editor.clone();
+            let metric_scene = self.scene.clone();
+            let metric_typography = typography.clone();
+            let storage = Rc::downgrade(&self.storage);
             Rc::new(move || {
+                if told.mount_held.get() != 0 {
+                    told.mount_held.set(2);
+                    return;
+                }
+                #[cfg(debug_assertions)]
+                EDITOR_DRAWS.set(EDITOR_DRAWS.get() + 1);
+                let held = told.hold.get();
                 refresh();
-                // Where the caret is, told once drawn (nothing borrowed),
-                // if it moved; the callback is out while it runs.
-                if let Some(code) = told.code() {
-                    let caret = code.caret_drawn.get();
-                    if caret.is_some() && caret != code.caret_told.get() {
-                        code.caret_told.set(caret);
-                        let callback = code.on_caret.borrow_mut().take();
-                        if let (Some(mut callback), Some(caret)) = (callback, caret) {
-                            callback(caret);
-                            let mut slot = code.on_caret.borrow_mut();
-                            if slot.is_none() {
-                                *slot = Some(callback);
-                            }
+                // Spans that shape their lines found as it drew (the first
+                // bold line): what it placed from plain lines is placed again,
+                // its view held as the first draw held it.
+                if told
+                    .code()
+                    .and_then(|code| code.lines.borrow().clone())
+                    .is_some_and(|lines| lines.take_restyled())
+                {
+                    told.hold.set(held);
+                    refresh();
+                }
+                told.publish_scroll(&metric_scene);
+                EditorHint::watch_theme(&told, &storage, root, &watched_theme);
+                // Publish only after layout, with no scene/model borrow held,
+                // and only for an editor something has measured.
+                let key = if metrics.wanted.get() {
+                    let e = metric_editor.borrow();
+                    let scene = metric_scene.borrow();
+                    let key = metrics.key_of(
+                        &e,
+                        &scene,
+                        root,
+                        &metric_typography.borrow(),
+                        told.secure.get(),
+                    );
+                    if key.is_none() {
+                        return;
+                    }
+                    key
+                } else {
+                    None
+                };
+                if let Some(key) = key
+                    && (metrics.take_key(key) | metrics.early.replace(false))
+                    && !metrics.queued.replace(true)
+                    && let Some(storage) = storage.upgrade()
+                {
+                    let weak = Rc::downgrade(&metrics);
+                    storage.after_layout.borrow_mut().push(Box::new(move || {
+                        if let Some(metrics) = weak.upgrade() {
+                            metrics.queued.set(false);
+                            metrics.published.set(metrics.revision.get());
                         }
+                    }));
+                }
+
+                // Where the caret is, told once drawn (nothing borrowed),
+                // if it moved. The callback is out while it runs: a refresh
+                // it causes finds none and leaves the telling to this one,
+                // which tells again where that left the caret (a few times
+                // at most, should callbacks keep moving it).
+                if let Some(code) = told.code() {
+                    for _ in 0..4 {
+                        let Some(caret) = code.caret_drawn.get() else {
+                            break;
+                        };
+                        if Some(caret) == code.caret_told.get() {
+                            break;
+                        }
+                        let Some(mut callback) = code.on_caret.borrow_mut().take() else {
+                            break;
+                        };
+                        code.caret_told.set(Some(caret));
+                        callback(caret);
+                        let mut slot = code.on_caret.borrow_mut();
+                        if slot.is_none() {
+                            *slot = Some(callback);
+                        }
+                    }
+                    for _ in 0..4 {
+                        let line = code.top_line_drawn.get();
+                        if line.is_none() || line == code.top_line_told.get() {
+                            break;
+                        }
+                        let Some(mut callback) = code.on_top_line.borrow_mut().take() else {
+                            break;
+                        };
+                        code.top_line_told.set(line);
+                        callback(line.unwrap_or(1));
+                        let mut slot = code.on_top_line.borrow_mut();
+                        if slot.is_none() {
+                            *slot = Some(callback);
+                        }
+                    }
+                    // Its atoms' listeners: none, and nothing to do, for most.
+                    if code.atoms().is_some_and(|atoms| {
+                        atoms.on_atoms.borrow().is_some() || atoms.on_drawn.borrow().is_some()
+                    }) || metric_editor.borrow().atom_changes_pending()
+                    {
+                        tell_atoms(code, &metric_editor);
                     }
                 }
                 let arm = hook.borrow().as_ref().and_then(Weak::upgrade);
@@ -4549,6 +10539,7 @@ impl Ui {
             geometry,
             position: position.clone(),
             hint: hint.clone(),
+            natural,
         };
         self.storage
             .editors
@@ -4561,7 +10552,7 @@ impl Ui {
         let model_preferred_x = preferred_x.clone();
         let model_gesture = gesture.clone();
         let model_storage = Rc::downgrade(&self.storage);
-        self.bind(root, move || {
+        self.bind_input(root, move || {
             // Canonical model text is compared and applied in place, without
             // cloning the full document; the signal's borrow is released
             // before anything else runs.
@@ -4588,9 +10579,13 @@ impl Ui {
             if let Some(canonical) = writeback {
                 model.value.set(canonical);
             }
-            draw();
+            if !defer_input_draw(root, &draw, &model, &model_storage) {
+                draw();
+            }
         });
         let scene = self.scene.clone();
+        // Which window's editor this is: a node id is each window's own.
+        let scene_identity = scene.borrow().identity();
         let input_storage = Rc::downgrade(&self.storage);
         // The byte a drop at `x`, `y` (the window's points) goes in at.
         let drop_point: Rc<dyn Fn(f32, f32) -> usize> = {
@@ -4615,11 +10610,14 @@ impl Ui {
                     wrap.get().then_some(bounds.width.max(1.)),
                     &font,
                 );
+                let (x, y) = in_viewport(&s, viewport, x, y);
                 let x = (x - bounds.x).clamp(0., bounds.width.max(0.)) + offset.0;
                 let y = (y - bounds.y).clamp(0., (bounds.height - 0.01).max(0.)) + offset.1;
                 layout.hit_position(x, y).byte_offset
             })
         };
+        // Kept in the hint, which offset_at and the drop handler both reach.
+        let _ = hint.point.set(drop_point);
         let drag_select: Rc<dyn Fn()> = {
             let scene = scene.clone();
             let gesture = gesture.clone();
@@ -4651,27 +10649,39 @@ impl Ui {
                     &font,
                 );
                 let (px, py) = gesture.pointer.get();
+                let (px, py) = in_viewport(&s, viewport, px, py);
                 // Hit the visible edge, not an arbitrarily distant text row.
                 let x = (px - bounds.x).clamp(0., bounds.width.max(0.)) + offset.0;
                 let y = (py - bounds.y).clamp(0., (bounds.height - 0.01).max(0.)) + offset.1;
-                let hit = layout.hit_position(x, y);
-                let (anchor, focus) = match mode {
-                    EditorPointerSelection::Character(anchor) => (anchor, hit),
+                let raw = layout.hit_position(x, y);
+                let hit = hit_out_of_atoms(&edit, &*layout, raw, x);
+                let (anchor, focus, to) = match mode {
+                    EditorPointerSelection::Character(anchor) => {
+                        (anchor, hit, pointer_focus(anchor, raw, hit))
+                    }
                     EditorPointerSelection::Unit { edges, line } => {
                         let current = editor_pointer_unit(
-                            edit.around(hit.byte_offset),
+                            edit.around(raw.byte_offset),
                             layout.as_ref(),
-                            hit,
+                            raw,
                             x,
                             y,
                             line,
                             multiline,
                         );
-                        extend_by_units(edges, current)
+                        let (anchor, focus) = extend_by_units(edges, current);
+                        (anchor, focus, focus.byte_offset)
                     }
                 };
-                edit.set_selection(anchor, focus.byte_offset);
-                position.set(focus);
+                edit.set_selection(anchor, to);
+                // Where the selection ends, out of any atom it took whole.
+                position.set(match edit.selection().focus {
+                    at if at == focus.byte_offset => focus,
+                    byte_offset => TextPosition {
+                        byte_offset,
+                        affinity: TextAffinity::After,
+                    },
+                });
                 if let EditorPointerSelection::Unit { .. } = mode {
                     gesture.units.set(Some((
                         mode,
@@ -4693,6 +10703,7 @@ impl Ui {
                 }
                 let bounds = s.bounds(viewport);
                 let point = gesture.pointer.get();
+                let point = in_viewport(&s, viewport, point.0, point.1);
                 let offset = *scroll.borrow();
                 let limit = limits.get();
                 (
@@ -4730,7 +10741,7 @@ impl Ui {
                         .clamp(0., f64::from(limit.1)) as f32;
                 }
                 select();
-                reveal.set(false);
+                reveal.hold.set(true);
                 draw();
             })
         };
@@ -4771,7 +10782,7 @@ impl Ui {
                 {
                     return;
                 }
-                let now = Instant::now();
+                let now = crate::clock::now();
                 let old = storage
                     .interaction
                     .borrow_mut()
@@ -4819,12 +10830,39 @@ impl Ui {
                     InputEvent::Text(_) | InputEvent::ImePreedit { .. } | InputEvent::ImeCommit(_) | InputEvent::SetValue(_) => true,
                     InputEvent::KeyDown { key, modifiers, .. } => matches!(key, Key::Backspace | Key::Delete | Key::Enter)
                         || (modifiers.primary_shortcut() && matches!(key, Key::Character(k) if k.eq_ignore_ascii_case("z") || k.eq_ignore_ascii_case("y")))
-                        || (mac_control(*modifiers) && matches!(key, Key::Character(k) if ["d", "h", "k"].iter().any(|c| k.eq_ignore_ascii_case(c)))),
+                        || (mac_control(*modifiers) && matches!(key, Key::Character(k) if ["d", "h", "k", "y", "t"].iter().any(|c| k.eq_ignore_ascii_case(c)))),
                     _ => false,
                 };
                 if mutation { cx.prevent_default(); return; }
             }
             let event = cx.event.clone();
+            // The caret at a gap, or going into one (`EditorHandle::set_gaps`):
+            // only a text area whose app set gaps asks.
+            if let Some(gap) = hint.gap() {
+                let layout = |e: &TextEditor| {
+                    let s = scene.borrow();
+                    let (_, size, font) = typography.borrow().clone();
+                    committed_layout(&input_storage, &s, root, e, size,
+                        wrap.get().then_some(s.bounds(viewport).width.max(1.)), &font,
+                    )
+                };
+                let point = |x: f32, y: f32| {
+                    let s = scene.borrow();
+                    let bounds = s.bounds(viewport);
+                    let scroll = *scroll.borrow();
+                    let (x, y) = in_viewport(&s, viewport, x, y);
+                    (x - bounds.x + scroll.0, y - bounds.y + scroll.1)
+                };
+                let single = cx.click_count() == 1 && !cx.pointer_modifiers().shift;
+                if gap_event(gap, &event, &editor, &position, &layout, &point, single) {
+                    if matches!(event, InputEvent::PointerDown { .. }) {
+                        cx.capture_pointer();
+                    }
+                    cx.prevent_default();
+                    draw();
+                    return;
+                }
+            }
             if matches!(
                 event,
                 InputEvent::PointerDown { .. }
@@ -4837,6 +10875,9 @@ impl Ui {
             ) || (gesture.mode.get().is_some() && matches!(event, InputEvent::PointerMove { .. }))
             {
                 preferred_x.set(None);
+                if let Some(edge) = hint.edge() {
+                    edge.side.set(CaretSide::Outside);
+                }
             }
             let mut changed = false;
             // An app's step undo or redo reached, told once the key is done.
@@ -4849,7 +10890,19 @@ impl Ui {
                     }
                     // Focus coming to it, not its window coming back.
                     let dropped = gesture.dropped.replace(false);
-                    if hint.select_on_focus.get() && !window_blurred.replace(false) && !dropped {
+                    // A single-line field reached by Tab or an assistive
+                    // technology selects its text, as AppKit's, GTK's, a
+                    // Win32 dialog's and a browser's fields do; not by a
+                    // press or a program.
+                    let navigated = !multiline
+                        && input_storage
+                            .upgrade()
+                            .is_some_and(|storage| storage.input.focus_by_navigation());
+                    // Back from its window or a menu: its selection as it was.
+                    if (hint.select_on_focus.get() || navigated)
+                        && window_blurred.replace(AWAY_NOT) == AWAY_NOT
+                        && !dropped
+                    {
                         let mut edit = editor.borrow_mut();
                         edit.select_all();
                         position.set(TextPosition {
@@ -4861,12 +10914,18 @@ impl Ui {
                     }
                 }
                 InputEvent::Blur => {
-                    // Still focused: its window went to the back.
-                    window_blurred.set(
-                        input_storage
-                            .upgrade()
-                            .is_some_and(|storage| storage.input.focused() == Some(root)),
-                    );
+                    // Still focused: its window went to the back. Else, to a
+                    // context menu that took the focus from it?
+                    let still = input_storage
+                        .upgrade()
+                        .is_some_and(|storage| storage.input.focused() == Some(root));
+                    window_blurred.set(if still {
+                        AWAY_WINDOW
+                    } else if context_menu_holds(&input_storage, root, false) {
+                        AWAY_MENU
+                    } else {
+                        AWAY_NOT
+                    });
                     *focused.borrow_mut() = false;
                     gesture.cancel();
                     // What was being composed stays (the last Korean
@@ -4874,8 +10933,9 @@ impl Ui {
                     // fields keep it when focus leaves.
                     changed = !read_only.get() && editor.borrow_mut().finish_preedit();
                     // Read-only text gives up its selection with the focus, as a
-                    // selectable label does, unless only its window went back.
-                    if read_only.get() && !window_blurred.get() {
+                    // selectable label does, unless only its window went back
+                    // or a menu opened on it took the focus.
+                    if read_only.get() && window_blurred.get() == AWAY_NOT {
                         let mut edit = editor.borrow_mut();
                         let end = edit.selection().focus;
                         edit.set_selection(end, end);
@@ -4885,8 +10945,38 @@ impl Ui {
                     }
                 }
                 InputEvent::Scroll {
-                    delta_x, delta_y, ..
+                    x,
+                    y,
+                    mut delta_x,
+                    mut delta_y,
                 } => {
+                    // Sideways over a scroll group's line (a code block's):
+                    // the group takes it, at its edges too, and the text
+                    // area what is left (a trackpad's motion down).
+                    let mut group_moved = false;
+                    // (Down alone, as most wheels move, asks nothing more.)
+                    if multiline
+                        && (delta_x != 0. || crate::input::mouse_wheel_shift() == Some(true))
+                        && let Some(code) = wheel_hint.code()
+                        && let Some(lines) = code.lines.borrow().as_ref()
+                        && lines.last_grouped()
+                    {
+                        let at = *scroll.borrow();
+                        let taken = wheel_group(lines, &scene, viewport, at, (x, y), (delta_x, delta_y));
+                        if let Some((moved, shifted)) = taken {
+                            if shifted {
+                                delta_y = 0.;
+                            } else {
+                                delta_x = 0.;
+                            }
+                            if moved {
+                                reveal_caret.hold.set(true);
+                                group_moved = true;
+                            }
+                            cx.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    }
                     if delta_x.is_finite() && delta_y.is_finite() {
                         let mut offset = scroll.borrow_mut();
                         let previous = *offset;
@@ -4896,10 +10986,19 @@ impl Ui {
                             offset.1 = (offset.1 + delta_y).clamp(0., limit.1);
                         }
                         if previous == *offset {
-                            return;
+                            // At its edge: contained, the gesture stays here
+                            // (taken, so the scroll views around it don't
+                            // move, and the rest of it latches here).
+                            if wheel_hint.contain.get() && (delta_y != 0. || delta_x != 0.) {
+                                cx.prevent_default();
+                                cx.stop_propagation();
+                            }
+                            if !group_moved {
+                                return;
+                            }
                         }
                         drop(offset);
-                        reveal_caret.set(false);
+                        reveal_caret.hold.set(true);
                         cx.prevent_default();
                         cx.stop_propagation();
                     }
@@ -4923,6 +11022,34 @@ impl Ui {
                 }
                 InputEvent::SetTextSelection { anchor, focus } => {
                     let mut edit = editor.borrow_mut();
+                    // A password's offsets count the bullets it tells.
+                    let (anchor, focus) = match hint.secure.get() {
+                        true => {
+                            let text = edit.text();
+                            let at = |told: usize| {
+                                let chars = told / '\u{2022}'.len_utf8();
+                                text.char_indices().nth(chars).map_or(text.len(), |(i, _)| i)
+                            };
+                            (at(anchor), at(focus))
+                        }
+                        // Where a composition is told in the text
+                        // (`composing_semantics`): offsets after it are
+                        // the committed text's less its length, and one
+                        // inside it is where it began.
+                        false => match edit.preedit() {
+                            Some(preedit) if compositions_told() => {
+                                let start = edit.selection().range().start;
+                                let end = start + preedit.text.len();
+                                let at = |told: usize| match told {
+                                    _ if told <= start => told,
+                                    _ if told >= end => told - preedit.text.len(),
+                                    _ => start,
+                                };
+                                (at(anchor), at(focus))
+                            }
+                            _ => (anchor, focus),
+                        },
+                    };
                     edit.set_selection(anchor, focus);
                     position.set(TextPosition {
                         byte_offset: edit.selection().focus,
@@ -4955,9 +11082,11 @@ impl Ui {
                     let layout = committed_layout(&input_storage, &s, root, &edit, size,
                         wrap.get().then_some(bounds.width.max(1.)), &font,
                     );
+                    let (x, y) = in_viewport(&s, viewport, x, y);
                     let x = x - bounds.x + scroll.0;
                     let y = y - bounds.y + scroll.1;
-                    let hit = layout.hit_position(x, y);
+                    let raw = layout.hit_position(x, y);
+                    let hit = hit_out_of_atoms(&edit, &*layout, raw, x);
                     // A press on the selection may drag it (as AppKit's text
                     // views and browsers do): it stays until the pointer
                     // moves or lets go.
@@ -4984,27 +11113,37 @@ impl Ui {
                         units.unwrap_or(EditorPointerSelection::Character(edit.selection().anchor))
                     } else {
                         match cx.click_count() {
+                            // A word of a chip: the words under the pointer,
+                            // the chip whole (`set_selection`).
                             2 => {
-                                let edges = editor_pointer_unit(edit.around(hit.byte_offset), layout.as_ref(), hit, x, y, false, multiline);
+                                let edges = editor_pointer_unit(edit.around(raw.byte_offset), layout.as_ref(), raw, x, y, false, multiline);
                                 EditorPointerSelection::Unit { edges, line: false }
                             }
-                            3 => {
-                                let edges = editor_pointer_unit(edit.around(hit.byte_offset), layout.as_ref(), hit, x, y, true, multiline);
+                            3.. => {
+                                let edges = editor_pointer_unit(edit.around(raw.byte_offset), layout.as_ref(), raw, x, y, true, multiline);
                                 EditorPointerSelection::Unit { edges, line: true }
                             }
                             _ => EditorPointerSelection::Character(hit.byte_offset),
                         }
                     };
-                    let (anchor, focus) = match mode {
-                        EditorPointerSelection::Character(anchor) => (anchor, hit),
+                    let (anchor, focus, to) = match mode {
+                        EditorPointerSelection::Character(anchor) => (anchor, hit, pointer_focus(anchor, raw, hit)),
                         EditorPointerSelection::Unit { edges, line } if cx.pointer_modifiers().shift => {
-                            let current = editor_pointer_unit(edit.around(hit.byte_offset), layout.as_ref(), hit, x, y, line, multiline);
-                            extend_by_units(edges, current)
+                            let current = editor_pointer_unit(edit.around(raw.byte_offset), layout.as_ref(), raw, x, y, line, multiline);
+                            let (anchor, focus) = extend_by_units(edges, current);
+                            (anchor, focus, focus.byte_offset)
                         }
-                        EditorPointerSelection::Unit { edges, .. } => (edges.0.byte_offset, edges.1),
+                        EditorPointerSelection::Unit { edges, .. } => (edges.0.byte_offset, edges.1, edges.1.byte_offset),
                     };
-                    edit.set_selection(anchor, focus.byte_offset);
-                    position.set(focus);
+                    edit.set_selection(anchor, to);
+                    // Where the selection ends, out of any atom it took whole.
+                    position.set(match edit.selection().focus {
+                        at if at == focus.byte_offset => focus,
+                        byte_offset => TextPosition {
+                            byte_offset,
+                            affinity: TextAffinity::After,
+                        },
+                    });
                     gesture.cancel();
                     gesture.mode.set(Some(mode));
                     let made = (edit.selection().anchor, edit.selection().focus);
@@ -5032,6 +11171,7 @@ impl Ui {
                     let layout = committed_layout(&input_storage, &s, root, &edit, size,
                         wrap.get().then_some(bounds.width.max(1.)), &font,
                     );
+                    let (x, y) = in_viewport(&s, viewport, x, y);
                     let hit = layout.hit_position(x - bounds.x + scroll.0, y - bounds.y + scroll.1);
                     edit.set_selection(hit.byte_offset, hit.byte_offset);
                     position.set(hit);
@@ -5065,6 +11205,7 @@ impl Ui {
                     let layout = committed_layout(&input_storage, &s, root, &edit, size,
                         wrap.get().then_some(bounds.width.max(1.)), &font,
                     );
+                    let (x, y) = in_viewport(&s, viewport, x, y);
                     let (lx, ly) = (x - bounds.x + scroll.0, y - bounds.y + scroll.1);
                     let hit = layout.hit_position(lx, ly);
                     let range = edit.selection().range();
@@ -5088,14 +11229,19 @@ impl Ui {
                 }
                 InputEvent::PointerMove { x, y } if gesture.text_press.get().is_some() => {
                     let (px, py, _) = gesture.text_press.get().unwrap();
-                    if (x - px).hypot(y - py) > cx.drag_threshold() {
+                    if crate::input::past_drag_threshold(x - px, y - py, cx.drag_threshold()) {
                         gesture.text_press.set(None);
                         let edit = editor.borrow();
                         let range = edit.selection().range();
                         let text = edit.slice(range.clone()).into_owned();
                         drop(edit);
                         cx.start_drag_from(
-                            crate::input::DraggedText::from_editor(text, root, range),
+                            crate::input::DraggedText::from_editor(
+                                text,
+                                scene_identity,
+                                root,
+                                range,
+                            ),
                             px,
                             py,
                         );
@@ -5104,7 +11250,7 @@ impl Ui {
                 InputEvent::PointerMove { x, y } if gesture.mode.get().is_some() => {
                     gesture.pointer.set((x, y));
                     drag_select();
-                    reveal_caret.set(false);
+                    reveal_caret.hold.set(true);
                 }
                 InputEvent::PointerUp {
                     button: PointerButton::Primary,
@@ -5130,16 +11276,20 @@ impl Ui {
                     match (drag.phase, dragged) {
                         // Out of this editor: other apps take it as text.
                         (crate::input::DragPhase::Start, Some(text))
-                            if text.from.as_ref().is_some_and(|(from, _)| *from == root) =>
+                            if text.taken_from(scene_identity, root).is_some() =>
                         {
                             cx.set_drag_export(vec![crate::input::DragItem::Text(
                                 text.text().to_owned(),
                             )]);
                         }
-                        // Over it: the caret where it would drop.
+                        // Over it: the caret where it would drop, unless the
+                        // app shows that itself (`drop_caret(false)`).
                         (crate::input::DragPhase::Over, Some(_)) if !read_only.get() => {
                             cx.accept_drag();
-                            let at = drop_point(drag.x, drag.y);
+                            if tab_indent.no_drop_caret.get() {
+                                return;
+                            }
+                            let at = tab_indent.point.get().map_or(0, |point| point(drag.x, drag.y));
                             let mut edit = editor.borrow_mut();
                             if gesture.drop_restore.get().is_none() {
                                 gesture.drop_restore.set(Some(edit.selection()));
@@ -5164,23 +11314,20 @@ impl Ui {
                         (crate::input::DragPhase::Drop, Some(text))
                             if !read_only.get() && !cx.default_prevented() =>
                         {
-                            let at = drop_point(drag.x, drag.y);
+                            let at = tab_indent.point.get().map_or(0, |point| point(drag.x, drag.y));
                             let mut edit = editor.borrow_mut();
                             if let Some(was) = gesture.drop_restore.take() {
                                 edit.set_selection(was.anchor, was.focus);
                             }
-                            let modifiers = cx.pointer_modifiers();
-                            let copy = if cfg!(target_os = "macos") {
-                                modifiers.alt
-                            } else {
-                                modifiers.control
-                            };
-                            let moved_here = !copy
-                                && text.from.as_ref().is_some_and(|(from, range)| {
-                                    *from == root && edit.slice(range.clone()) == text.text()
-                                });
-                            let dropped = match &text.from {
-                                Some((_, range)) if moved_here => edit.move_text(range.clone(), at),
+                            let copy = cx.pointer_modifiers().drag_copies();
+                            // From this very editor (this window's), its text
+                            // still there: moved within it.
+                            let here = text
+                                .taken_from(scene_identity, root)
+                                .filter(|range| edit.holds((*range).clone(), text.text()));
+                            let moved_here = !copy && here.is_some();
+                            let dropped = match here {
+                                Some(range) if moved_here => edit.move_text(range.clone(), at),
                                 _ => edit.insert_dropped(at, text.text()),
                             };
                             if dropped {
@@ -5205,11 +11352,11 @@ impl Ui {
                         }
                         // Dragged out of here and moved elsewhere: let it go.
                         (crate::input::DragPhase::End, Some(text)) if text.taken.get() => {
-                            if let Some((from, range)) = &text.from
-                                && *from == root
-                            {
+                            // Only while its text is still where it was: an
+                            // app that changed it meanwhile keeps its own.
+                            if let Some(range) = text.taken_from(scene_identity, root) {
                                 let mut edit = editor.borrow_mut();
-                                if edit.slice(range.clone()) == text.text() {
+                                if edit.holds(range.clone(), text.text()) {
                                     edit.set_selection(range.start, range.end);
                                     changed = edit.backspace();
                                 }
@@ -5228,28 +11375,33 @@ impl Ui {
                 }
                 InputEvent::KeyDown { key, modifiers, .. } => {
                     // macOS's Control keys, as its text system binds them: a
-                    // line's start and end, a character or a line either way,
-                    // deleting either way, and to the line's end (Control+K).
-                    let mut kill = false;
+                    // paragraph's start and end, a character or a line either
+                    // way, deleting either way, killing to the paragraph's end
+                    // (Control+K), yanking it back (Control+Y) and swapping
+                    // characters (Control+T).
+                    let mut mac = None;
                     let (key, modifiers) = match &key {
                         Key::Character(k) if mac_control(modifiers) => {
                             let plain = crate::input::Modifiers {
                                 control: false,
                                 ..modifiers
                             };
+                            let action = |action, mac: &mut Option<MacControl>| {
+                                *mac = Some(action);
+                                (key.clone(), plain)
+                            };
                             match k.to_ascii_lowercase().as_str() {
-                                "a" => (Key::Home, plain),
-                                "e" => (Key::End, plain),
+                                "a" => action(MacControl::ParagraphEdge(false), &mut mac),
+                                "e" => action(MacControl::ParagraphEdge(true), &mut mac),
                                 "f" => (Key::ArrowRight, plain),
                                 "b" => (Key::ArrowLeft, plain),
                                 "n" => (Key::ArrowDown, plain),
                                 "p" => (Key::ArrowUp, plain),
                                 "d" => (Key::Delete, plain),
                                 "h" => (Key::Backspace, plain),
-                                "k" => {
-                                    kill = true;
-                                    (key.clone(), plain)
-                                }
+                                "k" => action(MacControl::Kill, &mut mac),
+                                "y" => action(MacControl::Yank, &mut mac),
+                                "t" => action(MacControl::Transpose, &mut mac),
                                 _ => (key.clone(), modifiers),
                             }
                         }
@@ -5265,7 +11417,11 @@ impl Ui {
                     let command = modifiers.primary_shortcut();
                     let word = modifiers.word_navigation();
                     let visual_edge = match key {
-                        Key::Home | Key::End if !command && wrap.get() => Some(key == Key::End),
+                        Key::Home | Key::End
+                            if !command && wrap.get() && !cfg!(target_os = "macos") =>
+                        {
+                            Some(key == Key::End)
+                        }
                         Key::ArrowLeft | Key::ArrowRight
                             if cfg!(target_os = "macos") && modifiers.meta && wrap.get() =>
                         {
@@ -5273,8 +11429,13 @@ impl Ui {
                         }
                         _ => None,
                     };
+                    let by_paragraph = !cfg!(target_os = "macos")
+                        && modifiers.control
+                        && !modifiers.alt
+                        && !modifiers.meta;
                     let directional = paging || (matches!(key, Key::ArrowUp | Key::ArrowDown)
-                        && !(cfg!(target_os = "macos") && (modifiers.meta || modifiers.alt)));
+                        && !(cfg!(target_os = "macos") && (modifiers.meta || modifiers.alt))
+                        && !by_paragraph);
                     if !directional {
                         preferred_x.set(None);
                     }
@@ -5304,13 +11465,32 @@ impl Ui {
                         e.set_selection(anchor, next.byte_offset);
                         position.set(next);
                     } else {
+                        // Where the caret shows, for the arrows through
+                        // right-to-left text, which may keep its side.
+                        let shown = position.get();
                         if !directional {
                             position.set(TextPosition {
                                 byte_offset: e.selection().focus,
                                 affinity: TextAffinity::After,
                             });
                         }
+                        // At an inline span's edge (`set_caret_edges`), the
+                        // first arrow crosses it without moving.
+                        let from = e.selection().focus;
+                        let edge = hint.edge();
+                        let mut crossed = false;
                         match key {
+                            Key::ArrowLeft | Key::ArrowRight
+                                if !word
+                                    && !modifiers.shift
+                                    && !modifiers.meta
+                                    && e.selection().range().is_empty()
+                                    && edge.is_some_and(|edge| {
+                                        edge.step(from, key == Key::ArrowRight)
+                                    }) =>
+                            {
+                                crossed = true;
+                            }
                             Key::ArrowLeft if cfg!(target_os = "macos") && modifiers.meta => {
                                 e.move_home(modifiers.shift)
                             }
@@ -5329,6 +11509,11 @@ impl Ui {
                             {
                                 e.move_paragraph(key == Key::ArrowUp, modifiers.shift)
                             }
+                            // To paragraphs' starts, as Windows' edit controls and
+                            // Chrome there and on Linux go.
+                            Key::ArrowUp | Key::ArrowDown if by_paragraph => {
+                                e.move_paragraph_start(key == Key::ArrowUp, modifiers.shift)
+                            }
                             // Right-to-left text: the arrows go the way it
                             // shows (the macOS way), by its layout.
                             Key::ArrowLeft | Key::ArrowRight
@@ -5341,15 +11526,40 @@ impl Ui {
                                     Some(s.bounds(viewport).width.max(1.)),
                                     &font,
                                 );
-                                e.move_visually(
+                                let to = e.move_visually_at(
                                     word,
                                     modifiers.shift,
                                     key == Key::ArrowLeft,
-                                    |byte| layout.caret(byte),
+                                    shown,
+                                    |p| layout.caret_position(p),
                                 );
+                                position.set(to);
                             }
                             Key::ArrowLeft => e.move_left(word, modifiers.shift),
                             Key::ArrowRight => e.move_right(word, modifiers.shift),
+                            // macOS: Home and End scroll to the text's start or
+                            // end and leave the caret where it is, as NSTextView
+                            // (scrollToBeginningOfDocument:) and Chrome there do;
+                            // with Shift, the selection extends there. (⌘ with
+                            // them still moves the caret to the text's ends.)
+                            Key::Home | Key::End if cfg!(target_os = "macos") && !command => {
+                                let end = key == Key::End;
+                                if modifiers.shift {
+                                    if end {
+                                        e.move_document_end(true)
+                                    } else {
+                                        e.move_document_start(true)
+                                    }
+                                } else {
+                                    let limit = scroll_limit.get();
+                                    *scroll.borrow_mut() = match (end, multiline) {
+                                        (false, _) => (0., 0.),
+                                        (true, true) => (0., limit.1),
+                                        (true, false) => (limit.0, 0.),
+                                    };
+                                    reveal_caret.hold.set(true);
+                                }
+                            }
                             Key::Home => {
                                 if command {
                                     e.move_document_start(modifiers.shift)
@@ -5435,9 +11645,40 @@ impl Ui {
                                 };
                                 e.set_selection(anchor, index);
                             }
-                            Key::Character(_) if kill => {
-                                changed = e.delete_to_line_end();
-                            }
+                            Key::Character(_) if mac.is_some() => match mac {
+                                Some(MacControl::ParagraphEdge(end)) => {
+                                    if end {
+                                        e.move_end(modifiers.shift)
+                                    } else {
+                                        e.move_home(modifiers.shift)
+                                    }
+                                }
+                                Some(MacControl::Kill) => {
+                                    let id = Rc::as_ptr(&editor) as usize;
+                                    let before = (id, e.revision(), e.selection().focus);
+                                    // A password's is deleted, never kept.
+                                    if let Some(killed) = e.kill_to_line_end()
+                                        && !hint.secure.get()
+                                    {
+                                        let after = (id, e.revision(), e.selection().focus);
+                                        KILLED.with_borrow_mut(|buffer| {
+                                            // A kill straight after another adds to it.
+                                            if buffer.after != Some(before) {
+                                                buffer.text.clear();
+                                            }
+                                            buffer.text.push_str(&killed);
+                                            buffer.after = Some(after);
+                                        });
+                                    }
+                                    changed = e.revision() != before.1;
+                                }
+                                Some(MacControl::Yank) => {
+                                    let yanked = KILLED.with_borrow(|buffer| buffer.text.clone());
+                                    changed = !yanked.is_empty() && e.insert_pasted(&yanked);
+                                }
+                                Some(MacControl::Transpose) => changed = e.transpose(),
+                                None => {}
+                            },
                             // ⌘⌫ and ⌘⌦: to the line's start or end.
                             Key::Backspace if cfg!(target_os = "macos") && modifiers.meta => {
                                 changed = e.delete_to_line_start();
@@ -5470,6 +11711,7 @@ impl Ui {
                             Key::Character(ref k) if command && k.eq_ignore_ascii_case("a") => {
                                 e.select_all()
                             }
+<<<<<<< HEAD
                             Key::Character(ref k)
                                 if command
                                     && (k.eq_ignore_ascii_case("z") || k.eq_ignore_ascii_case("y")) =>
@@ -5487,11 +11729,41 @@ impl Ui {
                                 if let Some(HistoryStep::App(token)) = step {
                                     app_step = Some((token, how));
                                 }
+||||||| d919995ea
+                            Key::Character(ref k) if command && k.eq_ignore_ascii_case("z") => {
+                                changed = if modifiers.shift { e.redo() } else { e.undo() };
+                            }
+                            Key::Character(ref k) if command && k.eq_ignore_ascii_case("y") => {
+                                changed = e.redo();
+=======
+                            // With nothing to undo or redo, the key goes on to
+                            // the app's commands (its own undo), as AppKit's
+                            // responder chain hands it to the window's.
+                            Key::Character(ref k)
+                                if command
+                                    && k.eq_ignore_ascii_case("z")
+                                    && (if modifiers.shift { e.can_redo() } else { e.can_undo() }) =>
+                            {
+                                changed = if modifiers.shift { e.redo() } else { e.undo() };
+                            }
+                            Key::Character(ref k)
+                                if command && k.eq_ignore_ascii_case("y") && e.can_redo() =>
+                            {
+                                changed = e.redo();
+>>>>>>> v0.4.1
                             }
                             // A composition to cancel takes it; otherwise it goes
                             // on (a dialog around the field closes).
                             Key::Escape if e.preedit().is_some() => e.cancel_preedit(),
                             _ => return,
+                        }
+                        if !crossed && let Some(edge) = edge {
+                            match key {
+                                Key::ArrowLeft | Key::ArrowRight => {
+                                    edge.moved(from, e.selection().focus)
+                                }
+                                _ => edge.side.set(CaretSide::Outside),
+                            }
                         }
                     }
                     cx.prevent_default();
@@ -5623,6 +11895,76 @@ fn mac_control(modifiers: crate::input::Modifiers) -> bool {
     cfg!(target_os = "macos") && modifiers.control && !modifiers.meta && !modifiers.alt
 }
 
+/// `(x, y)` in the window, in an editor's viewport's own points: what
+/// transforms and zooms its ancestors (and it) have undone, so a press lands
+/// on the character that shows under it. As it was with none.
+fn in_viewport(s: &Scene, viewport: NodeId, x: f32, y: f32) -> (f32, f32) {
+    s.point_in(viewport, x, y).unwrap_or((x, y))
+}
+
+/// A wheel at `point` (in the window) moving `delta` over a text area whose
+/// lines are in scroll groups, scrolled to `scroll`: if sideways over a
+/// group's line, inside its frame (a mouse wheel's motion down with Shift
+/// held counts as sideways), it moves the group. Whether it was taken, the
+/// group moved, and the motion was a shifted wheel's.
+#[cold]
+#[inline(never)]
+fn wheel_group(
+    lines: &crate::editor_lines::LineCache,
+    scene: &RefCell<Scene>,
+    viewport: NodeId,
+    scroll: (f32, f32),
+    (x, y): (f32, f32),
+    (delta_x, delta_y): (f32, f32),
+) -> Option<(bool, bool)> {
+    let shifted = delta_x == 0. && crate::input::mouse_wheel_shift() == Some(true);
+    let across = if shifted { delta_y } else { delta_x };
+    if !across.is_finite() || across == 0. {
+        return None;
+    }
+    let layout = lines.last_layout()?;
+    let (lx, ly) = {
+        let s = scene.borrow();
+        let bounds = s.bounds(viewport);
+        let (px, py) = in_viewport(&s, viewport, x, y);
+        (px - bounds.x + scroll.0, py - bounds.y + scroll.1)
+    };
+    let (group, frame) = layout.group_of(layout.line_at(ly))?;
+    if lx < frame.left || lx > frame.right() {
+        return None;
+    }
+    let now = lines.group_scroll(group);
+    let to = (now + across).clamp(0., frame.limit());
+    Some((to != now && lines.set_group_scroll(group, to), shifted))
+}
+/// What a macOS Control key does in an editor that no other key does.
+#[derive(Clone, Copy)]
+enum MacControl {
+    /// Control-A and Control-E: the paragraph's start or end (`true`).
+    ParagraphEdge(bool),
+    Kill,
+    Yank,
+    Transpose,
+}
+
+/// What Control-K killed, for Control-Y to yank: one buffer every editor
+/// shares, as AppKit keeps it.
+struct Killed {
+    text: String,
+    /// Which editor (its model's address), at which revision and caret, the
+    /// last kill left: a kill straight after it adds to it.
+    after: Option<(usize, u64, usize)>,
+}
+
+thread_local! {
+    static KILLED: RefCell<Killed> = const {
+        RefCell::new(Killed {
+            text: String::new(),
+            after: None,
+        })
+    };
+}
+
 fn editor_drag_velocity(pointer: f32, start: f32, extent: f32, offset: f32, limit: f32) -> f32 {
     if !pointer.is_finite() || !start.is_finite() || !extent.is_finite() || extent <= 0. {
         return 0.;
@@ -5722,6 +12064,7 @@ pub(crate) fn editor_pointer_unit(
 }
 
 fn editor_word_segment(text: &str, index: usize) -> (usize, usize) {
+<<<<<<< HEAD
     let (start, segment) = text
         .split_word_bound_indices()
         .find(|(start, segment)| index < start + segment.len())
@@ -5732,6 +12075,24 @@ fn editor_word_segment(text: &str, index: usize) -> (usize, usize) {
         .find(|(at, part)| (*at..at + part.len()).contains(&index))
         .unwrap_or((start, segment));
     let end = start + segment.len();
+||||||| d919995ea
+    let (start, segment) = text
+        .split_word_bound_indices()
+        .find(|(start, segment)| index < start + segment.len())
+        .or_else(|| text.split_word_bound_indices().next_back())
+        .unwrap_or((0, ""));
+    let end = start + segment.len();
+=======
+    // Chinese, Japanese and Thai by dictionary; else Unicode's boundaries.
+    let (start, end) = crate::words::dictionary_word(text, index).unwrap_or_else(|| {
+        let (start, segment) = text
+            .split_word_bound_indices()
+            .find(|(start, segment)| index < start + segment.len())
+            .or_else(|| text.split_word_bound_indices().next_back())
+            .unwrap_or((0, ""));
+        (start, start + segment.len())
+    });
+>>>>>>> v0.4.1
     let start = text
         .grapheme_indices(true)
         .map(|(i, _)| i)
@@ -5746,9 +12107,13 @@ fn editor_word_segment(text: &str, index: usize) -> (usize, usize) {
     (start, end)
 }
 
-fn normalize_text(text: &str, multiline: bool) -> std::borrow::Cow<'_, str> {
+/// `text` as an editor takes it: `\r\n` and `\r` a line break, and in a
+/// single-line editor its lines joined (the DOM's text area with atoms
+/// takes what it is given so too).
+#[doc(hidden)]
+pub fn normalize_text(text: &str, multiline: bool) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
-    if !text.contains('\r') && (multiline || !text.contains('\n')) {
+    if !holds(text, b'\r') && (multiline || !holds(text, b'\n')) {
         return Cow::Borrowed(text);
     }
     let mut canonical = String::with_capacity(text.len());
@@ -5768,6 +12133,20 @@ fn normalize_text(text: &str, multiline: bool) -> std::borrow::Cow<'_, str> {
         }
     }
     Cow::Owned(canonical)
+}
+
+/// Whether `text` holds `byte`, read a block at a time: a bound text is
+/// checked on every change, and a block's test vectorizes where a search
+/// returning at the first byte cannot.
+fn holds(text: &str, byte: u8) -> bool {
+    if text.len() < 64 {
+        return text.as_bytes().contains(&byte);
+    }
+    let (blocks, rest) = text.as_bytes().as_chunks::<64>();
+    blocks
+        .iter()
+        .any(|block| block.iter().fold(false, |any, b| any | (*b == byte)))
+        || rest.contains(&byte)
 }
 
 /// A legacy control's background states (`Ui::control`).
@@ -5799,6 +12178,7 @@ impl Ui {
         });
     }
 }
+<<<<<<< HEAD
 /// One line of an input's selection: rounded by `$selection.radius`, each
 /// line apart, as selectable text's highlight is; square at 0.
 fn selection_mark(color: Color, radius: f32) -> NodeKind {
@@ -5811,6 +12191,15 @@ fn selection_mark(color: Color, radius: f32) -> NodeKind {
     } else {
         NodeKind::Rect(color)
     }
+||||||| d919995ea
+=======
+/// Whether `range` overlaps one of `atoms`: a misspelling there is not
+/// marked, as a chip's label (`contentEditable=false`) is not on the web.
+fn in_an_atom(atoms: &[crate::text_edit::Atom], range: &std::ops::Range<usize>) -> bool {
+    atoms
+        .iter()
+        .any(|atom| atom.range.start < range.end && range.start < atom.range.end)
+>>>>>>> v0.4.1
 }
 /// A misspelled word's mark: a dotted line, as macOS draws one.
 fn spelling_mark(color: Color) -> NodeKind {
@@ -5830,6 +12219,20 @@ fn spelling_mark(color: Color) -> NodeKind {
         ..Default::default()
     })
 }
+/// Where a mark `thick` tall goes under text line `r` (`above` from its
+/// bottom) in an editor's viewport, scrolled by `scroll`: a composition's
+/// underline, a misspelling's dots. A line taller than the viewport (large
+/// type in a short field) keeps its mark inside, at the bottom, where the
+/// viewport's clip would cut it off below the line.
+fn mark_y(r: Rect, above: f32, thick: f32, scroll: f32, inner_height: f32) -> f32 {
+    let y = r.y + r.height - above - scroll;
+    if r.height > inner_height && r.y - scroll < inner_height {
+        y.min(inner_height - thick)
+    } else {
+        y
+    }
+}
+
 fn surface(theme: &ThemeScope, color: Color) -> NodeKind {
     NodeKind::Quad(crate::scene::QuadStyle {
         fill: color,
@@ -5851,10 +12254,12 @@ impl Ui {
         alt: impl Into<String>,
         style: Style,
     ) -> NodeId {
-        let n = self
-            .scene
-            .borrow_mut()
-            .append(parent, NodeKind::Image(image), style);
+        let n = {
+            let mut scene = self.scene.borrow_mut();
+            let n = scene.append(parent, NodeKind::Image(image), style);
+            scene.mark_drawn_in_box(n);
+            n
+        };
         self.storage.owned.borrow_mut().entry(n).or_default();
         self.semantics
             .borrow_mut()
@@ -5869,6 +12274,1205 @@ impl Ui {
             .append(parent, NodeKind::Quad(quad), style);
         self.storage.owned.borrow_mut().entry(n).or_default();
         n
+    }
+}
+
+thread_local! {
+    static EDITOR_DRAWS: Cell<u64> = const { Cell::new(0) };
+}
+/// How many times editors on this thread were drawn from their model: for
+/// tests that an editor's options don't each draw it. Counted in debug
+/// builds only (0 in release ones).
+#[doc(hidden)]
+pub fn debug_editor_draws() -> u64 {
+    EDITOR_DRAWS.get()
+}
+/// The caret at `rect` (`position`) in a text area with scroll groups: those
+/// scrolled past their lines brought back, then its line's group moved to show it if `reveal` and its frame cuts it (and the
+/// caret placed again), and whether it is scrolled out of the frame.
+#[cold]
+#[inline(never)]
+fn caret_in_group(
+    lines: &crate::editor_lines::LinesLayout,
+    position: TextPosition,
+    rect: Rect,
+    reveal: bool,
+) -> (Rect, bool) {
+    let mut rect = rect;
+    // An edit may have cut a group's lines shorter than it is scrolled.
+    if lines.settle_groups() {
+        rect = lines.caret_position(position);
+    }
+    let i = lines.line_of(position.byte_offset);
+    let Some((group, frame)) = lines.group_of(i) else {
+        return (rect, false);
+    };
+    if reveal
+        && let Some((_, x)) = lines.reveal_in_group(i, rect)
+        && lines.set_group_scroll(group, x)
+    {
+        rect = lines.caret_position(position);
+    }
+    let clipped = rect.x < frame.left - 0.5 || rect.x > frame.right() + 0.5;
+    (rect, clipped)
+}
+/// A text area's line marks (`EditorHandle::set_line_marks`), drawn: two
+/// layers beside its lines' (under and over them), placed as that one is,
+/// and their nodes.
+#[derive(Default)]
+struct MarksDrawn {
+    under: Option<NodeId>,
+    over: Option<NodeId>,
+    under_nodes: Vec<NodeId>,
+    over_nodes: Vec<NodeId>,
+    /// How many lines the text had, and those the last draw showed.
+    shown: (usize, std::ops::Range<usize>),
+    /// What its marks with a look (`MarkLook`) are drawn with: none until one
+    /// has shown.
+    looks: Option<Box<MarkLooks>>,
+    /// What the last draw held of its lines' marks, emptied: its lists'
+    /// room kept for the next.
+    given: Given,
+}
+/// What a text area's marks with a look (`MarkLook`) are drawn with.
+#[derive(Default)]
+struct MarkLooks {
+    /// Their turns (`MarkLook::rotate`).
+    turns: crate::mark_turn::Turns,
+    /// A mark's node has held a picture.
+    pictured: bool,
+}
+/// The marks of the lines `shown` of `lines` drawn in their layers, made in
+/// `viewport` as the first shows (under `selection_layer`, or over
+/// `line_layer`) and placed as the lines' layer is (scroll content, moved
+/// by the scroll), each mark where its line is in the text. With no marks,
+/// any drawn go.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn place_line_marks(
+    s: &mut Scene,
+    lines: &crate::editor_lines::LinesLayout,
+    code: &CodeHint,
+    (viewport, line_layer, selection_layer): (NodeId, NodeId, NodeId),
+    shown: std::ops::Range<usize>,
+    font: &FontStyle,
+    (inner_width, scroll): (f32, (f32, f32)),
+    (theme, storage, root): (&crate::theme::ThemeScope, &std::rc::Weak<UiStorage>, NodeId),
+) {
+    // The groups that moved since the last draw (`place_groups`).
+    let moved: Vec<u32> = (code.groups_drawn.borrow().as_ref())
+        .map(|drawn| drawn.moved.clone())
+        .unwrap_or_default();
+    // What marks with a look are drawn with, once one has shown here.
+    let (mut looks, last, mut given) = (code.marks_drawn.borrow_mut().as_mut())
+        .map(|drawn| {
+            let given = std::mem::take(&mut drawn.given);
+            (drawn.looks.take(), drawn.shown.clone(), given)
+        })
+        .unwrap_or_default();
+    if let Some(looks) = &mut looks {
+        looks.turns.begin(lines.line_count());
+    }
+    marks_placed(
+        &mut given,
+        lines,
+        shown.clone(),
+        (inner_width, &moved),
+        |look, at| {
+            let looks = looks.get_or_insert_with(|| MarkLooks::new(lines, &last));
+            looks.angle(look, at, theme)
+        },
+    );
+    let mut drawn = code.marks_drawn.borrow_mut();
+    if given.under.is_empty() && given.over.is_empty() {
+        // None now: the layers go with their marks.
+        if let Some(drawn) = drawn.take() {
+            for layer in [drawn.under, drawn.over].into_iter().flatten() {
+                if s.contains(layer) {
+                    s.remove(layer);
+                }
+            }
+        }
+        return;
+    }
+    let drawn = drawn.get_or_insert_default();
+    drawn.shown = (lines.line_count(), shown.clone());
+    if let Some(looks) = &mut looks {
+        looks.turns.end(shown);
+        // Still turning: drawn again a step on, as an interaction deadline.
+        if let Some(now) = looks.turns.moving()
+            && let Some(storage) = storage.upgrade()
+        {
+            storage.scroll_reveals.borrow_mut().turning(root, now);
+        }
+    }
+    for (above, layer, nodes) in [
+        (false, &mut drawn.under, &mut drawn.under_nodes),
+        (true, &mut drawn.over, &mut drawn.over_nodes),
+    ] {
+        let marks = if above { &given.over } else { &given.under };
+        if marks.is_empty() && layer.is_none() {
+            continue;
+        }
+        if layer.is_none_or(|layer| !s.contains(layer)) {
+            let made = s.append(
+                viewport,
+                NodeKind::Container(Layout::Overlay),
+                Style::default(),
+            );
+            // Under the selection (which shows over a code block's wash
+            // and a quote's rule, as over an atom's), or just over the
+            // lines' layer (`LineMark::over_text`).
+            let mut order = s.children(viewport).to_vec();
+            order.retain(|id| *id != made);
+            let at = if above {
+                order
+                    .iter()
+                    .position(|id| *id == line_layer)
+                    .map_or(order.len(), |i| i + 1)
+            } else {
+                order
+                    .iter()
+                    .position(|id| *id == selection_layer)
+                    .unwrap_or(0)
+            };
+            order.insert(at, made);
+            s.reorder_children(viewport, &order);
+            // Scroll content, as the lines' layer is: a scroll copies it.
+            s.set_scroll_copy(made, true);
+            *layer = Some(made);
+            nodes.clear();
+        }
+        let layer = layer.expect("made above");
+        paint_line_marks(s, layer, nodes, (&given, marks), font, looks.as_deref_mut());
+        s.set_transform(
+            layer,
+            Transform {
+                x: -scroll.0,
+                y: -scroll.1,
+            },
+        );
+    }
+    drawn.looks = looks;
+    given.clear();
+    drawn.given = given;
+}
+/// The marks of the lines `shown`, placed: those under the text, and those
+/// over it, into `given` (emptied), with the lines' marks they are of.
+/// `angle`: given each mark's look, its line and its place there, the angle
+/// it shows at.
+#[inline(always)]
+fn marks_placed(
+    given: &mut Given,
+    lines: &crate::editor_lines::LinesLayout,
+    shown: std::ops::Range<usize>,
+    (inner_width, moved): (f32, &[u32]),
+    mut angle: impl FnMut(&MarkLook, (usize, usize)) -> f32,
+) {
+    if !lines.has_marks() {
+        return;
+    }
+    let Given {
+        kept,
+        each,
+        under,
+        over,
+    } = given;
+    for i in shown {
+        let inset = lines.inset(i);
+        if inset.hidden {
+            continue;
+        }
+        let top = lines.top(i) + inset.above;
+        let tall = (lines.height(i) - inset.above).max(0.);
+        let group = lines.group_of(i);
+        // Kept by who gives them (Luau's), shared; else made for this draw.
+        let (marks, line) = match lines.marks(i) {
+            MarksOf::Kept(marks) if marks.is_empty() => continue,
+            MarksOf::Each(marks) if marks.is_empty() => continue,
+            MarksOf::Kept(marks) => {
+                kept.push(marks);
+                let line = kept.len() as u32 - 1;
+                (&kept[line as usize][..], line)
+            }
+            // Moved into one list, their own let go at once.
+            MarksOf::Each(marks) => {
+                let start = each.len();
+                each.extend(marks);
+                (&each[start..], start as u32 | Given::EACH)
+            }
+        };
+        for (place, mark) in marks.iter().enumerate() {
+            let width = if mark.width.is_finite() {
+                mark.width
+            } else {
+                (inner_width - mark.x).max(0.)
+            };
+            let height = if mark.height.is_finite() {
+                mark.height
+            } else {
+                (tall - mark.y - mark.bottom).max(0.)
+            };
+            let mut x = if mark.from_right {
+                inner_width - mark.x - width
+            } else {
+                mark.x
+            };
+            let mut turned = 0.;
+            if let Some(look) = &mark.look {
+                turned = angle(look, (i, place));
+                x = aligned_x(look, (inset.left, inner_width), (x, mark.x), width);
+            }
+            let mut rect = Rect::new(x, top + mark.y, width, height);
+            let mut placed = PlacedMark::default();
+            if let Some((id, frame)) = &group {
+                placed = group_mark(lines, &mut rect, mark, (*id, frame), moved);
+            }
+            let at = MarkAt {
+                rect,
+                mark: (line, place as u32),
+                placed,
+                angle: turned,
+            };
+            if mark.over_text {
+                over.push(at);
+            } else {
+                under.push(at);
+            }
+        }
+    }
+}
+impl MarkLooks {
+    /// As a text area's first mark with a look is drawn, `lines` its text and
+    /// `last` what the last draw showed (`MarksDrawn::shown`).
+    #[cold]
+    #[inline(never)]
+    fn new(
+        lines: &crate::editor_lines::LinesLayout,
+        last: &(usize, std::ops::Range<usize>),
+    ) -> Box<Self> {
+        Box::new(Self {
+            turns: crate::mark_turn::Turns::new(lines.line_count(), last),
+            pictured: false,
+        })
+    }
+    /// The angle a mark with `look` shows at, `at` its line and place there.
+    #[cold]
+    #[inline(never)]
+    fn angle(
+        &mut self,
+        look: &MarkLook,
+        at: (usize, usize),
+        theme: &crate::theme::ThemeScope,
+    ) -> f32 {
+        self.turns.angle(at, look.rotate, || {
+            let fast = theme.number_untracked(tok::MOTION_DURATION_FAST);
+            std::time::Duration::from_secs_f32((fast / 1000.).max(0.))
+        })
+    }
+}
+/// Where a mark's `width` starts: at `x`, or aligned (`MarkLook::align`)
+/// across its line's width, from its indent `left` to the area's right edge
+/// `right`, `offset` along.
+#[cold]
+#[inline(never)]
+fn aligned_x(
+    look: &MarkLook,
+    (left, right): (f32, f32),
+    (x, offset): (f32, f32),
+    width: f32,
+) -> f32 {
+    use crate::text_layout::TextAlign;
+    match look.align {
+        None => x,
+        Some(TextAlign::Center) => left + (right - left - width) / 2. + offset,
+        Some(TextAlign::Right | TextAlign::End) => right - offset - width,
+        Some(_) => offset,
+    }
+}
+/// The marks of the lines in view a draw holds while it runs: those kept by
+/// who gives them, shared, and those made for it.
+#[derive(Default)]
+struct Given {
+    /// Lines' marks kept by who gives them (Luau's), shared.
+    kept: Vec<Rc<[LineMark]>>,
+    /// Marks made for this draw (a Rust closure's), in one list.
+    each: Vec<LineMark>,
+    /// The marks placed: under the text, and over it.
+    under: Vec<MarkAt>,
+    over: Vec<MarkAt>,
+}
+impl Given {
+    /// A `MarkAt::mark` of `each`: its first mark's place there.
+    const EACH: u32 = 1 << 31;
+    #[inline]
+    fn mark(&self, (line, mark): (u32, u32)) -> &LineMark {
+        if line & Self::EACH == 0 {
+            &self.kept[line as usize][mark as usize]
+        } else {
+            &self.each[(line & !Self::EACH) as usize + mark as usize]
+        }
+    }
+    /// Emptied, its lists' room kept.
+    fn clear(&mut self) {
+        self.kept.clear();
+        self.each.clear();
+        self.under.clear();
+        self.over.clear();
+    }
+}
+/// A mark in view: where it shows, which of the given lines' marks it is (the
+/// line among those kept and the mark among its own, or where its line's
+/// start in `Given::each` and the mark among them), and its turn.
+#[derive(Clone, Copy)]
+struct MarkAt {
+    rect: Rect,
+    mark: (u32, u32),
+    placed: PlacedMark,
+    angle: f32,
+}
+/// How a mark of a scroll group's line shows (`group_mark`): what of it the
+/// group's frame cuts, and whether it repaints where it is (still as the
+/// group moved, where a copy of the lines' pixels would take it along).
+#[derive(Clone, Copy, Default)]
+struct PlacedMark {
+    clip: Option<crate::scene::ClipInset>,
+    repaint: bool,
+}
+/// Mark `mark` at `rect` of a line in scroll group `id` (its `frame`):
+/// moved by the group's offset and cut to its frame, unless pinned
+/// (`LineMark::pinned`). A pinned one with edges, corners, a label, a picture, or over
+/// the text, inside the frame of a group in `moved`, repaints.
+#[cold]
+#[inline(never)]
+fn group_mark(
+    lines: &crate::editor_lines::LinesLayout,
+    rect: &mut Rect,
+    mark: &LineMark,
+    (id, frame): (u32, &crate::editor_lines::Group),
+    moved: &[u32],
+) -> PlacedMark {
+    let (left, right) = (frame.left, frame.right());
+    if mark.pinned {
+        let inside = |x: f32| x > left && x < right;
+        let shown = rect.x < right && rect.x + rect.width > left;
+        let plain = !mark.over_text
+            && mark.radius <= 0.
+            && mark.border_width <= 0.
+            && mark.label.is_none()
+            && mark.look.is_none()
+            && !inside(rect.x)
+            && !inside(rect.x + rect.width);
+        return PlacedMark {
+            clip: None,
+            repaint: shown && !plain && moved.contains(&id),
+        };
+    }
+    rect.x -= lines.group_scroll(id);
+    let width = rect.width.max(0.);
+    let cut_left = (left - rect.x).clamp(0., width);
+    let cut_right = (rect.x + width - right).clamp(0., width - cut_left);
+    PlacedMark {
+        clip: Some(crate::scene::ClipInset::px(0., cut_right, 0., cut_left)),
+        repaint: false,
+    }
+}
+/// `marks` drawn in `layer`'s `nodes`, made and let go as their count
+/// changes: a quad each (an SVG's or a picture's box, for a mark with one),
+/// and a text node for each label. `given`: the lines' marks they are of.
+/// `looks`: a mark with a look has shown.
+fn paint_line_marks(
+    s: &mut Scene,
+    layer: NodeId,
+    nodes: &mut Vec<NodeId>,
+    (given, marks): (&Given, &[MarkAt]),
+    font: &FontStyle,
+    mut looks: Option<&mut MarkLooks>,
+) {
+    let count: usize = marks
+        .iter()
+        .map(|at| 1 + usize::from(given.mark(at.mark).label.is_some()))
+        .sum();
+    while nodes.len() > count {
+        s.remove(nodes.pop().expect("longer than count"));
+    }
+    while nodes.len() < count {
+        nodes.push(s.append(layer, NodeKind::Rect(Color(0, 0, 0, 0)), Style::default()));
+    }
+    let mut ids = nodes.iter().copied();
+    for &at in marks {
+        let MarkAt {
+            rect,
+            mark,
+            placed,
+            angle,
+        } = at;
+        let mark = given.mark(mark);
+        let Some(id) = ids.next() else { return };
+        if placed.clip.is_some() || s.clip_inset(id).is_some() {
+            s.set_clip_inset(id, placed.clip);
+        }
+        if placed.repaint {
+            s.damage_still(id);
+        }
+        let quad = crate::scene::QuadStyle {
+            fill: mark.fill,
+            radius: mark.radius,
+            border_color: mark.border_color,
+            border_width: mark.border_width,
+            shadow: None,
+            decoration: None,
+            border_over: false,
+            outline: None,
+        };
+        if let Some(looks) = looks.as_deref_mut() {
+            paint_mark_look(s, id, &rect, quad, (mark.look(), angle), looks);
+        } else {
+            if !matches!(s.kind(id), NodeKind::Quad(q) if *q == quad) {
+                s.set_kind(id, NodeKind::Quad(quad));
+            }
+            s.set_style(id, fixed(rect.width, rect.height));
+        }
+        s.set_transform(
+            id,
+            Transform {
+                x: rect.x,
+                y: rect.y,
+            },
+        );
+        if let Some((label, label_color, label_size)) = &mark.label {
+            let Some(id) = ids.next() else { return };
+            if let Some(looks) = looks.as_deref_mut() {
+                plain_mark_node(s, id, looks);
+            }
+            let unchanged = matches!(
+                s.kind(id),
+                NodeKind::Text { text, color: c, font_size }
+                    if **text == **label && *c == *label_color && *font_size == *label_size
+            );
+            if !unchanged {
+                s.set_kind(
+                    id,
+                    NodeKind::Text {
+                        text: label.clone().into(),
+                        color: *label_color,
+                        font_size: *label_size,
+                    },
+                );
+            }
+            let mut label_font = font.clone();
+            if mark.label_font & crate::editor_lines::LABEL_MONO != 0 {
+                label_font.family = crate::text_layout::FontFamily::Monospace;
+            }
+            if mark.label_font & crate::editor_lines::LABEL_TABULAR != 0 {
+                label_font.features = label_font.features.with_feature(*b"tnum", 1);
+            }
+            if mark.height.is_finite() && mark.height > 0. {
+                label_font.line_height = crate::text_layout::LineHeight::px(mark.height);
+            }
+            s.set_font(id, label_font);
+            s.set_style(id, fixed(rect.width.max(1.), rect.height.max(1.)));
+            if placed.clip.is_some() || s.clip_inset(id).is_some() {
+                s.set_clip_inset(id, placed.clip);
+            }
+            if placed.repaint {
+                s.damage_still(id);
+            }
+            s.set_transform(
+                id,
+                Transform {
+                    x: rect.x,
+                    y: rect.y,
+                },
+            );
+        }
+    }
+}
+/// A mark's node `id`, `rect` big, in a text area whose marks have looks:
+/// its own `look`, or none over what its node showed.
+#[cold]
+#[inline(never)]
+fn paint_mark_look(
+    s: &mut Scene,
+    id: NodeId,
+    rect: &Rect,
+    mut quad: crate::scene::QuadStyle,
+    (look, angle): (Option<&MarkLook>, f32),
+    looks: &mut MarkLooks,
+) {
+    quad.decoration = look.and_then(|look| look.decoration.clone());
+    if looks.turns.any {
+        turn_mark(s, id, angle);
+    }
+    let svg = look.and_then(|look| look.svg.as_ref());
+    if svg.is_none()
+        && let Some(image) = look.and_then(|look| look.image.as_ref())
+    {
+        looks.pictured = true;
+        return paint_mark_image(s, id, rect, quad, image);
+    }
+    if looks.pictured {
+        drop_mark_image(s, id);
+    }
+    match svg {
+        Some(svg) => {
+            if !matches!(s.kind(id), NodeKind::Svg(shown) if **shown == **svg) {
+                s.set_kind(id, NodeKind::Svg(svg.clone()));
+            }
+        }
+        None => {
+            if !matches!(s.kind(id), NodeKind::Quad(q) if *q == quad) {
+                s.set_kind(id, NodeKind::Quad(quad));
+            }
+        }
+    }
+    s.set_style(id, fixed(rect.width, rect.height));
+}
+/// A label's node, which may have shown a mark with a look.
+#[cold]
+#[inline(never)]
+fn plain_mark_node(s: &mut Scene, id: NodeId, looks: &MarkLooks) {
+    if looks.pictured {
+        drop_mark_image(s, id);
+    }
+    if looks.turns.any {
+        turn_mark(s, id, 0.);
+    }
+}
+/// A mark's node turned `degrees` about its centre (`LineMark::rotate`).
+fn turn_mark(s: &mut Scene, id: NodeId, degrees: f32) {
+    s.set_local_transform(
+        id,
+        crate::scene::LocalTransform {
+            rotate: degrees.to_radians(),
+            ..crate::scene::LocalTransform::IDENTITY
+        },
+    );
+}
+/// The picture a mark's node held (`paint_mark_image`) gone, the node
+/// another mark's now.
+fn drop_mark_image(s: &mut Scene, id: NodeId) {
+    while let Some(picture) = s.children(id).first().copied() {
+        s.remove(picture);
+    }
+}
+/// A mark's picture (`LineMark::image`) in its node `id`, `rect` big: a
+/// panel clipping it to its rounded corners, the picture fitted in it.
+#[cold]
+#[inline(never)]
+fn paint_mark_image(
+    s: &mut Scene,
+    id: NodeId,
+    rect: &Rect,
+    quad: crate::scene::QuadStyle,
+    image: &MarkImage,
+) {
+    if !matches!(s.kind(id), NodeKind::Panel { quad: q, .. } if *q == quad) {
+        s.set_kind(
+            id,
+            NodeKind::Panel {
+                layout: Layout::Overlay,
+                quad,
+            },
+        );
+    }
+    s.set_style(
+        id,
+        Style {
+            clip: true,
+            ..fixed(rect.width, rect.height)
+        },
+    );
+    let picture = (s.children(id).first().copied())
+        .unwrap_or_else(|| s.append(id, NodeKind::Rect(Color(0, 0, 0, 0)), Style::default()));
+    if !matches!(s.kind(picture), NodeKind::Image(shown) if *shown == image.image) {
+        s.set_kind(picture, NodeKind::Image(image.image.clone()));
+    }
+    let (w, h) = crate::compose::fitted_image_size(
+        rect.width,
+        rect.height,
+        image.image.width() as f32,
+        image.image.height() as f32,
+        image.fit,
+    );
+    s.set_style(
+        picture,
+        Style {
+            absolute: true,
+            ..fixed(w, h)
+        },
+    );
+    s.set_transform(
+        picture,
+        Transform {
+            x: (rect.width - w) / 2.,
+            y: (rect.height - h) / 2.,
+        },
+    );
+}
+/// A text area's line nodes for the lines in view, each placed past its
+/// room (`set_line_insets`) in what its indent leaves; a hidden line
+/// (`LineInset::hidden`) has none. A scroll group's lines
+/// (`LineInset::scroll_group`) show in a layer of its own, cut to its frame
+/// and moved by its offset: a sideways scroll moves that layer alone, which
+/// the renderer copies, shaping and placing no line again. The draw's own
+/// loop, for an area with insets: one without places its lines as before.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn place_lines_in_room(
+    s: &mut Scene,
+    lines: &crate::editor_lines::LinesLayout,
+    (pool, free): (&mut Vec<(usize, NodeId)>, &mut Vec<NodeId>),
+    layer: NodeId,
+    (shown, scroll): (std::ops::Range<usize>, (f32, f32)),
+    code: &CodeHint,
+    cache: &crate::editor_lines::LineCache,
+    (color, size, font): (Color, f32, &FontStyle),
+    (wrap_width, text_wrap): (Option<f32>, bool),
+) {
+    // Each shown group's layer (made as it first shows), and those that no
+    // longer show gone, with their lines.
+    // An area that had groups and has none now lets go of their layers too.
+    let groups = (lines.grouped() || code.groups_drawn.borrow().is_some()).then(|| {
+        let nodes = (&mut *pool, &mut *free);
+        place_groups(s, lines, code, (layer, scroll), shown.clone(), nodes)
+    });
+    // Where line `i` goes: its group's layer, from its frame, or the lines'.
+    let home = |i: usize| -> (NodeId, f32, f32) {
+        let placed = groups.as_ref().and_then(|groups| {
+            let (id, frame) = lines.group_of(i)?;
+            let (_, content) = groups.iter().find(|(group, _)| *group == id)?.1;
+            Some((content, frame.left, lines.top(frame.first)))
+        });
+        placed.unwrap_or((layer, 0., 0.))
+    };
+    pool.retain(|(line, id)| {
+        let hidden = lines.inset(*line).hidden;
+        // In another layer than its line's now (its group's, or out of it).
+        let moved = !hidden && groups.is_some() && s.parent(*id) != Some(home(*line).0);
+        if hidden || moved {
+            free.push(*id);
+        }
+        !hidden && !moved
+    });
+    for i in shown {
+        if lines.inset(i).hidden || pool.iter().any(|(line, _)| *line == i) {
+            continue;
+        }
+        let parent = home(i).0;
+        // A node let go in the same layer, else one made there.
+        let reused = (free.iter().rposition(|id| s.parent(*id) == Some(parent)))
+            .map(|at| free.swap_remove(at));
+        let id = reused.unwrap_or_else(|| {
+            s.append(
+                parent,
+                NodeKind::Text {
+                    text: crate::TextStr::empty(),
+                    color,
+                    font_size: size,
+                },
+                Style::default(),
+            )
+        });
+        pool.push((i, id));
+    }
+    for (i, id) in pool.iter() {
+        let line = lines.line_text(*i);
+        let colored = cache.spans(lines, *i).and_then(|spans| {
+            let style = |looks: &[crate::editor_lines::SpanLook]| {
+                crate::editor_lines::styled_line(&line, &spans, color, size, font, looks)
+            };
+            if cache.has_rare() {
+                style(&cache.looks())
+            } else {
+                style(&[])
+            }
+        });
+        match colored {
+            Some(rich) => {
+                if !matches!(s.kind(*id), NodeKind::RichText { text } if **text == rich) {
+                    s.set_kind(*id, NodeKind::RichText { text: rich.into() });
+                }
+            }
+            None => {
+                let unchanged = matches!(
+                    s.kind(*id),
+                    NodeKind::Text { text, color: c, font_size }
+                        if **text == *line && *c == color && *font_size == size
+                );
+                if !unchanged {
+                    s.set_kind(
+                        *id,
+                        NodeKind::Text {
+                            text: line.to_arc().into(),
+                            color,
+                            font_size: size,
+                        },
+                    );
+                }
+            }
+        }
+        s.set_font(*id, font.clone());
+        let shaped = lines.line(*i).size();
+        let inset = lines.inset(*i);
+        let wrap_width = lines.draw_width(*i, wrap_width);
+        let width = wrap_width.unwrap_or(shaped.0 + 2.);
+        let mut style = fixed(width, lines.height(*i) - inset.above - inset.below);
+        style.text_wrap = text_wrap && !inset.nowrap;
+        s.set_style(*id, style);
+        s.know_text_size(*id, wrap_width, shaped);
+        if s.bounds(*id).width == 0. {
+            s.know_text_size(*id, Some(0.), shaped);
+        }
+        let (_, left, top) = home(*i);
+        s.set_transform(
+            *id,
+            Transform {
+                x: inset.left - left,
+                y: lines.top(*i) + inset.above - top,
+            },
+        );
+    }
+}
+/// What a text area's scroll groups drew (`place_groups`): each shown
+/// group's layer, by id: its frame's clip and, in it, its lines' layer
+/// (scroll content, moved by the group's offset), and the offset drawn.
+#[derive(Default)]
+struct GroupsDrawn {
+    layers: Vec<(u32, (NodeId, NodeId))>,
+    offsets: Vec<(u32, f32)>,
+    /// The groups whose offset changed since the last draw: what stays
+    /// still over or under their lines (pinned marks) repaints.
+    moved: Vec<u32>,
+    /// Its groups' scrollbar (`View::group_scrollbar`), if it has one.
+    bar: Option<Box<GroupBar>>,
+}
+/// A text area's scroll groups' scrollbar (`View::group_scrollbar`): the one
+/// scroll views show, across the bottom of the group that moved last (a code
+/// block's), following and moving its offset.
+struct GroupBar {
+    /// How far the group is scrolled across: the bar's drag writes it.
+    offset: Signal<f32>,
+    /// The group's frame: as wide as it shows, as tall as its lines.
+    size: Signal<(f32, f32)>,
+    /// How wide its lines reach.
+    extent: Signal<f32>,
+    /// The bar's corner, in the text area's viewport, at the frame's.
+    holder: NodeId,
+    /// What the last draw showed: the group, its frame's size, its lines'
+    /// width and its offset (told the signals after the draw).
+    shown: Cell<Option<BarShown>>,
+}
+/// What a group scrollbar shows (`GroupBar::shown`): the group, its frame's
+/// size, its lines' width and its offset.
+type BarShown = (u32, (f32, f32), f32, f32);
+/// The layers of the scroll groups with lines in `shown`, in the lines'
+/// `layer`: made as each first shows, each clip placed at its group's frame
+/// and its lines' layer moved by its offset. Those that no longer show go
+/// with the line nodes in them, shown ones (`pool`: its line left the group)
+/// and free ones alike, each taken out of what holds it. Each shown group
+/// and its layers.
+fn place_groups(
+    s: &mut Scene,
+    lines: &crate::editor_lines::LinesLayout,
+    code: &CodeHint,
+    (layer, scroll): (NodeId, (f32, f32)),
+    shown: std::ops::Range<usize>,
+    (pool, free): (&mut Vec<(usize, NodeId)>, &mut Vec<NodeId>),
+) -> Vec<(u32, (NodeId, NodeId))> {
+    let mut wanted: Vec<(u32, crate::editor_lines::Group)> = Vec::new();
+    for i in shown {
+        if let Some((id, frame)) = lines.group_of(i)
+            && !wanted.iter().any(|(group, _)| *group == id)
+        {
+            wanted.push((id, frame));
+        }
+    }
+    let mut drawn = code.groups_drawn.borrow_mut();
+    if wanted.is_empty() && drawn.is_none() {
+        return Vec::new();
+    }
+    let drawn = drawn.get_or_insert_default();
+    // Those not shown now go, with their lines.
+    drawn.layers.retain(|(id, (clip, _))| {
+        let keep = s.contains(*clip) && wanted.iter().any(|(group, _)| group == id);
+        if !keep {
+            if s.contains(*clip) {
+                s.remove(*clip);
+            }
+            pool.retain(|(_, node)| s.contains(*node));
+            free.retain(|node| s.contains(*node));
+        }
+        keep
+    });
+    drawn.moved.clear();
+    for (id, frame) in &wanted {
+        let (clip, content) = match drawn.layers.iter().find(|(group, _)| group == id) {
+            Some((_, layers)) => *layers,
+            None => {
+                let clip = s.append(
+                    layer,
+                    NodeKind::Container(Layout::Overlay),
+                    Style::default(),
+                );
+                let content =
+                    s.append(clip, NodeKind::Container(Layout::Overlay), Style::default());
+                // Scroll content: a sideways scroll moves it alone, which the
+                // renderer copies within the frame.
+                s.set_scroll_copy(content, true);
+                drawn.layers.push((*id, (clip, content)));
+                (clip, content)
+            }
+        };
+        let top = lines.top(frame.first);
+        let bottom = lines.top(frame.last) + lines.height(frame.last);
+        let mut style = fixed(frame.view.min(1.0e6), (bottom - top).max(0.));
+        style.clip = frame.view.is_finite();
+        s.set_style(clip, style);
+        s.set_transform(
+            clip,
+            Transform {
+                x: frame.left,
+                y: top,
+            },
+        );
+        let offset = lines.group_scroll(*id);
+        s.set_transform(content, Transform { x: -offset, y: 0. });
+        match drawn.offsets.iter_mut().find(|(group, _)| group == id) {
+            Some((_, drawn_at)) if *drawn_at == offset => {}
+            Some((_, drawn_at)) => {
+                *drawn_at = offset;
+                drawn.moved.push(*id);
+            }
+            None => drawn.offsets.push((*id, offset)),
+        }
+    }
+    // Its scrollbar: across the bottom of the group that moved last, if shown.
+    if let Some(bar) = &drawn.bar {
+        let last = lines.last_scrolled_group();
+        let shown = wanted.iter().find(|(id, _)| Some(*id) == last);
+        bar.shown.set(shown.map(|(id, frame)| {
+            let top = lines.top(frame.first);
+            let bottom = lines.top(frame.last) + lines.height(frame.last);
+            s.set_transform(
+                bar.holder,
+                Transform {
+                    x: frame.left - scroll.0,
+                    y: top - scroll.1,
+                },
+            );
+            let view = frame.view.min(1.0e6);
+            (
+                *id,
+                (view, (bottom - top).max(0.)),
+                frame.content.max(view),
+                lines.group_scroll(*id),
+            )
+        }));
+    }
+    drawn.layers.clone()
+}
+/// An input waiting to be drawn, with the model effect whose reads its
+/// draw's are.
+type InputDraw = (NodeId, u64, Rc<dyn Fn()>);
+/// A mount's text inputs, drawn once it ends rather than each as its model
+/// binds. A draw lays the scene out (to place the text in the editor's box),
+/// so drawing inputs one by one laid out again a tree that grew with every
+/// row: a mount of n inputs was quadratic, and so was laying out before
+/// each callback of the app's that might read geometry. Instead what such
+/// an observer reads of geometry is kept (`watch_geometry`), and once the
+/// mount has drawn its inputs and laid out, each whose read moved runs
+/// again (`finish_input_draws`), as a `ResizeObserver` does. One top-level
+/// mount at a time, per thread.
+struct InputDraws {
+    /// Whether this mount has bound an input.
+    bound: bool,
+    storage: Weak<UiStorage>,
+    waiting: Vec<InputDraw>,
+    /// Whether a draw was deferred: observers from then on get a layout.
+    deferred: bool,
+    /// The observer the scene keeps geometry reads for now
+    /// (`Scene::read_geometry_for`): told only when it changes.
+    reader: Option<u64>,
+}
+thread_local! {
+    // `InputDrawScope` takes the value on return and unwind: the slot owns
+    // none after a mount, so it needs no destructor at thread exit (one
+    // registered costs an allocation).
+    static INPUT_DRAWS: RefCell<std::mem::ManuallyDrop<Option<InputDraws>>> =
+        const { RefCell::new(std::mem::ManuallyDrop::new(None)) };
+}
+/// Defers the input draws of the mount it was begun for, if `active`.
+pub(crate) struct InputDrawScope {
+    pub(crate) active: bool,
+}
+impl InputDrawScope {
+    /// For a mount by `ui`: not inside a batch or a flush, where its
+    /// effects wait for an outer one, nor inside another mount's scope.
+    pub(crate) fn begin(ui: &Ui) -> Self {
+        let active = !ui.runtime.deferring()
+            && INPUT_DRAWS.with_borrow_mut(|draws| {
+                if draws.is_some() {
+                    return false;
+                }
+                **draws = Some(InputDraws {
+                    bound: false,
+                    storage: Rc::downgrade(&ui.storage),
+                    waiting: Vec::new(),
+                    deferred: false,
+                    reader: None,
+                });
+                true
+            });
+        Self { active }
+    }
+}
+impl Drop for InputDrawScope {
+    fn drop(&mut self) {
+        if self.active {
+            let _draws = INPUT_DRAWS.with_borrow_mut(|draws| draws.take());
+        }
+    }
+}
+/// Leave the draw of input `root` to its mount, if one is deferring them
+/// and it is a plain field (a code editor's caret callbacks are drawn at
+/// once). Called from its model binding, whose reads the draw's join.
+fn defer_input_draw(
+    root: NodeId,
+    draw: &Rc<dyn Fn()>,
+    hint: &EditorHint,
+    storage: &Weak<UiStorage>,
+) -> bool {
+    INPUT_DRAWS.with_borrow_mut(|draws| {
+        let Some(draws) = &mut **draws else {
+            return false;
+        };
+        if storage.as_ptr() != draws.storage.as_ptr() || hint.code().is_some() {
+            return false;
+        }
+        draws.deferred = true;
+        let Some(effect) = draws
+            .storage
+            .upgrade()
+            .and_then(|storage| storage.runtime.active_effect())
+        else {
+            return false;
+        };
+        draws.waiting.push((root, effect, draw.clone()));
+        true
+    })
+}
+/// As observer `effect` starts (`starts`) and ends in a mount deferring its
+/// inputs' draws: from the first deferred, what an observer (not one marked
+/// `mount_pure`: static styles, inputs' own bindings) reads of
+/// `scene`'s geometry is kept (`Scene::read_geometry_for`), to run it again
+/// once layout settles (`finish_input_draws`).
+pub(crate) fn watch_geometry(effect: u64, starts: bool, scene: &Rc<RefCell<Scene>>) {
+    let changed = INPUT_DRAWS.with_borrow_mut(|draws| {
+        let draws = draws.as_mut()?;
+        let reader = (starts && draws.deferred).then_some(effect);
+        (reader != draws.reader).then(|| {
+            draws.reader = reader;
+            reader
+        })
+    });
+    if let Some(reader) = changed {
+        scene.borrow().read_geometry_for(reader);
+    }
+}
+/// Layout passes a mount runs the observers that read its geometry again
+/// in, before any left are let wait for the next flush.
+pub(crate) const GEOMETRY_PASSES: usize = 4;
+/// The end of a mount whose input draws were deferred: the rest drawn and
+/// laid out, then each observer that read geometry layout has since moved
+/// run again, as a `ResizeObserver` is: until nothing it read moves, or for
+/// `GEOMETRY_PASSES` passes.
+pub(crate) fn finish_input_draws(scene: &Rc<RefCell<Scene>>) {
+    let Some(draws) = INPUT_DRAWS.with_borrow_mut(|draws| draws.take()) else {
+        return;
+    };
+    let Some(storage) = draws.storage.upgrade().filter(|_| draws.deferred) else {
+        return;
+    };
+    let runtime = storage.runtime.clone();
+    // Batched: an observer of a signal a shaper writes (unsupported) runs
+    // after the draws, not inside an editor's borrow.
+    // Laid out once for all of them: each draw reads its editor's box from
+    // that layout, not a pass of its own (`DRAWS_LAID_OUT`), and the box it
+    // read is kept, so that one another's draw moves (a field growing with
+    // its text) is drawn again below.
+    runtime.batch(|| {
+        scene.borrow_mut().prepare_layout();
+        DRAWS_LAID_OUT.set(true);
+        for (_, effect, draw) in draws.waiting {
+            scene.borrow().read_geometry_for(Some(effect));
+            runtime.run_as(effect, &*draw);
+        }
+        scene.borrow().read_geometry_for(None);
+        DRAWS_LAID_OUT.set(false);
+        scene.borrow_mut().prepare_layout();
+    });
+    let watch = |effect: u64, starts: bool| {
+        scene.borrow().read_geometry_for(starts.then_some(effect));
+    };
+    for pass in 0..GEOMETRY_PASSES {
+        let moved = scene.borrow().changed_geometry_readers();
+        if moved.is_empty() {
+            return;
+        }
+        if pass + 1 == GEOMETRY_PASSES {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "zgx: {} observers' geometry still moved after {GEOMETRY_PASSES} layout passes of a mount; they run again at the next flush",
+                moved.len()
+            );
+            runtime.requeue(&moved);
+            return;
+        }
+        runtime.rerun_watched(&moved, watch);
+        scene.borrow_mut().prepare_layout();
+    }
+}
+thread_local! {
+    /// Whether the scene was laid out for the input draws running now, at
+    /// a mount's end (`finish_input_draws`): a draw then reads its box as
+    /// that layout left it rather than laying out again.
+    static DRAWS_LAID_OUT: Cell<bool> = const { Cell::new(false) };
+}
+/// Whether the mount deferring input draws has bound an input: without one
+/// its observers run as any batch's.
+pub(crate) fn inputs_bound() -> bool {
+    INPUT_DRAWS.with_borrow(|draws| draws.as_ref().is_some_and(|draws| draws.bound))
+}
+/// Whether `node`'s draw is the last a mount on `scene` has waiting.
+fn input_draw_pending(node: NodeId, scene: &Rc<RefCell<Scene>>) -> bool {
+    INPUT_DRAWS.with_borrow(|draws| {
+        draws.as_ref().is_some_and(|draws| {
+            draws
+                .waiting
+                .last()
+                .is_some_and(|(owner, _, _)| *owner == node)
+                && draws
+                    .storage
+                    .upgrade()
+                    .is_some_and(|storage| Rc::ptr_eq(&storage.scene, scene))
+        })
+    })
+}
+
+thread_local! {
+    /// The `Ui` that last dispatched input that acts (its storage's
+    /// address), and when (`Ui::acted_at`): kept here rather than in
+    /// `UiStorage`, whose layout the hot paths read (a field there moved
+    /// headless scenes that never act by up to 0.12%). Another window's input
+    /// takes its place: the one before had acted already.
+    static ACTED: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
+}
+/// Whether `event` is input that acts (a press or its release, where a
+/// click lands, a key, text, an action), which a frame answers: not a
+/// pointer passing over, nor focus moving, nor a scroll, which keeps the
+/// refresh's pace and has a liveness of its own (`Ui::acted_at`).
+fn acts(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::PointerDown { .. }
+            | InputEvent::PointerUp { .. }
+            | InputEvent::KeyDown { .. }
+            | InputEvent::Text(_)
+            | InputEvent::ImePreedit { .. }
+            | InputEvent::ImeCommit(_)
+            | InputEvent::Action(_)
+            | InputEvent::Activate
+            | InputEvent::Increment
+            | InputEvent::Decrement
+            | InputEvent::SetValue(_)
+            | InputEvent::SetNumericValue(_)
+    )
+}
+
+thread_local! {
+    /// Whether this thread's text inputs tell a composition in their text
+    /// (`tell_compositions`), on Windows.
+    static COMPOSITIONS_TOLD: Cell<bool> = const { Cell::new(false) };
+}
+/// Whether a text input tells assistive technology an input method's
+/// composition in its text (`composing_semantics`): always on macOS, as
+/// NSTextField's and NSTextView's value and selected range have it
+/// (VoiceOver reads the marked text from them); on Windows where its
+/// window's input methods compose through the Text Services Framework, as
+/// RichEdit's and WPF's TextBox's UI Automation value and selection have
+/// it, not through IMM32 (a Win32 edit's haven't); never on Linux, as a
+/// GtkEntry's text hasn't.
+fn compositions_told() -> bool {
+    cfg!(target_os = "macos") || (cfg!(windows) && COMPOSITIONS_TOLD.with(Cell::get))
+}
+/// Whether this thread's text inputs tell a composition in their text, on
+/// Windows (`compositions_told`): the host's, as its windows take the Text
+/// Services Framework. Elsewhere nothing changes.
+#[doc(hidden)]
+pub fn tell_compositions(on: bool) {
+    COMPOSITIONS_TOLD.with(|told| told.set(on));
+}
+
+/// A text input's semantics while an input method composes in it, where the
+/// composition is told (`compositions_told`; a text input's refresh, out of
+/// line: few frames compose): its text as it shows, the composition in place
+/// of the selection, and the selection the input method's in the
+/// composition. The text is told again once the composition ends.
+#[cold]
+#[inline(never)]
+fn composing_semantics(
+    semantics: &mut Semantics,
+    root: NodeId,
+    e: &TextEditor,
+    preedit: &crate::text_edit::Preedit,
+    read_only: bool,
+    revision: &Cell<Option<(u64, bool)>>,
+) {
+    let range = e.selection().range();
+    let (from, to) = preedit
+        .cursor
+        .unwrap_or((preedit.text.len(), preedit.text.len()));
+    let told = (range.start + from, range.start + to);
+    match e.long_text() {
+        Some(text) => {
+            let mut shown = text.clone();
+            shown.replace_range(range, &preedit.text);
+            semantics.update_long_text_input(root, &shown, told, read_only);
+        }
+        None => {
+            let mut shown = e.text().into_owned();
+            shown.replace_range(range, &preedit.text);
+            semantics.update_text_input(root, &shown, told, read_only);
+        }
+    }
+    revision.set(None);
+}
+
+/// A password's semantics (a text input's refresh, out of line: most aren't
+/// one): a bullet per character, its selection counted in bullets, the
+/// bullets told again only when the text changed.
+#[cold]
+#[inline(never)]
+fn secure_semantics(
+    semantics: &mut Semantics,
+    root: NodeId,
+    e: &TextEditor,
+    (anchor, focus): (usize, usize),
+    read_only: bool,
+    revision: &Cell<Option<(u64, bool)>>,
+) {
+    let bullets = |at: usize| e.slice(0..at.min(e.len())).chars().count() * '\u{2022}'.len_utf8();
+    let told = (bullets(anchor), bullets(focus));
+    semantics.set_secure(root, true);
+    if revision.get() == Some((e.revision(), true)) {
+        semantics.update_text_selection(root, told, read_only);
+    } else {
+        let text = "\u{2022}".repeat(e.text().chars().count());
+        semantics.update_text_input(root, &text, told, read_only);
+        revision.set(Some((e.revision(), true)));
     }
 }
 
@@ -5976,6 +13580,7 @@ mod ownership_tests {
     }
 }
 
+<<<<<<< HEAD
 /// `Scene::bounds` of many nodes in one pass: each node above them is looked
 /// at once, not once for every observed node under it. Few nodes are
 /// translated, so what is kept of one is the nearest translated node from it
@@ -6034,6 +13639,41 @@ impl MovedAbove {
         let b = scene.layout_bounds(node);
         Rect::new(b.x + moved.x, b.y + moved.y, b.width, b.height)
     }
+||||||| d919995ea
+=======
+/// Whether a size has changed from what was told of it: by a 1024th of a
+/// point or more. Less is rounding, not movement. Sums at a column's scale
+/// land on neighbouring floats (a list's 29.2342 and 29.234184) depending on
+/// what was laid out afresh, so a reader of the size that dirties layout
+/// would flip it each pass, for ever (#1027). What creeps is still told,
+/// as this compares with what was told last.
+#[inline]
+fn resized(told: (f32, f32), now: (f32, f32)) -> bool {
+    told != now && !(same_length(told.0, now.0) && same_length(told.1, now.1))
+}
+
+/// Whether bounds have moved from what was told of them, as `resized`
+/// tells a size: a position summed at a window's scale lands on
+/// neighbouring floats as a size does.
+#[inline]
+fn moved(told: Rect, now: Rect) -> bool {
+    told != now
+        && !(same_length(told.x, now.x)
+            && same_length(told.y, now.y)
+            && same_length(told.width, now.width)
+            && same_length(told.height, now.height))
+}
+
+/// Whether a length is the one told, to within `SIZE_NOISE`, or equal: an
+/// unbounded size stays infinite, and infinity less itself is NaN, which is
+/// near nothing, so it was told again on every pass and never settled.
+/// A NaN length is never the same, as it never was compared exactly (NaN
+/// equals nothing), so one would keep layout from settling: layout
+/// doesn't make one.
+#[inline]
+pub(crate) fn same_length(told: f32, now: f32) -> bool {
+    (told - now).abs() < SIZE_NOISE || told == now
+>>>>>>> v0.4.1
 }
 
 fn allocated_content_size(scene: &Scene, node: NodeId) -> (f32, f32) {
@@ -6281,6 +13921,556 @@ fn slider_content_bounds(scene: &Scene, root: NodeId) -> (f32, f32) {
 }
 
 #[cfg(test)]
+mod bounds_anchor_tests {
+    use super::*;
+    use crate::compose::prelude::*;
+
+    /// After each frame, every observed node's bounds are what the whole
+    /// walk gives (`world_bounds`), and every kept anchor gives them to the
+    /// bit.
+    fn published_as_walked(ui: &Ui) -> usize {
+        let scene = ui.scene.borrow();
+        let mut checked = 0;
+        for (node, observed) in ui.storage.observed_bounds.borrow().iter() {
+            if scene.contains(*node) {
+                let walked = scene.world_bounds(*node);
+                let told = observed.signal.with_untracked(|told| *told);
+                assert!(
+                    !moved(told, walked),
+                    "{node:?}: told {told:?}, walked {walked:?}"
+                );
+                checked += 1;
+            }
+        }
+        let margins = ui.storage.visibility_margins.borrow();
+        for (node, observed) in ui.storage.observed_visibility.borrow().iter() {
+            if scene.contains(*node) {
+                let walked = match margins.get(node) {
+                    Some(margin) => scene.shows_within(*node, *margin),
+                    None => scene.visible_bounds(*node).is_some(),
+                };
+                let told = observed.signal.with_untracked(|told| *told);
+                assert_eq!(told, walked, "{node:?}: visibility");
+                checked += 1;
+            }
+        }
+        let bits = |r: Rect| [r.x, r.y, r.width, r.height].map(f32::to_bits);
+        for (node, observed) in ui.storage.observed_bounds.borrow().iter() {
+            let mut kept = observed.kept.get();
+            if kept.is_some() {
+                assert!(scene.contains(*node), "an anchor kept for {node:?}, gone");
+                let walked = scene.world_bounds(*node);
+                assert_eq!(
+                    bits(scene.world_bounds_kept(*node, &mut kept)),
+                    bits(walked)
+                );
+            }
+            observed.kept.set(kept);
+        }
+        checked
+    }
+
+    /// A row's observed bounds and its node, kept as it mounts.
+    type ObservedRow = (Signal<Rect>, NodeId);
+    /// Rows a list builds in spare time are laid out ahead of the frame,
+    /// and observed by the frame's preparation, as every other observer:
+    /// spare time gathers no bounds or visibility (its preparations are
+    /// ahead of the frame's), and the next frame publishes each built row's
+    /// bounds as the walk gives them, before and after they scroll in.
+    #[test]
+    fn rows_built_in_spare_time_are_observed_by_the_frame_not_ahead_of_it() {
+        let mut ui = Ui::new(400., 100.);
+        ui.host_spare_time();
+        let offset = ui.signal(0_f32);
+        let observed: Rc<RefCell<Vec<ObservedRow>>> = Rc::default();
+        let keep = observed.clone();
+        ui.mount(
+            virtual_list(
+                offset.clone(),
+                20.,
+                0,
+                || 1000,
+                |i| i,
+                move |_, _, _| {
+                    let keep = keep.clone();
+                    div().w_full().h(20.).on_mount(move |handle| {
+                        let bounds = handle.observe_bounds().expect("mounted");
+                        keep.borrow_mut().push((bounds, handle.node()));
+                    })
+                },
+            )
+            .w(400.)
+            .h(100.),
+        );
+        ui.prepare_frame();
+        // A list builds ahead once its view has moved.
+        for to in [1., 0.] {
+            offset.set(to);
+            ui.prepare_frame();
+        }
+        let shown = observed.borrow().len();
+        let mut turns = 0;
+        while ui.spare_work_wanted() {
+            ui.run_spare_work(
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+            turns += 1;
+            assert!(turns < 10_000, "spare work never ends");
+        }
+        assert!(observed.borrow().len() > shown, "rows built ahead");
+        let told = ui.storage.bounds_geometry_revision.get();
+        assert!(
+            told.is_some_and(|rev| rev & SEEN_AHEAD != 0),
+            "settled ahead of the frame, nothing gathered: {told:?}"
+        );
+        let as_walked = |ui: &Ui| {
+            let scene = ui.scene.borrow();
+            let mut checked = 0;
+            for (bounds, node) in observed.borrow().iter() {
+                if scene.contains(*node) {
+                    let walked = scene.world_bounds(*node);
+                    let told = bounds.with_untracked(|told| *told);
+                    assert!(
+                        !moved(told, walked),
+                        "{node:?}: told {told:?}, walked {walked:?}"
+                    );
+                    checked += 1;
+                }
+            }
+            checked
+        };
+        // The frame's preparation gathers and publishes them.
+        ui.prepare_frame();
+        let told = ui.storage.bounds_geometry_revision.get();
+        assert!(told.is_some_and(|rev| rev & SEEN_AHEAD == 0), "{told:?}");
+        assert!(as_walked(&ui) > shown);
+        // Scrolled to, built ahead rows are where the walk puts them.
+        offset.set(150.);
+        ui.prepare_frame();
+        assert!(as_walked(&ui) > shown);
+    }
+    /// A row's index and its observed visibility, kept as it mounts.
+    type ShownRow = (usize, Signal<bool>);
+    /// A row observed since the frame last told its observers (built, or
+    /// built again, as spare time runs ahead of the frame) is told whether
+    /// it shows by that preparation ahead: what it builds once near the view
+    /// is there by the frame that shows it. Observers told before wait for
+    /// the frame's, as every observer does.
+    #[test]
+    fn rows_observed_since_the_frame_are_told_whether_they_show_ahead_of_it() {
+        let mut ui = Ui::new(400., 100.);
+        let offset = ui.signal(0_f32);
+        let shown: Rc<RefCell<Vec<ShownRow>>> = Rc::default();
+        let keep = shown.clone();
+        ui.mount(
+            virtual_list(
+                offset.clone(),
+                20.,
+                0,
+                || 1000,
+                |i| i,
+                move |index, _, _| {
+                    let keep = keep.clone();
+                    div().w_full().h(20.).on_mount(move |handle| {
+                        let visible = handle.observe_visibility().expect("mounted");
+                        keep.borrow_mut().push((index.get(), visible));
+                    })
+                },
+            )
+            .w(400.)
+            .h(100.),
+        );
+        ui.prepare_frame();
+        let told = |row: usize| {
+            shown
+                .borrow()
+                .iter()
+                .rev()
+                .find(|(i, _)| *i == row)
+                .map(|(_, v)| v.with_untracked(|v| *v))
+        };
+        assert_eq!(told(0), Some(true));
+        // Scrolled two rows on: rows 5 and 6 are built. Ahead of the frame,
+        // the new rows know they show.
+        offset.set(40.);
+        ui.try_prepare_frame_ahead().unwrap();
+        assert_eq!(told(5), Some(true), "built ahead, told ahead");
+        assert_eq!(told(6), Some(true), "built ahead, told ahead");
+        assert_eq!(told(2), Some(true));
+        // And the frame's preparation, which tells every observer, agrees.
+        ui.prepare_frame();
+        assert_eq!(told(5), Some(true));
+        assert_eq!(told(6), Some(true));
+    }
+    /// A row moved from one scroll view to another, a scroll view moved
+    /// under a translated parent, and a row laid out again, each in the
+    /// frame a scroll moves them, with scroll views nested: what observers
+    /// hear is what the whole walk gives, every frame.
+    #[test]
+    fn observed_bounds_hold_across_moves_reparenting_and_layout_mid_scroll() {
+        let mut ui = Ui::new(300., 400.);
+        let (a, b, c) = (ui.signal(0_f32), ui.signal(0_f32), ui.signal(0_f32));
+        let side = ui.signal(0_u8);
+        let moved_b = ui.signal(false);
+        let tall = ui.signal(20_f32);
+        fn observed(view: View) -> View {
+            view.on_mount(|handle| {
+                handle.observe_bounds();
+                // Seen, and seen within a margin, by turns.
+                match handle.node().number() % 3 {
+                    0 => handle.observe_visibility(),
+                    1 => handle.observe_visibility_within(25.5),
+                    _ => handle.observe_visibility_within(0.),
+                };
+            })
+        }
+        // A row nested a few boxes deep, as a transcript's are.
+        fn row(name: &'static str, tall: &Signal<f32>) -> View {
+            let tall = tall.clone();
+            let mut view = observed(
+                div()
+                    .w(80.)
+                    .reactive_style(move || Styles::new().h(tall.get()))
+                    .child(observed(text(name).text_size(12.))),
+            );
+            for level in 0..4 {
+                view = div().w_full().pl(level as f32 * 0.5).child(view);
+            }
+            view
+        }
+        fn held(at: u8, side: &Signal<u8>, tall: &Signal<f32>) -> View {
+            let (side, tall) = (side.clone(), tall.clone());
+            switch_or_none(
+                move || side.get() == at,
+                move |here, _| here.then(|| row("moved", &tall)),
+            )
+        }
+        fn view_b(b: &Signal<f32>, c: &Signal<f32>, side: &Signal<u8>, tall: &Signal<f32>) -> View {
+            let inner = scroll(c.clone()).w(200.).h(60.).child(
+                column()
+                    .child(div().h(37.))
+                    .child(row("inner", tall))
+                    .child(div().h(400.)),
+            );
+            observed(
+                scroll(b.clone()).w(240.).h(120.).child(
+                    column()
+                        .child(div().h(45.5))
+                        .child(held(1, side, tall))
+                        .child(inner)
+                        .child(div().h(500.)),
+                ),
+            )
+        }
+        let b_where = |want: bool| {
+            let (moved_b, b, c, side, tall) = (
+                moved_b.clone(),
+                b.clone(),
+                c.clone(),
+                side.clone(),
+                tall.clone(),
+            );
+            switch_or_none(
+                move || moved_b.get() == want,
+                move |here, _| here.then(|| view_b(&b, &c, &side, &tall)),
+            )
+        };
+        let translated = ui.signal(None::<NodeId>);
+        let keep = translated.clone();
+        let mounted = ui.mount(
+            column()
+                .child(
+                    scroll(a.clone()).w(260.).h(150.).child(
+                        column()
+                            .child(div().h(70.25))
+                            .child(held(0, &side, &tall))
+                            .child(row("stays", &tall))
+                            .child(div().h(600.)),
+                    ),
+                )
+                .child(div().h(130.).child(b_where(false)))
+                .child(
+                    div()
+                        .h(130.)
+                        .on_mount(move |handle| {
+                            keep.set(Some(handle.node()));
+                        })
+                        .child(b_where(true)),
+                ),
+        );
+        ui.prepare_frame();
+        ui.scene.borrow_mut().flush();
+        let parent = translated.with_untracked(|at| *at).expect("mounted");
+        ui.scene
+            .borrow_mut()
+            .set_transform(parent, Transform { x: 7.5, y: 13.25 });
+        let frame = |ui: &mut Ui| {
+            ui.prepare_frame();
+            assert!(published_as_walked(ui) >= 6);
+            ui.scene.borrow_mut().flush();
+        };
+        frame(&mut ui);
+        for step in 0..60 {
+            let n = step as f32;
+            // Scrolls by whole and by fractional points, in all three.
+            a.set(n * 3.7 % 300.);
+            b.set(n * 2.25 % 250.);
+            if step % 3 == 0 {
+                c.set(n * 1.4 % 200.);
+            }
+            match step % 10 {
+                // In the frame of that scroll: the row goes to the other
+                // scroll view, a scroll view goes under the translated
+                // parent and back, a row's box is laid out again.
+                2 => {
+                    side.set(1 - side.with_untracked(|at| *at));
+                }
+                5 => {
+                    moved_b.set(!moved_b.with_untracked(|at| *at));
+                }
+                7 => {
+                    tall.set(20. + n % 13.);
+                }
+                // The parent of a scroll view moves.
+                8 => ui.scene.borrow_mut().set_transform(
+                    parent,
+                    Transform {
+                        x: 7.5 - n / 9.,
+                        y: 13.25,
+                    },
+                ),
+                // An observed leaf (a row's text) moves by itself, which
+                // drops no other node's kept sum: by a fraction, to -0.,
+                // and back.
+                3 | 6 | 9 => {
+                    let leaves: Vec<NodeId> = {
+                        let scene = ui.scene.borrow();
+                        let observed = ui.storage.observed_bounds.borrow();
+                        observed
+                            .keys()
+                            .filter(|&&id| scene.contains(id) && scene.children(id).is_empty())
+                            .copied()
+                            .collect()
+                    };
+                    assert!(!leaves.is_empty(), "observed leaves");
+                    let to = match step % 10 {
+                        3 => Transform {
+                            x: n / 7.,
+                            y: -n / 3.,
+                        },
+                        6 => Transform { x: -0., y: 0.25 },
+                        _ => Transform::default(),
+                    };
+                    let translated = ui.scene.borrow().translated();
+                    for leaf in leaves {
+                        ui.scene.borrow_mut().set_transform(leaf, to);
+                    }
+                    assert_eq!(ui.scene.borrow().translated(), translated, "a leaf's move");
+                }
+                _ => {}
+            }
+            frame(&mut ui);
+        }
+        let bounds = ui.storage.observed_bounds.borrow();
+        assert!(bounds.values().any(|o| o.kept.get().is_some()));
+        drop(bounds);
+        let shown = ui.storage.observed_visibility.borrow();
+        assert!(shown.values().any(|o| o.kept.get().is_some()));
+        drop(shown);
+        mounted.unmount();
+        assert!(ui.storage.observed_bounds.borrow().is_empty());
+        assert!(ui.storage.observed_visibility.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod editor_resize_tests {
+    use super::*;
+    use crate::{compose::prelude::*, style::Styled};
+
+    /// Layout passes a frame as the window narrows 6 points a frame, its
+    /// width shared by `panes` panes each with a wrapped text and a text area.
+    fn passes_a_frame(panes: usize) -> f32 {
+        let mut ui = Ui::new(1200., 400.);
+        let children: Vec<View> = (0..panes)
+            .map(|_| {
+                let value = ui.signal(String::new());
+                column()
+                    .flex_grow(1.)
+                    .flex_basis(0.)
+                    .min_w(0.)
+                    .child(
+                        text("Words that wrap as the pane narrows, line by line").text_wrap(true),
+                    )
+                    .child(text_area("Notes", value).w_full())
+            })
+            .collect();
+        ui.mount(row().w_full().h_full().children(children));
+        ui.prepare_frame();
+        let before = ui.scene.borrow().layout_passes();
+        const FRAMES: u32 = 20;
+        for frame in 1..=FRAMES {
+            ui.scene
+                .borrow_mut()
+                .resize(1200. - 6. * frame as f32, 400.);
+            ui.prepare_frame();
+        }
+        (ui.scene.borrow().layout_passes() - before) as f32 / FRAMES as f32
+    }
+
+    /// As `passes_a_frame`, each pane a list over a text area: each viewport's
+    /// resize walked to the root, and came back for another pass.
+    fn passes_a_frame_of_lists(panes: usize) -> f32 {
+        let mut ui = Ui::new(1400., 500.);
+        let children: Vec<View> = (0..panes)
+            .map(|_| {
+                let value = ui.signal(String::new());
+                column()
+                    .flex_grow(1.)
+                    .flex_basis(0.)
+                    .min_w(0.)
+                    .h_full()
+                    .child(
+                        measured_rows(
+                            ui.signal(0.),
+                            crate::compose::VariableHeights::new(&ui.runtime, 0, 40.),
+                            2,
+                            || (0..30).collect::<Vec<usize>>(),
+                            |_, _| 40.,
+                            |_, _, _| div().w_full().h(40.),
+                        )
+                        .w_full()
+                        .grow()
+                        .min_h(0.),
+                    )
+                    .child(text_area("Notes", value).w_full())
+            })
+            .collect();
+        ui.mount(row().w_full().h_full().children(children));
+        ui.prepare_frame();
+        ui.prepare_frame();
+        let before = ui.scene.borrow().layout_passes();
+        const FRAMES: u32 = 20;
+        for frame in 1..=FRAMES {
+            ui.scene
+                .borrow_mut()
+                .resize(1400. - 6. * frame as f32, 500.);
+            ui.prepare_frame();
+        }
+        (ui.scene.borrow().layout_passes() - before) as f32 / FRAMES as f32
+    }
+
+    #[test]
+    fn a_width_change_takes_no_more_passes_for_more_lists() {
+        let (one, four, eight) = (
+            passes_a_frame_of_lists(1),
+            passes_a_frame_of_lists(4),
+            passes_a_frame_of_lists(8),
+        );
+        eprintln!("PASSES a frame: 1 pane {one}, 4 panes {four}, 8 panes {eight}");
+        assert!(
+            four <= one + 0.5 && eight <= one + 0.5,
+            "{one} {four} {eight}"
+        );
+    }
+
+    /// Its insets fix an absolute box's width: what it holds is never measured
+    /// as if it had none, so a text area a percent of it knows its size, and
+    /// its viewport leaves its flow.
+    #[test]
+    fn what_an_absolute_box_holds_knows_the_width_its_insets_give() {
+        let mut ui = Ui::new(1000., 500.);
+        let value = ui.signal(String::from("words"));
+        let mounted = ui.mount(
+            column().w_full().h_full().child(
+                div()
+                    .absolute()
+                    .left(10.)
+                    .right(10.)
+                    .top(0.)
+                    .h(22.)
+                    .child(text_area("Notes", value).id("notes").w_full().h_full()),
+            ),
+        );
+        for frame in 0..6 {
+            ui.scene
+                .borrow_mut()
+                .resize(1000. - 7. * frame as f32, 500.);
+            ui.prepare_frame();
+        }
+        let scene = ui.scene.borrow();
+        let notes = mounted.find("notes").unwrap();
+        let in_flow = scene
+            .children(notes)
+            .iter()
+            .filter(|child| {
+                let style = scene.style(**child);
+                style.clip && !style.absolute
+            })
+            .count();
+        assert_eq!(in_flow, 0);
+    }
+
+    /// Where each of 4 panes' text areas puts its text's last character, at
+    /// `width`, once `narrowed` from a wider window or mounted there.
+    fn last_characters(width: f32, narrowed: bool) -> Vec<Rect> {
+        const TEXT: &str = "Words in a text area that wrap as its pane narrows, line after line";
+        let mut ui = Ui::new(if narrowed { width + 300. } else { width }, 400.);
+        let children: Vec<View> = (0..4)
+            .map(|pane| {
+                let value = ui.signal(TEXT.to_owned());
+                column().flex_grow(1.).flex_basis(0.).min_w(0.).child(
+                    text_area("Notes", value)
+                        .id(format!("area{pane}"))
+                        .text_wrap(true)
+                        .w_full(),
+                )
+            })
+            .collect();
+        let view = ui.mount(row().w_full().h_full().children(children));
+        ui.prepare_frame();
+        if narrowed {
+            for step in (0..300).step_by(50).rev() {
+                ui.scene.borrow_mut().resize(width + step as f32, 400.);
+                ui.prepare_frame();
+            }
+        }
+        (0..4)
+            .map(|pane| {
+                let node = view.find(&format!("area{pane}")).unwrap();
+                let editor = ui.editor(node).unwrap();
+                editor.text_area(TEXT.len() - 1..TEXT.len()).unwrap()
+            })
+            .collect()
+    }
+
+    /// Drawn from the frame's layout, each lays its text out at its own new
+    /// width, as one mounted at that width does.
+    #[test]
+    fn editors_resized_in_a_frame_wrap_at_their_new_width() {
+        let (narrowed, mounted) = (last_characters(500., true), last_characters(500., false));
+        assert_eq!(narrowed, mounted);
+        // It did wrap, in its share of the window.
+        assert!(mounted[0].y > 20., "{mounted:?}");
+    }
+
+    /// Every text input a width change reached is drawn from one layout: what
+    /// their draws dirty is laid out once, by the frame's next pass. (Each
+    /// laid out what the last had dirtied: N inputs, N + 1 passes.)
+    #[test]
+    fn editors_resized_in_a_frame_lay_out_once_however_many() {
+        let passes: Vec<f32> = [1, 2, 4, 8].map(passes_a_frame).to_vec();
+        eprintln!("passes a frame at 1, 2, 4, 8 inputs: {passes:?}");
+        assert!(
+            passes.iter().all(|at| *at == passes[0]),
+            "flat as inputs are added: {passes:?}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod bounds_observer_tests {
     use super::*;
 
@@ -6341,6 +14531,305 @@ mod bounds_observer_tests {
         assert!(!ui.scene.borrow().contains(node));
         assert!(ui.storage.observed_bounds.borrow().is_empty());
         assert_eq!(ui.runtime.effect_count(), 0);
+    }
+
+    /// A box whose width follows from its own width, 100 ↔ 200 for as long
+    /// as `broken` holds, and how often its binding ran.
+    fn oscillating(ui: &mut Ui, broken: Rc<Cell<bool>>) -> (NodeId, Rc<Cell<u32>>) {
+        let node = ui.container(ui.root(), Layout::Overlay, fixed(100., 40.));
+        let size = ui.observe_size(node);
+        let (scene, runs) = (Rc::downgrade(&ui.scene), Rc::new(Cell::new(0)));
+        let told = runs.clone();
+        ui.bind(node, move || {
+            let seen = size.get().0;
+            told.set(told.get() + 1);
+            if broken.get() {
+                let width = if seen == 200. { 100. } else { 200. };
+                let scene = scene.upgrade().unwrap();
+                scene.borrow_mut().set_style(node, fixed(width, 40.));
+            }
+        });
+        (node, runs)
+    }
+
+    #[test]
+    fn layout_that_never_settles_is_held_reported_once_and_recovers() {
+        let mut ui = Ui::new(400., 200.);
+        ui.contain_layout_feedback();
+        let issues = Rc::new(RefCell::new(Vec::<String>::new()));
+        let heard = issues.clone();
+        // A degradation: the app goes on, and the cause can be the engine's.
+        let _listener = crate::issues::on_issue_kind(&ui.runtime, move |kind, issue| {
+            assert_eq!(kind, crate::issues::IssueKind::Degraded);
+            heard.borrow_mut().push(issue.to_string());
+        });
+        let delivered = Rc::new(Cell::new(0));
+        let read = delivered.clone();
+        ui.on_event(ui.root(), false, move |_| read.set(read.get() + 1));
+        let broken = Rc::new(Cell::new(true));
+        let (node, runs) = oscillating(&mut ui, broken.clone());
+
+        // It would have ended the app: it goes on, told once which node.
+        ui.try_prepare_frame().unwrap();
+        assert_eq!(issues.borrow().len(), 1);
+        let said = issues.borrow()[0].clone();
+        assert!(said.contains(&format!("@{}", node.number())), "{said}");
+        assert!(said.contains("did not settle after 64 passes"), "{said}");
+
+        // Held: frames do nothing more, so an idle window stays idle.
+        let held = runs.get();
+        let bounds = ui.scene.borrow().bounds(node);
+        for _ in 0..5 {
+            ui.try_prepare_frame().unwrap();
+        }
+        assert_eq!(runs.get(), held, "nothing hears a held layout");
+        assert_eq!(ui.scene.borrow().bounds(node), bounds);
+
+        // Input goes on, against what shows.
+        ui.try_dispatch(InputEvent::PointerMove { x: 1., y: 1. })
+            .unwrap();
+        assert!(delivered.get() > 0);
+
+        // Something else changes it: tried again in fewer passes, unreported.
+        let other = ui.container(ui.root(), Layout::Overlay, fixed(10., 10.));
+        ui.try_prepare_frame().unwrap();
+        let retried = runs.get() - held;
+        assert!((1..=16).contains(&retried), "{retried} passes");
+        assert_eq!(issues.borrow().len(), 1, "one trouble, one report");
+        ui.remove(other);
+
+        // Repaired (a reload), it settles and geometry is heard again.
+        broken.set(false);
+        ui.scene.borrow_mut().set_style(node, fixed(150., 40.));
+        ui.try_prepare_frame().unwrap();
+        assert_eq!(ui.scene.borrow().bounds(node).width, 150.);
+        let settled = runs.get();
+        ui.scene.borrow_mut().set_style(node, fixed(120., 40.));
+        ui.try_prepare_frame().unwrap();
+        assert!(runs.get() > settled, "heard again once settled");
+        assert_eq!(issues.borrow().len(), 1);
+
+        // A new trouble is a new report.
+        broken.set(true);
+        ui.scene.borrow_mut().set_style(node, fixed(100., 40.));
+        ui.try_prepare_frame().unwrap();
+        assert_eq!(issues.borrow().len(), 2);
+    }
+
+    /// #1027: a size flipping between neighbouring floats, its reader
+    /// dirtying layout each time, settles; it is rounding, not movement.
+    #[test]
+    fn a_size_differing_only_by_rounding_settles_and_real_changes_are_told() {
+        let mut ui = Ui::new(400., 200.);
+        let node = ui.container(ui.root(), Layout::Overlay, fixed(100., 40.));
+        let size = ui.observe_size(node);
+        let (scene, seen) = (Rc::downgrade(&ui.scene), Rc::new(Cell::new((0., 0.))));
+        let (told, flips, wanted) = (
+            seen.clone(),
+            Rc::new(Cell::new(0)),
+            Rc::new(Cell::new(100.)),
+        );
+        let (flipped, want) = (flips.clone(), wanted.clone());
+        ui.bind(node, move || {
+            told.set(size.get());
+            // As a list's height does: each reading nudges it a float over.
+            let nudge = if flipped.get() % 2 == 0 { 2e-5 } else { 0. };
+            flipped.set(flipped.get() + 1);
+            let scene = scene.upgrade().unwrap();
+            scene
+                .borrow_mut()
+                .set_style(node, fixed(want.get() + nudge, 40.));
+        });
+        ui.try_prepare_frame().unwrap();
+        assert!((seen.get().0 - 100.).abs() < 0.001, "{:?}", seen.get());
+        assert!(flips.get() < 8, "{} readings", flips.get());
+        // A change anyone could see is told, at once.
+        wanted.set(120.);
+        ui.scene.borrow_mut().set_style(node, fixed(120., 40.));
+        ui.try_prepare_frame().unwrap();
+        assert_eq!(seen.get().0.round(), 120.);
+        // So is a creep too slow for any one step to tell, once it adds up.
+        let base = seen.get().0;
+        for step in 1..=4 {
+            let width = base + step as f32 * 0.0004;
+            wanted.set(width);
+            ui.scene.borrow_mut().set_style(node, fixed(width, 40.));
+            ui.try_prepare_frame().unwrap();
+        }
+        assert!(seen.get().0 > base + 0.0009, "{:?}", seen.get());
+    }
+
+    /// Bounds are told as sizes are: a position flipping between
+    /// neighbouring floats, its reader moving it each time, settles, and a
+    /// move anyone could see is told.
+    #[test]
+    fn bounds_differing_only_by_rounding_settle_and_real_moves_are_told() {
+        let mut ui = Ui::new(400., 200.);
+        let node = ui.container(ui.root(), Layout::Overlay, fixed(100., 40.));
+        let bounds = ui.observe_bounds(node);
+        let (scene, seen) = (
+            Rc::downgrade(&ui.scene),
+            Rc::new(Cell::new(Rect::default())),
+        );
+        let (told, flips, wanted) = (seen.clone(), Rc::new(Cell::new(0)), Rc::new(Cell::new(10.)));
+        let (flipped, want) = (flips.clone(), wanted.clone());
+        ui.bind(node, move || {
+            told.set(bounds.get());
+            let nudge = if flipped.get() % 2 == 0 { 2e-5 } else { 0. };
+            flipped.set(flipped.get() + 1);
+            let scene = scene.upgrade().unwrap();
+            scene.borrow_mut().set_transform(
+                node,
+                Transform {
+                    x: want.get() + nudge,
+                    y: 0.,
+                },
+            );
+        });
+        ui.try_prepare_frame().unwrap();
+        assert!((seen.get().x - 10.).abs() < 0.001, "{:?}", seen.get());
+        assert!(flips.get() < 8, "{} readings", flips.get());
+        wanted.set(30.);
+        ui.scene
+            .borrow_mut()
+            .set_transform(node, Transform { x: 30., y: 0. });
+        ui.try_prepare_frame().unwrap();
+        assert_eq!(seen.get().x.round(), 30.);
+    }
+
+    /// An unbounded size is the same size on every pass: infinity less
+    /// itself is NaN, which no tolerance holds.
+    #[test]
+    fn an_unbounded_size_settles() {
+        let mut ui = Ui::new(400., 200.);
+        let node = ui.container(ui.root(), Layout::Overlay, fixed(f32::INFINITY, 40.));
+        let size = ui.observe_size(node);
+        let (scene, readings) = (Rc::downgrade(&ui.scene), Rc::new(Cell::new(0)));
+        let (read, seen) = (readings.clone(), Rc::new(Cell::new(0.)));
+        let width = seen.clone();
+        ui.bind(node, move || {
+            width.set(size.get().0);
+            // Its height only rounds differently, so each reading dirties
+            // layout without changing anything that is told.
+            read.set(read.get() + 1);
+            let height = if read.get() % 2 == 0 { 40.00001 } else { 40. };
+            let scene = scene.upgrade().unwrap();
+            scene
+                .borrow_mut()
+                .set_style(node, fixed(f32::INFINITY, height));
+        });
+        ui.try_prepare_frame().unwrap();
+        assert_eq!(seen.get(), f32::INFINITY);
+        assert!(readings.get() < 8, "{} readings", readings.get());
+        assert!(!resized((f32::INFINITY, 40.), (f32::INFINITY, 40.)));
+        assert!(resized((f32::INFINITY, 40.), (100., 40.)));
+    }
+
+    #[test]
+    fn editor_refresh_ignores_sub_noise_rounding_and_refreshes_on_real_resize() {
+        let mut ui = Ui::new(400., 200.);
+        let parent = ui.container(ui.root(), Layout::Row, fixed(200., 40.));
+        let value = ui.signal("hello".to_string());
+        let editor = ui.text_input(parent, "Field", value, 0., false);
+        ui.scene.borrow_mut().set_style(
+            editor.node,
+            Style {
+                flex_grow: 1.,
+                ..Default::default()
+            },
+        );
+        ui.try_prepare_frame().unwrap();
+        assert!(!editor.refresh_if_resized(false), "settled after frame");
+
+        // Sub-SIZE_NOISE rounding change on the parent width should not re-trigger editor layout.
+        ui.scene
+            .borrow_mut()
+            .set_style(parent, fixed(200. + 2e-5, 40.));
+        ui.scene.borrow_mut().prepare_layout();
+        assert!(
+            !editor.refresh_if_resized(false),
+            "sub-noise float delta must not trigger refresh"
+        );
+
+        // A real resize triggers refresh and settles on the next check.
+        ui.scene.borrow_mut().set_style(parent, fixed(260., 40.));
+        ui.scene.borrow_mut().prepare_layout();
+        assert!(editor.refresh_if_resized(false), "real resize refreshes");
+        assert!(!editor.refresh_if_resized(false), "settled after refresh");
+    }
+
+    #[test]
+    fn popup_observation_ignores_sub_noise_rect_rounding() {
+        let mut ui = Ui::new(400., 200.);
+        let popup = ui.container(ui.root(), Layout::Overlay, fixed(80., 30.));
+        let open = ui.signal(true);
+        ui.storage.popups.borrow_mut().push((popup, open));
+        let popups = ui.observe_popups();
+        let notifications = Rc::new(Cell::new(0));
+        let seen = notifications.clone();
+        ui.bind(ui.root(), move || {
+            popups.with(|_| seen.set(seen.get() + 1));
+        });
+        ui.try_prepare_frame().unwrap();
+        let baseline = notifications.get();
+
+        // Jitter below SIZE_NOISE does not notify popup observers.
+        ui.scene
+            .borrow_mut()
+            .set_transform(popup, Transform { x: 2e-5, y: 0. });
+        ui.try_prepare_frame().unwrap();
+        assert_eq!(notifications.get(), baseline);
+
+        // Real movement does notify popup observers.
+        ui.scene
+            .borrow_mut()
+            .set_transform(popup, Transform { x: 10., y: 0. });
+        ui.try_prepare_frame().unwrap();
+        assert_eq!(notifications.get(), baseline + 1);
+    }
+
+    /// A hook can hold a script's whole VM: it goes with its editor.
+    #[test]
+    fn a_paste_hook_goes_with_its_editor() {
+        let mut ui = Ui::new(400., 200.);
+        let held = Rc::new(());
+        let editor_under = |ui: &mut Ui, parent: NodeId, held: &Rc<()>| {
+            let value = ui.signal(String::new());
+            let node = ui.text_input(parent, "Field", value, 100., false).node;
+            let kept = held.clone();
+            ui.set_paste_hook(
+                node,
+                Rc::new(move |_| {
+                    let _ = &kept;
+                    true
+                }),
+            );
+            node
+        };
+        let root = ui.root();
+        let node = editor_under(&mut ui, root, &held);
+        assert!(ui.takes_paste(node));
+        assert_eq!(Rc::strong_count(&held), 2);
+        ui.remove(node);
+        ui.prepare_frame();
+        assert_eq!(Rc::strong_count(&held), 1);
+        assert!(!ui.takes_paste(node));
+        // Nor does a large removal, which frees its nodes over later frames.
+        let parent = ui.container(ui.root(), Layout::Overlay, fixed(100., 40.));
+        editor_under(&mut ui, parent, &held);
+        for _ in 0..=RECLAIM_NOW {
+            ui.container(parent, Layout::Overlay, fixed(1., 1.));
+        }
+        assert_eq!(Rc::strong_count(&held), 2);
+        ui.remove(parent);
+        assert_eq!(Rc::strong_count(&held), 1);
+    }
+
+    #[test]
+    fn without_containment_layout_that_never_settles_is_an_error() {
+        let mut ui = Ui::new(400., 200.);
+        oscillating(&mut ui, Rc::new(Cell::new(true)));
+        assert_eq!(ui.try_prepare_frame().unwrap_err().passes, 64);
     }
 
     #[test]
@@ -6420,7 +14909,7 @@ mod editor_layout_cache_tests {
             "Editor",
             ui.signal(String::from("short")),
             100.,
-            true,
+            false,
         );
         ui.prepare_frame();
         ui.input.focus(&ui.scene, Some(editor.node));
@@ -6497,5 +14986,482 @@ mod mount_initialization_tests {
         drop(token);
         assert!(weak.upgrade().is_none());
         assert_eq!(ui.runtime.effect_count(), 1);
+    }
+}
+
+/// Where focus was in a subtree replaced, and where modal scopes give it
+/// back to there (`Ui::focus_trail`).
+pub(crate) struct Refocus {
+    focus: Option<FocusTrail>,
+    scopes: Vec<ScopeTrail>,
+}
+/// A modal scope in a subtree replaced, or giving focus back into it: its
+/// root as it was, and where it gives focus back to.
+struct ScopeTrail {
+    at: NodeId,
+    previous: Back,
+    trigger: Back,
+}
+enum Back {
+    /// Outside the subtree, as it was.
+    Kept(NodeId),
+    /// In it: found again.
+    Trail(FocusTrail),
+    Nowhere,
+}
+/// Where a node was in a subtree replaced (`Ui::focus_trail`): the focused
+/// node's role and accessible name, its place (each node's index among its
+/// parent's children from the subtree's root down), and, in a list's row,
+/// that row.
+pub(crate) struct FocusTrail {
+    role: Option<crate::semantics::Role>,
+    label: String,
+    path: Vec<u32>,
+    row: Option<RowStep>,
+    /// Times the row has been scrolled to, not yet built.
+    tries: u8,
+}
+/// A list's row focus was in: the list's place, the row's index in the
+/// list, and the place in the row.
+struct RowStep {
+    list: Vec<u32>,
+    row: usize,
+    inner: Vec<u32>,
+}
+/// Each node's index among its parent's children, from `root` down to `to`.
+fn index_path(scene: &crate::scene::Scene, root: NodeId, to: NodeId) -> Option<Vec<u32>> {
+    let mut path = Vec::new();
+    let mut at = to;
+    while at != root {
+        let parent = scene.parent(at)?;
+        let index = scene.children(parent).iter().position(|c| *c == at)?;
+        path.push(index as u32);
+        at = parent;
+    }
+    path.reverse();
+    Some(path)
+}
+/// The node at `path` from `root`.
+fn follow_path(scene: &crate::scene::Scene, root: NodeId, path: &[u32]) -> Option<NodeId> {
+    let mut at = root;
+    for index in path {
+        at = *scene.children(at).get(*index as usize)?;
+    }
+    Some(at)
+}
+/// Tab going on into a list's row it is building (`Ui::tab_into_next_row`).
+#[derive(Clone, Copy)]
+struct RowFocus {
+    list: NodeId,
+    row: usize,
+    /// Shift+Tab: the row's last control takes focus, else its first.
+    backward: bool,
+    /// Where Tab would have gone: past the list's last row that way.
+    otherwise: Option<NodeId>,
+}
+
+#[cfg(test)]
+mod border_scale_tests {
+    use super::Ui;
+    use crate::compose::prelude::*;
+    use crate::scene::{Color, Layout, NodeKind, QuadStyle, Scene, Style};
+
+    fn panel(width: f32) -> NodeKind {
+        NodeKind::Panel {
+            layout: Layout::Overlay,
+            quad: QuadStyle {
+                border_width: width,
+                border_color: Color(0, 0, 0, 255),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A fractional border given again as it was (a script's update), at a
+    /// scale that rounds it: the same kind held, nothing to lay out.
+    #[test]
+    fn the_same_fractional_border_given_again_lays_out_nothing() {
+        let mut scene = Scene::new(200., 200.);
+        scene.set_pixel_scale(1.);
+        let id = scene.append(
+            scene.root(),
+            panel(0.5),
+            Style {
+                width: Some(50.),
+                height: Some(50.),
+                ..Default::default()
+            },
+        );
+        scene.flush();
+        let (measures, passes) = (scene.measure_calls, scene.layout_passes());
+        for _ in 0..10 {
+            scene.set_kind(id, panel(0.5));
+            scene.flush();
+        }
+        assert_eq!(
+            (scene.measure_calls, scene.layout_passes()),
+            (measures, passes),
+            "laid out again"
+        );
+    }
+
+    /// Their given borders go with their boxes: none kept once they are
+    /// gone, and none at all with no pixel scale set.
+    #[test]
+    fn given_borders_go_with_their_boxes() {
+        let mut scene = Scene::new(200., 200.);
+        let root = scene.root();
+        let plain: Vec<_> = (0..100)
+            .map(|_| scene.append(root, panel(0.5), Style::default()))
+            .collect();
+        assert_eq!(scene.authored_borders_len(), 0, "no scale: nothing kept");
+        for id in plain {
+            scene.remove(id);
+        }
+        scene.set_pixel_scale(1.);
+        let ids: Vec<_> = (0..1000)
+            .map(|index| scene.append(root, panel(0.25 + index as f32 * 0.0005), Style::default()))
+            .collect();
+        scene.flush();
+        // (Each under a device pixel: every one rounds, and is kept.)
+        assert_eq!(scene.authored_borders_len(), 1000);
+        for id in ids {
+            scene.remove(id);
+        }
+        scene.flush();
+        assert_eq!(scene.authored_borders_len(), 0, "gone with their boxes");
+    }
+
+    /// Measures and arranges a frame takes after the pixel scale goes from
+    /// 1x to 2x, over 200 bordered boxes of which `rounded` have a border
+    /// (1.5) that 1x and 2x round differently; the rest's (1) is whole at
+    /// both.
+    fn relaid(rounded: usize) -> (u64, u64) {
+        let mut ui = Ui::new(400., 4000.);
+        let boxes = (0..200).map(|index| {
+            let width = if index < rounded { 1.5 } else { 1. };
+            div()
+                .size(100., 10.)
+                .border(width)
+                .border_color(crate::scene::Color(0, 0, 0, 255))
+                .child(div().size(4., 4.))
+        });
+        let _view = ui.mount(column().children(boxes));
+        ui.scene.borrow_mut().set_pixel_scale(1.);
+        for _ in 0..2 {
+            ui.prepare_frame();
+            ui.scene.borrow_mut().flush();
+        }
+        let before = {
+            let scene = ui.scene.borrow();
+            (scene.measure_calls, scene.arrange_calls)
+        };
+        ui.scene.borrow_mut().set_pixel_scale(2.);
+        ui.prepare_frame();
+        ui.scene.borrow_mut().flush();
+        let scene = ui.scene.borrow();
+        (
+            scene.measure_calls - before.0,
+            scene.arrange_calls - before.1,
+        )
+    }
+
+    #[test]
+    fn a_pixel_scale_lays_out_again_only_boxes_whose_border_it_rounds() {
+        assert_eq!(relaid(0), (0, 0), "no border rounds otherwise: nothing");
+        // Each box whose border rounds otherwise lays out alone (its size
+        // is its own), with its child: never the column or the other boxes.
+        assert_eq!(relaid(1), (2, 2), "one box");
+        assert_eq!(relaid(10), (20, 20), "ten boxes");
+    }
+
+    /// A box sized by what it holds grows with its rounded border, so its
+    /// column lays out again: where its next sibling goes, and its own size.
+    #[test]
+    fn a_box_its_border_resizes_lays_out_its_ancestors_again() {
+        let mut ui = Ui::new(400., 400.);
+        let view = ui.mount(
+            column().children([
+                div()
+                    .border(1.5)
+                    .border_color(crate::scene::Color(0, 0, 0, 255))
+                    .child(div().size(4., 4.)),
+                div().size(10., 10.),
+            ]),
+        );
+        ui.scene.borrow_mut().set_pixel_scale(1.);
+        let place = |ui: &mut Ui| {
+            ui.prepare_frame();
+            ui.scene.borrow_mut().flush();
+            let scene = ui.scene.borrow();
+            let [first, next] = scene.children(view.node())[..] else {
+                panic!("two boxes")
+            };
+            (
+                scene.bounds(first).height,
+                scene.bounds(next).y - scene.bounds(view.node()).y,
+            )
+        };
+        assert_eq!(place(&mut ui), (6., 6.), "1x: a pixel's border round its 4");
+        let measures = ui.scene.borrow().measure_calls;
+        ui.scene.borrow_mut().set_pixel_scale(2.);
+        assert_eq!(
+            place(&mut ui),
+            (7., 7.),
+            "2x: 1.5 round its 4, its sibling below"
+        );
+        assert!(
+            ui.scene.borrow().measure_calls - measures >= 3,
+            "the column with it"
+        );
+    }
+}
+
+#[cfg(test)]
+mod layout_drag_tests {
+    use super::Ui;
+    mod layout_drag_page {
+        use crate as zgx;
+        include!("../examples/support/layout_drag_page.rs");
+    }
+
+    /// Passes and measures a frame as the split between six panes is dragged,
+    /// on `layout_drag_bench`'s page (which the gate counts as `layout-drag`).
+    fn drag() -> (f64, f64, usize) {
+        let mut ui = Ui::new(2000., 1100.);
+        let split = ui.signal(320_f32);
+        let runtime = ui.runtime.clone();
+        let _handle = ui.mount(layout_drag_page::page(split.clone(), &runtime));
+        for _ in 0..3 {
+            ui.prepare_frame();
+            ui.scene.borrow_mut().flush();
+        }
+        let (passes, measures) = {
+            let scene = ui.scene.borrow();
+            (scene.layout_passes(), scene.measure_calls)
+        };
+        let mut frames = 0;
+        for width in layout_drag_page::widths(30, 12.) {
+            split.set(width);
+            ui.prepare_frame();
+            ui.scene.borrow_mut().flush();
+            frames += 1;
+        }
+        let scene = ui.scene.borrow();
+        (
+            (scene.layout_passes() - passes) as f64 / frames as f64,
+            (scene.measure_calls - measures) as f64 / frames as f64,
+            scene.len(),
+        )
+    }
+
+    /// A frame of the drag takes no more passes and measures than it did when
+    /// `layout-drag` was added (3.13 and 2,170 over 630 nodes). Each pane
+    /// asks its nodes under several constraints a pass, and its lists' and
+    /// text areas' viewports resized ask for another: lower these as that
+    /// work goes.
+    #[test]
+    fn a_dragged_split_measures_within_its_budget() {
+        let (passes, measures, nodes) = drag();
+        eprintln!("drag: {passes:.2} passes, {measures:.0} measures a frame, {nodes} nodes");
+        assert!(passes <= 3.2, "{passes:.2} passes a frame");
+        assert!(measures <= 2200., "{measures:.0} measures a frame");
+    }
+}
+
+#[cfg(test)]
+mod input_draw_pass_tests {
+    use super::Ui;
+    use crate::compose::prelude::*;
+
+    /// Layout passes a mount of `n` rows, each a button and a text input,
+    /// takes, as `widget_bench` mounts them.
+    fn passes_to_mount(n: usize) -> u64 {
+        let mut ui = Ui::new(1200., 800.);
+        let values: Vec<_> = (0..n).map(|_| ui.signal(String::new())).collect();
+        let before = ui.scene.borrow().layout_passes();
+        let _handle = ui.mount(column().children(values.into_iter().map(|value| {
+            row()
+                .gap(8.)
+                .child(button().child(text("Button")))
+                .child(text_input("Name", value).w(160.))
+        })));
+        ui.scene.borrow_mut().flush();
+        ui.scene.borrow().layout_passes() - before
+    }
+
+    /// A mount draws its text inputs from one layout, not one each: as many
+    /// passes for 200 inputs as for 2. Each draw reading its box from a pass
+    /// of its own laid out the scene once per input.
+    #[test]
+    fn a_mounts_text_inputs_share_one_layout() {
+        let (few, many) = (passes_to_mount(2), passes_to_mount(200));
+        assert_eq!(few, many, "{few} passes for 2 inputs, {many} for 200");
+        assert!(many <= 3, "{many} passes");
+    }
+
+    /// Fields drawn from the one layout are drawn where it placed them: the
+    /// text of each inside its own box.
+    #[test]
+    fn a_mounts_text_inputs_draw_in_their_own_boxes() {
+        let mut ui = Ui::new(600., 800.);
+        let long = ui.signal("line\\n".repeat(12));
+        let below = ui.signal(String::from("below"));
+        let mounted = ui.mount(
+            column()
+                .child(text_area("Notes", long).id("notes").w(300.))
+                .child(text_input("Name", below).id("below").w(300.)),
+        );
+        ui.scene.borrow_mut().flush();
+        let notes = mounted.find("notes").unwrap();
+        let field = mounted.find("below").unwrap();
+        for node in [notes, field] {
+            let editor = ui.editor(node).unwrap();
+            let line = editor.text_area(0..1).unwrap();
+            let bounds = ui.scene.borrow().bounds(node);
+            assert!(
+                line.x >= bounds.x
+                    && line.y >= bounds.y
+                    && line.y + line.height <= bounds.y + bounds.height,
+                "{line:?} in {bounds:?}"
+            );
+        }
+    }
+
+    /// Layout passes a mount of `n` rows, each a label beside a box, takes
+    /// to its first drawn frame: the box an icon if `icons`.
+    fn passes_to_draw_rows(n: usize, icons: bool) -> u64 {
+        let mut ui = Ui::new(1200., 800.);
+        let artwork = std::sync::Arc::new(
+            crate::svg::SvgData::new(
+                &br#"<svg viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#[..],
+            )
+            .unwrap(),
+        );
+        let before = ui.scene.borrow().layout_passes();
+        let _handle = ui.mount(column().children((0..n).map(|i| {
+            let mark = match icons {
+                true => svg("Folder", artwork.clone()).size(16., 16.),
+                false => div().size(16., 16.),
+            };
+            row().gap(8.).child(mark).child(text(format!("Row {i}")))
+        })));
+        ui.prepare_frame();
+        ui.scene.borrow_mut().flush();
+        ui.prepare_frame();
+        ui.scene.borrow_mut().flush();
+        ui.scene.borrow().layout_passes() - before
+    }
+
+    /// Icons mount drawn in their boxes: as many layout passes as boxes take,
+    /// none more once their boxes have their sizes.
+    #[test]
+    fn icons_mount_in_the_layout_their_boxes_take() {
+        let (boxes, icons) = (
+            passes_to_draw_rows(50, false),
+            passes_to_draw_rows(50, true),
+        );
+        assert_eq!(icons, boxes, "{icons} passes for icons, {boxes} for boxes");
+    }
+}
+/// A handle to no `Ui`, for a node `zgx-dom` mounted.
+#[cfg(feature = "dom")]
+impl WeakUi {
+    pub(crate) fn none() -> WeakUi {
+        WeakUi {
+            storage: Weak::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod hover_once_tests {
+    use super::*;
+    use crate::compose::prelude::*;
+    use crate::input::InputEvent;
+
+    /// A 200-point scroll view of 20-point rows, each with a hover style,
+    /// built as the scroll view shows them (a list in its column, as a
+    /// transcript's groups are), and the pointer resting at (50, 50).
+    fn rows(ui: &mut Ui) -> (Signal<f32>, crate::compose::ViewHandle) {
+        let offset = ui.signal(0_f32);
+        let list = virtual_list(
+            ui.signal(0_f32),
+            20.,
+            1,
+            || 500,
+            |index| index,
+            |_, index, _| {
+                div()
+                    .id(format!("row-{index}"))
+                    .h(20.)
+                    .hover(|s| s.bg(crate::scene::Color(1, 2, 3, 255)))
+            },
+        )
+        .virtualize_in_ancestor()
+        .w_full();
+        let view = ui.mount(
+            scroll(offset.clone())
+                .size(200., 200.)
+                .child(column().w_full().child(list)),
+        );
+        ui.prepare_frame();
+        ui.dispatch(InputEvent::PointerMove { x: 50., y: 50. });
+        ui.prepare_frame();
+        (offset, view)
+    }
+    fn row(view: &crate::compose::ViewHandle, index: usize) -> Option<NodeId> {
+        view.find(&format!("row-{index}"))
+    }
+
+    #[test]
+    fn a_list_scrolling_under_a_resting_pointer_looks_for_hover_once_a_frame() {
+        let mut ui = Ui::new(400., 400.);
+        let (offset, view) = rows(&mut ui);
+        assert_eq!(ui.input.hovered(), row(&view, 2), "row 2 under (50, 50)");
+        for step in 1..=12 {
+            offset.set(step as f32 * 30.);
+            let before = ui.scene.borrow().hit_walks.get();
+            ui.prepare_frame();
+            let walks = ui.scene.borrow().hit_walks.get() - before;
+            assert!(
+                walks <= 1,
+                "step {step}: hover looked for {walks} times in one frame"
+            );
+            // And it is where the pointer rests: the row now under it.
+            let under = ((step as f32 * 30. + 50.) / 20.) as usize;
+            assert_eq!(ui.input.hovered(), row(&view, under), "step {step}");
+        }
+    }
+
+    #[test]
+    fn a_pointer_move_still_hovers_at_once() {
+        let mut ui = Ui::new(400., 400.);
+        let (_offset, view) = rows(&mut ui);
+        ui.dispatch(InputEvent::PointerMove { x: 50., y: 130. });
+        assert_eq!(ui.input.hovered(), row(&view, 6), "before any frame");
+    }
+
+    #[test]
+    fn recently_scrolled_tracks_wheel_and_clears_on_click() {
+        let mut ui = Ui::new(400., 400.);
+        let (_offset, _view) = rows(&mut ui);
+        assert!(!ui.recently_scrolled(std::time::Duration::from_millis(120)));
+        ui.dispatch(InputEvent::Scroll {
+            x: 50.,
+            y: 50.,
+            delta_x: 0.,
+            delta_y: 24.,
+        });
+        assert!(ui.recently_scrolled(std::time::Duration::from_millis(120)));
+        ui.dispatch(InputEvent::PointerDown {
+            x: 50.,
+            y: 50.,
+            button: crate::input::PointerButton::Primary,
+        });
+        assert!(
+            !ui.recently_scrolled(std::time::Duration::from_millis(120)),
+            "clicks clear scroll flag so explicit fold/unfold transitions still animate"
+        );
     }
 }

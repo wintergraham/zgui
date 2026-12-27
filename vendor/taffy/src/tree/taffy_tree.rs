@@ -1,8 +1,8 @@
 //! Contains [TaffyTree](crate::tree::TaffyTree): the default implementation of [LayoutTree](crate::tree::LayoutTree), and the error type for Taffy.
-#[cfg(not(feature = "std"))]
+// zgx: a node's context in a dense map by slot, with `std` too
+// (`ZGX_PATCH.md`): measured by its context, a leaf looks it up each time
+// it is laid out, and upstream's sparse map hashes the slot with SipHash.
 use slotmap::SecondaryMap;
-#[cfg(feature = "std")]
-use slotmap::SparseSecondaryMap as SecondaryMap;
 use slotmap::{DefaultKey, SlotMap};
 
 use crate::geometry::Size;
@@ -104,6 +104,10 @@ struct NodeData {
     /// Whether the node has context data associated with it or not
     pub(crate) has_context: bool,
 
+    /// zgx: the grid area its grid last placed it in, the size its
+    /// percentages count from there (`TaffyTree::layout_in_grid`).
+    pub(crate) grid_area: Size<f32>,
+
     /// The cached results of the layout computation
     pub(crate) cache: Cache,
 
@@ -122,6 +126,7 @@ impl NodeData {
             unrounded_layout: Layout::new(),
             final_layout: Layout::new(),
             has_context: false,
+            grid_area: Size::ZERO,
             #[cfg(feature = "detailed_layout_info")]
             detailed_layout_info: DetailedLayoutInfo::None,
         }
@@ -506,6 +511,11 @@ where
     }
 
     #[inline(always)]
+    fn set_grid_area(&mut self, child_node_id: NodeId, area: Size<f32>) {
+        self.taffy.nodes[child_node_id.into()].grid_area = area;
+    }
+
+    #[inline(always)]
     #[cfg(feature = "detailed_layout_info")]
     fn set_detailed_grid_info(&mut self, node_id: NodeId, detailed_grid_info: DetailedGridInfo) {
         self.taffy.nodes[node_id.into()].detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
@@ -829,7 +839,17 @@ impl<NodeContext> TaffyTree<NodeContext> {
     /// Sets the [`Style`] of the provided `node`
     #[inline]
     pub fn set_style(&mut self, node: NodeId, style: Style) -> TaffyResult<()> {
-        self.nodes[node.into()].style = style;
+        let key = node.into();
+        // zgx: a node's display chooses how its children are sized (a grid
+        // sizes them otherwise than flex does), which their cache keys leave
+        // out: a child's result from the old algorithm served the new one.
+        let display_changed = self.nodes[key].style.display != style.display;
+        self.nodes[key].style = style;
+        if display_changed {
+            for child in self.children[key].iter() {
+                self.nodes[(*child).into()].cache.clear();
+            }
+        }
         self.mark_dirty(node)?;
         Ok(())
     }
@@ -840,6 +860,14 @@ impl<NodeContext> TaffyTree<NodeContext> {
         Ok(&self.nodes[node.into()].style)
     }
 
+    /// zgx: the [`Style`] of the provided `node`, to compare and take parts
+    /// of in place. A change layout reads goes through `set_style`, which
+    /// marks the node dirty.
+    #[inline]
+    pub fn style_mut(&mut self, node: NodeId) -> TaffyResult<&mut Style> {
+        Ok(&mut self.nodes[node.into()].style)
+    }
+
     /// Return this node layout relative to its parent
     #[inline]
     pub fn layout(&self, node: NodeId) -> TaffyResult<&Layout> {
@@ -848,6 +876,16 @@ impl<NodeContext> TaffyTree<NodeContext> {
         } else {
             Ok(&self.nodes[node.into()].unrounded_layout)
         }
+    }
+
+    /// zgx: a grid item's `layout`, and the grid area it was placed in
+    /// there, the size its percentages count from (zero for a node no grid
+    /// has placed), from one look-up.
+    #[inline]
+    pub fn layout_in_grid(&self, node: NodeId) -> (&Layout, Size<f32>) {
+        let data = &self.nodes[node.into()];
+        let layout = if self.config.use_rounding { &data.final_layout } else { &data.unrounded_layout };
+        (layout, data.grid_area)
     }
 
     /// Returns this node layout with unrounded values relative to its parent.

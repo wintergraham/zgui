@@ -1,6 +1,6 @@
 //! Native visual-page navigation through a responsive Unicode text area.
 use std::time::Duration;
-use zgx::{compose::prelude::*, scene::NodeKind};
+use zgx::compose::prelude::*;
 use zgx_desktop::{Application, WindowOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -34,15 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let viewport = scene.bounds(scene.parent(editor.caret).unwrap());
                         let caret = scene.bounds(editor.caret);
                         let bounds = scene.bounds(editor.node);
-                        let mut pending = vec![editor.node];
-                        let mut scroll = 0.;
-                        while let Some(id) = pending.pop() {
-                            if matches!(scene.kind(id), NodeKind::Text { .. }) {
-                                scroll = viewport.y - scene.bounds(id).y;
-                                break;
-                            }
-                            pending.extend(scene.children(id));
-                        }
+                        let scroll = editor.scroll_offset().1;
                         println!("PAGING anchor={} focus={} caret_y={:.2} caret_h={:.2} viewport_y={:.2} viewport_h={:.2} width={:.2} scroll={:.2} readonly={} unchanged={}",
                             selection.anchor, selection.focus, caret.y, caret.height, viewport.y, viewport.height,
                             bounds.width, scroll, readonly.get(), value.get() == original);

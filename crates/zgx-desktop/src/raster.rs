@@ -34,7 +34,6 @@ pub struct Raster {
     pub pixels: Vec<u32>,
     width: usize,
     height: usize,
-    font: Font,
     styled_fonts: std::rc::Rc<std::cell::RefCell<Option<zgx_gpu::text::CpuTextRaster>>>,
     styled_glyphs: HashMap<StyledGlyphKey, StyledGlyphImages>,
     rich_glyphs: RichGlyphCache,
@@ -46,6 +45,66 @@ pub struct Raster {
     origin: (f32, f32),
     /// The selection on the text being drawn, which recolours its glyphs.
     selected: Option<zgx::scene::TextHighlight>,
+    /// `flush_serial` of the scene drawn last: a scroll's pixels move only
+    /// over the frame of the flush before its own.
+    rendered: Option<u64>,
+    /// Scroll moves applied by moving pixels already drawn (for tests).
+    scroll_copies: u64,
+    /// Layers drawn into mattes (`isolated`), for tests.
+    #[cfg(test)]
+    layers_drawn: usize,
+    /// The text services the scene is laid out with (`share_text`): plain
+    /// text drawn from their layout, as the GPU renderer draws it.
+    shared_text: Option<std::rc::Rc<std::cell::RefCell<SharedText>>>,
+    /// What the last frame changed: what it repainted and the views whose
+    /// pixels it moved (`changed`).
+    changed: Vec<Rect>,
+    /// Shadows' corner tiles (`decoration::shadow_tile`): made once, read
+    /// for each pixel, as the GPU renderer's. At most `SHADOW_TILES` (a blur
+    /// animated frame by frame makes one a frame), and none at rest.
+    shadow_tiles: HashMap<ShadowTileKey, (u32, Vec<u16>)>,
+    /// A layer's other matte, as it is when this one draws a blended
+    /// item (`isolated`): the two tell the layer's alpha under it.
+    partner: Option<Vec<u32>>,
+}
+/// A shadow tile's corners and sigma, by their bits, and whether it holds
+/// its corners' notches (`decoration::shadow_tile_small`).
+type ShadowTileKey = ([u32; 4], u32, bool);
+/// The most shadow tiles a raster keeps: 16 of at most 128 × 128 × 2 bytes,
+/// half a megabyte. One more starts them over.
+const SHADOW_TILES: usize = 16;
+/// The bundled font plain text falls back to (text a raster draws without
+/// its scene's text services, `share_text`), parsed the first time one
+/// draws with it, once for every raster in the process. Parsed, it holds
+/// every glyph's outline (about 17 MB); a window whose text goes through its
+/// scene's services may never need it.
+fn bundled_font() -> &'static Font {
+    BUNDLED.get_or_init(|| {
+        Font::from_bytes(
+            include_bytes!("../assets/DejaVuSans.ttf") as &[u8],
+            FontSettings::default(),
+        )
+        .expect("bundled font")
+    })
+}
+static BUNDLED: std::sync::OnceLock<Font> = std::sync::OnceLock::new();
+/// Whether the bundled font has been parsed (`bundled_font`): for tests.
+#[doc(hidden)]
+pub fn bundled_font_parsed() -> bool {
+    BUNDLED.get().is_some()
+}
+/// Text services a raster shares with its scene, and the glyph images it
+/// drew from them.
+struct SharedText {
+    fonts: std::rc::Rc<std::cell::RefCell<cosmic_text::FontSystem>>,
+    cache: std::rc::Rc<std::cell::RefCell<zgx_gpu::prepared::TextCache>>,
+    swash: cosmic_text::SwashCache,
+    images: HashMap<cosmic_text::CacheKey, Option<cosmic_text::SwashImage>>,
+    image_bytes: usize,
+    /// The prepared texts drawn this frame, kept when it trims the
+    /// services after it (`zgx_gpu::trim_text`), and when they rest
+    /// (`Raster::rest`) until the next.
+    drawn: Vec<u64>,
 }
 impl Raster {
     /// Register an additional validated font and invalidate retained glyph shapes.
@@ -64,11 +123,6 @@ impl Raster {
             pixels: vec![0x10141c; width * height],
             width,
             height,
-            font: Font::from_bytes(
-                include_bytes!("../assets/DejaVuSans.ttf") as &[u8],
-                FontSettings::default(),
-            )
-            .expect("bundled font"),
             styled_fonts: Default::default(),
             styled_glyphs: HashMap::new(),
             rich_glyphs: Vec::new(),
@@ -79,33 +133,196 @@ impl Raster {
             background: 0x10141c,
             origin: (0., 0.),
             selected: None,
+            rendered: None,
+            scroll_copies: 0,
+            #[cfg(test)]
+            layers_drawn: 0,
+            shared_text: None,
+            changed: Vec::new(),
+            shadow_tiles: HashMap::new(),
+            partner: None,
         }
+    }
+    /// Lay out and draw plain text with `fonts` and `cache`, the ones its
+    /// scenes are measured with (`TextServices::install`, a renderer's
+    /// `install_text`): the glyphs the GPU renderer draws, where it draws
+    /// them, rather than the bundled font's.
+    #[doc(hidden)]
+    pub fn share_text(
+        &mut self,
+        fonts: std::rc::Rc<std::cell::RefCell<cosmic_text::FontSystem>>,
+        cache: std::rc::Rc<std::cell::RefCell<zgx_gpu::prepared::TextCache>>,
+    ) {
+        self.shared_text = Some(std::rc::Rc::new(std::cell::RefCell::new(SharedText {
+            fonts,
+            cache,
+            swash: cosmic_text::SwashCache::new(),
+            images: HashMap::new(),
+            image_bytes: 0,
+            drawn: Vec::new(),
+        })));
     }
     /// Resize the store to `width` by `height`.
     pub fn resize(&mut self, width: usize, height: usize) {
         self.width = width;
         self.height = height;
         self.pixels.resize(width * height, 0x10141c);
+        self.rendered = None;
+    }
+    /// The fonts its shared text shapes with changed (`share_text`): the
+    /// glyph images it drew from them are let go, and its next frame draws
+    /// whole.
+    #[doc(hidden)]
+    pub fn fonts_replaced(&mut self) {
+        if let Some(shared) = &self.shared_text {
+            let mut shared = shared.borrow_mut();
+            shared.images.clear();
+            shared.image_bytes = 0;
+        }
+        self.rendered = None;
+    }
+    /// The colour damage is cleared to before it repaints, as `0x00RRGGBB`.
+    #[doc(hidden)]
+    pub fn set_background(&mut self, color: u32) {
+        self.background = color & 0x00ff_ffff;
+    }
+    /// What the last `render` changed, for a window to show: what it
+    /// repainted, and each view whose pixels it moved.
+    #[doc(hidden)]
+    pub fn changed(&self) -> &[Rect] {
+        &self.changed
+    }
+    /// Scroll moves applied by moving the pixels already drawn (for tests).
+    #[doc(hidden)]
+    pub fn scroll_copies(&self) -> u64 {
+        self.scroll_copies
+    }
+    /// A window at rest: its shared text services rest as a renderer's do
+    /// (`GpuRenderer::trim`): the words kept for the next frame's shaping
+    /// go, and prepared text but what its last frame drew. The rasters of
+    /// its canvases and icons go too (a renderer's go once uploaded): its
+    /// pixels hold what they drew, and a repaint over one rasterizes it
+    /// again, as a change to it would. Its glyph images stay.
+    #[doc(hidden)]
+    pub fn rest(&mut self) {
+        self.canvases.retain_nodes(|_| false);
+        self.shadow_tiles = HashMap::new();
+        self.svgs.rest();
+        let Some(shared) = &self.shared_text else {
+            return;
+        };
+        let shared = shared.borrow();
+        {
+            let mut fonts = shared.fonts.borrow_mut();
+            fonts.shape_run_cache = Default::default();
+            fonts.rest();
+        }
+        shared.cache.borrow_mut().rest(shared.drawn.iter().copied());
     }
     /// Repaint `damage` (and whatever scrolled) from `scene`.
     pub fn render(&mut self, scene: &Scene, damage: &[Rect]) {
+        if let Some(shared) = &self.shared_text {
+            shared.borrow_mut().drawn.clear();
+        }
         self.canvases.retain(scene);
         self.svgs.retain(scene);
-        // No pixel copies here: scrolled regions repaint in full.
-        let moved: Vec<Rect> = scene
+        let serial = scene.flush_serial();
+        // A scroll moves the pixels already drawn when they are the frame of
+        // the flush before and the move lies on whole pixels, as the GPU
+        // renderer's scroll copies do (`scroll_copy_repaints` says what else
+        // repaints); otherwise what it shows repaints.
+        let copyable = self
+            .rendered
+            .is_some_and(|drawn| drawn.wrapping_add(1) == serial);
+        let mut repaint = damage.to_vec();
+        let mut moved = Vec::new();
+        for scroll in scene
             .scroll_moves()
             .iter()
-            .filter(|scroll| scroll.serial == scene.flush_serial())
-            .map(|scroll| scroll.clip)
-            .collect();
-        let damage = [damage, &moved].concat();
-        self.render_flat(scene, scene.layer_items(None), &damage);
+            .filter(|scroll| scroll.serial == serial)
+        {
+            let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+            let copied = (copyable
+                && [scroll.dx, scroll.dy, scroll.clip.x, scroll.clip.y]
+                    .into_iter()
+                    .chain([scroll.clip.width, scroll.clip.height])
+                    .all(whole))
+            .then(|| zgx_gpu::scroll_copy_repaints(scene, scroll, damage, 1.))
+            .flatten();
+            match copied {
+                Some(rest) => {
+                    self.move_pixels(
+                        scroll.clip,
+                        scroll.dx.round() as i32,
+                        scroll.dy.round() as i32,
+                    );
+                    self.scroll_copies += 1;
+                    moved.push(scroll.clip);
+                    repaint.extend(rest);
+                }
+                None => repaint.push(scroll.clip),
+            }
+        }
+        self.render_flat(scene, scene.layer_items(None), &repaint);
+        self.rendered = Some(serial);
+        // Text laid out this frame: the shared services trimmed, as a
+        // renderer's frame trims its own.
+        if let Some(shared) = &self.shared_text {
+            let mut shared = shared.borrow_mut();
+            let drawn = std::mem::take(&mut shared.drawn);
+            if !drawn.is_empty() {
+                zgx_gpu::trim_text(
+                    &mut shared.fonts.borrow_mut(),
+                    &mut shared.cache.borrow_mut(),
+                    drawn.iter().copied(),
+                );
+            }
+            shared.drawn = drawn;
+        }
+        repaint.extend(moved);
+        self.changed = repaint;
+    }
+    /// Move the pixels within `clip` by `(dx, dy)`, as content that scrolled
+    /// by that much: what comes in at the edge the move leaves is left for a
+    /// repaint (the scene's damage has it).
+    fn move_pixels(&mut self, clip: Rect, dx: i32, dy: i32) {
+        let (x0, y0, x1, y1) = self.region(clip);
+        let (x0, y0, x1, y1) = (x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+        let (left, right) = (x0 + dx.max(0), x1 + dx.min(0));
+        let (top, bottom) = (y0 + dy.max(0), y1 + dy.min(0));
+        if left >= right || top >= bottom {
+            return;
+        }
+        let (width, run) = (self.width as i32, (right - left) as usize);
+        let mut row = |y: i32| {
+            let from = ((y - dy) * width + left - dx) as usize;
+            self.pixels
+                .copy_within(from..from + run, (y * width + left) as usize);
+        };
+        // Rows moving down are copied from the bottom up, so each is read
+        // before a copy writes over it.
+        if dy > 0 {
+            (top..bottom).rev().for_each(&mut row);
+        } else {
+            (top..bottom).for_each(&mut row);
+        }
     }
     fn render_flat(
         &mut self,
         scene: &Scene,
+        items: Vec<zgx::scene::PaintItem<'_>>,
+        damage: &[Rect],
+    ) {
+        self.render_items(scene, items, damage, true);
+    }
+    /// `render_flat`, filling the damage with the background first only
+    /// where `fill`: a layer's mattes drawn an item at a time don't.
+    fn render_items(
+        &mut self,
+        scene: &Scene,
         mut items: Vec<zgx::scene::PaintItem<'_>>,
         damage: &[Rect],
+        fill: bool,
     ) {
         if damage.is_empty() {
             return;
@@ -124,7 +341,7 @@ impl Raster {
         let damage = if has_blur { &full[..] } else { damage };
         for &dirty in damage {
             let (x0, y0, x1, y1) = self.region(dirty);
-            for y in y0..y1 {
+            for y in (y0..y1).filter(|_| fill) {
                 self.pixels[y * self.width + x0..y * self.width + x1].fill(self.background);
             }
             for item in &items {
@@ -183,7 +400,9 @@ impl Raster {
                                 r.height,
                             );
                             let color = tint(highlight.color, item.color());
-                            if highlight.radius > 0. {
+                            // Rounded on one line; lines that touch stay
+                            // square, this path having no inner curves.
+                            if highlight.radius > 0. && highlight.rects.len() == 1 {
                                 let style = zgx::scene::QuadStyle {
                                     fill: color,
                                     radius: highlight.radius,
@@ -250,6 +469,8 @@ impl Raster {
                                 self.image(item.bounds, clip, &image, item.effects);
                             }
                         }
+                        // A GPU view's frame: nothing the CPU can draw.
+                        NodeKind::Image(image) if image.gpu_frame().is_some() => {}
                         NodeKind::Image(image) => self.image_revealed(
                             item.bounds,
                             clip,
@@ -287,7 +508,20 @@ impl Raster {
                         #[cfg(target_os = "macos")]
                         NodeKind::NativeSurface(_) => {} // Native GPU-only source; no CPU readback.
                         NodeKind::RichText { text } => {
-                            self.rich_text(text, item.bounds, clip, item.effects)
+                            let (wrap, inset) = scene.text_wrap(item.id, item.bounds.width);
+                            let bounds = Rect {
+                                x: item.bounds.x + inset,
+                                width: wrap,
+                                ..item.bounds
+                            };
+                            if inset != 0.
+                                && let Some(selected) = &mut self.selected
+                            {
+                                for rect in &mut selected.rects {
+                                    rect.x -= inset;
+                                }
+                            }
+                            self.rich_text(text, bounds, clip, item.effects)
                         }
                         NodeKind::Text {
                             text,
@@ -295,7 +529,34 @@ impl Raster {
                             font_size,
                         } => {
                             let color = &tint(*color, item.color());
-                            if item.text_options != Default::default() {
+                            // At the width its lines wrap at, where they show:
+                            // right of its box, balanced and centred.
+                            let (wrap, inset) = scene.text_wrap(item.id, item.bounds.width);
+                            let bounds = Rect {
+                                x: item.bounds.x + inset,
+                                width: wrap,
+                                ..item.bounds
+                            };
+                            if inset != 0.
+                                && let Some(selected) = &mut self.selected
+                            {
+                                for rect in &mut selected.rects {
+                                    rect.x -= inset;
+                                }
+                            }
+                            if item.text_options == Default::default()
+                                && self.shared_text.is_some()
+                                && self.shared_plain_text(
+                                    text,
+                                    bounds,
+                                    clip,
+                                    *color,
+                                    *font_size,
+                                    item.effects,
+                                    item.font,
+                                )
+                            {
+                            } else if item.text_options != Default::default() {
                                 let runs = if text.is_empty() {
                                     Vec::new()
                                 } else {
@@ -312,13 +573,13 @@ impl Raster {
                                         .unwrap()
                                         .with_options(item.text_options),
                                 );
-                                self.rich_text(&rich, item.bounds, clip, item.effects);
+                                self.rich_text(&rich, bounds, clip, item.effects);
                             } else if *item.font == Default::default() {
-                                self.text(text, item.bounds, clip, *color, *font_size, item.effects)
+                                self.text(text, bounds, clip, *color, *font_size, item.effects)
                             } else {
                                 self.styled_text(
                                     text,
-                                    item.bounds,
+                                    bounds,
                                     clip,
                                     *color,
                                     *font_size,
@@ -353,11 +614,36 @@ impl Raster {
         {
             return;
         }
+        let output = Rect::new(
+            x - self.origin.0,
+            y - self.origin.1,
+            width as f32,
+            height as f32,
+        );
+        // A transformed layer samples back through its matrix (from this
+        // target's origin), nearest texel, as transformed images do.
+        let matrix = item.projective().map(|matrix| {
+            use zgx::affine::{Affine, Projective};
+            let (x, y) = self.origin;
+            Projective::from(Affine::translation(x, y))
+                .then(matrix)
+                .then(Projective::from(Affine::translation(-x, -y)))
+        });
+        let inverse = match matrix.map(|matrix| matrix.inverse()) {
+            Some(None) => return,
+            Some(inverse) => inverse,
+            None => None,
+        };
+        // Its mattes are drawn only for the area being painted that it
+        // reaches: a layer outside it costs nothing.
+        let painted = matrix.map_or(output, |matrix| matrix.bounds(output));
+        let Some(visible) = intersect(painted, clip) else {
+            return;
+        };
         let make = |background| Self {
             pixels: vec![background; width * height],
             width,
             height,
-            font: self.font.clone(),
             styled_fonts: self.styled_fonts.clone(),
             styled_glyphs: HashMap::new(),
             rich_glyphs: Vec::new(),
@@ -368,14 +654,48 @@ impl Raster {
             background,
             origin: (x, y),
             selected: None,
+            rendered: None,
+            scroll_copies: 0,
+            #[cfg(test)]
+            layers_drawn: 0,
+            shared_text: self.shared_text.clone(),
+            changed: Vec::new(),
+            shadow_tiles: HashMap::new(),
+            partner: None,
         };
+        #[cfg(test)]
+        {
+            self.layers_drawn += 1;
+        }
         let mut black = make(0);
         let mut white = make(0xffffff);
         let mut items = scene.layer_items(Some(item.id));
         zgx::scene::translate_items(&mut items, -x, -y);
         let full = [Rect::new(0., 0., width as f32, height as f32)];
-        black.render_flat(scene, items.clone(), &full);
-        white.render_flat(scene, items, &full);
+        let blended = |item: &zgx::scene::PaintItem<'_>| {
+            item.isolated && scene.blend(item.id) != BlendMode::Normal
+        };
+        if items.iter().any(blended) {
+            // A blend inside mixes with what the layer holds under it, its
+            // alpha too, which neither matte tells alone: they draw in
+            // step, each blended item with the other's pixels at hand.
+            for one in items {
+                if blended(&one) {
+                    let before = black.pixels.clone();
+                    black.partner = Some(white.pixels.clone());
+                    black.render_items(scene, vec![one.clone()], &full, false);
+                    white.partner = Some(before);
+                    white.render_items(scene, vec![one], &full, false);
+                    (black.partner, white.partner) = (None, None);
+                } else {
+                    black.render_items(scene, vec![one.clone()], &full, false);
+                    white.render_items(scene, vec![one], &full, false);
+                }
+            }
+        } else {
+            black.render_flat(scene, items.clone(), &full);
+            white.render_flat(scene, items, &full);
+        }
         if sigma > 0. {
             // Three box passes of radius sigma: close to its Gaussian, and
             // reaching as far as the spread damage covers.
@@ -403,32 +723,8 @@ impl Raster {
             };
             image.pixels()[(ty * image.width() as usize + tx) * 4 + 3] as f32 / 255.
         };
-        let output = Rect::new(
-            x - self.origin.0,
-            y - self.origin.1,
-            width as f32,
-            height as f32,
-        );
         // Mixed with the pixels under it by its blend mode.
         let mode = scene.blend(item.id);
-        // A transformed layer samples back through its matrix (from this
-        // target's origin), nearest texel, as transformed images do.
-        let matrix = item.projective().map(|matrix| {
-            use zgx::affine::{Affine, Projective};
-            let (x, y) = self.origin;
-            Projective::from(Affine::translation(x, y))
-                .then(matrix)
-                .then(Projective::from(Affine::translation(-x, -y)))
-        });
-        let inverse = match matrix.map(|matrix| matrix.inverse()) {
-            Some(None) => return,
-            Some(inverse) => inverse,
-            None => None,
-        };
-        let painted = matrix.map_or(output, |matrix| matrix.bounds(output));
-        let Some(visible) = intersect(painted, clip) else {
-            return;
-        };
         if item.effects.blur_radius > 0. {
             self.blur(visible, item.effects.blur_radius.ceil().min(64.) as usize)
         }
@@ -461,13 +757,18 @@ impl Raster {
                     ((((b >> shift) & 255) * 255 + alpha as u32 / 2) / alpha as u32).min(255) as u8
                 };
                 let color = Color(channel(16), channel(8), channel(0), alpha as u8);
+                let other = (self.partner.as_ref()).map(|other| other[py * self.width + px]);
+                let matte = self.background;
                 let pixel = &mut self.pixels[py * self.width + px];
                 let opacity = item.effects.opacity
                     * edge_alpha(fade_y, item.bounds, item.effects.edge_fade)
                     * masked(sx as f32 + 0.5, sy as f32 + 0.5);
-                match mode {
-                    BlendMode::Normal => blend(pixel, color, opacity),
-                    mode => blend_mixed(pixel, color, opacity, mode),
+                match (mode, other) {
+                    (BlendMode::Normal, _) => blend(pixel, color, opacity),
+                    (mode, Some(other)) => {
+                        blend_in_matte(pixel, other, matte, color, opacity, mode)
+                    }
+                    (mode, None) => blend_mixed(pixel, color, opacity, mode),
                 }
             }
         }
@@ -575,6 +876,64 @@ impl Raster {
         if let zgx::image::ImageEffect::Characters(pixel) = image.effect() {
             return self.characters(bounds, clip, image, effects, pixel, reveal);
         }
+        if image.transform() == zgx::affine::Affine::IDENTITY && image.dither() <= 0. {
+            return self.image_upright(bounds, clip, image, effects);
+        }
+        self.image_mapped(bounds, clip, image, effects);
+    }
+    /// `image` neither transformed nor dithered: the column of it a pixel
+    /// shows depends on the pixel's column alone, the row on its row, so
+    /// each is worked out once (as `image_mapped` works them out for every
+    /// pixel), and the pixels a row covers are blended along it.
+    fn image_upright(
+        &mut self,
+        bounds: Rect,
+        clip: Rect,
+        image: &zgx::image::ImageData,
+        effects: Effects,
+    ) {
+        let Some(visible) = intersect(bounds, clip) else {
+            return;
+        };
+        let (x0, y0, x1, y1) = self.region(visible);
+        let (width, height) = (image.width(), image.height());
+        // The texel at `at` along a side from `start`, `size` long and
+        // `texels` across; none outside it.
+        let texel = |at: f32, start: f32, size: f32, texels: u32| {
+            (at >= start && at < start + size)
+                .then(|| (((at - start) / size * texels as f32).max(0.) as u32).min(texels - 1))
+        };
+        let columns: Vec<Option<u32>> = (x0..x1)
+            .map(|x| texel(x as f32 + 0.5, bounds.x, bounds.width, width))
+            .collect();
+        let pixels = image.pixels();
+        for y in y0..y1 {
+            let local_y = y as f32 + 0.5;
+            let Some(sy) = texel(local_y, bounds.y, bounds.height, height) else {
+                continue;
+            };
+            let opacity = effects.opacity * edge_alpha(local_y, bounds, effects.edge_fade);
+            let row = &pixels[(sy * width * 4) as usize..((sy + 1) * width * 4) as usize];
+            let line = &mut self.pixels[y * self.width + x0..y * self.width + x1];
+            for (pixel, sx) in line.iter_mut().zip(&columns) {
+                let Some(sx) = sx else {
+                    continue;
+                };
+                let i = *sx as usize * 4;
+                let [r, g, b, a] = [row[i], row[i + 1], row[i + 2], row[i + 3]];
+                blend(pixel, Color(r, g, b, a), opacity);
+            }
+        }
+    }
+    /// `image` through its transform, dithered on the screen's grid if it
+    /// is: each pixel sampled where it maps back to.
+    fn image_mapped(
+        &mut self,
+        bounds: Rect,
+        clip: Rect,
+        image: &zgx::image::ImageData,
+        effects: Effects,
+    ) {
         let transform = image.paint_transform(bounds);
         let Some(inverse) = transform.inverse() else {
             return;
@@ -749,7 +1108,8 @@ impl Raster {
         style: zgx::scene::QuadStyle,
         effects: Effects,
     ) {
-        for shadow in style.shadows().iter().take(32) {
+        // CSS's order: the first on top, so it draws last.
+        for shadow in style.shadows().iter().take(32).rev() {
             let core = bounds.expand(shadow.spread.max(0.));
             let core = Rect::new(
                 core.x + shadow.offset.x,
@@ -758,10 +1118,31 @@ impl Raster {
                 core.height,
             );
             if let Some(visible) = intersect(core.expand(shadow.blur_radius.max(0.) * 3.), clip) {
+                use zgx_gpu::decoration as d;
+                let sigma = shadow.blur_radius.max(0.);
+                let corners =
+                    d::shadow_corners(&style, core.width, core.height, shadow.spread.max(0.));
+                let own = d::shadow_corners(&style, bounds.width, bounds.height, 0.);
+                // Read from its corners' tile where it can have one, as the
+                // GPU's; elsewhere its distance's blur.
+                let tiled = d::shadow_tile_corners(corners, core.width, core.height);
+                let side = (sigma > 0.001)
+                    .then(|| d::shadow_tile_side(tiled, sigma, core.width, core.height))
+                    .flatten();
+                // (Taken out while its pixels are drawn, and put back.)
+                let small = d::shadow_tile_small(tiled, sigma, core.width, core.height);
+                let key = (tiled.map(f32::to_bits), sigma.to_bits(), small);
+                let tile = side.map(|side| {
+                    self.shadow_tiles.remove(&key).unwrap_or_else(|| {
+                        let tile = d::shadow_tile_for(tiled, sigma, side, core.width, core.height);
+                        (side, tile)
+                    })
+                });
                 let (x0, y0, x1, y1) = self.region(visible);
                 for y in y0..y1 {
                     for x in x0..x1 {
                         let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+<<<<<<< HEAD
                         let corner = {
                             let corners = zgx_gpu::decoration::shadow_corners(
                                 &style,
@@ -789,12 +1170,67 @@ impl Raster {
                         );
                         let alpha = box_shadow(core, px, py, shadow.blur_radius.max(0.001), radius)
                             * (0.5 + outside).clamp(0., 1.);
+||||||| d919995ea
+                        let d = rounded_distance(x as f32 + 0.5, y as f32 + 0.5, core, {
+                            let corners = zgx_gpu::decoration::shadow_corners(
+                                &style,
+                                core.width,
+                                core.height,
+                                shadow.spread.max(0.),
+                            );
+                            let right = x as f32 + 0.5 > core.x + core.width * 0.5;
+                            let bottom = y as f32 + 0.5 > core.y + core.height * 0.5;
+                            corners[match (right, bottom) {
+                                (false, false) => 0,
+                                (true, false) => 1,
+                                (true, true) => 2,
+                                (false, true) => 3,
+                            }]
+                        });
+                        let alpha =
+                            zgx_gpu::decoration::shadow_coverage(d, shadow.blur_radius.max(0.));
+=======
+                        let cover = match &tile {
+                            Some((side, tile)) => {
+                                d::shadow_tiled(tile, *side, (px, py), core, tiled, sigma)
+                            }
+                            None => {
+                                let right = px > core.x + core.width * 0.5;
+                                let bottom = py > core.y + core.height * 0.5;
+                                let corner = corners[match (right, bottom) {
+                                    (false, false) => 0,
+                                    (true, false) => 1,
+                                    (true, true) => 2,
+                                    (false, true) => 3,
+                                }];
+                                d::shadow_coverage(rounded_distance(px, py, core, corner), sigma)
+                            }
+                        };
+                        // Only outside the box, as CSS paints outer shadows.
+                        let right = px > bounds.x + bounds.width * 0.5;
+                        let bottom = py > bounds.y + bounds.height * 0.5;
+                        let corner = own[match (right, bottom) {
+                            (false, false) => 0,
+                            (true, false) => 1,
+                            (true, true) => 2,
+                            (false, true) => 3,
+                        }];
+                        let covered =
+                            (0.5 - rounded_distance(px, py, bounds, corner)).clamp(0., 1.);
+                        let alpha = cover * (1. - covered);
+>>>>>>> v0.4.1
                         blend(
                             &mut self.pixels[y * self.width + x],
                             shadow.color,
                             alpha * effects.opacity,
                         );
                     }
+                }
+                if let Some(tile) = tile {
+                    if self.shadow_tiles.len() >= SHADOW_TILES {
+                        self.shadow_tiles.clear();
+                    }
+                    self.shadow_tiles.insert(key, tile);
                 }
             }
         }
@@ -856,28 +1292,55 @@ impl Raster {
             return;
         };
         let (x0, y0, x1, y1) = self.region(visible);
+        // A row's pixels whose centres lie inside the box past its corners'
+        // curve and its border, by more than half a pixel (and a margin for
+        // rounding), are covered whole: the fill's colour, its coverage
+        // math (a distance with a square root a pixel) left out. A terminal
+        // repaints its background under every frame of output: that math
+        // was most of a frame on the raster. The rest of the row (its ends,
+        // the rows through the corners and the border) as before.
+        let radius = style
+            .radius
+            .max(0.)
+            .min(bounds.width.min(bounds.height) * 0.5);
+        let border = style.border_width.max(0.);
+        let (cx, cy) = (
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        );
+        const MARGIN: f32 = 1e-2;
+        let reach_x = bounds.width * 0.5 - border - 0.5 - MARGIN;
+        let reach_y = bounds.height * 0.5 - radius.max(border + 0.5) - MARGIN;
+        let whole = quad_color(&style, 1., 1.);
         for y in y0..y1 {
-            for x in x0..x1 {
+            let amount = effects.opacity * edge_alpha(y as f32, bounds, effects.edge_fade);
+            let (from, to) = match whole {
+                Some(_) if reach_x >= 0. && (y as f32 + 0.5 - cy).abs() <= reach_y => {
+                    // x + 0.5 within `reach_x` of the centre.
+                    let from = (cx - reach_x - 0.5).ceil().max(x0 as f32) as usize;
+                    let to = ((cx + reach_x - 0.5).floor() + 1.).min(x1 as f32).max(0.) as usize;
+                    (from.min(x1), to.max(from.min(x1)))
+                }
+                _ => (x1, x1),
+            };
+            let row = y * self.width;
+            for x in (x0..from).chain(to..x1) {
                 let d = rounded_distance(x as f32 + 0.5, y as f32 + 0.5, bounds, style.radius);
                 let outer = (0.5 - d).clamp(0., 1.);
-                let inner = (0.5 - d - style.border_width.max(0.)).clamp(0., 1.);
-                let amount = effects.opacity * edge_alpha(y as f32, bounds, effects.edge_fade);
-                let a = style.fill.3 as f32 / 255. * inner
-                    + style.border_color.3 as f32 / 255. * (outer - inner);
-                if a > 0. {
-                    let channel = |fill: u8, border: u8| {
-                        ((fill as f32 * style.fill.3 as f32 / 255. * inner
-                            + border as f32 * style.border_color.3 as f32 / 255. * (outer - inner))
-                            / a)
-                            .round() as u8
-                    };
-                    let c = Color(
-                        channel(style.fill.0, style.border_color.0),
-                        channel(style.fill.1, style.border_color.1),
-                        channel(style.fill.2, style.border_color.2),
-                        (a * 255.).round() as u8,
-                    );
-                    blend(&mut self.pixels[y * self.width + x], c, amount);
+                let inner = (0.5 - d - border).clamp(0., 1.);
+                if let Some(c) = quad_color(&style, inner, outer) {
+                    blend(&mut self.pixels[row + x], c, amount);
+                }
+            }
+            if let Some(c) = whole.filter(|_| from < to) {
+                let span = &mut self.pixels[row + from..row + to];
+                // Opaque at full opacity: the colour itself (`blend` gives it).
+                if c.3 == 255 && amount >= 1. {
+                    span.fill((c.0 as u32) << 16 | (c.1 as u32) << 8 | c.2 as u32);
+                } else {
+                    for pixel in span {
+                        blend(pixel, c, amount);
+                    }
                 }
             }
         }
@@ -890,6 +1353,9 @@ impl Raster {
         clip: Rect,
         effects: Effects,
     ) {
+        if self.shared_rich_text(text, bounds, clip, effects) {
+            return;
+        }
         let Some(clip) = intersect(bounds, clip) else {
             return;
         };
@@ -1001,6 +1467,259 @@ impl Raster {
         if oversized {
             self.rich_glyphs.pop();
         }
+    }
+    /// Plain text from the shared services' layout (`share_text`), each
+    /// glyph where and as the GPU renderer draws it at 1x: false for text
+    /// their prepared cache doesn't lay out.
+    #[allow(clippy::too_many_arguments)]
+    fn shared_plain_text(
+        &mut self,
+        text: &zgx::TextStr,
+        bounds: Rect,
+        clip: Rect,
+        color: Color,
+        size: f32,
+        effects: Effects,
+        font: &zgx::text_layout::FontStyle,
+    ) -> bool {
+        const IMAGE_BUDGET: usize = 8 * 1024 * 1024;
+        let Some(shared) = self.shared_text.clone() else {
+            return false;
+        };
+        let mut shared = shared.borrow_mut();
+        let SharedText {
+            fonts,
+            cache,
+            swash,
+            images,
+            image_bytes,
+            drawn,
+        } = &mut *shared;
+        let mut fonts = fonts.borrow_mut();
+        // Its glyphs' origin as the GPU renderer places it (on macOS, past
+        // its pixel by their place within it).
+        let (gx, phase) = zgx_gpu::text_origin(bounds.x);
+        let gx = gx as i32;
+        let Some((places, underlines, key)) = zgx_gpu::plain_glyph_places(
+            &mut fonts,
+            &mut cache.borrow_mut(),
+            text,
+            size,
+            font,
+            bounds.width,
+            bounds.height,
+            1.,
+            phase,
+        ) else {
+            return false;
+        };
+        drawn.push(key);
+        let Some(clip) = intersect(bounds, clip) else {
+            return true;
+        };
+        let (x0, y0, x1, y1) = self.region(clip);
+        // Its origin on a whole pixel, as the GPU renderer snaps it.
+        let (ox, oy) = (bounds.x.round() as i32, bounds.y.round() as i32);
+        // Thickened for its colour as the GPU renderer keys its glyphs
+        // (macOS's font smoothing, Chrome's text contrast on Windows and Linux).
+        let smoothing = zgx_gpu::text::smoothing(color);
+        for (key, x, y) in places {
+            let key = zgx_gpu::text::smoothed(key, smoothing);
+            if !images.contains_key(&key) {
+                let image = zgx_gpu::glyph_image(swash, &mut fonts, key);
+                *image_bytes += image.as_ref().map_or(0, |i| i.data.capacity());
+                if *image_bytes > IMAGE_BUDGET {
+                    images.clear();
+                    *image_bytes = 0;
+                }
+                images.insert(key, image);
+            }
+            let Some(image) = &images[&key] else {
+                continue;
+            };
+            let at = (gx + x as i32, oy + y as i32);
+            self.shared_glyph(image, at, color, (x0, y0, x1, y1), bounds, effects);
+        }
+        // Its underlines in its colour, as the GPU draws them: on whole
+        // pixels.
+        for line in underlines {
+            let (left, top) = ((line.x + ox as f32).round(), (line.y + oy as f32).round());
+            let right = (line.x + ox as f32 + line.width).round();
+            let line = Rect::new(left, top, right - left, line.height.round().max(1.));
+            let Some(shown) = intersect(line, clip) else {
+                continue;
+            };
+            let (lx0, ly0, lx1, ly1) = self.region(shown);
+            for py in ly0..ly1 {
+                let alpha = effects.opacity * edge_alpha(py as f32, bounds, effects.edge_fade);
+                for pixel in &mut self.pixels[py * self.width + lx0..py * self.width + lx1] {
+                    blend(pixel, color, alpha);
+                }
+            }
+        }
+        true
+    }
+    /// A shared glyph `image` drawn with its pen at `at` in `color`, within
+    /// `region` (`x0, y0, x1, y1`), coverage as the GPU renderer draws it at
+    /// 1x (`glyph_coverage`).
+    fn shared_glyph(
+        &mut self,
+        image: &cosmic_text::SwashImage,
+        at: (i32, i32),
+        color: Color,
+        (x0, y0, x1, y1): (usize, usize, usize, usize),
+        bounds: Rect,
+        effects: Effects,
+    ) {
+        let gx = at.0 + image.placement.left;
+        let gy = at.1 - image.placement.top;
+        let color = selected_ink(&self.selected, bounds, gx, gy, image, color);
+        for by in 0..image.placement.height as usize {
+            let py = gy + by as i32;
+            if py < y0 as i32 || py >= y1 as i32 {
+                continue;
+            }
+            for bx in 0..image.placement.width as usize {
+                let px = gx + bx as i32;
+                if px < x0 as i32 || px >= x1 as i32 {
+                    continue;
+                }
+                let i = by * image.placement.width as usize + bx;
+                let (ink, alpha) = match image.content {
+                    cosmic_text::SwashContent::Mask => (
+                        color,
+                        zgx_gpu::glyph_coverage(image.data[i] as f32 / 255., color, 1.),
+                    ),
+                    cosmic_text::SwashContent::Color => (
+                        Color(
+                            image.data[i * 4],
+                            image.data[i * 4 + 1],
+                            image.data[i * 4 + 2],
+                            color.3,
+                        ),
+                        image.data[i * 4 + 3] as f32 / 255.,
+                    ),
+                    cosmic_text::SwashContent::SubpixelMask => (
+                        color,
+                        zgx_gpu::glyph_coverage(image.data[i * 4] as f32 / 255., color, 1.),
+                    ),
+                };
+                blend(
+                    &mut self.pixels[py as usize * self.width + px as usize],
+                    ink,
+                    effects.opacity * edge_alpha(py as f32, bounds, effects.edge_fade) * alpha,
+                );
+            }
+        }
+    }
+    /// Rich text from the shared services (`share_text`), laid out and each
+    /// glyph placed and keyed as the GPU renderer does at 1x, thickened for
+    /// its run's colour: false without them. Its decorations on whole
+    /// pixels, backgrounds under the glyphs and lines over them.
+    fn shared_rich_text(
+        &mut self,
+        text: &zgx::rich_text::RichText,
+        bounds: Rect,
+        clip: Rect,
+        effects: Effects,
+    ) -> bool {
+        const IMAGE_BUDGET: usize = 8 * 1024 * 1024;
+        let Some(shared) = self.shared_text.clone() else {
+            return false;
+        };
+        let mut shared = shared.borrow_mut();
+        let SharedText {
+            fonts,
+            cache,
+            swash,
+            images,
+            image_bytes,
+            drawn,
+        } = &mut *shared;
+        let mut fonts = fonts.borrow_mut();
+        // Its glyphs' origin as the GPU renderer places it (on macOS, past
+        // its pixel by their place within it).
+        let (gx, phase) = zgx_gpu::text_origin(bounds.x);
+        let gx = gx as i32;
+        let (places, decorations, key) = zgx_gpu::rich_glyph_places(
+            &mut fonts,
+            &mut cache.borrow_mut(),
+            text,
+            bounds.width,
+            bounds.height,
+            1.,
+            phase,
+        );
+        drawn.extend(key);
+        let Some(clip) = intersect(bounds, clip) else {
+            return true;
+        };
+        let region = self.region(clip);
+        // Its origin on a whole pixel, as the GPU renderer snaps it.
+        let (ox, oy) = (bounds.x.round() as i32, bounds.y.round() as i32);
+        let paint = |raster: &mut Self, background: bool| {
+            for d in decorations.iter().filter(|d| d.background == background) {
+                let (left, top) = (
+                    (d.bounds.x + ox as f32).round(),
+                    (d.bounds.y + oy as f32).round(),
+                );
+                let right = (d.bounds.x + ox as f32 + d.bounds.width).round();
+                let bottom = (d.bounds.y + oy as f32 + d.bounds.height).round();
+                let line = Rect::new(left, top, right - left, (bottom - top).max(1.));
+                let Some(shown) = intersect(line, clip) else {
+                    continue;
+                };
+                let (lx0, ly0, lx1, ly1) = raster.region(shown);
+                for py in ly0..ly1 {
+                    let alpha = effects.opacity * edge_alpha(py as f32, bounds, effects.edge_fade);
+                    for pixel in
+                        &mut raster.pixels[py * raster.width + lx0..py * raster.width + lx1]
+                    {
+                        blend(pixel, d.color, alpha);
+                    }
+                }
+            }
+        };
+        paint(self, true);
+        // A run's level worked out once, not per glyph (as the renderer).
+        let mut last: Option<(usize, Color, u8)> = None;
+        for (key, x, y, run) in places {
+            let (color, smoothing) = match last {
+                Some((at, color, smoothing)) if at == run => (color, smoothing),
+                _ => {
+                    let color = text
+                        .runs()
+                        .get(run)
+                        .map_or(Color(0, 0, 0, 255), |r| r.color);
+                    let smoothing = zgx_gpu::text::smoothing(color);
+                    last = Some((run, color, smoothing));
+                    (color, smoothing)
+                }
+            };
+            let key = zgx_gpu::text::smoothed(key, smoothing);
+            if !images.contains_key(&key) {
+                let image = zgx_gpu::glyph_image(swash, &mut fonts, key);
+                *image_bytes += image.as_ref().map_or(0, |i| i.data.capacity());
+                if *image_bytes > IMAGE_BUDGET {
+                    images.clear();
+                    *image_bytes = 0;
+                }
+                images.insert(key, image);
+            }
+            let Some(image) = &images[&key] else {
+                continue;
+            };
+            self.shared_glyph(
+                image,
+                (gx + x as i32, oy + y as i32),
+                color,
+                region,
+                bounds,
+                effects,
+            );
+        }
+        paint(self, false);
+        true
     }
     #[allow(clippy::too_many_arguments)]
     fn styled_text(
@@ -1116,7 +1835,7 @@ impl Raster {
             let (m, bitmap) = self
                 .glyphs
                 .entry((ch, size.to_bits()))
-                .or_insert_with(|| self.font.rasterize(ch, size));
+                .or_insert_with(|| bundled_font().rasterize(ch, size));
             if x + m.advance_width > bounds.x + bounds.width {
                 x = bounds.x;
                 baseline += line_height;
@@ -1243,6 +1962,19 @@ fn pack(s: [u64; 3], n: u64) -> u32 {
 }
 fn blend(pixel: &mut u32, c: Color, opacity: f32) {
     let a = (c.3 as f32 * opacity.clamp(0., 1.)).round() as u32;
+    // What the sums below come to at either end: the pixel as it was, or
+    // the colour.
+    match a {
+        0 => {
+            *pixel &= 0xff_ffff;
+            return;
+        }
+        255 => {
+            *pixel = ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | c.2 as u32;
+            return;
+        }
+        _ => {}
+    }
     let inv = 255 - a;
     let r = (c.0 as u32 * a + ((*pixel >> 16) & 255) * inv + 127) / 255;
     let g = (c.1 as u32 * a + ((*pixel >> 8) & 255) * inv + 127) / 255;
@@ -1258,6 +1990,41 @@ fn blend_mixed(pixel: &mut u32, c: Color, opacity: f32, mode: BlendMode) {
     let mixed = mode.mix(cb, cs);
     let a = c.3 as f32 / 255. * opacity.clamp(0., 1.);
     let [r, g, b] = [0, 1, 2].map(|i| ((cb[i] * (1. - a) + mixed[i] * a) * 255.).round() as u32);
+    *pixel = (r << 16) | (g << 8) | b;
+}
+/// `blend_mixed` into a layer's matte (`matte`, black or white), `other`
+/// the other matte's pixel: the layer's alpha and colour there, from the
+/// two, are the backdrop, mixed as the spec mixes over a translucent one
+/// (`(1 - ab)·cs + ab·B(cb, cs)`, then source-over), and the result goes
+/// back over the matte.
+fn blend_in_matte(
+    pixel: &mut u32,
+    other: u32,
+    matte: u32,
+    c: Color,
+    opacity: f32,
+    mode: BlendMode,
+) {
+    let (black, white) = if matte == 0 {
+        (*pixel, other)
+    } else {
+        (other, *pixel)
+    };
+    let channel = |p: u32, shift: u32| ((p >> shift) & 255) as f32 / 255.;
+    let shifts = [16, 8, 0];
+    // As `isolated` reads coverage: from blue.
+    let ab = (1. - (channel(white, 0) - channel(black, 0))).clamp(0., 1.);
+    let pb = shifts.map(|shift| channel(black, shift));
+    let cb = pb.map(|v| if ab > 0. { (v / ab).min(1.) } else { 0. });
+    let cs = [c.0, c.1, c.2].map(|v| v as f32 / 255.);
+    let mixed = mode.mix(cb, cs);
+    let a = c.3 as f32 / 255. * opacity.clamp(0., 1.);
+    let ao = a + ab * (1. - a);
+    let m = if matte == 0 { 0. } else { 1. };
+    let [r, g, b] = [0, 1, 2].map(|i| {
+        let po = a * ((1. - ab) * cs[i] + ab * mixed[i]) + (1. - a) * pb[i];
+        ((po + (1. - ao) * m).clamp(0., 1.) * 255.).round() as u32
+    });
     *pixel = (r << 16) | (g << 8) | b;
 }
 fn intersect(a: Rect, b: Rect) -> Option<Rect> {
@@ -1285,6 +2052,75 @@ fn edge_alpha(y: f32, bounds: Rect, fade: f32) -> f32 {
 mod tests {
     use super::*;
     use zgx::scene::{Effects, Layout, NodeKind, Style, Transform};
+
+    /// A quad's pixels inside its box, past its corners and its border, are
+    /// filled without the coverage math (`quad`), exactly as that math
+    /// paints them: every pixel the same as each pixel computed in full,
+    /// over many boxes (sizes and places between pixels, radii, borders,
+    /// fills opaque, translucent and clear, opacity, edge fades, clips).
+    #[test]
+    fn a_quads_inside_is_filled_as_its_coverage_paints_it() {
+        let (w, h) = (64usize, 48usize);
+        let mut seed = 0x2545_f491_u32;
+        let mut next = |range: f32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % 10_000) as f32 / 10_000. * range
+        };
+        let scene = Scene::new(w as f32, h as f32);
+        let node = scene.root();
+        for case in 0..400 {
+            let bounds = Rect::new(next(30.) - 6., next(24.) - 6., next(56.), next(44.));
+            let clip = match case % 3 {
+                0 => Rect::new(0., 0., w as f32, h as f32),
+                1 => Rect::new(next(20.), next(16.), next(50.), next(40.)),
+                _ => Rect::new(-5., -5., w as f32 + 10., h as f32 + 10.),
+            };
+            let alpha = [255u8, 128, 0, 255][case % 4];
+            let style = zgx::scene::QuadStyle {
+                fill: Color(next(255.) as u8, next(255.) as u8, next(255.) as u8, alpha),
+                radius: [0., 3., 8.5, 20.][case % 4 / 2 + case % 2],
+                border_color: Color(next(255.) as u8, 40, 200, [255u8, 90][case % 2]),
+                border_width: [0., 1., 2.5, 4.][(case / 3) % 4],
+                ..Default::default()
+            };
+            let effects = Effects {
+                opacity: [1., 0.6][(case / 5) % 2],
+                edge_fade: [0., 6.][(case / 7) % 2],
+                ..Effects::default()
+            };
+            let mut raster = Raster::new(w, h);
+            for (i, pixel) in raster.pixels.iter_mut().enumerate() {
+                *pixel = (i as u32).wrapping_mul(2_654_435_761) & 0x00ff_ffff;
+            }
+            let mut expected = raster.pixels.clone();
+            raster.quad(node, bounds, clip, style.clone(), effects);
+            // Every pixel in full, as `quad` did before.
+            if let Some(visible) = intersect(bounds, clip) {
+                let (x0, y0, x1, y1) = raster.region(visible);
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let d =
+                            rounded_distance(x as f32 + 0.5, y as f32 + 0.5, bounds, style.radius);
+                        let outer = (0.5 - d).clamp(0., 1.);
+                        let inner = (0.5 - d - style.border_width.max(0.)).clamp(0., 1.);
+                        let amount =
+                            effects.opacity * edge_alpha(y as f32, bounds, effects.edge_fade);
+                        if let Some(c) = quad_color(&style, inner, outer) {
+                            blend(&mut expected[y * w + x], c, amount);
+                        }
+                    }
+                }
+            }
+            let differ = (0..w * h).find(|&i| raster.pixels[i] != expected[i]);
+            assert_eq!(
+                differ.map(|i| (i % w, i / w, raster.pixels[i], expected[i])),
+                None,
+                "case {case}: {bounds:?} {clip:?} {style:?} {effects:?}"
+            );
+        }
+    }
     #[test]
     fn a_selection_recolours_the_glyphs_it_holds_and_rounds_its_highlight() {
         let mut scene = Scene::new(120., 40.);
@@ -1383,6 +2219,105 @@ mod tests {
         assert_eq!(raster.pixels[6 * 40 + 6], 0x14283c);
         assert_eq!(raster.pixels[14 * 40 + 12], 0xff0000);
         assert_eq!(raster.pixels[40 + 20], 0xc86400);
+    }
+    /// An image neither transformed nor dithered is drawn a row at a time
+    /// (`image_upright`), exactly as sampling each pixel paints it
+    /// (`image_mapped`): over many images (sizes, drawn larger and smaller,
+    /// at places between pixels; texels opaque, translucent and clear), at
+    /// opacities, with edge fades, under clips.
+    #[test]
+    fn an_upright_image_is_drawn_as_each_pixel_samples_it() {
+        let (w, h) = (48usize, 40usize);
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = |range: f32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % 10_000) as f32 / 10_000. * range
+        };
+        for case in 0..400 {
+            let (iw, ih) = (1 + next(24.) as u32, 1 + next(20.) as u32);
+            let texels: Vec<u8> = (0..iw * ih)
+                .flat_map(|_| {
+                    let alpha = match next(4.) as u32 {
+                        0 => 0,
+                        1 => 255,
+                        _ => next(256.) as u8,
+                    };
+                    [next(256.) as u8, next(256.) as u8, next(256.) as u8, alpha]
+                })
+                .collect();
+            let image = zgx::image::ImageData::new(iw, ih, texels).unwrap();
+            // Whole-pixel places and sizes half the time, as a row's canvas
+            // is drawn.
+            let whole = case % 2 == 0;
+            let at = |v: f32| if whole { v.round() } else { v };
+            let bounds = Rect::new(
+                at(next(40.) - 8.),
+                at(next(32.) - 6.),
+                if case % 4 == 0 {
+                    iw as f32
+                } else {
+                    at(1. + next(40.))
+                },
+                if case % 4 == 0 {
+                    ih as f32
+                } else {
+                    at(1. + next(32.))
+                },
+            );
+            let clip = if case % 3 == 0 {
+                Rect::new(0., 0., w as f32, h as f32)
+            } else {
+                Rect::new(next(20.), next(16.), 4. + next(40.), 4. + next(30.))
+            };
+            let effects = Effects {
+                opacity: [1., 1., 0.5, next(1.)][case % 4],
+                edge_fade: if case % 5 == 0 { next(8.) } else { 0. },
+                ..Default::default()
+            };
+            let mut fast = Raster::new(w, h);
+            let mut each = Raster::new(w, h);
+            for (i, pixel) in fast.pixels.iter_mut().enumerate() {
+                *pixel = (i as u32).wrapping_mul(0x9e37_79b9) & 0xff_ffff;
+            }
+            each.pixels.copy_from_slice(&fast.pixels);
+            fast.image_upright(bounds, clip, &image, effects);
+            each.image_mapped(bounds, clip, &image, effects);
+            assert!(
+                fast.pixels == each.pixels,
+                "case {case}: {iw}x{ih} in {bounds:?} under {clip:?}, {effects:?}"
+            );
+        }
+    }
+    /// `blend` of a clear or an opaque colour comes to what its sums do.
+    #[test]
+    fn blending_at_either_end_comes_to_its_sums() {
+        let summed = |pixel: u32, c: Color, opacity: f32| {
+            let a = (c.3 as f32 * opacity.clamp(0., 1.)).round() as u32;
+            let mix = |source: u8, shift: u32| {
+                (source as u32 * a + ((pixel >> shift) & 255) * (255 - a) + 127) / 255
+            };
+            (mix(c.0, 16) << 16) | (mix(c.1, 8) << 8) | mix(c.2, 0)
+        };
+        let mut seed = 0x2545_f491_u32;
+        for _ in 0..20_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let [r, g, b, pick] = seed.to_le_bytes();
+            let alpha = [0, 255, pick][(pick % 3) as usize];
+            let opacity = [1., 0., 0.5, 2.][(seed >> 7) as usize % 4];
+            let pixel = seed.rotate_left(11);
+            let c = Color(r, g, b, alpha);
+            let mut blended = pixel;
+            blend(&mut blended, c, opacity);
+            assert_eq!(
+                blended,
+                summed(pixel, c, opacity),
+                "{pixel:#x} {c:?} {opacity}"
+            );
+        }
     }
     fn scene() -> Scene {
         let mut s = Scene::new(100., 80.);
@@ -1741,6 +2676,61 @@ mod tests {
         raster.render(&s, &[s.bounds(background)]);
         assert_eq!(incremental, raster.pixels);
     }
+    /// A blend inside an isolated group mixes with what the group holds
+    /// under it, its alpha too (the spec's `(1 - ab)·cs + ab·B(cb, cs)`):
+    /// alone, with nothing, so as it is; over a half-clear card, half way
+    /// to the card's mix. As the GPU's layers do.
+    #[test]
+    fn a_blend_in_a_group_mixes_with_what_the_group_holds() {
+        let mut s = scene();
+        let backdrop = Color(51, 153, 204, 255);
+        let source = Color(230, 102, 26, 255);
+        let card = Color(30, 200, 90, 128);
+        let sized = |w: f32, h: f32| Style {
+            width: Some(w),
+            height: Some(h),
+            ..Default::default()
+        };
+        s.append(s.root(), NodeKind::Rect(backdrop), sized(100., 80.));
+        let group = |s: &mut Scene, x: f32, under: Option<Color>, mode: BlendMode| {
+            let group = s.append(
+                s.root(),
+                NodeKind::Container(Layout::Overlay),
+                sized(30., 40.),
+            );
+            s.set_transform(group, Transform { x, y: 10. });
+            s.set_isolated(group, true);
+            if let Some(color) = under {
+                s.append(group, NodeKind::Rect(color), sized(30., 20.));
+            }
+            let child = s.append(group, NodeKind::Rect(source), sized(30., 40.));
+            s.set_blend(child, mode);
+        };
+        group(&mut s, 10., None, BlendMode::Difference);
+        group(&mut s, 60., Some(card), BlendMode::Multiply);
+        let mut raster = Raster::new(100, 80);
+        let (incremental, full) = incremental_and_full(&mut raster, &mut s);
+        assert_eq!(incremental, full);
+        let unit = |c: Color| [c.0, c.1, c.2].map(|v| v as f32 / 255.);
+        let near = |p: u32, e: [f32; 3], what: &str| {
+            let got = [(p >> 16) & 255, (p >> 8) & 255, p & 255].map(|v| v as i32);
+            let off = (0..3)
+                .map(|i| (got[i] - (e[i] * 255.).round() as i32).abs())
+                .max()
+                .unwrap();
+            assert!(off <= 2, "{what}: {got:?}, expected {e:?}");
+        };
+        let cs = unit(source);
+        near(full[30 * 100 + 25], cs, "alone in its group");
+        near(full[40 * 100 + 75], cs, "past the card");
+        let ab = 128. / 255.;
+        let mixed = BlendMode::Multiply.mix(unit(card), cs);
+        near(
+            full[15 * 100 + 75],
+            [0, 1, 2].map(|i| (1. - ab) * cs[i] + ab * mixed[i]),
+            "over the half-clear card",
+        );
+    }
     #[test]
     fn blended_and_tilted_layers_render_as_the_gpu_does() {
         let mut s = scene();
@@ -1966,6 +2956,28 @@ fn dithered([r, g, b, a]: [u8; 4], x: u32, y: u32) -> [u8; 4] {
     let level = |c: u8| (c as f32 * gain).round().min(255.) as u8;
     [level(r), level(g), level(b), a]
 }
+/// The colour a quad paints a pixel covered `inner` by its fill and
+/// `outer` by its border's outer edge (`inner` ≤ `outer`): none where it
+/// paints nothing.
+fn quad_color(style: &zgx::scene::QuadStyle, inner: f32, outer: f32) -> Option<Color> {
+    let a =
+        style.fill.3 as f32 / 255. * inner + style.border_color.3 as f32 / 255. * (outer - inner);
+    if a <= 0. {
+        return None;
+    }
+    let channel = |fill: u8, border: u8| {
+        ((fill as f32 * style.fill.3 as f32 / 255. * inner
+            + border as f32 * style.border_color.3 as f32 / 255. * (outer - inner))
+            / a)
+            .round() as u8
+    };
+    Some(Color(
+        channel(style.fill.0, style.border_color.0),
+        channel(style.fill.1, style.border_color.1),
+        channel(style.fill.2, style.border_color.2),
+        (a * 255.).round() as u8,
+    ))
+}
 fn rounded_distance(x: f32, y: f32, bounds: Rect, radius: f32) -> f32 {
     let r = radius.max(0.).min(bounds.width.min(bounds.height) * 0.5);
     let qx = (x - bounds.x - bounds.width * 0.5).abs() - bounds.width * 0.5 + r;
@@ -2029,12 +3041,101 @@ mod extended_tests {
         raster.render(&scene, &d);
         assert_eq!(raster.pixels[0], 0xff00ff);
     }
+    /// A blur animated frame by frame makes a corner tile a frame: the
+    /// raster keeps `SHADOW_TILES` at most, and none at rest.
+    #[test]
+    fn shadow_tiles_are_bounded_and_go_at_rest() {
+        let mut raster = Raster::new(320, 240);
+        let mut scene = Scene::new(320., 240.);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+        let card = |blur: f32| {
+            NodeKind::Quad(QuadStyle {
+                fill: Color(255, 255, 255, 255),
+                radius: 12.,
+                shadow: Some(BoxShadow {
+                    color: Color(0, 0, 0, 90),
+                    offset: Transform { x: 0., y: 4. },
+                    blur_radius: blur,
+                    spread: 0.,
+                }),
+                ..Default::default()
+            })
+        };
+        let quad = scene.append(
+            scene.root(),
+            card(16.),
+            Style {
+                width: Some(200.),
+                height: Some(140.),
+                ..Default::default()
+            },
+        );
+        scene.set_transform(quad, Transform { x: 60., y: 50. });
+        let mut most = 0;
+        for frame in 0..40 {
+            scene.set_kind(quad, card(8. + frame as f32 * 0.1));
+            let d = scene.flush().damage;
+            raster.render(&scene, &d);
+            most = most.max(raster.shadow_tiles.len());
+        }
+        assert_eq!(most, SHADOW_TILES, "tiles made and bounded");
+        raster.rest();
+        assert!(raster.shadow_tiles.is_empty());
+        assert_eq!(raster.shadow_tiles.capacity(), 0);
+    }
 }
 
 #[cfg(test)]
 mod isolation_tests {
     use super::*;
     use zgx::scene::{Layout, Style, Transform};
+    /// Without `set_isolated`, as CSS's opacity: overlapping children of a
+    /// translucent node group; children apart each take its opacity.
+    #[test]
+    fn translucent_overlap_groups_unisolated_and_apart_stays_per_child() {
+        let square = |left: f32| Style {
+            absolute: true,
+            width: Some(10.),
+            height: Some(10.),
+            margin: zgx::scene::Insets {
+                left,
+                top: left,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = Vec::new();
+        for second in [5., 10.] {
+            let mut scene = Scene::new(20., 20.);
+            scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+            let group = scene.append(
+                scene.root(),
+                NodeKind::Container(Layout::Overlay),
+                square(0.),
+            );
+            scene.append(group, NodeKind::Rect(Color(255, 0, 0, 255)), square(0.));
+            scene.append(group, NodeKind::Rect(Color(0, 0, 255, 255)), square(second));
+            scene.set_effects(
+                group,
+                Effects {
+                    opacity: 0.5,
+                    ..Default::default()
+                },
+            );
+            let mut raster = Raster::new(20, 20);
+            let d = scene.flush().damage;
+            raster.render(&scene, &d);
+            assert_eq!(scene.is_layer(group), second == 5.);
+            pixels.push(raster.pixels.clone());
+        }
+        // Overlapping: no red under the blue.
+        let p = pixels[0][7 * 20 + 7];
+        assert!(((p >> 16) & 255) < 20, "red under the blue: {p:#x}");
+        assert!((p & 255) > 100, "{p:#x}");
+        // Apart: as each at half; the corner they share is neither's.
+        assert_eq!(pixels[1][2 * 20 + 2], pixels[0][2 * 20 + 2]);
+        assert_eq!(pixels[1][12 * 20 + 12], pixels[0][12 * 20 + 12]);
+    }
     #[test]
     fn opacity_is_applied_once_to_overlapping_children() {
         let mut scene = Scene::new(40., 30.);
@@ -2088,6 +3189,72 @@ mod isolation_tests {
         raster.render(&scene, &d);
         let partial = raster.pixels.clone();
         raster.render(&scene, &[Rect::new(0., 0., 40., 30.)]);
+        assert_eq!(partial, raster.pixels);
+    }
+    #[test]
+    fn a_layer_away_from_the_damage_is_not_drawn() {
+        let mut scene = Scene::new(60., 30.);
+        let root = scene.root();
+        let root = scene.append(
+            root,
+            NodeKind::Container(Layout::Overlay),
+            Style {
+                width: Some(60.),
+                height: Some(30.),
+                ..Default::default()
+            },
+        );
+        // A faded group at the left, a box at the right that changes.
+        let group = scene.append(
+            root,
+            NodeKind::Container(Layout::Overlay),
+            Style {
+                width: Some(20.),
+                height: Some(20.),
+                ..Default::default()
+            },
+        );
+        scene.set_isolated(group, true);
+        scene.set_effects(
+            group,
+            Effects {
+                opacity: 0.5,
+                ..Default::default()
+            },
+        );
+        scene.append(
+            group,
+            NodeKind::Rect(Color(255, 0, 0, 255)),
+            Style {
+                width: Some(20.),
+                height: Some(20.),
+                ..Default::default()
+            },
+        );
+        let right = scene.append(
+            root,
+            NodeKind::Rect(Color(0, 0, 255, 255)),
+            Style {
+                width: Some(10.),
+                height: Some(10.),
+                ..Default::default()
+            },
+        );
+        scene.set_transform(right, Transform { x: 45., y: 5. });
+        let mut raster = Raster::new(60, 30);
+        let d = scene.flush().damage;
+        raster.render(&scene, &d);
+        assert_eq!(raster.layers_drawn, 1, "drawn with the first frame");
+        scene.set_kind(right, NodeKind::Rect(Color(0, 255, 0, 255)));
+        let d = scene.flush().damage;
+        assert!(d.iter().all(|r| r.x >= 20.), "damage away from it: {d:?}");
+        raster.render(&scene, &d);
+        assert_eq!(raster.layers_drawn, 1, "nothing of it was repainted");
+        assert_eq!(raster.pixels[10 * 60 + 50], 0x00ff00);
+        // As a whole frame paints it.
+        let partial = raster.pixels.clone();
+        raster.render(&scene, &[Rect::new(0., 0., 60., 30.)]);
+        assert_eq!(raster.layers_drawn, 2);
         assert_eq!(partial, raster.pixels);
     }
 }
@@ -2361,6 +3528,101 @@ mod outline_tests {
         assert_eq!(at(&raster, 19, 40), 0xffffff);
         assert_eq!(at(&raster, 21, 40), 0xffffff);
         assert_eq!(at(&raster, 23, 40), 0xff0000);
+    }
+}
+
+#[cfg(test)]
+mod rest_tests {
+    use super::*;
+    use zgx::scene::Style;
+    /// At rest, a raster's shared text keeps what its last frame drew and
+    /// lets go of what was shaped since and never drawn (a window laid out
+    /// with no frame to show it, its updates measuring their text): the
+    /// label showing stays prepared, the texts measured after it go.
+    #[test]
+    fn at_rest_its_text_keeps_what_its_last_frame_drew() {
+        let services = zgx_gpu::TextServices::new();
+        let mut scene = Scene::new(400., 60.);
+        services.install(&mut scene);
+        // Long enough that none fits what a trim keeps of text not drawn.
+        let words = |word: &str| -> zgx::TextStr {
+            (0..300).map(|_| word).collect::<Vec<_>>().join(" ").into()
+        };
+        scene.append(
+            scene.root(),
+            NodeKind::Text {
+                text: words("shown"),
+                color: Color(255, 255, 255, 255),
+                font_size: 13.,
+            },
+            Style {
+                width: Some(400.),
+                height: Some(60.),
+                ..Default::default()
+            },
+        );
+        let mut raster = Raster::new(400, 60);
+        raster.share_text(services.text_system(), services.text_cache());
+        let full = [Rect::new(0., 0., 400., 60.)];
+        let _ = scene.flush();
+        raster.render(&scene, &full);
+        let shaped = || services.text_cache().borrow().bytes().0;
+        let shown = shaped();
+        assert!(shown > 0, "the label prepared as it was drawn");
+        // Measured after it, as layout measures, and drawn by no frame.
+        for word in ["one", "two", "three", "four", "five"] {
+            services.text_cache().borrow_mut().measure_plain(
+                &mut services.text_system().borrow_mut(),
+                &words(word),
+                13.,
+                &zgx::text_layout::FontStyle::default(),
+                Some(400.),
+            );
+        }
+        let grown = shaped();
+        assert!(grown > shown * 4, "the measured texts held: {grown}");
+        raster.rest();
+        let rested = shaped();
+        assert!(
+            (shown..shown + 64 * 1024).contains(&rested),
+            "the label kept, the texts measured since gone: {rested} of {grown} ({shown} the label's)"
+        );
+        // What it kept draws again as it was prepared: nothing shaped anew.
+        raster.render(&scene, &full);
+        assert_eq!(shaped(), rested);
+    }
+    /// At rest, a raster lets its canvases' rasters go; a repaint over one
+    /// rasterizes it again, drawing what it drew.
+    #[test]
+    fn at_rest_its_canvases_go_and_draw_again_as_they_were() {
+        use zgx::canvas::{Canvas, Path};
+        let mut scene = Scene::new(60., 40.);
+        let mut drawing = Canvas::new();
+        drawing.fill(
+            Path::rectangle(Rect::new(5., 5., 20., 10.)),
+            Color(250, 20, 10, 255),
+        );
+        scene.append(
+            scene.root(),
+            NodeKind::Canvas(std::sync::Arc::new(drawing)),
+            Style {
+                width: Some(60.),
+                height: Some(40.),
+                ..Default::default()
+            },
+        );
+        let full = [Rect::new(0., 0., 60., 40.)];
+        let _ = scene.flush();
+        let mut raster = Raster::new(60, 40);
+        raster.render(&scene, &full);
+        assert!(!raster.canvases.is_empty(), "its raster held as it drew");
+        let drawn = raster.pixels.clone();
+        assert_eq!(drawn[10 * 60 + 10], 0xfa140a);
+        raster.rest();
+        assert!(raster.canvases.is_empty(), "let go at rest");
+        assert_eq!(raster.pixels, drawn, "its pixels stay");
+        raster.render(&scene, &full);
+        assert_eq!(raster.pixels, drawn, "repainted as it was");
     }
 }
 

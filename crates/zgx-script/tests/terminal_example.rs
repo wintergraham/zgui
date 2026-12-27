@@ -144,6 +144,33 @@ impl App {
 }
 
 #[test]
+fn the_sidebar_toggle_sits_a_gap_past_the_window_buttons_at_any_zoom() {
+    let mut app = App::new();
+    let toggle = |app: &mut App| {
+        app.h.ui.prepare_frame();
+        let node = app.h.find("sidebar_toggle").expect("the toggle");
+        app.h.ui.scene.borrow().bounds(node).x
+    };
+    // Not reported (a standard title bar, fullscreen): where they end at 100%.
+    assert_eq!(toggle(&mut app), 83.);
+    let area = app.h.ui.signal(None);
+    let controls = app.h.ui.signal(Some(Rect::new(12., 13., 60., 14.)));
+    app.h.host.window_chrome(area, controls.clone());
+    app.settle();
+    // AppKit's traffic lights at 100% (12 in, 23 apart, 14 wide) end at 72: the same 83.
+    assert_eq!(toggle(&mut app), 83.);
+    // Zoomed to 125% they keep their size, so in the zoom's points they end
+    // nearer: the gap stays 11 points past them, not 83 from the edge.
+    controls.set(Some(Rect::new(12., 16., 48., 11.2)));
+    app.settle();
+    assert!(
+        (toggle(&mut app) - 71.).abs() < 0.01,
+        "{}",
+        toggle(&mut app)
+    );
+}
+
+#[test]
 fn panes_split_beside_and_below_and_close_back_to_one() {
     let mut app = App::new();
     let one = app.panes();
@@ -886,13 +913,7 @@ fn notes_plugin(status: &str) -> (Value, std::path::PathBuf) {
     // A directory of its own: tests run side by side, and one rewriting a
     // shared file (truncated, then written) as another loads it gave that
     // one an empty plugin, no panel.
-    static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "zterm-notes-{}-{made}-{status}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::temp_dir(&format!("zterm-notes-{status}"));
     let entry = dir.join("init.luau");
     std::fs::write(
         &entry,
@@ -918,11 +939,7 @@ fn with_notes(status: &'static str) -> App {
     App::with_host(Value::Nil, move |host| {
         host.shared("plugins", listed);
         if status == "enabled" {
-            host.set_plugins(vec![zgx_script::Plugin {
-                name: "notes".into(),
-                entry,
-                grants: vec![zgx_script::Capability::Clipboard],
-            }]);
+            host.set_scripts(vec![zgx_script::Script::file("notes", entry)]);
         }
     })
 }
@@ -1077,11 +1094,7 @@ fn a_saved_panel_pane_opens_again_without_a_shell() {
     let (listed, entry) = notes_plugin("enabled");
     let mut again = App::with_host(saved, move |host| {
         host.shared("plugins", listed);
-        host.set_plugins(vec![zgx_script::Plugin {
-            name: "notes".into(),
-            entry,
-            grants: vec![],
-        }]);
+        host.set_scripts(vec![zgx_script::Script::file("notes", entry)]);
     });
     assert_eq!(again.panes().len(), 1, "one terminal, one panel");
     let panel = again
@@ -1104,17 +1117,16 @@ fn a_saved_panel_pane_opens_again_without_a_shell() {
     );
 }
 
-/// The example plugins zterm ships (examples/terminal-plugins), as the
-/// user would allow them.
-fn example_plugin(name: &str, grants: Vec<zgx_script::Capability>) -> zgx_script::Plugin {
-    zgx_script::Plugin {
-        name: name.into(),
-        entry: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+/// One of the example plugins zterm ships (examples/terminal-plugins), as
+/// terminal.rs loads it: a script beside the app's.
+fn example_plugin(name: &str) -> zgx_script::Script {
+    zgx_script::Script::file(
+        name,
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../zgx-desktop/examples/terminal-plugins")
             .join(name)
             .join("init.luau"),
-        grants,
-    }
+    )
 }
 fn listed(id: &str, panel: &str, title: &str) -> String {
     format!(
@@ -1156,7 +1168,6 @@ async fn hn_fetch(request: zgx_script::Request) -> Result<zgx_script::Response, 
 
 #[test]
 fn the_hacker_news_plugin_navigates_within_its_pane() {
-    use zgx_script::Capability;
     let mut app = App::with_host(Value::Nil, |host| {
         host.shared(
             "plugins",
@@ -1166,10 +1177,7 @@ fn the_hacker_news_plugin_navigates_within_its_pane() {
             ))
             .unwrap(),
         );
-        host.set_plugins(vec![example_plugin(
-            "hacker-news",
-            vec![Capability::Fetch, Capability::Web],
-        )]);
+        host.set_scripts(vec![example_plugin("hacker-news")]);
         host.fetcher(hn_fetch);
     });
     app.open_panel_in_tab("panel:hacker-news/front-page");
@@ -1229,7 +1237,6 @@ fn the_hacker_news_plugin_navigates_within_its_pane() {
 fn the_editor_plugin_opens_edits_and_saves_a_picked_file() {
     use zgx::input::{Key, Modifiers};
     use zgx::platform::{FilePicker, Pending, Platform, PlatformService};
-    use zgx_script::Capability;
     struct Fake(std::path::PathBuf);
     impl Platform for Fake {
         fn clipboard_text(&self) -> Option<String> {
@@ -1247,7 +1254,7 @@ fn the_editor_plugin_opens_edits_and_saves_a_picked_file() {
             Box::pin(async move { Ok(Some(path)) })
         }
     }
-    let dir = std::env::temp_dir().join(format!("zterm-editor-{}", std::process::id()));
+    let dir = common::temp_dir("zterm-editor");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("hello.rs");
     std::fs::write(&file, "fn main() {\n}\n").unwrap();
@@ -1259,7 +1266,7 @@ fn the_editor_plugin_opens_edits_and_saves_a_picked_file() {
                 "plugins",
                 Value::from_json(&format!("[{}]", listed("editor", "editor", "Editor"))).unwrap(),
             );
-            host.set_plugins(vec![example_plugin("editor", vec![Capability::Files])]);
+            host.set_scripts(vec![example_plugin("editor")]);
         },
         move |view| zgx::compose::provide(PlatformService(fake), view),
     );
@@ -1316,26 +1323,19 @@ fn the_editor_plugin_opens_edits_and_saves_a_picked_file() {
 
 #[test]
 fn the_example_plugins_run_in_their_panels() {
-    use zgx_script::Capability;
-    let run = |grants: Vec<Capability>| {
-        App::with_host(Value::Nil, move |host| {
-            host.shared(
-                "plugins",
-                Value::from_json(&format!(
-                    "[{}, {}]",
-                    listed("notes", "notes", "Notes"),
-                    listed("hacker-news", "front-page", "Hacker News")
-                ))
-                .unwrap(),
-            );
-            host.set_plugins(vec![
-                example_plugin("notes", vec![]),
-                example_plugin("hacker-news", grants),
-            ]);
-            host.fetcher(hn_fetch);
-        })
-    };
-    let mut app = run(vec![Capability::Fetch, Capability::Web]);
+    let mut app = App::with_host(Value::Nil, |host| {
+        host.shared(
+            "plugins",
+            Value::from_json(&format!(
+                "[{}, {}]",
+                listed("notes", "notes", "Notes"),
+                listed("hacker-news", "front-page", "Hacker News")
+            ))
+            .unwrap(),
+        );
+        host.set_scripts(vec![example_plugin("notes"), example_plugin("hacker-news")]);
+        host.fetcher(hn_fetch);
+    });
     app.open_panel("panel:notes/notes");
     assert_eq!(app.h.host.error().get(), None);
     assert!(app.h.texts().iter().any(|t| t == "Notes for this pane"));
@@ -1346,22 +1346,10 @@ fn the_example_plugins_run_in_their_panels() {
         app.h.texts()
     );
     assert_eq!(app.h.host.error().get(), None);
-
-    // Not allowed the network, it cannot fetch.
-    let mut app = run(vec![Capability::Web]);
-    app.open_panel("panel:hacker-news/front-page");
-    app.settle();
-    let texts = app.h.texts();
-    assert!(
-        texts.iter().any(|t| t.starts_with("Could not load")),
-        "{texts:?}"
-    );
-    assert!(!texts.iter().any(|t| t.contains("Story")));
 }
 
 #[test]
 fn a_panel_is_where_it_was_left_after_another_tab_shows() {
-    use zgx_script::Capability;
     let fetches = std::rc::Rc::new(std::cell::Cell::new(0));
     let counted = fetches.clone();
     let mut app = App::with_host(Value::Nil, move |host| {
@@ -1373,10 +1361,7 @@ fn a_panel_is_where_it_was_left_after_another_tab_shows() {
             ))
             .unwrap(),
         );
-        host.set_plugins(vec![example_plugin(
-            "hacker-news",
-            vec![Capability::Fetch, Capability::Web],
-        )]);
+        host.set_scripts(vec![example_plugin("hacker-news")]);
         host.fetcher(move |request| {
             counted.set(counted.get() + 1);
             hn_fetch(request)
@@ -1412,7 +1397,6 @@ fn a_panel_is_where_it_was_left_after_another_tab_shows() {
 
 #[test]
 fn a_panels_bar_keeps_its_clicks_while_the_grip_shows() {
-    use zgx_script::Capability;
     let mut app = App::with_host(Value::Nil, |host| {
         host.shared(
             "plugins",
@@ -1422,10 +1406,7 @@ fn a_panels_bar_keeps_its_clicks_while_the_grip_shows() {
             ))
             .unwrap(),
         );
-        host.set_plugins(vec![example_plugin(
-            "hacker-news",
-            vec![Capability::Fetch, Capability::Web],
-        )]);
+        host.set_scripts(vec![example_plugin("hacker-news")]);
         host.fetcher(hn_fetch);
     });
     app.open_panel_in_tab("panel:hacker-news/front-page");
@@ -1464,8 +1445,11 @@ fn a_dragged_tab_is_a_small_window_of_its_panes_as_laid_out() {
         .expect("a preview follows the pointer");
     app.h.ui.prepare_frame();
     let scene = app.h.ui.scene.borrow();
-    // Its title row, then the panes' area: a box per pane.
-    let children = scene.children(preview).to_vec();
+    // In the box that carries it, its title row, then the panes' area: a
+    // box per pane.
+    let carried = scene.children(preview).to_vec();
+    assert_eq!(carried.len(), 1, "the preview alone in its box");
+    let children = scene.children(carried[0]).to_vec();
     assert_eq!(children.len(), 2, "a title and the panes");
     let boxes: Vec<_> = scene
         .children(children[1])
@@ -1523,6 +1507,10 @@ fn a_pane_dragged_by_its_grip_is_a_small_picture_of_it_below_the_pointer() {
 fn a_pane_resting_on_another_tab_springs_it_open_and_drops_among_its_panes() {
     use std::time::{Duration, Instant};
     let mut app = App::new();
+    // A delay no stall of a loaded machine reaches (the sleep stands in for
+    // one): the spring opens when the test moves past it, not before it looks.
+    let delay = Duration::from_secs(60);
+    app.h.ui.input.set_spring_delay(Some(delay));
     app.run("split_right");
     app.run("new_tab");
     // The new tab's pane, over the first tab's name (two panes): anywhere
@@ -1531,6 +1519,8 @@ fn a_pane_resting_on_another_tab_springs_it_open_and_drops_among_its_panes() {
     let first = app.tab_names()[0];
     app.press_grip(pane);
     app.drag_to((first.x + first.width / 2., first.y + first.height / 2.));
+    std::thread::sleep(Duration::from_millis(600));
+    app.settle();
     // Moving about on it does not start the delay again.
     let due = app
         .h
@@ -1544,7 +1534,7 @@ fn a_pane_resting_on_another_tab_springs_it_open_and_drops_among_its_panes() {
     // The delay passes: it flashes, then shows.
     app.h
         .ui
-        .advance_interactions(Instant::now() + Duration::from_secs(2))
+        .advance_interactions(Instant::now() + delay + Duration::from_secs(1))
         .unwrap();
     assert!(
         app.wait_until(|app| app.panes().len() == 2),

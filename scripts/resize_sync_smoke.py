@@ -64,7 +64,7 @@ def main():
         xvfb = subprocess.Popen(["Xvfb", "-r", "-noreset", "-displayfd", "1", "-screen", "0", "1280x900x24", "-ac"], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         processes.append(xvfb)
-        if not select.select([xvfb.stdout], [], [], 10)[0]:
+        if not select.select([xvfb.stdout], [], [], 30)[0]:
             raise RuntimeError("Xvfb startup timed out")
         env["DISPLAY"] = ":" + xvfb.stdout.readline().strip()
         processes.append(subprocess.Popen(["openbox"], env=env, stdout=subprocess.DEVNULL,
@@ -105,7 +105,17 @@ def main():
         steps = 12
         for step in range(1, steps + 1):
             run("xdotool", "mousemove", start[0] + step * 15, start[1] + step * 10)
-            time.sleep(.04)
+            # Openbox holds a move back while it waits for the window's
+            # answer to its last request, and sends the moves held as one:
+            # on a loaded runner 12 moves 40 ms apart made 8 requests. So
+            # each step waits for its answer (the first move starts the
+            # resize, the second makes request 1). Not 2 s: Openbox 3.6
+            # leaves its 2 s sync timeout armed after an answer, and a move
+            # after it finds Openbox waiting again, for 8 s more (a GTK 3
+            # window as well as zgx's, Dec 2026).
+            deadline = time.monotonic() + 1.5
+            while (counter_value(env["DISPLAY"], counter) or 0) < step - 1 and time.monotonic() < deadline:
+                time.sleep(.01)
         run("xdotool", "mouseup", 3, "keyup", "alt")
         time.sleep(.5)
         checks["counter after"] = counter_value(env["DISPLAY"], counter)

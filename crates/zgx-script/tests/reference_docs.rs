@@ -3,13 +3,13 @@
 //! block is a script: it loads headless with no error, runs a few frames,
 //! and passes `zgx check` in strict mode when luau-lsp is installed.
 //! Blocks that start with `-- file: <path>` (and ```json file=.luaurc
-//! blocks) are one project per page, its entry `app.luau` (with `plugins/`
-//! loaded as plugins).
+//! blocks) are one project per page, its entry `app.luau` (with each file
+//! or folder in `scripts/` loaded beside it).
 mod common;
 
 use common::Harness;
 use std::path::{Path, PathBuf};
-use zgx_script::ScriptHost;
+use zgx_script::{Script, ScriptHost};
 
 const DOCS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/reference");
 
@@ -45,6 +45,9 @@ fn examples() -> Vec<Example> {
     ] {
         pages.push(Path::new(DOCS).join(page));
     }
+    // 3D scenes are the `scene3d` feature's.
+    #[cfg(not(feature = "scene3d"))]
+    pages.retain(|p| p.file_name() != Some(std::ffi::OsStr::new("3d.md")));
     // `ZGX_REFERENCE_PAGE=text.md` runs one page's.
     if let Some(only) = zgx::env::var_os("ZGX_REFERENCE_PAGE") {
         pages.retain(|p| p.file_name() == Some(only.as_os_str()));
@@ -82,14 +85,18 @@ fn examples() -> Vec<Example> {
             }
             match code.strip_prefix("-- file: ") {
                 Some(rest) => {
-                    let (path, body) = rest.split_once('\n').unwrap();
-                    project
-                        .get_or_insert_with(|| Example {
-                            at: at.clone(),
-                            files: Vec::new(),
-                        })
-                        .files
-                        .push((path.trim().to_owned(), body.to_owned()));
+                    let example = project.get_or_insert_with(|| Example {
+                        at: at.clone(),
+                        files: Vec::new(),
+                    });
+                    // A block may hold several files, each from its own
+                    // `-- file:` line.
+                    for file in rest.split("\n-- file: ") {
+                        let (path, body) = file.split_once('\n').unwrap_or((file, ""));
+                        example
+                            .files
+                            .push((path.trim().to_owned(), body.to_owned()));
+                    }
                 }
                 None => out.push(Example {
                     at,
@@ -114,6 +121,27 @@ fn write(example: &Example, root: &Path) -> PathBuf {
     dir
 }
 
+/// The scripts in `dir`, a page's `scripts/`: each `.luau` file, and each
+/// folder by its `init.luau`, named by its file's stem or the folder's name.
+fn scripts(dir: &Path) -> Vec<Script> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.map(|e| e.unwrap().path()).collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let name = path.file_stem()?.to_string_lossy().into_owned();
+            if path.is_dir() {
+                let entry = path.join("init.luau");
+                return entry.is_file().then(|| Script::file(name, entry));
+            }
+            (path.extension()? == "luau").then(|| Script::file(name, path))
+        })
+        .collect()
+}
+
 #[test]
 fn reference_examples_run_and_type_check() {
     let examples = examples();
@@ -123,25 +151,23 @@ fn reference_examples_run_and_type_check() {
         "found {} examples",
         examples.len()
     );
-    let root = std::env::temp_dir().join(format!("zgx-reference-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = common::temp_dir("reference");
     let mut dirs = Vec::new();
     for example in &examples {
         eprintln!("{}: {} file(s)", example.at, example.files.len());
         let dir = write(example, &root);
-        let (app, plugins) = (dir.join("app.luau"), dir.join("plugins"));
+        let app = dir.join("app.luau");
         assert!(app.is_file(), "{}: no app.luau", example.at);
+        // Each file or folder (its `init.luau`) in `scripts/` loads beside
+        // the app, by its name: one that fails to load is the host's error.
+        let scripts = scripts(&dir.join("scripts"));
         let h = Harness::new(move |runtime| {
             let host = ScriptHost::new(runtime, app);
             // What the examples ask of their host.
             host.action("save", |_| {});
             host.shared("user", "Ada");
-            host.expose_shared("user", None);
-            if plugins.is_dir() {
-                host.plugins(plugins)
-            } else {
-                host
-            }
+            host.set_scripts(scripts);
+            host
         });
         for _ in 0..10 {
             h.frame();

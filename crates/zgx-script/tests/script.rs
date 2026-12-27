@@ -79,7 +79,7 @@ fn template_text_and_handlers_update_rust_state() {
 }
 
 fn temp_script(name: &str, code: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("zgx-script-{}-{name}", std::process::id()));
+    let dir = common::temp_dir(&format!("script-{name}"));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("app.luau");
     std::fs::write(&path, code).unwrap();
@@ -154,11 +154,19 @@ fn hot_reload_keeps_state_and_a_failed_reload_keeps_the_interface() {
 fn runaway_scripts_hit_their_time_budget() {
     let runtime = Runtime::new();
     let limits = Limits {
-        load: Duration::from_millis(30),
+        load: Some(Duration::from_millis(30)),
         ..Limits::default()
     };
     // A bare loop, one in a coroutine, and one calling the host: each is
-    // stopped once its budget runs out, not long after.
+    // stopped once its budget runs out, not long after. Bounded by the CPU
+    // time as the budget counts it: a shared CI machine can stall the thread
+    // for longer than the bound in wall time (it then spends nothing, and
+    // the script runs on as it resumes), while a watchdog waking late leaves
+    // the script spinning, which this sees. Not by all the CPU the call took:
+    // the budget stops runaway scripts, not the updates they cause, and a
+    // loop of state writes spends much of its time off the clock (47 ms in
+    // all on Linux; on Windows 47 to 172 ms, by where its 15.6 ms ticks fall,
+    // for the same three ticks counted).
     for code in [
         "while true do end",
         "coroutine.wrap(function() while true do end end)()",
@@ -166,24 +174,37 @@ fn runaway_scripts_hit_their_time_budget() {
         "while true do pcall(function() while true do end end) end",
     ] {
         let host = ScriptHost::inline(&runtime, "spin", code).limits(limits);
-        let started = Instant::now();
+        let (started, cpu) = (Instant::now(), zgx_script::thread_cpu_time());
         let error = host.reload().unwrap_err();
         assert!(error.contains("time budget"), "{code}: {error}");
-        let spent = started.elapsed();
+        let (wall, spent) = (started.elapsed(), zgx_script::thread_cpu_time() - cpu);
+        let stop = zgx_script::last_budget_stop().expect("a call stopped for its time");
+        // 30 ms, and what loading the script takes in a debug build: about
+        // 33 ms on a quiet machine.
         assert!(
-            spent < Duration::from_millis(500),
-            "{code}: stopped after {spent:?}"
+            stop.cpu < Duration::from_millis(150),
+            "{code}: stopped after {:?} of its budget's CPU ({spent:?} of CPU in all, \
+             {wall:?} wall); {stop:?}",
+            stop.cpu
         );
     }
 
     // A handler that spins is stopped too, and the interface keeps running.
-    let mut h = Harness::inline(
-        r#"local n = ui.state("n", 0)
-        return ui.column {
-            ui.button { id = "spin", w = 80, h = 30, on_click = function() n:set(1); while true do end end },
-            ui.text { "{n}", id = "n" },
-        }"#,
-    );
+    let mut h = Harness::new(|runtime| {
+        ScriptHost::inline(
+            runtime,
+            "app",
+            r#"local n = ui.state("n", 0)
+            return ui.column {
+                ui.button { id = "spin", w = 80, h = 30, on_click = function() n:set(1); while true do end end },
+                ui.text { "{n}", id = "n" },
+            }"#,
+        )
+        .limits(Limits {
+            call: Some(Duration::from_millis(30)),
+            ..Limits::default()
+        })
+    });
     h.click("spin");
     let error = h.host.error().get().unwrap();
     assert!(error.contains("time budget"), "{error}");
@@ -191,6 +212,7 @@ fn runaway_scripts_hit_their_time_budget() {
 }
 
 #[test]
+<<<<<<< HEAD
 fn a_slow_host_action_is_off_the_handlers_clock() {
     // The app's work isn't the script's: a handler goes on after an action
     // that took longer than its whole budget.
@@ -218,26 +240,107 @@ fn a_slow_host_action_is_off_the_handlers_clock() {
     h.click("send");
     assert_eq!(h.host.error().get(), None);
     assert_eq!(h.text("draft"), "cleared");
+||||||| d919995ea
+=======
+fn slow_calls_and_large_heaps_do_not_crash_scenes_under_default_or_app_budgets() {
+    // Under default limits and `Limits::app_budgets()`, neither a call taking
+    // longer than the old 50 ms budget nor a heap past 40 MB aborts the scene.
+    let code = r#"
+        local done = ui.state("done", 0)
+        local cpu = function() return ui.call_sync("cpu") end
+        local function spin_ms(ms)
+            local start = cpu()
+            while (cpu() - start) * 1000 < ms do end
+        end
+        local big = string.rep("x", 40 * 1024 * 1024)
+        spin_ms(80)
+        return ui.column {
+            ui.button { id = "work", w = 80, h = 30, on_click = function()
+                spin_ms(80)
+                done:set(#big)
+            end },
+            ui.text { "{done}", id = "done" },
+        }
+    "#;
+    for limits in [Limits::default(), Limits::app_budgets()] {
+        let mut h = Harness::new(move |runtime| {
+            let host = ScriptHost::inline(runtime, "app", code).limits(limits);
+            host.function("cpu", |_| {
+                Value::Num(zgx_script::thread_cpu_time().as_secs_f64())
+            });
+            host
+        });
+        assert_eq!(h.host.error().get(), None, "slow load completes");
+        h.click("work");
+        assert_eq!(h.host.error().get(), None, "slow call completes");
+        assert_eq!(h.text("done"), (40 * 1024 * 1024).to_string());
+    }
+
+    // Explicit opt-in time budgets still stop the same slow handler.
+    let mut limited = Harness::new(move |runtime| {
+        let host = ScriptHost::inline(runtime, "app", code).limits(Limits {
+            call: Some(Duration::from_millis(20)),
+            ..Limits::default()
+        });
+        host.function("cpu", |_| {
+            Value::Num(zgx_script::thread_cpu_time().as_secs_f64())
+        });
+        host
+    });
+    assert_eq!(limited.host.error().get(), None, "load is unbounded");
+    limited.click("work");
+    let error = limited.host.error().get().unwrap_or_default();
+    assert!(error.contains("time budget"), "{error}");
+>>>>>>> v0.4.1
 }
 
 #[test]
 fn a_script_short_of_its_budget_is_never_stopped() {
     // Budgets start from a CPU reading up to 1 ms old, so a script is
-    // stopped up to 1 ms short of its budget at most: one running 5 ms
-    // short finishes, every time.
+    // stopped up to 1 ms short of its budget at most: one whose load uses
+    // 2 ms less CPU than its budget finishes, every time. The budget counts
+    // the whole load's CPU, not only the script's loop, and an unoptimized
+    // build on a busy machine spends milliseconds of it outside the loop:
+    // so the load is first measured with no spin (the most any round has
+    // taken), and the script spins on the thread's CPU clock, not
+    // `os.clock`'s wall, for the rest of the budget less 2 ms.
     let runtime = Runtime::new();
+    let budget = Duration::from_millis(30);
     let limits = Limits {
-        load: Duration::from_millis(30),
+        load: Some(budget),
         ..Limits::default()
     };
+    let mut overhead = Duration::ZERO;
     for _ in 0..10 {
+        let spin = Rc::new(std::cell::Cell::new(0.));
         let host = ScriptHost::inline(
             &runtime,
             "busy",
-            "local start = os.clock() while os.clock() - start < 0.025 do end return ui.text { 'done' }",
+            "local cpu = function() return ui.call_sync('cpu') end \
+             local start, spin = cpu(), ui.call_sync('spin') \
+             while cpu() - start < spin do end \
+             return ui.text { 'done' }",
         )
         .limits(limits);
-        host.reload().expect("25 ms of a 30 ms budget");
+        host.function("cpu", |_| {
+            Value::Num(zgx_script::thread_cpu_time().as_secs_f64())
+        });
+        host.function("spin", {
+            let spin = spin.clone();
+            move |_| Value::Num(spin.get())
+        });
+        host.reload().expect("a load with no spin");
+        let started = zgx_script::thread_cpu_time();
+        host.reload().expect("a load with no spin");
+        overhead = overhead.max(zgx_script::thread_cpu_time() - started);
+        let short = budget
+            .checked_sub(overhead + Duration::from_millis(2))
+            .filter(|spun| *spun >= Duration::from_millis(10))
+            .unwrap_or_else(|| panic!("a load takes {overhead:?} of a {budget:?} budget"));
+        spin.set(short.as_secs_f64());
+        host.reload().unwrap_or_else(|error| {
+            panic!("{short:?} spun, {overhead:?} more to load, of a {budget:?} budget: {error}")
+        });
     }
 }
 
@@ -248,7 +351,7 @@ fn what_a_selection_lays_out_again_is_not_the_scripts_to_pay_for() {
     // editor's work, as typing there would be, not the handler's (the code
     // editor's Replace All selected all of 100,000 lines and was stopped).
     let limits = Limits {
-        call: Duration::from_millis(20),
+        call: Some(Duration::from_millis(20)),
         ..Limits::default()
     };
     let mut h = Harness::new(|runtime| {
@@ -344,8 +447,8 @@ fn garbage_from_builtins_is_collected_before_the_memory_limit() {
     // the VM with garbage until the limit failed the script (40 KB a turn,
     // 10 MB here).
     let limits = Limits {
-        memory: 4 << 20,
-        load: Duration::from_secs(20),
+        memory: Some(4 << 20),
+        load: Some(Duration::from_secs(20)),
         ..Limits::default()
     };
     let runtime = Runtime::new();
@@ -386,8 +489,8 @@ fn copies_of_state_meet_the_memory_limit() {
     // memory error.
     let runtime = Runtime::new();
     let limits = Limits {
-        memory: 4 << 20,
-        load: Duration::from_secs(20),
+        memory: Some(4 << 20),
+        load: Some(Duration::from_secs(20)),
         ..Limits::default()
     };
     let host = ScriptHost::inline(
@@ -414,8 +517,8 @@ fn a_script_keeping_nodes_meets_the_memory_limit() {
     // fails at the limit, not past it.
     let runtime = Runtime::new();
     let limits = Limits {
-        memory: 4 << 20,
-        load: Duration::from_secs(20),
+        memory: Some(4 << 20),
+        load: Some(Duration::from_secs(20)),
         ..Limits::default()
     };
     let host = ScriptHost::inline(
@@ -511,20 +614,18 @@ fn springs_settle_on_their_target() {
 }
 
 #[test]
-fn plugins_contribute_to_slots_and_read_shared_state() {
+fn scripts_beside_the_root_contribute_to_slots_and_read_shared_state() {
     let mut h = Harness::new(|runtime| {
         let host = ScriptHost::inline(
             runtime,
             "app",
             r#"return ui.column { ui.text { "app", id = "app" }, ui.slot("toolbar", { id = "toolbar" }) }"#,
-        )
-        .plugin(
+        );
+        host.set_scripts(vec![zgx_script::Script::code(
             "greeter",
             r#"ui.contribute("toolbar", ui.text { "Hello, {user}", id = "greeting" })"#,
-        );
+        )]);
         host.shared("user", "Ada");
-        // Plugins reach the shared state the app exposes to them.
-        host.expose_shared("user", None);
         host
     });
     assert_eq!(h.text("greeting"), "Hello, Ada");
@@ -532,7 +633,7 @@ fn plugins_contribute_to_slots_and_read_shared_state() {
     assert_eq!(
         h.text("greeting"),
         "Hello, Grace",
-        "Rust writes reach plugin templates"
+        "Rust writes reach the other script's templates"
     );
 }
 
@@ -569,19 +670,16 @@ fn host_actions_and_lists() {
 fn the_hot_reload_example_loads() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hot_reload");
     let mut h = Harness::new(|runtime| {
-        let host = ScriptHost::new(runtime, dir.join("app.luau")).plugins(dir.join("plugins"));
+        let host = ScriptHost::new(runtime, dir.join("app.luau"))
+            .scripts_in(dir.join("plugins"), Limits::default());
         host.shared("window", "820×560");
-        // What hot_reload.rs exposes to its plugins.
-        host.expose_shared("window", None);
-        host.expose_shared("count", None);
-        host.expose_action("quit", None);
         host
     });
     assert_eq!(h.host.error().get(), None);
     assert!(h.find("missing").is_none());
     assert!(
         h.ui.scene.borrow().len() > 40,
-        "the app and both plugins mounted"
+        "the app and both scripts beside it mounted"
     );
 }
 
@@ -649,7 +747,7 @@ fn on_press_runs_on_pointer_down_before_release() {
 
 #[test]
 fn scripts_require_modules_and_reload_when_they_change() {
-    let dir = std::env::temp_dir().join(format!("zgx-require-{}", std::process::id()));
+    let dir = common::temp_dir("require");
     std::fs::create_dir_all(dir.join("lib")).unwrap();
     std::fs::write(dir.join("lib/theme.luau"), r#"return { label = "first" }"#).unwrap();
     std::fs::write(
@@ -727,8 +825,7 @@ fn a_loaded_require_keeps_its_resolution_until_reload() {
 
 #[test]
 fn modules_resolve_like_luau_and_keep_their_own_state() {
-    let dir = std::env::temp_dir().join(format!("zgx-modules-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = common::temp_dir("modules");
     std::fs::create_dir_all(dir.join("ui/components")).unwrap();
     std::fs::create_dir_all(dir.join("ui/lib")).unwrap();
     let write = |path: &str, code: &str| std::fs::write(dir.join(path), code).unwrap();
@@ -785,8 +882,7 @@ fn modules_resolve_like_luau_and_keep_their_own_state() {
 
 #[test]
 fn text_templates_in_a_module_name_its_own_state() {
-    let dir = std::env::temp_dir().join(format!("zgx-module-templates-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = common::temp_dir("module-templates");
     std::fs::create_dir_all(dir.join("ui")).unwrap();
     let write = |path: &str, code: &str| std::fs::write(dir.join(path), code).unwrap();
     // The module's `count` is its own (`ui/counter.luau::count`); its

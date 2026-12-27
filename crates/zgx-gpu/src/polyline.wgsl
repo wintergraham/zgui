@@ -64,8 +64,83 @@ fn zgx_seek(first:u32, count:u32, x:f32)->u32 {
  }
  return lo;
 }
+// The signed distance to a box (x, y, width, height) with these corners
+// (top-left, top-right, bottom-right, bottom-left).
+fn zgx_round_box(p:vec2<f32>, box:vec4<f32>, corners:vec4<f32>)->f32 {
+ let q0=p-(box.xy+box.zw*.5);
+ let r=select(select(corners.w,corners.z,q0.x>0.),select(corners.x,corners.y,q0.x>0.),q0.y<0.);
+ let q=abs(q0)-box.zw*.5+vec2(r);
+ return length(max(q,vec2(0.)))+min(max(q.x,q.y),0.)-r;
+}
+// erf, as draw.wgsl's box shadow works it out.
+fn zgx_erf(x:f32)->f32 {
+ let x2=x*x;
+ return sign(x)*sqrt(1.-exp(-x2*(1.27323954+.147*x2)/(1.+.147*x2)));
+}
+// What of the span from `lo` to `hi` a Gaussian about `p` covers, `k` one
+// over its sigma·√2.
+fn zgx_span(p:f32, lo:f32, hi:f32, k:f32)->f32 {
+ return .5*(zgx_erf((hi-p)*k)-zgx_erf((lo-p)*k));
+}
+// What of the rounded `hole`'s band of rows along its top (`top`) or its
+// foot, rounded by `corners` (left, right), a Gaussian about `p` covers:
+// each row's span across, cut in by the corners' arcs, blurred exactly; the
+// rows within three sigmas of `p` sampled, each weighted by the Gaussian,
+// evenly round the larger arc (a row's span changes as the square root of
+// its distance in from the edge, which evenly spaced rows sample poorly).
+fn zgx_band(p:vec2<f32>, hole:vec4<f32>, top:bool, corners:vec2<f32>, k:f32)->f32 {
+ let radius=max(corners.x,corners.y);
+ if radius<=0. {return 0.;}
+ let edge=select(hole.y+hole.w,hole.y,top);
+ let reach=2.12132034/k;
+ // Those rows, as distances in from the edge.
+ let near=clamp(select(edge-p.y-reach,p.y-reach-edge,top),0.,radius);
+ let far=clamp(select(edge-p.y+reach,p.y+reach-edge,top),0.,radius);
+ if far<=near {return 0.;}
+ let first=acos(1.-near/radius); let step=(acos(1.-far/radius)-first)/8.;
+ var covered=0.;
+ for (var i=0u; i<8u; i++) {
+  let angle=first+(f32(i)+.5)*step;
+  let in_from_edge=radius*(1.-cos(angle));
+  // (None past a corner's own radius: the band is the larger's.)
+  let into=max(corners-vec2(in_from_edge),vec2(0.));
+  let cut=corners-sqrt(max(corners*corners-into*into,vec2(0.)));
+  let t=(select(edge-in_from_edge,edge+in_from_edge,top)-p.y)*k;
+  covered+=exp(-t*t)*sin(angle)*zgx_span(p.x,hole.x+cut.x,hole.x+hole.z-cut.y,k);
+ }
+ return covered*radius*step*k*.56418958;
+}
+// A blurred inset shadow (`shape.x` 2): over the box `fade`, cut to its
+// corners `border`, what the box less itself (moved by the first point,
+// shrunk by the second's y) leaves, blurred by the second's x: one less the
+// hole blurred, as Chrome blurs its shape. Its rows between the corners
+// blur exactly (a square hole's all of them: a product of two spans, so a
+// corner's pixel has both sides' shadow); its rounded corners' rows are
+// sampled (`zgx_band`). The hole's distance alone gave a pixel near a
+// corner only its nearer side's. Sharp ones draw as rings; only these come
+// here.
+fn zgx_inset(v:Out)->vec4<f32> {
+ let p=v.position.xy/viewport.z;
+ let first=u32(v.mask.y)-1u;
+ let offset=points[first]; let sigma=points[first+1u].x; let spread=points[first+1u].y;
+ let hole=vec4(v.fade.xy+offset+vec2(spread),max(v.fade.zw-vec2(spread*2.),vec2(0.)));
+ // Top left, top right, bottom right, bottom left; none past the middle.
+ let r=min(max(v.border-vec4(spread),vec4(0.)),vec4(min(hole.z,hole.w)*.5));
+ let k=1./(max(sigma,1e-4)*1.41421356);
+ let a=hole.y+max(r.x,r.y); let b=hole.y+hole.w-max(r.z,r.w);
+ var covered=select(0.,zgx_span(p.x,hole.x,hole.x+hole.z,k)*zgx_span(p.y,a,b,k),b>a);
+ covered+=zgx_band(p,hole,true,r.xy,k);
+ covered+=zgx_band(p,hole,false,r.wz,k);
+ let aa=max(1./viewport.z,.5);
+ let cover=clamp(.5-zgx_round_box(p,v.fade,v.border)/aa,0.,1.);
+ var color=vec4(v.color.rgb*v.color.a,v.color.a)*clamp(1.-covered,0.,1.)*cover;
+ if v.mask.x>.5 {color*=region(v.mask.x,v.position.xy);}
+ return tinted(v.mask.x,color);
+}
 fn zgx_polyline(input:Out)->vec4<f32> {
  let v=input;
+ if v.shape.x>1.5 {return zgx_inset(v);}
+ if v.shape.x>.5 {return zgx_area(v);}
  let p=v.position.xy/viewport.z;
  let first=u32(v.mask.y)-1u; let count=u32(v.mask.z);
  let h=v.border.x; let cap=v.border.y; let join=v.border.z; let limit=v.border.w;

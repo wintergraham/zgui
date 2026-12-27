@@ -112,10 +112,16 @@ fn themes_extend_and_fall_back_to_their_type() {
     themes.register(Theme::new("test-base", ThemeKind::Dark).with(tok::RADIUS_MD, 3.));
     assert_eq!(themes.number(tok::RADIUS_MD), 3.);
     assert!(themes.set("no-such-theme").is_err());
-    // Every built-in theme defines every standard token.
+    // Every built-in theme defines every standard token but those unset
+    // unless a theme sets them.
     for name in [DARK, LIGHT] {
         themes.set(name).unwrap();
         for (id, token, _) in zgx::theme::standard() {
+            if zgx::theme::standard_unset(id) {
+                assert!(!themes.root().is_defined(id), "{name} sets {token}");
+                assert_eq!(themes.root().get_untracked(id), TokenValue::Unset);
+                continue;
+            }
             assert!(themes.root().is_defined(id), "{name} lacks {token}");
             assert_ne!(
                 themes.root().get_untracked(id),
@@ -136,6 +142,112 @@ fn the_built_in_themes_answer_to_their_names_from_before_the_rename() {
     themes.set("test-old-base").unwrap();
     assert_eq!(themes.color(tok::BACKGROUND), Color(16, 20, 28, 255));
     assert!(themes.theme("zgui-dark").is_some()); // rename-to-zgx: keep
+}
+
+/// Tokens declared at once are what declaring each in order makes them, in
+/// any theme, and the tokens are evaluated once.
+#[test]
+fn tokens_declared_at_once_are_those_declared_in_order() {
+    use zgx::theme::TokenInput;
+    let name = |name: &str| token(&format!("test.once.{name}"));
+    let parse = |text: &str| TokenInput::parse(text).unwrap();
+    let declared = || {
+        vec![
+            (name("reads.later"), parse("{test.once.later}")),
+            (name("twice"), parse("#111111")),
+            (name("deep.in.names"), TokenInput::from(3.)),
+            (name("twice"), parse("{surface.raised}")),
+            (name("again"), parse("#222222")),
+            (name("again"), parse("#222222")),
+            (name("mixed"), parse("alpha({test.once.twice}, 0.5)")),
+            (name("later"), parse("#abcdef")),
+            (name("loops"), parse("{test.once.looped}")),
+            (name("looped"), parse("{test.once.loops}")),
+            // Themed tokens, declared over.
+            (tok::ACCENT.into(), parse("#010203")),
+        ]
+    };
+    let (in_order, at_once) = (Runtime::new(), Runtime::new());
+    let (one, all) = (Themes::of(&in_order), Themes::of(&at_once));
+    let values = |themes: &Themes| {
+        let names = themes.token_names();
+        names
+            .iter()
+            .map(|name| (name.to_string(), format!("{:?}", themes.get(token(name)))))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values(&one), values(&all));
+    let (was_one, was_all) = (one.revision(), all.revision());
+    for (id, input) in declared() {
+        one.declare(id, input);
+    }
+    all.declare_inputs(declared());
+    assert_eq!(values(&one), values(&all));
+    assert!(values(&all).iter().any(|(name, value)| {
+        name == "test.once.reads.later" && value.contains("171, 205, 239")
+    }));
+    assert!(one.revision() - was_one > 5, "evaluated at each");
+    assert_eq!(all.revision() - was_all, 1, "evaluated once");
+    // Again, nothing changes; none at all is nothing.
+    all.declare_inputs(declared().into_iter().skip(7).take(1));
+    all.declare_inputs([]);
+    assert_eq!(all.revision() - was_all, 1);
+    // Another theme, one that sets a declared token, and one swapped for
+    // another of its name.
+    for themes in [&one, &all] {
+        themes.set(LIGHT).unwrap();
+    }
+    assert_eq!(values(&one), values(&all), "in the light theme");
+    for accent in ["#123456", "#654321"] {
+        for themes in [&one, &all] {
+            themes.register(
+                Theme::from_json(&format!(
+                    r##"{{ "name": "test-once", "type": "dark", "tokens": {{ "test.once.later": "{accent}" }} }}"##,
+                ))
+                .unwrap(),
+            );
+            themes.set("test-once").unwrap();
+        }
+        assert_eq!(values(&one), values(&all), "{accent}");
+    }
+}
+
+/// What reads tokens runs once for a call that declares several, seeing all
+/// of them declared; declared in order, it ran at each, some not declared yet.
+/// The end is the same.
+#[test]
+fn what_reads_tokens_sees_those_declared_at_once_together() {
+    use std::{cell::RefCell, rc::Rc};
+    use zgx::theme::TokenInput;
+    let parse = |text: &str| TokenInput::parse(text).unwrap();
+    let (a, b) = (token("test.together.a"), token("test.together.b"));
+    let seen = |at_once: bool| {
+        let runtime = Runtime::new();
+        let themes = Themes::of(&runtime);
+        let seen: Rc<RefCell<Vec<(TokenValue, TokenValue)>>> = Rc::default();
+        let (reads, log) = (themes.clone(), seen.clone());
+        let _effect = runtime.effect(move || {
+            log.borrow_mut().push((reads.get(a), reads.get(b)));
+        });
+        let declared = [(a, parse("#0000ff")), (b, parse("{test.together.a}"))];
+        match at_once {
+            true => themes.declare_inputs(declared),
+            false => declared
+                .into_iter()
+                .for_each(|(id, input)| themes.declare(id, input)),
+        }
+        seen.take()
+    };
+    let (unset, blue) = (
+        || TokenValue::Unset,
+        || TokenValue::Color(Color(0, 0, 255, 255)),
+    );
+    assert_eq!(seen(true), [(unset(), unset()), (blue(), blue())]);
+    assert_eq!(
+        seen(false),
+        [(unset(), unset()), (blue(), unset()), (blue(), blue())],
+        "one by one, as it was"
+    );
 }
 
 #[test]
@@ -517,6 +629,17 @@ fn vscode_themes_import_onto_tokens() {
     assert_eq!(hex(tok::SURFACE_BASE), "#181818", "sideBar.background");
     assert_eq!(hex(tok::INPUT_BG), "#313131", "input.background");
     assert_eq!(hex(tok::DANGER), "#f85149", "errorForeground");
+    // Its terminal colours, where it names them; the rest stay unset (the
+    // terminal's own).
+    assert_eq!(
+        hex(tok::TERMINAL_FOREGROUND),
+        "#cccccc",
+        "terminal.foreground"
+    );
+    assert_eq!(
+        themes.root().get_untracked(tok::TERMINAL_ANSI_1),
+        TokenValue::Unset
+    );
     // A colour it clears (`button.secondaryBackground: #00000000`) leaves
     // the button to the next candidate: the raised surface.
     assert_eq!(
@@ -535,6 +658,11 @@ fn vscode_themes_import_onto_tokens() {
         hex(tok::SELECTION_ITEM),
         "#e8e8e8",
         "list.activeSelectionBackground"
+    );
+    assert_eq!(
+        hex(tok::TERMINAL_CURSOR),
+        "#005fb8",
+        "terminalCursor.foreground"
     );
     // What VS Code has no colour for comes from zgx's theme of its type.
     assert_eq!(themes.number(tok::RADIUS_MD), 6.);
@@ -647,11 +775,18 @@ fn the_system_text_size_scales_font_tokens_whichever_theme_sets_them() {
     ui.theme().set_system_text_scale(1.5);
     assert_eq!(size(&ui), base * 1.5);
     assert_eq!(line(&ui), base_line * 1.5);
+    // A control grows to hold a body line and its padding, never shrinks.
+    let control = |ui: &Ui| ui.theme().root().number_untracked(tok::CONTROL_HEIGHT);
+    assert_eq!(control(&ui), (base * 1.5 * 1.4).ceil() + 12.);
     // Spacing is not text.
     let space = ui.theme().root().number_untracked(tok::SPACE_3);
     ui.theme().set_system_text_scale(1.);
     assert_eq!(ui.theme().root().number_untracked(tok::SPACE_3), space);
     assert_eq!(size(&ui), base);
+    assert_eq!(control(&ui), 36., "the theme's");
+    ui.theme().set_system_text_scale(0.8);
+    assert_eq!(control(&ui), 36., "never below the theme's");
+    ui.theme().set_system_text_scale(1.);
     // An app theme's own sizes scale too.
     ui.theme().register(
         Theme::new("test-large", ThemeKind::Dark)
@@ -678,4 +813,86 @@ fn a_scope_with_fixed_text_sizes_keeps_them_under_the_system_text_size() {
     // A terminal's grid: its own sizes, and its children's.
     assert_eq!(fixed.number_untracked(tok::FONT_SIZE_MD), base);
     assert_eq!(nested.number_untracked(tok::FONT_SIZE_MD), base);
+}
+
+#[test]
+fn a_scopes_font_family_restyles_the_text_in_it() {
+    use zgx::text_layout::FontFamily;
+    let mut ui = Ui::new(400., 400.);
+    let sans = ui.signal(None::<&'static str>);
+    let mono = ui.signal(None::<&'static str>);
+    let (read_sans, read_mono) = (sans.clone(), mono.clone());
+    let handle = ui.mount(theme_scope_with(
+        move || {
+            let mut over = ThemeOverride::new();
+            if let Some(name) = read_sans.get() {
+                over = over.with(tok::FONT_SANS, FontFamily::from(name));
+            }
+            if let Some(name) = read_mono.get() {
+                over = over.with(tok::FONT_MONO, FontFamily::from(name));
+            }
+            over
+        },
+        column()
+            .child(text("Body").id("body"))
+            .child(text("Code").id("code").font_family(tok::FONT_MONO)),
+    ));
+    ui.scene.borrow_mut().flush();
+    let family = |ui: &Ui, id: &str| {
+        ui.scene
+            .borrow()
+            .font(handle.find(id).unwrap())
+            .family
+            .clone()
+    };
+    let (body, code) = (family(&ui, "body"), family(&ui, "code"));
+    sans.set(Some("Chosen Sans"));
+    ui.prepare_frame();
+    assert_eq!(
+        family(&ui, "body"),
+        FontFamily::from("Chosen Sans"),
+        "inherited text"
+    );
+    assert_eq!(family(&ui, "code"), code);
+    mono.set(Some("Chosen Mono"));
+    ui.prepare_frame();
+    assert_eq!(
+        family(&ui, "code"),
+        FontFamily::from("Chosen Mono"),
+        "text in a font token"
+    );
+    sans.set(None);
+    mono.set(None);
+    ui.prepare_frame();
+    assert_eq!(family(&ui, "body"), body);
+    assert_eq!(family(&ui, "code"), code);
+}
+
+#[test]
+fn a_font_token_given_a_name_where_its_kind_isnt_known_is_that_family() {
+    use zgx::{text_layout::FontFamily, theme::TokenInput};
+    let mut ui = Ui::new(400., 400.);
+    // As a script's `theme = { ["font.mono"] = … }` parses it: text, which
+    // a font token takes as a CSS family list.
+    let handle = ui.mount(theme_scope(
+        ThemeOverride::new()
+            .with(tok::FONT_SANS, TokenInput::parse("Chosen Sans").unwrap())
+            .with(
+                tok::FONT_MONO,
+                TokenInput::parse("\"3270 Mono\", monospace").unwrap(),
+            ),
+        column()
+            .child(text("Body").id("body"))
+            .child(text("Code").id("code").font_family(tok::FONT_MONO)),
+    ));
+    ui.scene.borrow_mut().flush();
+    let family = |id: &str| {
+        ui.scene
+            .borrow()
+            .font(handle.find(id).unwrap())
+            .family
+            .clone()
+    };
+    assert_eq!(family("body"), FontFamily::from("Chosen Sans"));
+    assert_eq!(family("code"), FontFamily::from("3270 Mono"));
 }

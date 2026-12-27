@@ -45,10 +45,12 @@ pub static SCROLL_COPY: Switch = Switch::new(
     "scrolls copy what is drawn and paint the strip scrolled in; off, they repaint the view",
 );
 /// Steady frames hand over at a set point before a refresh (macOS's refresh
-/// grid and its latch); off, at once, as the display link's own frames do.
+/// grid and its latch), and on Windows clear of the compositor's latch
+/// (`frame_source::latch_wait`); off, at once, as the display link's own
+/// frames do.
 pub static REFRESH_GRID: Switch = Switch::new(
     "refresh_grid",
-    "steady frames present at a set point before a refresh (macOS); off, as soon as drawn",
+    "steady frames present at a set point before a refresh (macOS), or clear of the compositor's latch (Windows); off, as soon as drawn",
 );
 /// A frame paints only what changed (its damage); off, the whole window.
 pub static PARTIAL_REPAINT: Switch = Switch::new(
@@ -99,7 +101,23 @@ pub static FAINT_NATIVES: Switch = Switch::new(
     "paint over a native view too faint to see stays on the base plane; off, it takes the overlay plane",
 );
 
+/// A declared loop plays from frames drawn once (macOS's `zgx-gpu` loops.rs);
+/// off, it draws a frame each tick.
+pub static BAKED_LOOPS: Switch = Switch::new(
+    "baked_loops",
+    "small declared loops play from frames drawn once (macOS); off, they draw each tick",
+);
+
+/// Whether declared loops play from frames drawn once (`BAKED_LOOPS`): not
+/// under a virtual or frozen clock (`crate::clock`), whose time they would
+/// not follow: they draw each tick, at that time.
+#[doc(hidden)]
+pub fn baked_loops() -> bool {
+    BAKED_LOOPS.on() && !crate::clock::is_virtual()
+}
+
 /// Every switch.
+<<<<<<< HEAD
 pub static ALL: [&Switch; 10] = [
     &SCROLL_COPY,
     &REFRESH_GRID,
@@ -112,6 +130,11 @@ pub static ALL: [&Switch; 10] = [
     &EXACT_GRID,
     &FAINT_NATIVES,
 ];
+||||||| d919995ea
+pub static ALL: [&Switch; 3] = [&SCROLL_COPY, &REFRESH_GRID, &PARTIAL_REPAINT];
+=======
+pub static ALL: [&Switch; 4] = [&SCROLL_COPY, &REFRESH_GRID, &PARTIAL_REPAINT, &BAKED_LOOPS];
+>>>>>>> v0.4.1
 
 /// The switch named `name`.
 pub fn find(name: &str) -> Option<&'static Switch> {

@@ -4,7 +4,6 @@
 mod common;
 
 use common::Harness;
-use std::rc::Rc;
 use zgx::{
     input::{InputEvent, Key, Modifiers, PointerButton},
     scene::{NodeKind, Rect},
@@ -17,7 +16,7 @@ const APP: &str = concat!(
 );
 
 fn map(fields: &[(&str, Value)]) -> Value {
-    let mut fields: Vec<(Rc<str>, Value)> = fields
+    let mut fields: Vec<(zgx_script::Str, Value)> = fields
         .iter()
         .map(|(k, v)| ((*k).into(), v.clone()))
         .collect();
@@ -304,6 +303,7 @@ fn an_apps_labels_name_its_rows_and_its_counts_follow_the_attached_tree() {
             ("count", num(count)),
         ])
     };
+<<<<<<< HEAD
     app.h
         .host
         .shared("counts", Value::Nil)
@@ -365,6 +365,49 @@ fn a_process_that_draws_several_tabs_lists_them_and_the_filter_finds_each() {
     assert!(texts.iter().any(|t| t == "Last page"), "{texts:?}");
     assert!(texts.iter().any(|t| t.starts_with("102 ·")), "{texts:?}");
     assert!(!texts.iter().any(|t| t.starts_with("101 ·")), "{texts:?}");
+||||||| d919995ea
+=======
+    app.h.host.shared("counts", Value::Nil).set(Value::List(
+        vec![counted(101., 1.), counted(102., 2.)].into(),
+    ));
+    let proc = |pid: f64, name: &str, label: Option<&str>| {
+        map(&[
+            ("pid", num(pid)),
+            ("ppid", num(1.)),
+            ("name", Value::Str(name.into())),
+            (
+                "label",
+                label.map_or(Value::Nil, |label| Value::Str(label.into())),
+            ),
+            ("cpu", num(1.)),
+            ("gpu", num(0.)),
+            ("mem", num(50.)),
+            ("smooth", num(1.)),
+        ])
+    };
+    app.h.host.shared("procs", Value::Nil).set(Value::List(
+        vec![
+            proc(101., "proc1", None),
+            proc(102., "helper", Some("Some tab")),
+        ]
+        .into(),
+    ));
+    app.settle();
+    let texts = app.texts();
+    assert!(texts.iter().any(|t| t == "Some tab"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "helper"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Tabs 3"), "{texts:?}");
+
+    // Attached to proc1, only what it counts.
+    app.sample();
+    let trigger = app.topmost("All processes");
+    app.click(trigger);
+    let item = app.topmost("proc1");
+    app.click(item);
+    app.sample();
+    let texts = app.texts();
+    assert!(texts.iter().any(|t| t == "Tabs 1"), "{texts:?}");
+>>>>>>> v0.4.1
 }
 
 #[test]

@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.89"
 name = "zgx-cosmic-text"
-version = "0.19.2"
+version = "0.20.1"
 authors = ["Jeremy Soller <jeremy@system76.com>"]
 build = false
 autolib = false
@@ -23,7 +23,7 @@ autotests = false
 autobenches = false
 description = "cosmic-text 0.19.0 with zgx's shaping fixes (see ZGX_PATCH.md): pure Rust multi-line text handling"
 readme = "README.md"
-license = "MIT OR Apache-2.0"
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
 repository = "https://github.com/zeronsh/zgx"
 homepage = "https://github.com/pop-os/cosmic-text"
 
@@ -31,6 +31,11 @@ homepage = "https://github.com/pop-os/cosmic-text"
 features = ["vi"]
 
 [features]
+# zgx: COLRv1 colour glyphs painted from their paint graphs (`colr_v1`).
+colr-v1 = [
+    "swash",
+    "dep:tiny-skia",
+]
 default = [
     "std",
     "swash",
@@ -55,6 +60,7 @@ std = [
     "fontdb/std",
     "harfrust/std",
     "linebender_resource_handle/std",
+    "memchr/std",
     "skrifa/std",
     "swash?/std",
     "sys-locale",
@@ -98,7 +104,7 @@ version = "0.23"
 default-features = false
 
 [dependencies.harfrust]
-version = "0.5.3"
+version = "0.5.6"
 path = "../harfrust"
 default-features = false
 package = "zgx-harfrust"
@@ -114,6 +120,10 @@ optional = true
 
 [dependencies.linebender_resource_handle]
 version = "0.1.1"
+default-features = false
+
+[dependencies.memchr]
+version = "2.7"
 default-features = false
 
 [dependencies.log]
@@ -134,15 +144,19 @@ default-features = false
 version = "1.2.2"
 
 [dependencies.skrifa]
-version = "0.40.0"
+version = "0.40.1"
+path = "../skrifa"
 default-features = false
+package = "zgx-skrifa"
 
 [dependencies.smol_str]
 version = "0.3.2"
 default-features = false
 
 [dependencies.swash]
-version = "0.2.6"
+version = "0.2.13"
+package = "zgx-swash"
+path = "../swash"
 features = [
     "render",
     "scale",
@@ -158,6 +172,15 @@ optional = true
 version = "0.3.2"
 optional = true
 
+[dependencies.tiny-skia]
+version = "0.12.0"
+features = [
+    "std",
+    "simd",
+]
+optional = true
+default-features = false
+
 [dependencies.unicode-bidi]
 version = "0.3.18"
 features = ["hardcoded-data"]
@@ -172,13 +195,14 @@ version = "0.5.8"
 [dependencies.unicode-segmentation]
 version = "1.12.0"
 
+[dependencies.unicode-width]
+version = "0.2.0"
+
 [dev-dependencies.criterion]
 version = "0.8.1"
 features = ["cargo_bench_support"]
 default-features = false
 
-[dev-dependencies.tiny-skia]
-version = "0.11.4"
 
 [profile.test]
 opt-level = 1

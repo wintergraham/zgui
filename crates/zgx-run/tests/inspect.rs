@@ -1,6 +1,7 @@
 //! Devtools for agents (`zgx_script::inspect`, which zgx-run builds with):
 //! what a running app answers `zgx inspect`, through a session and over
 //! its socket.
+#![cfg(feature = "inspect")]
 use std::time::{Duration, Instant};
 use zgx_script::{
     ScriptHost, Value,
@@ -19,6 +20,12 @@ return ui.column {
     ui.show(function() return count:get() >= 2 end, ui.text { id = "many", "Many" }),
 }
 "##;
+
+/// Held by tests that read or size the frame log (`keep`): it is the
+/// process's, and another test keeping two frames would cut theirs short.
+static FRAME_LOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Held by tests that serve on a socket: the process has one path for it.
+static SOCKET: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn app() -> (TestApp, Session) {
     let app = TestApp::new(|runtime| ScriptHost::inline(runtime, "app", APP));
@@ -168,6 +175,7 @@ fn a_session_answers_the_tree_states_and_actions() {
 
 #[test]
 fn an_app_serves_its_session_on_a_socket_only_its_user_reaches() {
+    let _socket = SOCKET.lock().unwrap_or_else(|e| e.into_inner());
     let (app, session) = app();
     let executor = app.executor.clone();
     let server = zgx_script::inspect::serve(session, "test app", move |task| {
@@ -212,6 +220,54 @@ fn an_app_serves_its_session_on_a_socket_only_its_user_reaches() {
         "listed"
     );
     drop(server);
+}
+
+/// A server dropped (its window closed) stops listening and takes its
+/// files with it: `zgx inspect list` names no app it can't reach, and no
+/// thread goes on accepting on a socket no one can find. One dropped after
+/// another took its path leaves the other's be.
+#[cfg(unix)]
+#[test]
+fn a_dropped_server_stops_listening_and_takes_its_files() {
+    use std::os::unix::net::UnixStream;
+    let _socket = SOCKET.lock().unwrap_or_else(|e| e.into_inner());
+    let serve = |session| zgx_script::inspect::serve(session, "test app", |_| {});
+    let listed = || {
+        let pid = std::process::id();
+        zgx_script::inspect_client::apps()
+            .iter()
+            .any(|a| a.pid == pid)
+    };
+    let server = serve(app().1).expect("listening");
+    let path = server.path().to_path_buf();
+    let about = path.with_extension("json");
+    assert!(about.exists() && listed());
+    // Another name for the socket, as a client holding on to it reaches it.
+    let held = path.with_extension("held");
+    let _ = std::fs::remove_file(&held);
+    std::fs::hard_link(&path, &held).unwrap();
+    assert!(UnixStream::connect(&held).is_ok());
+    drop(server);
+    assert!(!path.exists() && !about.exists(), "its files went with it");
+    assert!(!listed(), "listed though gone");
+    assert!(
+        UnixStream::connect(&held).is_err(),
+        "still accepting on a socket no one can find"
+    );
+    std::fs::remove_file(&held).unwrap();
+    // Two in a row (a window made again): the first's drop leaves the
+    // second's socket and file.
+    let first = serve(app().1).expect("listening");
+    let second = serve(app().1).expect("listening again");
+    drop(first);
+    assert!(about.exists(), "the first's drop took the second's file");
+    assert!(
+        UnixStream::connect(&path).is_ok(),
+        "the first's drop took the second's socket"
+    );
+    assert!(listed());
+    drop(second);
+    assert!(!path.exists() && !about.exists() && !listed());
 }
 
 #[test]
@@ -283,6 +339,7 @@ fn a_snapshot_is_a_png_of_the_node_only_its_user_reads() {
 
 #[test]
 fn a_tape_records_and_replays_through_the_host_saying_how_frames_were_paced() {
+    let _log = FRAME_LOG.lock().unwrap_or_else(|e| e.into_inner());
     let (mut app, session) = app();
     // Without a host's recorder, it says why.
     let refused = error(&ask(&app, &session, r#"{"cmd":"record"}"#));
@@ -445,6 +502,7 @@ fn tape_host(
 
 #[test]
 fn frames_read_since_a_mark_with_the_runs_asked_for_the_gpu_and_the_engines_notes() {
+    let _log = FRAME_LOG.lock().unwrap_or_else(|e| e.into_inner());
     let (mut app, session) = app();
     text(&ask(&app, &session, r##"{"cmd":"click","target":"#add"}"##));
     let marked = ask(&app, &session, r#"{"cmd":"mark","name":"here"}"#);
@@ -512,6 +570,237 @@ fn frames_read_since_a_mark_with_the_runs_asked_for_the_gpu_and_the_engines_note
     assert!(kept.field("data").unwrap().list().len() <= 2);
     text(&ask(&app, &session, r#"{"cmd":"frames","keep":480}"#));
     assert_eq!(zgx::trace::kept(), 480);
+}
+
+/// An interaction between two marks, as a whole: its frames, the input
+/// events they took and what each cost, the work's percentiles and each
+/// phase's; frames after the second mark left out.
+#[test]
+fn frames_sum_up_an_interaction_between_two_marks() {
+    let _log = FRAME_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, session) = app();
+    app.frame();
+    text(&ask(&app, &session, r#"{"cmd":"mark","name":"start"}"#));
+    for _ in 0..3 {
+        app.click("add");
+        app.frame();
+    }
+    text(&ask(&app, &session, r#"{"cmd":"mark","name":"end"}"#));
+    let summary = ask(
+        &app,
+        &session,
+        r#"{"cmd":"frames","since":"start","until":"end","summary":true}"#,
+    );
+    let said = text(&summary);
+    assert!(said.contains("input events: each"), "{said}");
+    assert!(said.contains("phases at p95:"), "{said}");
+    let data = summary.field("data").unwrap();
+    let number = |key: &str| data.field(key).and_then(Value::as_f64).unwrap();
+    assert!(number("frames") >= 3., "{said}");
+    // A click is a press and a release.
+    assert!(number("events") >= 6., "{said}");
+    let work = data.field("work_ms").unwrap();
+    let ms = |of: &Value, key: &str| of.field(key).and_then(Value::as_f64).unwrap();
+    assert!(ms(work, "p50") <= ms(work, "p95") && ms(work, "p95") <= ms(work, "max"));
+    let per_event = data.field("per_event_ms").unwrap();
+    assert!(ms(per_event, "max") <= ms(work, "max") + 1e-9);
+    assert!(!data.field("phases").unwrap().list().is_empty());
+    // Each frame says what input it took.
+    let listed = ask(
+        &app,
+        &session,
+        r#"{"cmd":"frames","since":"start","until":"end"}"#,
+    );
+    let frames = listed.field("data").unwrap().list();
+    let events: f64 = frames
+        .iter()
+        .map(|f| f.field("events").and_then(Value::as_f64).unwrap())
+        .sum();
+    assert_eq!(events, number("events"));
+    // What follows the second mark stays out.
+    app.click("add");
+    app.frame();
+    let again = ask(
+        &app,
+        &session,
+        r#"{"cmd":"frames","since":"start","until":"end","summary":true}"#,
+    );
+    assert_eq!(
+        again
+            .field("data")
+            .unwrap()
+            .field("events")
+            .and_then(Value::as_f64),
+        Some(number("events"))
+    );
+}
+
+/// Layout's fresh measures, frame by frame and over an interaction: how
+/// many, and the subtrees whose own measuring cost most, named as the
+/// script made them.
+#[test]
+fn frames_attribute_layout_to_the_subtrees_measured_afresh() {
+    let _log = FRAME_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, session) = app();
+    app.frame();
+    text(&ask(&app, &session, r#"{"cmd":"mark","name":"before"}"#));
+    // The second click shows "Many": new nodes, measured afresh.
+    for _ in 0..2 {
+        app.click("add");
+        app.frame();
+    }
+    text(&ask(&app, &session, r#"{"cmd":"mark","name":"after"}"#));
+    let listed = ask(
+        &app,
+        &session,
+        r#"{"cmd":"frames","since":"before","until":"after"}"#,
+    );
+    let said = text(&listed);
+    assert!(said.contains("measured afresh"), "{said}");
+    let frames = listed.field("data").unwrap().list();
+    let measuring: Vec<&Value> = frames
+        .iter()
+        .filter_map(|f| f.field("layout"))
+        .filter(|l| l.field("measured").and_then(Value::as_f64).unwrap() > 0.)
+        .collect();
+    assert!(!measuring.is_empty(), "{said}");
+    for layout in &measuring {
+        let top = layout.field("top").unwrap().list();
+        assert!(!top.is_empty());
+        for m in top.iter() {
+            let what = m.field("what").map(Value::to_string).unwrap();
+            assert!(what.starts_with('@'), "{what}");
+            let own = m.field("self_micros").and_then(Value::as_f64).unwrap();
+            assert!(own <= m.field("micros").and_then(Value::as_f64).unwrap());
+        }
+    }
+    let summary = ask(
+        &app,
+        &session,
+        r#"{"cmd":"frames","since":"before","until":"after","summary":true}"#,
+    );
+    let layout = summary.field("data").unwrap().field("layout").unwrap();
+    let total: f64 = measuring
+        .iter()
+        .map(|l| l.field("measured").and_then(Value::as_f64).unwrap())
+        .sum();
+    assert_eq!(
+        layout.field("measured").and_then(Value::as_f64),
+        Some(total)
+    );
+    assert!(!layout.field("top").unwrap().list().is_empty());
+}
+
+#[test]
+fn memory_says_what_holds_it_a_line_each() {
+    let (app, session) = app();
+    let answer = ask(&app, &session, r#"{"cmd":"memory"}"#);
+    let table = text(&answer);
+    assert!(table.contains("scene nodes mounted"), "{table}");
+    let line = |area: &str, name: &str| {
+        answer
+            .field("data")
+            .unwrap()
+            .list()
+            .iter()
+            .find(|l| {
+                l.field("area").map(Value::to_string).as_deref() == Some(area)
+                    && l.field("name")
+                        .is_some_and(|n| n.to_string().starts_with(name))
+            })
+            .unwrap_or_else(|| panic!("no {area} {name}: {}", answer.to_json()))
+            .clone()
+    };
+    let number = |line: Value, field: &str| line.field(field).and_then(Value::as_f64).unwrap();
+    assert_eq!(
+        number(line("scene", "nodes mounted"), "n") as usize,
+        app.ui.scene.borrow().len()
+    );
+    assert!(number(line("scene", "slots"), "bytes") > 0.);
+    assert!(number(line("luau", "app"), "bytes") > 100_000.);
+    // Nothing shown, nothing cached.
+    assert_eq!(number(line("images", "decoded shown"), "n"), 0.);
+    assert_eq!(number(line("images", "decoded cached"), "bytes"), 0.);
+    // Frames kept for `frames`, here where devtools are.
+    line("devtools", "frame log");
+}
+
+#[test]
+fn hover_right_click_and_drag_act_as_a_hand_does() {
+    const APP: &str = r##"
+local hovered = ui.state("hovered", false)
+local dropped = ui.state("dropped", "")
+local over = ui.state("over", 0)
+return ui.column {
+    ui.div { id = "row", w = 100, h = 20, on_hover = function(inside) hovered:set(inside) end,
+        context_menu = function() return { ui.menu_item { "Rename", id = "rename" } } end },
+    ui.div { id = "away", w = 100, h = 20 },
+    ui.div { id = "card", w = 100, h = 40, on_drag = function() return "the card" end },
+    ui.div { id = "lane", w = 100, h = 40,
+        on_drag_over = function() over:update(function(n) return n + 1 end) end,
+        on_drop = function(payload) dropped:set(payload) end },
+    ui.div { id = "end", w = 100, h = 40 },
+}
+"##;
+    let app = TestApp::new(|runtime| ScriptHost::inline(runtime, "app", APP));
+    let session = Session::new(&app.ui, app.handle.clone(), &app.host, None);
+    let state = |name: &str| {
+        let answer = ask(
+            &app,
+            &session,
+            &format!(r#"{{"cmd":"state","name":"{name}"}}"#),
+        );
+        text(&answer)
+    };
+    text(&ask(&app, &session, r##"{"cmd":"hover","target":"#row"}"##));
+    assert!(state("hovered").contains("true"));
+    // A point works as a target does.
+    text(&ask(&app, &session, r#"{"cmd":"hover","target":"50,30"}"#));
+    assert!(state("hovered").contains("false"));
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"right-click","target":"#row"}"##,
+    ));
+    ask(&app, &session, r#"{"cmd":"sleep","ms":20}"#);
+    // It opened, and devtools see it, though it mounts outside the view.
+    let menu = text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"find","target":"#rename"}"##,
+    ));
+    assert!(menu.contains("Rename"), "{menu}");
+    text(&ask(&app, &session, r#"{"cmd":"key","keys":"Escape"}"#));
+    let answer = ask(
+        &app,
+        &session,
+        r##"{"cmd":"drag","target":"#card","to":"#lane"}"##,
+    );
+    assert!(text(&answer).contains("dragged"));
+    assert!(
+        state("dropped").contains("the card"),
+        "{}",
+        state("dropped")
+    );
+    assert!(!state("over").contains(" 0"), "{}", state("over"));
+    // To a point past it: it was only passed over.
+    ask(
+        &app,
+        &session,
+        r#"{"cmd":"set","name":"dropped","value":"\"\""}"#,
+    );
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"drag","target":"#card","to":"50,130"}"##,
+    ));
+    assert!(
+        !state("dropped").contains("the card"),
+        "{}",
+        state("dropped")
+    );
+    let bad = error(&ask(&app, &session, r##"{"cmd":"drag","target":"#card"}"##));
+    assert!(bad.contains("`to`"), "{bad}");
 }
 
 #[test]
@@ -652,4 +941,570 @@ return ui.column {
     let found = text(&ask(&app, &session, r#"{"cmd":"find","target":"\"Go\""}"#));
     assert_eq!(found.lines().count(), 2, "{found}");
     assert_eq!(found.matches(" hidden").count(), 1, "{found}");
+}
+
+#[test]
+fn an_action_names_the_clip_or_the_node_in_its_way() {
+    let app = TestApp::new(|runtime| {
+        ScriptHost::inline(
+            runtime,
+            "app",
+            r##"
+local said = ui.state("said", "")
+return ui.column {
+    ui.scroll { id = "list", h = 100, w = 200,
+        ui.button { id = "near", h = 40, "Near", on_click = function() said:set("near") end },
+        ui.div { h = 300 },
+        ui.button { id = "far", h = 40, "Far", on_click = function() said:set("far") end },
+    },
+    ui.overlay { w = 200, h = 40,
+        ui.button { id = "under", "Under", on_click = function() said:set("under") end },
+        ui.div { id = "lid", w = 200, h = 40, bg = "#000", on_click = function() end },
+    },
+}
+"##,
+        )
+    });
+    let session = Session::new(&app.ui, app.handle.clone(), &app.host, None);
+    let clipped = error(&ask(&app, &session, r##"{"cmd":"click","target":"#far"}"##));
+    assert!(clipped.contains("in #list's clip"), "{clipped}");
+    assert!(clipped.contains("clip"), "{clipped}");
+    let covered = error(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"hover","target":"#under"}"##,
+    ));
+    assert!(covered.contains("covered"), "{covered}");
+    assert!(covered.contains("#lid"), "{covered}");
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"click","target":"#near"}"##,
+    ));
+    assert_eq!(
+        text(&ask(&app, &session, r#"{"cmd":"state","name":"said"}"#)),
+        "said = \"near\""
+    );
+}
+
+/// Devtools reach every window: `windows` lists the app's, with their sizes
+/// and popups, and any request with `window` (an id, or an item's key in
+/// `ui.windows`) answers for that one, as a host registers each it opens.
+#[test]
+fn every_window_is_listed_and_any_request_can_target_one() {
+    let app = TestApp::new(|runtime| {
+        ScriptHost::inline(
+            runtime,
+            "app",
+            r##"
+local photos = ui.state("photos", { { id = "p1" } })
+local said = ui.state("said", "")
+ui.windows(photos, function(p)
+    return { title = "Photo " .. p.id, width = 240, height = 160, ui.column {
+        ui.text { id = "title", "Photo " .. p.id },
+        ui.button { id = "like", "Like", on_click = function() said:set("liked " .. p.id) end },
+    } }
+end)
+return ui.text { id = "main", "main" }
+"##,
+        )
+    });
+    let session = Session::new(&app.ui, app.handle.clone(), &app.host, None);
+    let id = app.host.windows().with_untracked(|list| list[0].id.clone());
+    let photo = app.window(&id).expect("its window");
+    zgx_script::inspect::register_window(
+        &id,
+        "Photo p1",
+        Session::new(&photo.ui, photo.handle.clone(), &app.host, None),
+    );
+    let listed = text(&ask(&app, &session, r#"{"cmd":"windows"}"#));
+    assert!(listed.starts_with("main  "), "{listed}");
+    assert!(
+        listed.contains(&format!("{id}  240x160  \"Photo p1\"")),
+        "{listed}"
+    );
+    // By its key, and by its id.
+    let found = text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"find","target":"#title","window":"p1"}"##,
+    ));
+    assert!(found.contains("Photo p1"), "{found}");
+    let request = format!(r##"{{"cmd":"click","target":"#like","window":"{id}"}}"##);
+    text(&ask(&app, &session, &request));
+    photo.settle();
+    assert_eq!(
+        text(&ask(&app, &session, r#"{"cmd":"state","name":"said"}"#)),
+        "said = \"liked p1\""
+    );
+    // The main window's own nodes aren't the photo's.
+    assert!(
+        error(&ask(
+            &app,
+            &session,
+            r##"{"cmd":"find","target":"#main","window":"p1"}"##
+        ))
+        .contains("main")
+    );
+    let missing = error(&ask(&app, &session, r#"{"cmd":"tree","window":"nowhere"}"#));
+    assert!(missing.contains("no window `nowhere` open"), "{missing}");
+    zgx_script::inspect::forget_window(&id);
+    let listed = text(&ask(&app, &session, r#"{"cmd":"windows"}"#));
+    assert!(!listed.contains(&id), "{listed}");
+}
+
+/// `key` with modifiers alone taps them, as a window reports a tap: what
+/// watches them (an Alt-to-show menu bar) sees them held, then let go. Any
+/// other key, and a name that is neither, are as they were.
+#[test]
+fn key_with_modifiers_alone_taps_them() {
+    const APP: &str = r##"
+local seen = ui.state("seen", "")
+ui.effect(function()
+    local held = ui.modifiers.alt:get()
+    seen:set(seen:peek() .. (if held then "held " else "up "))
+end)
+return ui.column { ui.text { id = "seen", "{seen}" } }
+"##;
+    let app = TestApp::new(|runtime| ScriptHost::inline(runtime, "app", APP));
+    let session = Session::new(&app.ui, app.handle.clone(), &app.host, None);
+    let seen = || text(&ask(&app, &session, r#"{"cmd":"state","name":"seen"}"#));
+    assert!(seen().contains("up"), "{}", seen());
+    let tapped = text(&ask(&app, &session, r#"{"cmd":"key","keys":"alt"}"#));
+    assert!(tapped.contains("alone"), "{tapped}");
+    assert!(seen().contains("up held up"), "{}", seen());
+    // A key with a modifier still presses that key: no tap.
+    text(&ask(&app, &session, r#"{"cmd":"key","keys":"alt+x"}"#));
+    assert!(seen().contains("up held up"), "{}", seen());
+    assert!(!seen().contains("up held up held"), "{}", seen());
+    // And a name that is neither is still an error.
+    let wrong = ask(&app, &session, r#"{"cmd":"key","keys":"altt"}"#);
+    assert!(!wrong.field("ok").is_some_and(Value::truthy));
+}
+
+/// What a QA script does off-screen: put content on the clipboard
+/// (`clipboard set`), then press ⌘V (Ctrl+V off macOS) into a field. The
+/// key, which nothing in the view takes, reaches the clipboard as a
+/// window's would: the field's `on_paste` hears the paste, here an image
+/// it reads back, and text goes in as typed. Before, `key` dispatched to the
+/// view alone and no paste happened.
+#[test]
+fn a_clipboard_set_then_pasted_with_the_key_reaches_on_paste() {
+    const PASTING: &str = r##"
+local heard = ui.state("heard", "")
+local value = ui.state("value", "")
+return ui.column {
+    ui.input { id = "field", label = "Field", value = value, w = 160, on_paste = function(e)
+        if e.text ~= nil then
+            heard:set(`text {e.text}`)
+            return false
+        end
+        ui.clipboard.read_image():after(function(image)
+            heard:set(if image then `image {image.w}x{image.h}` else "nothing")
+        end)
+        return true
+    end },
+    ui.text { id = "heard", "{heard}" },
+}
+"##;
+    // A 2 by 1 PNG: red, then blue.
+    const PNG: [u8; 71] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 14, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0,
+        66, 255, 1, 15, 249, 3, 253, 133, 17, 153, 118, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+        130,
+    ];
+    let app = TestApp::with_desktop(|runtime| ScriptHost::inline(runtime, "app", PASTING));
+    let session = Session::new(&app.ui, app.handle.clone(), &app.host, None);
+    let paste = if cfg!(target_os = "macos") {
+        "cmd+v"
+    } else {
+        "ctrl+v"
+    };
+    let png = std::env::temp_dir().join(format!("zgx-paste-{}.png", std::process::id()));
+    std::fs::write(&png, PNG).unwrap();
+    let set = format!(
+        r#"{{"cmd":"clipboard","action":"set","image":{}}}"#,
+        Value::from(png.to_str().unwrap()).to_json()
+    );
+    assert_eq!(
+        text(&ask(&app, &session, &set)),
+        "the clipboard holds a 2x1 image"
+    );
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"click","target":"#field"}"##,
+    ));
+    text(&ask(
+        &app,
+        &session,
+        &format!(r#"{{"cmd":"key","keys":"{paste}"}}"#),
+    ));
+    let wait = r##"{"cmd":"wait","target":"#heard","text":"image 2x1"}"##;
+    text(&ask(&app, &session, wait));
+    // Text: the hook hears it and lets it in.
+    let set = r#"{"cmd":"clipboard","action":"set","text":"hello"}"#;
+    text(&ask(&app, &session, set));
+    text(&ask(
+        &app,
+        &session,
+        &format!(r#"{{"cmd":"key","keys":"{paste}"}}"#),
+    ));
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"wait","target":"#heard","text":"text hello"}"##,
+    ));
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"wait","target":"#field","text":"hello"}"##,
+    ));
+    let read = text(&ask(&app, &session, r#"{"cmd":"clipboard"}"#));
+    assert!(read.starts_with("text: \"hello\""), "{read}");
+    std::fs::remove_file(png).unwrap();
+}
+
+/// The clipboard's readback lists the types of an app's own it holds (a
+/// copy's `types`, a web page's copy's), each with its value.
+#[test]
+fn the_clipboard_readback_lists_its_types() {
+    let app =
+        TestApp::with_desktop(|runtime| ScriptHost::inline(runtime, "app", "return ui.column {}"));
+    let session = Session::new(&app.ui, app.handle.clone(), &app.host, None);
+    let read = text(&ask(&app, &session, r#"{"cmd":"clipboard"}"#));
+    assert!(read.ends_with("types: none"), "{read}");
+    let types = vec![("application/x-notes".to_owned(), "n <source />".to_owned())];
+    app.desktop.as_ref().unwrap().copy_typed("t", None, types);
+    let answer = ask(&app, &session, r#"{"cmd":"clipboard"}"#);
+    let read = text(&answer);
+    assert!(
+        read.ends_with("type application/x-notes: \"n <source />\""),
+        "{read}"
+    );
+    let data = answer.field("data").and_then(|data| data.field("types"));
+    assert!(data.is_some_and(|types| types.to_json().contains("application/x-notes")));
+}
+
+/// A frame's writes to states no `ui.state` names say where the script made
+/// them, one line for each place however many rows made one there: forty
+/// rows' `ui.use_state`, `ui.computed` and `ui.tween` written, not "40
+/// unnamed" for each.
+#[test]
+fn frames_name_the_states_they_write_by_where_the_script_made_them() {
+    let _log = FRAME_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    const ROWS: &str = r##"
+local on = ui.state("on", false)
+ui.command { id = "light", run = function() on:set(true) end }
+local Row = ui.component(function(props)
+    local lit = ui.use_state(false)
+    ui.effect(function() lit:set(on:get()) end)
+    local shift = ui.computed(function() return if on:get() then 10 else 0 end)
+    return ui.div { h = 10, x = ui.tween(shift),
+        bg = function() return if lit:get() then "#ffffff" else "#000000" end }
+end)
+local rows = {}
+for i = 1, 40 do rows[i] = Row { i = i } end
+return ui.column(rows)
+"##;
+    // The chunk's lines from 1, as Luau counts them.
+    let line = |of: &str| ROWS.lines().position(|l| l.contains(of)).unwrap() + 1;
+    // Named from the first frame, as a host serving devtools does.
+    zgx_script::inspect::prepare();
+    let app = TestApp::new(|runtime| ScriptHost::inline(runtime, "rows", ROWS));
+    let session = Session::new(&app.ui, app.handle.clone(), &app.host, None);
+    app.frames(3);
+    text(&ask(&app, &session, r#"{"cmd":"mark","name":"lit"}"#));
+    assert!(app.host.run_command("light"));
+    app.frames(3);
+    let frames = text(&ask(&app, &session, r#"{"cmd":"frames","since":"lit"}"#));
+    for (made, what) in [
+        ("ui.use_state", "use_state"),
+        ("ui.computed", "computed"),
+        ("ui.tween", "tween"),
+    ] {
+        let site = format!("40 × rows:{} {what}", line(made));
+        assert!(frames.contains(&site), "{site} in {frames}");
+    }
+    // Every row's write named: what is left unnamed is the engine's own.
+    assert!(!frames.contains("40 unnamed"), "{frames}");
+}
+
+/// Files put on the clipboard (`clipboard set --files`), as a file manager
+/// copies them, read back on its `files:` line and reach a field's
+/// `on_paste` as files: an app's paste-as-upload, driven off-screen.
+#[test]
+fn files_set_on_the_clipboard_read_back_and_paste_as_files() {
+    const PASTING: &str = r##"
+local heard = ui.state("heard", "")
+local value = ui.state("value", "")
+return ui.column {
+    ui.input { id = "field", label = "Field", value = value, w = 160, on_paste = function(e)
+        local names = {}
+        for _, file in e.files do
+            table.insert(names, file.name)
+        end
+        heard:set(`files {table.concat(names, " ")}`)
+        return true
+    end },
+    ui.text { id = "heard", "{heard}" },
+}
+"##;
+    let app = TestApp::with_desktop(|runtime| ScriptHost::inline(runtime, "app", PASTING));
+    let session = Session::new(&app.ui, app.handle.clone(), &app.host, None);
+    let dir = std::env::temp_dir().join(format!("zgx-paste-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (notes, shot) = (dir.join("notes.txt"), dir.join("shot.png"));
+    std::fs::write(&notes, "notes").unwrap();
+    std::fs::write(&shot, "png").unwrap();
+    let files = Value::List(
+        [&notes, &shot]
+            .map(|path| Value::from(path.to_str().unwrap()))
+            .into(),
+    );
+    let set = format!(
+        r#"{{"cmd":"clipboard","action":"set","files":{}}}"#,
+        files.to_json()
+    );
+    assert_eq!(
+        text(&ask(&app, &session, &set)),
+        "the clipboard holds 2 files"
+    );
+    let read = ask(&app, &session, r#"{"cmd":"clipboard"}"#);
+    let line = format!(
+        "files: {:?}",
+        [notes.display().to_string(), shot.display().to_string()]
+    );
+    assert!(text(&read).lines().any(|l| l == line), "{}", text(&read));
+    assert_eq!(
+        read.field("data")
+            .and_then(|d| d.field("files"))
+            .map(Value::to_json),
+        Some(files.to_json())
+    );
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"click","target":"#field"}"##,
+    ));
+    let paste = if cfg!(target_os = "macos") {
+        "cmd+v"
+    } else {
+        "ctrl+v"
+    };
+    text(&ask(
+        &app,
+        &session,
+        &format!(r#"{{"cmd":"key","keys":"{paste}"}}"#),
+    ));
+    let wait = r##"{"cmd":"wait","target":"#heard","text":"files notes.txt shot.png"}"##;
+    text(&ask(&app, &session, wait));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `wait --text` is met by what a field holds, as by what a node says: a
+/// labelled field's first text is its label, and its value no text of it.
+#[test]
+fn waiting_for_text_is_met_by_what_is_typed_into_a_field() {
+    const APP: &str = r##"
+local value = ui.state("value", "")
+return ui.column {
+    ui.input { id = "field", label = "Field", value = value, w = 160 },
+}
+"##;
+    let app = TestApp::new(|runtime| ScriptHost::inline(runtime, "app", APP));
+    let session = Session::new(&app.ui, app.handle.clone(), &app.host, None);
+    let early = ask(
+        &app,
+        &session,
+        r##"{"cmd":"wait","target":"#field","text":"typed","timeout_ms":50}"##,
+    );
+    assert!(error(&early).contains("still there"), "{}", early.to_json());
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"type","target":"#field","text":"typed here"}"##,
+    ));
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"wait","target":"#field","text":"typed"}"##,
+    ));
+}
+
+/// `type --no-click` types where focus is, the caret where it was: a click
+/// first would put it where the click landed.
+#[test]
+fn type_without_a_click_types_at_the_caret_where_focus_is() {
+    let (app, session) = app();
+    let no_focus = ask(
+        &app,
+        &session,
+        r#"{"cmd":"type","text":"x","no_click":true}"#,
+    );
+    assert_eq!(error(&no_focus), "nothing has focus to type into");
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"type","target":"#name","text":"world"}"##,
+    ));
+    // The caret back before "world", a character at a time.
+    for _ in 0..5 {
+        text(&ask(&app, &session, r#"{"cmd":"key","keys":"ArrowLeft"}"#));
+    }
+    let typed = text(&ask(
+        &app,
+        &session,
+        r#"{"cmd":"type","text":"hello ","no_click":true}"#,
+    ));
+    assert!(typed.starts_with("typed into @"), "{typed}");
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"wait","target":"#name","text":"hello world"}"##,
+    ));
+    let both = ask(
+        &app,
+        &session,
+        r##"{"cmd":"type","target":"#name","text":"x","no_click":true}"##,
+    );
+    assert!(
+        error(&both).contains("give no target"),
+        "{}",
+        both.to_json()
+    );
+}
+
+/// What `zgx inspect` drives of drags from outside the app reaches what the
+/// host's real events do (`zgx::outside_drag`): files hovering a node and
+/// leaving (its `on_file_hover`), dropped (its `on_file_drop`, on
+/// `FilesDrop`), text let go over a field (into it), text only passing over
+/// (a would-drop answer, nothing dropped), and reduced motion set here and
+/// given back (what `ui.prefers` reads).
+#[test]
+fn outside_drags_and_reduced_motion_reach_what_the_hosts_events_do() {
+    const APP: &str = r##"
+local heard = ui.state("heard", "")
+local over = ui.state("over", "no")
+local value = ui.state("value", "ab")
+return ui.column {
+    ui.div { id = "drop", w = 200, h = 100, bg = "#333333",
+        on_file_hover = function(on) over:set(if on then "yes" else "no") end,
+        on_file_drop = function(files)
+            local names = {}
+            for _, file in files do table.insert(names, file.name) end
+            heard:set(table.concat(names, " "))
+        end },
+    ui.text { id = "over", "{over}" },
+    ui.text { id = "heard", "{heard}" },
+    ui.input { id = "field", label = "Field", value = value, w = 160 },
+    ui.text { id = "motion", function() return if ui.prefers.reduced_motion:get() then "still" else "moving" end },
+}
+"##;
+    let app = TestApp::new(|runtime| ScriptHost::inline(runtime, "app", APP));
+    let session = Session::new(&app.ui, app.handle.clone(), &app.host, None);
+    let dir = std::env::temp_dir().join(format!("zgx-outside-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&a, "a").unwrap();
+    std::fs::write(&b, "b").unwrap();
+    let files = Value::List(
+        [&a, &b]
+            .map(|path| Value::from(path.to_str().unwrap()))
+            .into(),
+    );
+    let ask_json = |request: String| ask(&app, &session, &request);
+    // Hovering, then leaving.
+    let hover = format!(
+        r##"{{"cmd":"files","action":"hover","at":"#drop","files":{}}}"##,
+        files.to_json()
+    );
+    let said = text(&ask_json(hover));
+    assert!(said.contains("2 files over"), "{said}");
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"wait","target":"#over","text":"yes"}"##,
+    ));
+    text(&ask(&app, &session, r#"{"cmd":"files","action":"leave"}"#));
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"wait","target":"#over","text":"no"}"##,
+    ));
+    // Dropped: `on_file_drop` hears both, by name, as on `FilesDrop`.
+    let drop = format!(
+        r##"{{"cmd":"files","action":"drop","at":"#drop","files":{}}}"##,
+        files.to_json()
+    );
+    let said = text(&ask_json(drop));
+    assert!(
+        said.contains("2 files dropped") && said.contains("taken"),
+        "{said}"
+    );
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"wait","target":"#heard","text":"a.txt b.txt"}"##,
+    ));
+    // Text over the field only: it would drop, nothing is dropped.
+    let passing = ask(
+        &app,
+        &session,
+        r##"{"cmd":"text-drop","at":"#field","hover_only":true}"##,
+    );
+    assert!(
+        text(&passing).contains("would drop"),
+        "{}",
+        passing.to_json()
+    );
+    let value = |app: &TestApp| {
+        app.host
+            .states()
+            .into_iter()
+            .find(|(name, _)| name == "value")
+            .map(|(_, value)| value.to_string())
+            .unwrap()
+    };
+    assert_eq!(value(&app), "ab", "a drag passing over drops nothing");
+    // Let go over the field: it goes in.
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"text-drop","at":"#field","text":"XY","html":"<b>XY</b>"}"##,
+    ));
+    assert!(value(&app).contains("XY"), "{}", value(&app));
+    text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"wait","target":"#field","text":"XY"}"##,
+    ));
+    // Reduced motion set here, either way, then the system's back.
+    let system = text(&ask(
+        &app,
+        &session,
+        r##"{"cmd":"node","target":"#motion"}"##,
+    ));
+    let system = if system.contains("still") {
+        "still"
+    } else {
+        "moving"
+    };
+    for (value, shows) in [("on", "still"), ("off", "moving"), ("system", system)] {
+        let said = text(&ask(
+            &app,
+            &session,
+            &format!(r#"{{"cmd":"prefers","name":"reduced-motion","value":"{value}"}}"#),
+        ));
+        if value != "system" {
+            assert!(said.contains("the system's own is unchanged"), "{said}");
+        }
+        text(&ask(
+            &app,
+            &session,
+            &format!(r##"{{"cmd":"wait","target":"#motion","text":"{shows}"}}"##),
+        ));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -302,7 +302,9 @@ pub(crate) fn mount(
                 let found = search
                     .borrow_mut()
                     .find(text, items.len(), current, |index| {
-                        semantics.get(items[index]).map(|node| node.label.clone())
+                        semantics
+                            .get(items[index])
+                            .map(|node| node.label.as_str().to_owned())
                     });
                 found.map(|index| items[index])
             }
@@ -317,7 +319,8 @@ pub(crate) fn mount(
 }
 
 /// A chosen item flashes off and on, then its menu closes and `then` (its
-/// action) runs, as AppKit's menus confirm a choice (macOS). Choosing again
+/// action) runs, as AppKit's menus confirm a choice (where menus are windows
+/// of their own, but on Windows, whose menus close at once). Choosing again
 /// meanwhile does nothing.
 pub(crate) fn flash(
     ui: &Ui,
@@ -440,7 +443,8 @@ pub(crate) fn mount_press(
                 // A click (no drag): it stays open to click in, though an
                 // item opened under the pointer (a pop-up button's,
                 // `open_over`), as AppKit's does.
-                let clicked = (x - px).hypot(y - py) <= cx.drag_threshold();
+                let clicked =
+                    !crate::input::past_drag_threshold(x - px, y - py, cx.drag_threshold());
                 if clicked {
                     return;
                 }

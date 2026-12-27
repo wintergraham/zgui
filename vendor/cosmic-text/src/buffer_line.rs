@@ -20,6 +20,15 @@ pub struct BufferLine {
     layout_opt: Cached<Vec<LayoutLine>>,
     shaping: Shaping,
     metadata: Option<usize>,
+    /// zgx: whether a span is an inline box (`Attrs::inline_box`), as
+    /// `set_inline_boxes` says: in its padding, so no line is bigger.
+    boxes: bool,
+    /// zgx: whether a span has room before it only, an atom's leading icon
+    /// (a negative padding), as `set_leads` says: a line may break before it.
+    leads: bool,
+    /// zgx: each of its lines takes CSS's line box, a span in it being a
+    /// box (inline-flex) of its own (`set_css_line_box`).
+    css: bool,
 }
 
 impl BufferLine {
@@ -41,6 +50,9 @@ impl BufferLine {
             layout_opt: Cached::Empty,
             shaping,
             metadata: None,
+            boxes: false,
+            leads: false,
+            css: false,
         }
     }
 
@@ -62,6 +74,9 @@ impl BufferLine {
         self.layout_opt.set_unused();
         self.shaping = shaping;
         self.metadata = None;
+        self.boxes = false;
+        self.leads = false;
+        self.css = false;
     }
 
     /// Get current text
@@ -85,6 +100,9 @@ impl BufferLine {
             self.text.push_str(text);
             self.ending = ending;
             self.attrs_list = attrs_list;
+            self.boxes = false;
+        self.leads = false;
+        self.css = false;
             self.reset();
             true
         } else {
@@ -128,11 +146,63 @@ impl BufferLine {
     pub fn set_attrs_list(&mut self, attrs_list: AttrsList) -> bool {
         if attrs_list != self.attrs_list {
             self.attrs_list = attrs_list;
+            self.boxes = false;
+        self.leads = false;
+        self.css = false;
             self.reset_shaping();
             true
         } else {
             false
         }
+    }
+
+    /// zgx: say whether a span is an inline box (`Attrs::inline_box`):
+    /// only a line said to hold one lays one out, so no other reads its
+    /// spans for them. Its text or attributes set again say none. Resets its
+    /// shape if it differs; returns whether it did.
+    pub fn set_inline_boxes(&mut self, holds: bool) -> bool {
+        if holds != self.boxes {
+            self.reset_shaping();
+            self.boxes = holds;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// zgx: say whether a span has room before it only (`AttrsList::holds_leads`,
+    /// an atom's leading icon): only a line said to have one may break
+    /// before such a span, so no other reads its spans for them. Its text or
+    /// attributes set again say none. Resets its shape if it differs; returns
+    /// whether it did.
+    pub fn set_leads(&mut self, holds: bool) -> bool {
+        if holds != self.leads {
+            self.reset_shaping();
+            self.leads = holds;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// zgx: say whether each of its lines takes CSS's line box, its every
+    /// glyph's half-leading its own (`ShapeLine::inline_line_box`), as one
+    /// holding an inline box's does: a span in it is a box of its own, its
+    /// line height its box's. Its text or attributes set again say not.
+    /// Resets its shape if it differs; returns whether it did.
+    pub fn set_css_line_box(&mut self, css: bool) -> bool {
+        if css != self.css {
+            self.reset_shaping();
+            self.css = css;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// zgx: whether it is said to hold an inline box (`set_inline_boxes`).
+    pub const fn holds_inline_boxes(&self) -> bool {
+        self.boxes
     }
 
     /// Get the Text alignment
@@ -190,6 +260,16 @@ impl BufferLine {
         // To preserve line endings, it moves to the new line
         self.ending = LineEnding::None;
         new.align = self.align;
+        // zgx: a line holding boxes holds them in either part now.
+        if self.boxes {
+            self.boxes = self.attrs_list.holds_inline_boxes();
+            new.boxes = new.attrs_list.holds_inline_boxes();
+        }
+        if self.leads {
+            self.leads = self.attrs_list.holds_leads();
+            new.leads = new.attrs_list.holds_leads();
+        }
+        new.css = self.css;
         new
     }
 
@@ -218,6 +298,9 @@ impl BufferLine {
                 .shape_opt
                 .take_unused()
                 .unwrap_or_else(ShapeLine::empty);
+            // zgx: whether its spans hold an inline box, for its words.
+            font_system.shape_buffer.boxes = self.boxes;
+            font_system.shape_buffer.leads = self.leads;
             line.build(
                 font_system,
                 &self.text,
@@ -225,6 +308,10 @@ impl BufferLine {
                 self.shaping,
                 tab_width,
             );
+            font_system.shape_buffer.boxes = false;
+            font_system.shape_buffer.leads = false;
+            // zgx: its lines' boxes, CSS's or not (laid out, not shaped).
+            line.css = self.css;
             self.shape_opt.set_used(line);
             self.layout_opt.set_unused();
         }
@@ -264,6 +351,11 @@ impl BufferLine {
             // zgx patch: shaped only for a layout that ellipsizes.
             if !matches!(ellipsize, Ellipsize::None) {
                 shape.ensure_ellipsis(font_system, &self.attrs_list, self.shaping);
+            }
+            // zgx: where words may break with a hyphen, for this layout
+            // alone, only once a text has asked: other text pays one test.
+            if font_system.hyphenates() && matches!(ellipsize, Ellipsize::None) {
+                shape.hyphenate(font_system, &self.text, &self.attrs_list, self.shaping);
             }
             shape.layout_to_buffer(
                 &mut font_system.shape_buffer,
@@ -315,6 +407,9 @@ impl BufferLine {
             layout_opt: Cached::Empty,
             shaping: Shaping::Advanced,
             metadata: None,
+            boxes: false,
+            leads: false,
+            css: false,
         }
     }
 

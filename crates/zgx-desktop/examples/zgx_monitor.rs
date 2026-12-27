@@ -16,6 +16,33 @@
 //! This file samples: every process, every half second, published to the
 //! script as shared state (`procs`, `summary`), and the last minute of each
 //! process a panel shows (`history:<pid>`, for the pids in `watch`).
+//!
+//! On macOS an app can name its own processes here, as macOS gives no way to rename a
+//! running process for other tools (a browser's renderers, each drawing
+//! tabs), and count things of its own. It writes
+//! `<temp>/zgx-monitor/labels-<its pid>` (`std::env::temp_dir`: `$TMPDIR`),
+//! replacing the whole file each time, in UTF-8 lines of:
+//!
+//! - `<pid>\t<label>`: the sidebar and panels call process `<pid>` (the
+//!   app's or any of its children) `<label>` rather than its executable's
+//!   name; the last label stays once the app stops saying;
+//! - `#\t<label>\t<count>`: a total of the app's own (`Tabs`, 12), shown
+//!   in the sidebar's footer as `<label> <count>`, summed over the apps in
+//!   view (every one, or the attached tree) that write one so labelled.
+//!
+//! Other lines are skipped. While it runs, the monitor keeps
+//! `<temp>/zgx-monitor/heartbeat` at most 5 seconds old (`files::FRESH`),
+//! so an app need write only while that file is fresh and remove its own
+//! once it goes stale: labels can be private (page titles), and nothing then
+//! reaches disk while no monitor runs. A file counts only while its app runs
+//! and started before the file was last written, and names only processes
+//! started before then, so a pid reused since is not named: the monitor
+//! removes a file whose app has quit or whose pid another process has now.
+//!
+//! It runs the scripts in `--scripts <dir>`; shipped in an app bundle
+//! (`<name>.app/Contents/MacOS/<executable>`), in the bundle's
+//! `Contents/Resources/<executable>/`; otherwise this checkout's.
+//!
 //! Run: cargo run --release -p zgx-desktop --example zgx_monitor
 //! (build the target first: cargo build --release -p zgx-desktop --example kitchen_sink)
 
@@ -63,6 +90,7 @@ struct Track {
     samples: VecDeque<Sample>,
 }
 
+<<<<<<< HEAD
 /// The scripts: in the app bundle the monitor ships in, otherwise this checkout's.
 fn script() -> PathBuf {
     let shipped = std::env::current_exe().ok().and_then(|exe| {
@@ -73,9 +101,26 @@ fn script() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/zgx_monitor/app.luau")
     })
 }
+||||||| d919995ea
+=======
+// Labels are read on macOS only.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[path = "zgx_monitor/files.rs"]
+mod files;
+>>>>>>> v0.4.1
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+<<<<<<< HEAD
     let script = script();
+||||||| d919995ea
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/zgx_monitor/app.luau");
+=======
+    let script = files::script(
+        &std::env::args().collect::<Vec<_>>(),
+        std::env::current_exe().ok().as_deref(),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/zgx_monitor"),
+    );
+>>>>>>> v0.4.1
     let mut application = Application::new();
     // Geist, the interface's typeface (`font.sans` in zgx_monitor/glass.json).
     for bytes in [
@@ -154,11 +199,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 host: host.clone(),
                 runtime: cx.ui.runtime.clone(),
                 tracks: Rc::default(),
-                procs: host.shared("procs", Value::List(Rc::new([]))),
+                labels: Rc::new(RefCell::new(files::LabelReader::new(
+                    std::env::temp_dir().join("zgx-monitor"),
+                ))),
+                procs: host.shared("procs", Value::List(zgx_script::Slice::from([]))),
                 summary: host.shared("summary", Value::Nil),
+<<<<<<< HEAD
                 counts: host.shared("counts", Value::List(Rc::new([]))),
                 tabs: host.shared("tabs", Value::List(Rc::new([]))),
                 watch: host.shared("watch", Value::List(Rc::new([]))),
+||||||| d919995ea
+                watch: host.shared("watch", Value::List(Rc::new([]))),
+=======
+                counts: host.shared("counts", Value::List(zgx_script::Slice::from([]))),
+                watch: host.shared("watch", Value::List(zgx_script::Slice::from([]))),
+>>>>>>> v0.4.1
             };
             // A panel opening on a process shows its last minute at once,
             // not at the next sample.
@@ -260,10 +315,15 @@ fn map<const N: usize>(fields: [(&'static str, Value); N]) -> Value {
     thread_local! {
         static KEYS: RefCell<HashMap<&'static str, Rc<str>>> = RefCell::default();
     }
-    let mut fields: Vec<(Rc<str>, Value)> = KEYS.with_borrow_mut(|keys| {
+    let mut fields: Vec<(zgx_script::Str, Value)> = KEYS.with_borrow_mut(|keys| {
         fields
             .into_iter()
-            .map(|(key, value)| (keys.entry(key).or_insert_with(|| key.into()).clone(), value))
+            .map(|(key, value)| {
+                (
+                    keys.entry(key).or_insert_with(|| key.into()).clone().into(),
+                    value,
+                )
+            })
             .collect()
     });
     fields.sort_by(|a, b| a.0.cmp(&b.0));
@@ -277,14 +337,25 @@ struct Sampler {
     host: ScriptHost,
     runtime: Runtime,
     tracks: Rc<RefCell<HashMap<i32, Track>>>,
+<<<<<<< HEAD
+||||||| d919995ea
+    /// `{ pid, name, cpu, gpu, mem, smooth }` for every live process.
+=======
+    /// The labels apps write for it.
+    labels: Rc<RefCell<files::LabelReader>>,
+>>>>>>> v0.4.1
     /// `{ pid, ppid, name, cpu, gpu, mem, smooth }` for every live process.
     procs: zgx_script::Shared,
     /// `{ count, cpu, gpu }`: the whole machine.
     summary: zgx_script::Shared,
     /// `{ owner, label, count }`: what apps count of their own.
     counts: zgx_script::Shared,
+<<<<<<< HEAD
     /// `{ pid, title }`: the tabs of each process that draws several.
     tabs: zgx_script::Shared,
+||||||| d919995ea
+=======
+>>>>>>> v0.4.1
     /// The pids the script's panels show (it writes this).
     watch: zgx_script::Shared,
 }
@@ -301,6 +372,7 @@ impl Sampler {
     }
     fn sample(&self) {
         let watched = self.watched();
+<<<<<<< HEAD
         let labels = labels::read();
         let procs = sample(&mut self.tracks.borrow_mut(), &watched, &labels.names);
         let counts: Vec<Value> = labels
@@ -318,6 +390,26 @@ impl Sampler {
             .tabs
             .into_iter()
             .map(|(pid, title)| map([("pid", num(pid as f32)), ("title", Value::Str(title))]))
+||||||| d919995ea
+        let procs = sample(&mut self.tracks.borrow_mut(), &watched);
+=======
+        let labels = if cfg!(target_os = "macos") {
+            self.labels.borrow_mut().read(usage::process)
+        } else {
+            files::Labels::default()
+        };
+        let procs = sample(&mut self.tracks.borrow_mut(), &watched, &labels.names);
+        let counts: Vec<Value> = labels
+            .counts
+            .into_iter()
+            .map(|(owner, label, count)| {
+                map([
+                    ("owner", num(owner as f32)),
+                    ("label", Value::Str(label.into())),
+                    ("count", num(count)),
+                ])
+            })
+>>>>>>> v0.4.1
             .collect();
         let cpu: f32 = procs.iter().map(|p| p.2).sum();
         let summary = map([
@@ -331,8 +423,15 @@ impl Sampler {
                 map([
                     ("pid", num(pid as f32)),
                     ("ppid", num(parent as f32)),
+<<<<<<< HEAD
                     ("name", Value::Str(name)),
                     ("label", label.map_or(Value::Nil, Value::Str)),
+||||||| d919995ea
+                    ("name", Value::Str(name)),
+=======
+                    ("name", Value::Str(name.into())),
+                    ("label", label.map_or(Value::Nil, Value::from)),
+>>>>>>> v0.4.1
                     ("cpu", num(cpu)),
                     ("gpu", num(gpu)),
                     ("mem", num(memory_mb)),
@@ -344,7 +443,11 @@ impl Sampler {
             self.procs.set(Value::List(rows.into()));
             self.summary.set(summary);
             self.counts.set(Value::List(counts.into()));
+<<<<<<< HEAD
             self.tabs.set(Value::List(tabs.into()));
+||||||| d919995ea
+=======
+>>>>>>> v0.4.1
             self.publish_history();
         });
     }
@@ -360,8 +463,15 @@ impl Sampler {
                 Value::List(track.samples.iter().map(|s| num(read(s))).collect())
             };
             let history = map([
+<<<<<<< HEAD
                 ("name", Value::Str(track.name.clone())),
                 ("label", track.label.clone().map_or(Value::Nil, Value::Str)),
+||||||| d919995ea
+                ("name", Value::Str(track.name.clone())),
+=======
+                ("name", Value::Str(track.name.clone().into())),
+                ("label", track.label.clone().map_or(Value::Nil, Value::from)),
+>>>>>>> v0.4.1
                 ("cpu", series(|s| s.cpu)),
                 ("gpu", series(|s| s.gpu)),
                 ("mem", series(|s| s.memory_mb)),
@@ -373,13 +483,30 @@ impl Sampler {
     }
 }
 
+<<<<<<< HEAD
 /// One reading per live process: pid, name, CPU, GPU, memory (MB), the
 /// smoothed CPU, the parent's pid and the label its app gave it.
+||||||| d919995ea
+/// One reading per live process: pid, name, CPU, GPU, memory (MB) and the
+/// smoothed CPU.
+=======
+/// A process's reading: pid, name, CPU, GPU, memory (MB), the smoothed CPU,
+/// the parent's pid and the label its app gave it.
+type Reading = (i32, Rc<str>, f32, f32, f32, f32, i32, Option<Rc<str>>);
+
+/// One reading per live process.
+>>>>>>> v0.4.1
 fn sample(
     tracks: &mut HashMap<i32, Track>,
     open: &HashSet<i32>,
     labels: &HashMap<i32, Rc<str>>,
+<<<<<<< HEAD
 ) -> Vec<(i32, Rc<str>, f32, f32, f32, f32, i32, Option<Rc<str>>)> {
+||||||| d919995ea
+) -> Vec<(i32, Rc<str>, f32, f32, f32, f32)> {
+=======
+) -> Vec<Reading> {
+>>>>>>> v0.4.1
     let now = Instant::now();
     let mut seen = HashSet::new();
     let mut procs = Vec::new();
@@ -462,21 +589,294 @@ fn sample(
 /// `@<TAB>pid<TAB>title` for each tab of a process that draws several. The
 /// heartbeat says someone is reading; an app stops writing when it goes stale.
 #[cfg(target_os = "macos")]
+<<<<<<< HEAD
 mod labels {
     use std::collections::HashMap;
     use std::os::unix::fs::DirBuilderExt;
     use std::rc::Rc;
     use std::time::SystemTime;
 
+||||||| d919995ea
+mod usage {
+    use std::sync::OnceLock;
+    #[repr(C)]
+=======
+mod usage {
+    use std::{ffi::c_void, sync::OnceLock};
+    #[repr(C)]
+>>>>>>> v0.4.1
     #[derive(Default)]
+<<<<<<< HEAD
     pub struct Labels {
         pub names: HashMap<i32, Rc<str>>,
         /// An app's pid, what it counts and how many.
         pub counts: Vec<(i32, Rc<str>, f32)>,
         /// A process and a tab it draws, where it draws several.
         pub tabs: Vec<(i32, Rc<str>)>,
+||||||| d919995ea
+    struct RusageInfoV2 {
+        uuid: [u8; 16],
+        user_time: u64,
+        system_time: u64,
+        pkg_idle_wkups: u64,
+        interrupt_wkups: u64,
+        pageins: u64,
+        wired_size: u64,
+        resident_size: u64,
+        phys_footprint: u64,
+        proc_start_abstime: u64,
+        proc_exit_abstime: u64,
+        child_user_time: u64,
+        child_system_time: u64,
+        child_pkg_idle_wkups: u64,
+        child_interrupt_wkups: u64,
+        child_pageins: u64,
+        child_elapsed_abstime: u64,
+        diskio_bytesread: u64,
+        diskio_byteswritten: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    // SAFETY: libproc's and Mach's declarations (libproc.h, mach_time.h);
+    // `RusageInfoV2` is `rusage_info_v2` field for field.
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV2) -> i32;
+        fn proc_listallpids(buffer: *mut i32, size: i32) -> i32;
+        fn proc_pidpath(pid: i32, buffer: *mut u8, size: u32) -> i32;
+        fn proc_name(pid: i32, buffer: *mut u8, size: u32) -> i32;
+        fn mach_timebase_info(info: *mut Timebase) -> i32;
+    }
+    const RUSAGE_INFO_V2: i32 = 2;
+
+    pub struct Usage {
+        pub cpu_ns: u64,
+        pub footprint: u64,
+        /// Distinguishes a reused pid.
+        pub start: u64,
+    }
+    pub fn pids() -> Vec<i32> {
+        // SAFETY: a null buffer asks for the current count.
+        let count = unsafe { proc_listallpids(std::ptr::null_mut(), 0) }.max(0) as usize;
+        // Room for processes started between the two calls.
+        let mut pids = vec![0_i32; count + 64];
+        let bytes = (pids.len() * size_of::<i32>()) as i32;
+        // SAFETY: the buffer holds `bytes` writable bytes.
+        let count = unsafe { proc_listallpids(pids.as_mut_ptr(), bytes) }.max(0) as usize;
+        pids.truncate(count.min(pids.len()));
+        pids.retain(|pid| *pid > 0);
+        pids
+    }
+    /// The executable's file name (proc_name truncates at 32 bytes).
+    pub fn name(pid: i32) -> String {
+        let mut buffer = [0_u8; 4096];
+        // SAFETY: the buffer is writable for its full length (4096 bytes,
+        // PROC_PIDPATHINFO_MAXSIZE); the length returned is within it.
+        let len = unsafe { proc_pidpath(pid, buffer.as_mut_ptr(), buffer.len() as u32) };
+        if len > 0 {
+            let path = String::from_utf8_lossy(&buffer[..len as usize]);
+            if let Some(name) = path.rsplit('/').next().filter(|n| !n.is_empty()) {
+                return name.to_owned();
+            }
+        }
+        // SAFETY: as above.
+        let len = unsafe { proc_name(pid, buffer.as_mut_ptr(), buffer.len() as u32) };
+        if len > 0 {
+            return String::from_utf8_lossy(&buffer[..len as usize]).into_owned();
+        }
+        format!("pid {pid}")
+    }
+    pub fn read(pid: i32) -> Option<Usage> {
+        static TIMEBASE: OnceLock<(u32, u32)> = OnceLock::new();
+        let mut info = RusageInfoV2::default();
+        // SAFETY: the buffer is a correctly sized, writable rusage_info_v2.
+        if unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V2, &mut info) } != 0 {
+            return None;
+        }
+        // CPU times are in Mach absolute-time units (not ns on Apple silicon).
+        let &(numer, denom) = TIMEBASE.get_or_init(|| {
+            let mut timebase = Timebase::default();
+            // SAFETY: writes two integers into a local.
+            unsafe { mach_timebase_info(&mut timebase) };
+            (timebase.numer, timebase.denom.max(1))
+        });
+        let ticks = info.user_time + info.system_time;
+        let cpu_ns = (ticks as u128 * numer as u128 / denom as u128) as u64;
+        Some(Usage {
+            cpu_ns,
+            footprint: info.phys_footprint,
+            start: info.proc_start_abstime,
+        })
+=======
+    struct RusageInfoV2 {
+        uuid: [u8; 16],
+        user_time: u64,
+        system_time: u64,
+        pkg_idle_wkups: u64,
+        interrupt_wkups: u64,
+        pageins: u64,
+        wired_size: u64,
+        resident_size: u64,
+        phys_footprint: u64,
+        proc_start_abstime: u64,
+        proc_exit_abstime: u64,
+        child_user_time: u64,
+        child_system_time: u64,
+        child_pkg_idle_wkups: u64,
+        child_interrupt_wkups: u64,
+        child_pageins: u64,
+        child_elapsed_abstime: u64,
+        diskio_bytesread: u64,
+        diskio_byteswritten: u64,
+    }
+    /// `proc_bsdshortinfo`, up to the parent's pid being what's read of it.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ShortInfo {
+        pid: u32,
+        ppid: u32,
+        pgid: u32,
+        status: u32,
+        comm: [u8; 16],
+        flags: u32,
+        ids: [u32; 6],
+        reserved: u32,
+    }
+    /// `proc_bsdinfo`, up to the start time being what's read of it.
+    #[repr(C)]
+    #[derive(Default)]
+    struct BsdInfo {
+        flags: u32,
+        status: u32,
+        xstatus: u32,
+        pid: u32,
+        ppid: u32,
+        ids: [u32; 6],
+        rfu: u32,
+        comm: [u8; 16],
+        name: [u8; 32],
+        nfiles: u32,
+        pgid: u32,
+        pjobc: u32,
+        tdev: u32,
+        tpgid: u32,
+        nice: i32,
+        start_seconds: u64,
+        start_microseconds: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    // SAFETY: libproc's and Mach's declarations (libproc.h, mach_time.h);
+    // `RusageInfoV2` is `rusage_info_v2`, `ShortInfo` `proc_bsdshortinfo` and
+    // `BsdInfo` `proc_bsdinfo`, field for field.
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV2) -> i32;
+        fn proc_listallpids(buffer: *mut i32, size: i32) -> i32;
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32) -> i32;
+        fn proc_pidpath(pid: i32, buffer: *mut u8, size: u32) -> i32;
+        fn proc_name(pid: i32, buffer: *mut u8, size: u32) -> i32;
+        fn mach_timebase_info(info: *mut Timebase) -> i32;
+    }
+    const RUSAGE_INFO_V2: i32 = 2;
+    const PROC_PIDT_SHORTBSDINFO: i32 = 13;
+    const PROC_PIDTBSDINFO: i32 = 3;
+    const ESRCH: i32 = 3;
+
+    pub struct Usage {
+        pub cpu_ns: u64,
+        pub footprint: u64,
+        /// Distinguishes a reused pid.
+        pub start: u64,
+    }
+    pub fn pids() -> Vec<i32> {
+        // SAFETY: a null buffer asks for the current count.
+        let count = unsafe { proc_listallpids(std::ptr::null_mut(), 0) }.max(0) as usize;
+        // Room for processes started between the two calls.
+        let mut pids = vec![0_i32; count + 64];
+        let bytes = (pids.len() * size_of::<i32>()) as i32;
+        // SAFETY: the buffer holds `bytes` writable bytes.
+        let count = unsafe { proc_listallpids(pids.as_mut_ptr(), bytes) }.max(0) as usize;
+        pids.truncate(count.min(pids.len()));
+        pids.retain(|pid| *pid > 0);
+        pids
+    }
+    /// The parent's pid, or 0 if it can't be read.
+    pub fn parent(pid: i32) -> i32 {
+        let mut info = ShortInfo::default();
+        let size = size_of::<ShortInfo>() as i32;
+        // SAFETY: the buffer is a correctly sized, writable proc_bsdshortinfo.
+        let read =
+            unsafe { proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size) };
+        if read == size { info.ppid as i32 } else { 0 }
+    }
+    /// Whether `pid` runs, and since when.
+    pub fn process(pid: i32) -> super::files::Process {
+        use super::files::Process;
+        let mut info = BsdInfo::default();
+        let size = size_of::<BsdInfo>() as i32;
+        // SAFETY: the buffer is a correctly sized, writable proc_bsdinfo.
+        let read = unsafe { proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+        if read == size {
+            let since = std::time::Duration::from_secs(info.start_seconds)
+                + std::time::Duration::from_micros(info.start_microseconds);
+            Process::Started(std::time::UNIX_EPOCH + since)
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+            Process::Gone
+        } else {
+            Process::Unknown
+        }
+    }
+    /// The executable's file name (proc_name truncates at 32 bytes).
+    pub fn name(pid: i32) -> String {
+        let mut buffer = [0_u8; 4096];
+        // SAFETY: the buffer is writable for its full length (4096 bytes,
+        // PROC_PIDPATHINFO_MAXSIZE); the length returned is within it.
+        let len = unsafe { proc_pidpath(pid, buffer.as_mut_ptr(), buffer.len() as u32) };
+        if len > 0 {
+            let path = String::from_utf8_lossy(&buffer[..len as usize]);
+            if let Some(name) = path.rsplit('/').next().filter(|n| !n.is_empty()) {
+                return name.to_owned();
+            }
+        }
+        // SAFETY: as above.
+        let len = unsafe { proc_name(pid, buffer.as_mut_ptr(), buffer.len() as u32) };
+        if len > 0 {
+            return String::from_utf8_lossy(&buffer[..len as usize]).into_owned();
+        }
+        format!("pid {pid}")
+    }
+    pub fn read(pid: i32) -> Option<Usage> {
+        static TIMEBASE: OnceLock<(u32, u32)> = OnceLock::new();
+        let mut info = RusageInfoV2::default();
+        // SAFETY: the buffer is a correctly sized, writable rusage_info_v2.
+        if unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V2, &mut info) } != 0 {
+            return None;
+        }
+        // CPU times are in Mach absolute-time units (not ns on Apple silicon).
+        let &(numer, denom) = TIMEBASE.get_or_init(|| {
+            let mut timebase = Timebase::default();
+            // SAFETY: writes two integers into a local.
+            unsafe { mach_timebase_info(&mut timebase) };
+            (timebase.numer, timebase.denom.max(1))
+        });
+        let ticks = info.user_time + info.system_time;
+        let cpu_ns = (ticks as u128 * numer as u128 / denom as u128) as u64;
+        Some(Usage {
+            cpu_ns,
+            footprint: info.phys_footprint,
+            start: info.proc_start_abstime,
+        })
+>>>>>>> v0.4.1
     }
 
+<<<<<<< HEAD
     pub fn read() -> Labels {
         let mut labels = Labels::default();
         let directory = std::env::temp_dir().join("zgx-monitor");
@@ -491,6 +891,135 @@ mod labels {
             .open(directory.join("heartbeat"));
         if let Ok(file) = heartbeat {
             let _ = file.set_modified(SystemTime::now());
+||||||| d919995ea
+    // GPU time per process -----------------------------------------------------
+    //
+    // The GPU driver keeps per-client accounting in the IORegistry: every
+    // `AGXDeviceUserClient` names its creator ("pid 395, WindowServer") and
+    // lists `AppUsage` entries with `accumulatedGPUTime` in nanoseconds.
+    // `IOAccelerator`'s `PerformanceStatistics` hold the device-wide
+    // "Device Utilization %". Both are readable without privileges.
+    use std::{
+        collections::HashMap,
+        ffi::{CStr, c_char, c_void},
+    };
+    type CfType = *const c_void;
+    // SAFETY: IOKit's and CoreFoundation's declarations (IOKitLib.h,
+    // CFString.h, CFArray.h, CFDictionary.h, CFNumber.h): io_object_t and
+    // mach ports are u32, kern_return_t i32, CFIndex isize, CFTypeID usize,
+    // CFStringEncoding u32, Boolean a byte that is 0 or 1.
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+        fn IOServiceGetMatchingServices(main: u32, matching: *mut c_void, it: *mut u32) -> i32;
+        fn IOIteratorNext(it: u32) -> u32;
+        fn IOObjectRelease(object: u32) -> i32;
+        fn IORegistryEntryGetChildIterator(entry: u32, plane: *const c_char, it: *mut u32) -> i32;
+        fn IORegistryEntryCreateCFProperty(
+            entry: u32,
+            key: CfType,
+            allocator: CfType,
+            options: u32,
+        ) -> CfType;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithCString(
+            allocator: CfType,
+            text: *const c_char,
+            encoding: u32,
+        ) -> CfType;
+        fn CFStringGetCString(
+            text: CfType,
+            buffer: *mut c_char,
+            size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFGetTypeID(object: CfType) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFArrayGetCount(array: CfType) -> isize;
+        fn CFArrayGetValueAtIndex(array: CfType, index: isize) -> CfType;
+        fn CFDictionaryGetValue(dictionary: CfType, key: CfType) -> CfType;
+        fn CFNumberGetValue(number: CfType, kind: isize, value: *mut c_void) -> bool;
+        fn CFRelease(object: CfType);
+    }
+    const UTF8: u32 = 0x0800_0100;
+    const SINT64: isize = 4;
+
+    /// An owned CFString key.
+    struct Key(CfType);
+    impl Key {
+        fn new(text: &CStr) -> Self {
+            // SAFETY: a NUL-terminated UTF-8 string; released in Drop.
+            Self(unsafe { CFStringCreateWithCString(std::ptr::null(), text.as_ptr(), UTF8) })
+=======
+    // GPU time per process -----------------------------------------------------
+    //
+    // The GPU driver keeps per-client accounting in the IORegistry: every
+    // `AGXDeviceUserClient` names its creator ("pid 395, WindowServer") and
+    // lists `AppUsage` entries with `accumulatedGPUTime` in nanoseconds.
+    // `IOAccelerator`'s `PerformanceStatistics` hold the device-wide
+    // "Device Utilization %". Both are readable without privileges.
+    use std::{
+        collections::HashMap,
+        ffi::{CStr, c_char},
+    };
+    type CfType = *const c_void;
+    // SAFETY: IOKit's and CoreFoundation's declarations (IOKitLib.h,
+    // CFString.h, CFArray.h, CFDictionary.h, CFNumber.h): io_object_t and
+    // mach ports are u32, kern_return_t i32, CFIndex isize, CFTypeID usize,
+    // CFStringEncoding u32, Boolean a byte that is 0 or 1.
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+        fn IOServiceGetMatchingServices(main: u32, matching: *mut c_void, it: *mut u32) -> i32;
+        fn IOIteratorNext(it: u32) -> u32;
+        fn IOObjectRelease(object: u32) -> i32;
+        fn IORegistryEntryGetChildIterator(entry: u32, plane: *const c_char, it: *mut u32) -> i32;
+        fn IORegistryEntryCreateCFProperty(
+            entry: u32,
+            key: CfType,
+            allocator: CfType,
+            options: u32,
+        ) -> CfType;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithCString(
+            allocator: CfType,
+            text: *const c_char,
+            encoding: u32,
+        ) -> CfType;
+        fn CFStringGetCString(
+            text: CfType,
+            buffer: *mut c_char,
+            size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFGetTypeID(object: CfType) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFArrayGetCount(array: CfType) -> isize;
+        fn CFArrayGetValueAtIndex(array: CfType, index: isize) -> CfType;
+        fn CFDictionaryGetValue(dictionary: CfType, key: CfType) -> CfType;
+        fn CFNumberGetValue(number: CfType, kind: isize, value: *mut c_void) -> bool;
+        fn CFRelease(object: CfType);
+    }
+    const UTF8: u32 = 0x0800_0100;
+    const SINT64: isize = 4;
+
+    /// An owned CFString key.
+    struct Key(CfType);
+    impl Key {
+        fn new(text: &CStr) -> Self {
+            // SAFETY: a NUL-terminated UTF-8 string; released in Drop.
+            Self(unsafe { CFStringCreateWithCString(std::ptr::null(), text.as_ptr(), UTF8) })
+>>>>>>> v0.4.1
         }
         let Ok(entries) = std::fs::read_dir(&directory) else {
             return labels;
@@ -544,8 +1073,98 @@ mod labels {
         pub counts: Vec<(i32, std::rc::Rc<str>, f32)>,
         pub tabs: Vec<(i32, std::rc::Rc<str>)>,
     }
+<<<<<<< HEAD
     pub fn read() -> Labels {
         Labels::default()
+||||||| d919995ea
+    pub fn device_gpu() -> Option<f32> {
+        None
+    }
+    pub struct Usage {
+        pub cpu_ns: u64,
+        pub footprint: u64,
+        pub start: u64,
+    }
+    pub fn pids() -> Vec<i32> {
+        std::fs::read_dir("/proc")
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    pub fn name(pid: i32) -> String {
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .map(|name| name.trim_end().to_owned())
+            .unwrap_or_else(|_| format!("pid {pid}"))
+    }
+    /// Linux: /proc/<pid>/stat CPU ticks (assumed 100 Hz) and resident memory.
+    pub fn read(pid: i32) -> Option<Usage> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields: Vec<&str> = stat.rsplit(')').next()?.split_whitespace().collect();
+        let ticks: u64 =
+            fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
+        let pages: u64 = fields.get(21)?.parse().ok()?;
+        Some(Usage {
+            cpu_ns: ticks * 10_000_000,
+            footprint: pages * 4096,
+            start: fields.get(19)?.parse().ok()?,
+        })
+=======
+    pub fn device_gpu() -> Option<f32> {
+        None
+    }
+    /// Labels are read on macOS only.
+    pub fn process(_pid: i32) -> super::files::Process {
+        super::files::Process::Unknown
+    }
+    pub struct Usage {
+        pub cpu_ns: u64,
+        pub footprint: u64,
+        pub start: u64,
+    }
+    pub fn pids() -> Vec<i32> {
+        std::fs::read_dir("/proc")
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    pub fn name(pid: i32) -> String {
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .map(|name| name.trim_end().to_owned())
+            .unwrap_or_else(|_| format!("pid {pid}"))
+    }
+    /// The parent's pid, or 0 if it can't be read.
+    pub fn parent(pid: i32) -> i32 {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit(')')
+                    .next()?
+                    .split_whitespace()
+                    .nth(1)?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(0)
+    }
+    /// Linux: /proc/<pid>/stat CPU ticks (assumed 100 Hz) and resident memory.
+    pub fn read(pid: i32) -> Option<Usage> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields: Vec<&str> = stat.rsplit(')').next()?.split_whitespace().collect();
+        let ticks: u64 =
+            fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
+        let pages: u64 = fields.get(21)?.parse().ok()?;
+        Some(Usage {
+            cpu_ns: ticks * 10_000_000,
+            footprint: pages * 4096,
+            start: fields.get(19)?.parse().ok()?,
+        })
+>>>>>>> v0.4.1
     }
 }
 

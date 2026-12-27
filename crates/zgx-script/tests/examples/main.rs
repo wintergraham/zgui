@@ -5,12 +5,20 @@
 #![allow(clippy::duplicate_mod)]
 #[path = "../catalog_example.rs"]
 mod catalog_example;
+#[path = "../channels_example.rs"]
+mod channels_example;
 #[path = "../chat_example.rs"]
 mod chat_example;
 #[path = "../code_editor_example.rs"]
 mod code_editor_example;
+<<<<<<< HEAD
 #[path = "../controls_lab.rs"]
 mod controls_lab;
+||||||| d919995ea
+=======
+#[path = "../composed_example.rs"]
+mod composed_example;
+>>>>>>> v0.4.1
 #[path = "../dashboard_example.rs"]
 mod dashboard_example;
 #[path = "../example_scripts.rs"]
@@ -19,16 +27,26 @@ mod example_scripts;
 mod examples;
 #[path = "../frame_profiler.rs"]
 mod frame_profiler;
+#[path = "../inbox_example.rs"]
+mod inbox_example;
 #[path = "../mail_example.rs"]
 mod mail_example;
 #[path = "../monitor_example.rs"]
 mod monitor_example;
+<<<<<<< HEAD
 #[path = "../navbar_lab.rs"]
 mod navbar_lab;
 #[path = "../quick_ask.rs"]
 mod quick_ask;
 #[path = "../sidebar_pip.rs"]
 mod sidebar_pip;
+||||||| d919995ea
+=======
+#[path = "../plugins_example.rs"]
+mod plugins_example;
+#[path = "../settings_example.rs"]
+mod settings_example;
+>>>>>>> v0.4.1
 #[path = "../sketch_example.rs"]
 mod sketch_example;
 #[path = "../team_example.rs"]

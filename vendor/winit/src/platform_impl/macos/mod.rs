@@ -11,20 +11,43 @@ mod ffi;
 mod menu;
 mod monitor;
 mod observer;
+mod placement;
 mod view;
 mod window;
 mod window_delegate;
 
 use std::fmt;
 
-pub(crate) use self::event::{physicalkey_to_scancode, scancode_to_physicalkey, KeyEventExtra};
+pub(crate) use self::event::{
+    create_key_event, physicalkey_to_scancode, scancode_to_physicalkey, KeyEventExtra,
+};
 pub(crate) use self::event_loop::{
     ActiveEventLoop, EventLoop, EventLoopProxy, OwnedDisplayHandle,
     PlatformSpecificEventLoopAttributes,
 };
 pub(crate) use self::monitor::{MonitorHandle, VideoModeHandle};
 pub(crate) use self::window::WindowId;
+<<<<<<< HEAD
 pub(crate) use self::view::{set_selection_services, set_text_input_services};
+||||||| d919995ea
+pub(crate) use self::view::set_selection_services;
+=======
+pub(crate) use self::app::in_send_event;
+pub(crate) use self::view::{set_navigation_swipes, set_selection_services};
+
+type TerminateGate = std::rc::Rc<dyn Fn() -> crate::platform::macos::Terminate>;
+thread_local! {
+    static TERMINATE_GATE: std::cell::RefCell<Option<TerminateGate>> =
+        const { std::cell::RefCell::new(None) };
+}
+pub(crate) fn set_terminate_gate(gate: Option<TerminateGate>) {
+    TERMINATE_GATE.with(|cell| *cell.borrow_mut() = gate);
+}
+fn terminate_answer() -> crate::platform::macos::Terminate {
+    let gate = TERMINATE_GATE.try_with(|cell| cell.borrow().clone()).ok().flatten();
+    gate.map_or(crate::platform::macos::Terminate::Quit, |gate| gate())
+}
+>>>>>>> v0.4.1
 pub(crate) use self::window_delegate::PlatformSpecificWindowAttributes;
 use crate::event::DeviceId as RootDeviceId;
 

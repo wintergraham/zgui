@@ -1,0 +1,336 @@
+bf7297bef 2026-10-21 Import current Ask Controls page into native zgui window
+f9baf3e1e 2026-10-22 Bring Ask demo windows and their engine changes from main
+7f3caf90b 2026-10-22 Bring the Navbar lab and the engine behaviour Ask relies on
+c7057d7e4 2026-10-22 Add ui.native: host-provided native views in Luau layouts
+6755f6b7b 2026-10-22 Add the ask_ui example: a generic runner for Ask's Luau UI
+bac6e2de4 2026-10-23 Add the Ask UI snapshot runner; drags arm before press handlers capture
+012624174 2026-10-23 Document the public Ask dependency and preserved t3 branches
+d279ea24c 2026-10-24 Fit Ask's pieces to zeronsh main: inert, keep_focus, a skippable design lint
+345c264c8 2026-10-24 Truncated text shrinks past its longest word; the snapshot runner prints layout
+e8f4e2727 2026-10-24 Ask labs: millisecond durations, parent containing blocks; docs for the zeronsh base
+a444c7572 2026-10-24 A script's focus or selection in a handler survives the event's default action
+48781cfe6 2026-10-24 Work deferred outside an event waits for the batch or flush it was asked in
+7bc39bc2d 2026-10-24 The Ask labs pass on zeronsh main; a press through a child keeps the pointer
+023c4a6b4 2026-10-24 Host Windows child windows as native views without the webview2 feature
+c10245ed2 2026-10-25 Keep native views and cached layers on the device pixel grid
+12cf55a1e 2026-10-25 Rename Ask's pieces to zgx with scripts/rename-to-zgx.sh
+7fda7748d 2026-10-25 Document the ask/zgx branch: Ask's pieces on zgx main after the rename
+d57dd22a9 2026-10-25 A bordered node clips its children at its padding box, as CSS does
+b615fe586 2026-10-26 Frames can draw every refresh or unlimited, and count what they present
+36a7196e6 2026-10-26 Luau nodes hear a middle click with on_aux_click
+7819f1b46 2026-10-27 Opened documents arrive as file URLs on macOS
+0f14d0321 2026-10-27 A presence's box lets the pointer through while what it shows is hidden
+b5681acfc 2026-10-27 Apps add their own items to the macOS application, Window and Help menus
+e0147742e 2026-10-28 An event whose target was removed is dropped, not a stale-node panic
+7ea394ea6 2026-10-28 Windows take a background blur radius on macOS
+61ddb7fb7 2026-10-28 The window-server blur keeps to the window's rounded corners
+210b37ae1 2026-10-30 Text fields take app steps in their undo history; a layout that won't settle no longer closes the app
+d897d3719 2026-11-02 Nodes hear where layout puts them, drags can wait before lifting, and moved rows slide from where they showed
+6d010d5e3 2026-11-03 Menus change in place, a layout box follows one easing inside it, and a trackpad's sideways jitter stays with the list
+b67704f54 2026-11-04 Windows child-window native views build again, and keep their place under the window's zoom
+a49daa13e 2026-11-05 Luau nodes hear files dragged over them and dropped on them
+3723379b4 2026-11-05 A slow host action is off the handler's clock
+a16e040f1 2026-11-05 The monitor attaches to an app's process tree, shows the labels and counts apps publish
+67b20d45f 2026-11-05 The monitor finds its scripts in the app bundle it ships in
+f79afc514 2026-11-06 Layout treats float noise as settled
+f1994f7f8 2026-11-06 An infinite allocation counts as settled
+a609b20d3 2026-11-06 A frame over the texture budget is skipped instead of closing the app
+95196b7a1 2026-11-07 A sized presence lays out as an overlay, and a layout box ignores rounding
+90261e319 2026-11-07 A followed scroll view re-pins only when moved, not when its content shrinks
+0291d64f8 2026-11-07 Add the shell chrome benchmark's driver
+3e22806ca 2026-11-07 Examples that drive Ask's omnibox and agents panel, and benchmark the navbar
+7444d7387 2026-11-07 An end-anchored measured list re-pins only when moved, and holds its anchor through a clamp until layout settles
+dac9764ef 2026-11-07 A transcript list keeps built rows a while past its range, and tests for what re-pins it
+64e4d9285 2026-11-07 Colour emoji: emoji shape in the platform's colour face and keep their colours
+8075e943e 2026-11-07 The window-server blur keeps the window's corner while it blurs
+4cdb8bdd1 2026-11-09 A scroll view copied under a rounded card repaints the card's corners
+59fd8f3f9 2026-11-09 An absolute image pinned by both insets of an axis takes their size there
+96e0e25b5 2026-11-09 Shadows on direct Metal frames match the WGSL path, rather than popping when an animation ends
+353e55f4d 2026-11-09 Content moving inside a scroll view repaints where the scroll's copy carries it
+736008b81 2026-11-09 Scripts read whether a trackpad scroll's fingers are down or its momentum runs
+50b62f09e 2026-11-10 Text inputs round their selection by the theme's selection radius
+13f0509ad 2026-11-10 A drag carrying files or text drops on a page in its own window, as it would from another app
+a0992fe2a 2026-11-11 A drag of the app's AppKit carries drops on a page only where the page shows
+59014897f 2026-11-12 Expose identity-safe process family measurements
+93474314d 2026-11-12 Bind GPU counters to the sampled process lifetime
+df223886f 2026-11-13 A window's own buttons can be hidden and moved from a script
+dce2ec6fc 2026-11-13 chrome_bench needs inspect and counts instructions only on macOS; the monitor's Attach menu stops at a parent loop
+528c290bc 2026-11-13 Expose macOS file events with registration completeness
+1d5c8f429 2026-11-13 Cache cleanup and process selection avoid redundant walks
+942372032 2026-11-13 A trackpad gesture latches afresh when its fingers touch, without waiting out the pause
+4589b4e97 2026-11-14 Recover from DXGI device removal during presentation
+5f1221c44 2026-11-14 Windows process families expose lifetime-bound CPU and working sets
+20c9cf8ae 2026-11-15 A window's snapshot, and shader fills that sample an image
+375a3e5c2 2026-11-15 An empty line's prepared text takes no room, and a broken text cache starts again
+b11c44528 2026-11-15 A textarea's caret can glide to where an edit puts it (caret_glide)
+402d3d905 2026-11-16 A window's snapshot swept over its page fits the image budget, and converts faster
+f26b12161 2026-11-17 Content scrolling under a resting pointer isn't hovered while a trackpad gesture scrolls it
+e270dc98a 2026-11-17 A script out of time says its budget and what spent it
+ef281f3ab 2026-11-17 A layer longer than a GPU texture renders coarser instead of closing the app
+300cbe941 2026-11-18 Links light with a rounded fill instead of an outline, and underlines can be dashed
+0d7a24c55 2026-11-18 A span's underline can take its own colour
+b46336ae8 2026-11-18 Ask's UI runner fetches from this machine's loopback
+c20385336 2026-11-19 perf suite: fall back to cpu time when instruction counters are missing
+4e6880a61 2026-11-19 Directional hit proofs prune subtrees that only moved
+7986b7c48 2026-11-19 Local transforms skip the trigonometry of their zero parts
+e6a0fd0b3 2026-11-19 leaf_damage takes each placement's box and translation
+4a2f2159b 2026-11-19 A moved leaf damages both its places in one pass
+ba2c3f128 2026-11-19 A box resized in place damages its own paint, not its children
+61ef57cd2 2026-11-19 A dropped text buffer's lines are reused by the next buffer
+0813a6699 2026-11-19 The microbenchmarks settle the GPU once a bounded backlog forms
+541000641 2026-11-19 The headless scenes drain the GPU queue every 240 frames, and at the end
+d3e562848 2026-11-19 The lab bench reads its own RSS from getrusage instead of forking ps
+3e224f61e 2026-11-19 Set a state map's fields in was order, compared as integers
+3b10f556f 2026-11-19 The dashboard's sample rows generate in one pass
+643290a60 2026-11-19 A mail search keystroke tests fields in Rust
+5b2fc8a26 2026-11-19 The memory watch collects in pieces a beat apart
+41e16b58a 2026-11-19 Fallback families find their faces in an index
+d5ce01b20 2026-11-19 perf suite: fall back to cpu time when instruction counters are missing
+50d7f5518 2026-11-19 Directional hit proofs prune subtrees that only moved
+4360f449d 2026-11-19 Local transforms skip the trigonometry of their zero parts
+584d8a32f 2026-11-19 leaf_damage takes each placement's box and translation
+b7e0596a7 2026-11-19 A moved leaf damages both its places in one pass
+d41cca1c1 2026-11-19 A box resized in place damages its own paint, not its children
+4da637873 2026-11-19 A dropped text buffer's lines are reused by the next buffer
+12e816152 2026-11-19 The microbenchmarks settle the GPU once a bounded backlog forms
+7dd99ba3f 2026-11-19 The headless scenes drain the GPU queue every 240 frames, and at the end
+d97805fc9 2026-11-19 The lab bench reads its own RSS from getrusage instead of forking ps
+9174e8fe2 2026-11-19 Set a state map's fields in was order, compared as integers
+49eb2260c 2026-11-19 The dashboard's sample rows generate in one pass
+a13f07fdf 2026-11-19 A mail search keystroke tests fields in Rust
+7287a9cfd 2026-11-19 The memory watch collects in pieces a beat apart
+7a6db430a 2026-11-19 Fallback families find their faces in an index
+6b110d9c9 2026-11-19 The memory watch sets its next alarm halfway to the limit again
+c936e644e 2026-11-19 The stepped collection re-arms above the live heap
+ed65489be 2026-11-19 A feed's writes that move no keys leave the sorted order alone
+c45a23716 2026-11-19 Loops whose elements paint nothing wait unseen
+ba9310d28 2026-11-19 A host can keep scripts' bytecode on disk between loads
+d924f3e20 2026-11-19 Lint loaded scripts off the reload path
+6996a6c4c 2026-11-19 The GPU wait overlaps the pacing handover on macOS
+8ab2f3e0c 2026-11-19 The handover wait ends early enough for the send to land on the refresh
+036943a4b 2026-11-20 A batch's theme writes publish once
+6b74325ad 2026-11-20 A layer's move and effects damage its ink, not each child in turn
+c86222e28 2026-11-20 A press keeps the hovered cursor, and hovering sees through pass-through layers
+030b316bc 2026-11-20 A click ends a wheel gesture's latch, so a flick still coasting stops moving the view it moved
+30c11bb63 2026-11-20 Frames answering input draw and show at once
+ac4370159 2026-11-20 A host's ui.every and ui.after hold while it is out of sight
+7d4970ff1 2026-11-20 Input-answered frames draw at most once a refresh
+b17b4a9af 2026-11-20 A click on a maximized window's drag region on Windows leaves it maximized
+ff345b1ce 2026-11-20 Native views on Windows show inside their own overlay box and hide a frame late
+cef5ab417 2026-11-20 A builder that returns nothing (or not a node) is named by where it's defined
+e34d6f522 2026-11-22 A long text is cut between characters
+ece05fd1c 2026-11-22 On Windows, paint the pointer passes through blends over a native view instead of being cut out of it
+e00e355d9 2026-11-22 Closing a window no longer crashes Macs with a Touch Bar
+d77d8e4e2 2026-11-22 A released app keeps running when a layout won't settle or a removed node is used
+269d3fa0d 2026-11-23 A press shows the cursor hovering its point showed, whichever node captures
+00a8ede9e 2026-11-23 Glyph clusters slice the text clamped to its bounds
+6521a0578 2026-11-23 Uploaded images draw through a mip chain, so icons shrink without shimmering or softening
+e12934a5b 2026-11-23 A native view an ancestor scales is drawn scaled at its laid-out size on macOS, so a scale-in doesn't resize the page inside it every frame
+4eb52a2d0 2026-11-23 A backdrop blur ramps in from its top and bottom edges over `backdrop_fade` points, over native views too
+82af2f9f5 2026-11-23 The native backdrop blur fades at its sides too, not only top and bottom
+24e19cc6e 2026-11-23 anime: a stalled frame advances animations by one ordinary frame instead of the whole stall
+6363bcec7 2026-11-23 Lag smoothing absorbs one stalled frame in a row, so animations keep real time when every frame is slow
+2a8402ab7 2026-11-23 An empty image or svg src draws nothing instead of reading the script's folder
+52c8de3b3 2026-11-23 Windows: recover from a GPU driver timeout instead of quitting, and stop idle frames when minimized
+3afdc2f56 2026-11-23 Windows: a native view that hasn't drawn shows zgx's paint under it, not the desktop; the monitor's title bar makes room for right-hand caption buttons
+65a0b1d13 2026-11-23 The monitor counts only the attached pid's tree when it's alive, not every process with the same name
+6c16ac006 2026-11-24 Windows: a saved window frame reopens at its size across DPI and monitors, and fullscreen is never saved as the frame
+09af60ddd 2026-11-24 Windows: zgx popups take their owner window's display affinity, so a private window's menus stay out of captures
+4975c1c19 2026-11-24 A press on a control in selectable text ends with its release wherever that lands
+422f11c84 2026-11-23 Glyph clusters slice the text clamped to its bounds
+9e9578b02 2026-11-23 Windows: recover from a GPU driver timeout instead of quitting, and stop idle frames when minimized
+1cb9e7619 2026-11-23 Windows: a native view that hasn't drawn shows zgx's paint under it, not the desktop; the monitor's title bar makes room for right-hand caption buttons
+e01e90af7 2026-11-24 Windows: a saved window frame reopens at its size across DPI and monitors, and fullscreen is never saved as the frame
+c8a6134c8 2026-11-24 A press on a control in selectable text ends with its release wherever that lands
+2e943f664 2026-11-26 Windows: ui.window_snapshot takes the window as shown, web pages included (ASK-8, ASK-65)
+3aa2fc5a5 2026-11-26 Windows: the app keeps turning while a window is moved or sized (ASK-6, ASK-62)
+5ba792b2d 2026-11-26 Windows: a press goes on when the keyboard moves into one of the window's own children (ASK-76)
+27ee8a517 2026-11-26 Windows: text has DirectWrite's weight, gamma and contrast (ASK-2, ASK-89)
+7a49f7d36 2026-11-26 Windows: frame profiling counts the UI thread's CPU cycles
+45dbd76a1 2026-11-26 Shader fills compile off the frame that first draws them
+c6134d3e8 2026-11-26 ZGX_PROFILE reports modules that take 5 ms or more to load
+1b9e3f0f8 2026-11-26 A turn that draws nothing is its own frame to the profiler
+2f4e667c0 2026-11-26 A field keeps its composition when focus leaves or a press moves the caret
+8ffb24cd8 2026-11-26 Scripts can ask whether a field is composing
+331407a0b 2026-11-26 Input methods read and edit the focused field on macOS
+95f25f41d 2026-11-26 Scroll views report a trackpad's stretch past an edge (`stretch` state, View::report_stretch), and a window's pictures include its overlay plane, so paint over a native view shows in them
+8a700b4ce 2026-11-26 Input methods read the field back in step with each key on macOS
+0a53bf1ae 2026-11-26 Inputs tell scripts as composition starts and stops, and blur hears the composed text
+fc3d91822 2026-11-27 Native views show on Linux under X11 as child windows of the zgx window
+3266b3a48 2026-11-27 An app can ask for X11 windows on Linux where Wayland is available
+0f112d7a4 2026-11-28 Linux's native-view host answers wants_frame, which the 0.1.5 line added
+cbff42f0f 2026-11-28 Image uploads on unified-memory GPUs target only level 0, so a favicon's mip chain no longer fails the upload pass and blanks the glyph atlas
+a52680643 2026-11-28 A mouse wheel moved onto another scroll view scrolls that one at once: a wheel's latch ends when the pointer leaves its view, a trackpad's still holds
+855230e8c 2026-11-28 Windows: a press whose release went elsewhere ends at the next move with no button down, so a tab no longer lifts into a drag wherever the pointer goes
+b28b3f5b1 2026-11-28 Windows presents name what a replaced present changed, scrolls copy only from a buffer that holds the last frame, and zgx-gpu reports the system's GPUs
+6a22815ab 2026-11-28 Windows: a swap chain that refuses to resize is made again at the new size, rather than closing the app
+8e1f8246a 2026-11-29 Scroll copies repaint what a still rounded clip cuts when the view reaches past its box
+81a406727 2026-11-29 A right-click can pass through a node to what is under it (secondary_passes)
+9afc8aced 2026-11-29 A layer over the texture budget no longer breaks every later frame
+87b8f3a53 2026-11-29 The isolated-layer budget grows with the window
+687d64ccd 2026-11-29 Tests: a layer over the budget renders coarser; a failed frame leaves no effect jobs
+3f359f78a 2026-11-29 A scroll whose handler removes its target stretches nothing
+a8689cd77 2026-11-29 A truncated text's lines and carets stay inside its text
+6d3d495d8 2026-11-29 A frame that fails leaves no effect jobs for the next to draw
+8ed649674 2026-11-29 A layer too large for a texture renders coarser, or not at all
+7a9fbdf3f 2026-11-29 Overlay and popup renderers are made again with the window's after a lost device
+8523d2cc5 2026-11-29 A lost device during a frame makes a new renderer instead of closing the app
+0262c831c 2026-11-29 A window's target stays within the largest texture its GPU device makes
+f626485d3 2026-11-29 GPU reports name the adapter, the presentation and every device or surface loss
+cd8d3d915 2026-11-29 An Objective-C exception under a turn is contained as a panic is
+a065b976e 2026-11-29 Content that won't draw, or a frame over its budget, no longer ends the app
+d02557ab0 2026-11-29 An app's panic hook can tell a contained panic from a fatal one
+ad20010d2 2026-11-29 zgx-desktop's re-exports are in rustfmt's order
+44b0758a9 2026-11-29 GPU diagnostics keep to themselves and write nothing to stderr
+e02e552a2 2026-11-29 An effect pass binds its layer's texture once: the missing-layer guard took the bind group and then its field again
+195e799cb 2026-11-30 WIP fast launch: compile shaders and scripts ahead (temporary ZGX_SHADER_TIMES timing included)
+b3c56164b 2026-11-30 WIP fast launch: one prioritized pool compiles shaders ahead, layer shaders tagged, Metal libraries shared per source, a hidden first frame isn't waited for
+7a045a826 2026-11-30 First launch: the device's first submission is waited for last, the shifted copy compiles ahead, and the launch timing marks are gone
+c0f5c2035 2026-11-30 Shipped Metal libraries: a source compiled at build time loads from the bundle instead of compiling; the compiles ahead can be held while the host starts Chromium; a window's frames out of sight don't wait for the GPU
+5b608739a 2026-12-01 Text and icons are crisp at 100% to 150% off macOS: unhinted fonts get light automatic hinting and SVG rasters land texel for device pixel
+2bded6fe3 2026-12-01 Frames nothing paces draw at most once a refresh
+361f7a83d 2026-12-01 Animations out of sight wait for the scene to change instead of polling
+9d67d04fa 2026-12-01 Isolated layers over the budget together render coarser instead of failing the frame
+2309625de 2026-12-01 Windows draws on the GPU its displays hang off, not a desktop's idle processor graphics
+c5844730e 2026-12-01 A window can turn opaque or transparent in place (WindowHandle::set_opaque)
+e74d578bb 2026-12-01 Format apply_opacity
+c5dae984c 2026-12-01 A press the platform takes away ends in the script too: on_release hears it, cancelled
+2d4b1de23 2026-12-03 Rich text is cheaper to build and to scroll
+1be760691 2026-12-03 A measured list hidden keeps its rows for when it shows again
+776b8a464 2026-12-03 A lost release on macOS no longer leaves text selecting as the pointer moves
+3006034f4 2026-12-04 Clicks land on macOS again, and layers over the budget draw sharp
+6c2190d1c 2026-11-26 Menus: an app-set localizer for menu titles and the platform's items
+874c98fed 2026-11-26 Han text on macOS falls back to one installed face, at its nearest weight
+fe0f8b91f 2026-11-27 Han text follows the interface language on Windows too, so Japanese gets one Japanese face
+981d7a0ea 2026-12-04 A letter a face lacks comes from the face's own fallbacks, not built from its parts: Vietnamese accents no longer stack on each other in Geist
+144427822 2026-12-04 An app can mirror its windows for a right-to-left interface language, physical edges too, and Arabic, Hebrew, Urdu, Thai and Indic text take the system's own faces
+1a342bc9b 2026-12-04 A text field's context menu and its spelling items take the app's interface language
+20503cdf3 2026-12-04 Ask's UI snapshots can draw in another language and right to left (ASK_UI_L10N), and right-click or point at coordinates
+a9202bf39 2026-12-05 A tween of no time follows its state at once
+23c50c046 2026-12-05 A computed returning functions keeps the rest of its value and names itself
+6373d7947 2026-12-05 aria_hidden follows a state or function, as other accessibility props do
+c03c867bd 2026-12-05 An occluded present no longer stops a window drawing until it is resized
+f3df5c882 2026-12-05 A window whose own swap chain the compositor never shows falls back to wgpu's
+23be473cd 2026-12-06 accesskit_macos: an Accessibility query from another thread or a re-entrant one no longer aborts the app
+ec5cabefc 2026-12-06 Shortcut labels name the Windows key "Win" on Windows
+d9f44a56e 2026-12-06 CJK text takes one face per line, at the text's weight
+7a27fffd0 2026-12-06 A truncated line a float step wider than its box shows whole
+797804b14 2026-12-07 A window moved or sized on Windows follows the pointer while the app animates
+607e13542 2026-12-07 A native view on macOS sits on whole device pixels
+756d3cc01 2026-12-07 A disabled node keeps its ancestors hovered
+f35a303d8 2026-12-07 Windows: a press keeps the pointer when the keyboard moves into one of the window's own children (ASK-507)
+8ab60a6c0 2026-12-07 A frame on a device lost since it began fails as lost, without wgpu's panic
+7664b7ae0 2026-12-07 The press-goes-on test captures the pointer itself and lets go away from the node
+a4a8eb0a5 2026-12-09 Optimize GPU filter blur, damage culling, SVG tinting, sampler reuse, and Windows frame pacing
+cb68b3460 2026-12-10 Windows frame pacing compiles and runs: presented_at and input_draw_at live on Windows too
+73e28fd8e 2026-12-10 Scrolls heard late keep the times they were sent at, so a busy main thread's burst of events doesn't stall and jump
+7cab680fc 2026-12-10 An app can see when the next frame is due and end a frame's refresh wait when it has main-thread work (macOS)
+ba5e4df95 2026-12-10 desktop: a window can be a macOS panel that takes keys without activating the app
+a6aabe092 2026-12-10 desktop: compile the panel's key handling
+76aec7ca0 2026-12-10 Reading a list whose rows are converted already looks inside its new rows alone
+9d91265ab 2026-12-10 Observers hear only what changed, and their bounds are worked out together
+436802901 2026-12-10 A list's rows far outside the window go straight to their places
+63408e314 2026-12-10 A table a script gives back is known by its address, without a lookup in the VM
+4246bbc7e 2026-12-10 An element named by a long content is named once a frame, and only while assistive technology reads
+5a96a26c4 2026-12-10 Hit tests stop at the node that takes the pointer; damage, escaped placement and visibility skip work nobody sees
+55c509776 2026-12-10 Names that wait are worked out before typeahead or the inspector reads them
+34ec9fa78 2026-12-10 A row that only moves carries what it holds along; escaped nodes whose surroundings stayed are not placed again
+4486f723f 2026-12-10 A moved row's ink is worked out again when a farther block holds part of it; an escaped node shown again is placed again
+f5d4fa002 2026-12-10 Layer shaders compiled ahead are the ones drawn with, not compiled again
+8d43f4e11 2026-12-10 A scroll moves its pixels under faded edges and over see-through boxes
+ddaed18d4 2026-12-10 A measured list scrolled builds only the rows the scroll brings in
+d985cc0cc 2026-12-10 Frames drawn with Metal directly share their pipelines between windows, and take the ones compiled ahead
+087d10566 2026-12-11 Scrolls copy their pixels only where they did before: the wider copy draws some of them wrong
+efbf27bd4 2026-12-11 Tests for moved rows and waiting names expect what those two do
+43b12feb8 2026-12-11 perf(zgx): single-call plain_records_table for record arrays, skip empty idle profile frames, avoid double zoom layout
+5ecc6b473 2026-12-11 perf(zgx-script): raw_shared_plain_records key-interned fast path without per-row weak-table/held filing
+5cae775d4 2026-12-11 fix(zgx-script): avoid closure lifetime capture in raw_shared_plain_records
+450b198c7 2026-12-11 The monitor lists the tabs of a process that draws several, and the filter finds each
+9955c7553 2026-12-11 macOS windows take files another app writes once they are dropped
+263f59b20 2026-12-11 Scrolls move by refresh, however late a frame starts, and apps can hold work back while one is under way (macOS)
+e7f0ff055 2026-12-11 Paint over a native view too faint to see stays on the base plane
+396c201f3 2026-12-11 perf(zgx): scale text shape cache, prune scene/GPU leaks, cap Luau GC growth at 32 MiB
+86c952295 2026-12-12 A frame reaches the window server as it is handed over (macOS)
+ee04173a3 2026-12-11 Paint over a native view too faint to see stays on the base plane
+e98bd6f92 2026-12-12 An app can ask for its frame at once after input its windows didn't hear
+27a9654de 2026-12-12 The fast path for plain records files its list in the cache's one table
+420d044a9 2026-12-12 The present log says when a frame waited for and ran on the GPU
+186cfd901 2026-12-12 A scroll frame held up past its refresh starts at once
+0615b7006 2026-12-12 A scroll follows its display's own refreshes
+3c7bf0985 2026-12-12 A scroll's display link stays on a second, for the next flick
+66b664fe8 2026-12-12 A frame's notes say why it was drawn through wgpu
+d75bf896d 2026-12-12 A box that draws nothing over a scroll view doesn't stop its scroll copying
+1ed473ee1 2026-12-12 A small thing holding still over a scroll view repaints alone instead of the whole view
+bc2608034 2026-12-12 A scroll copies under what covers up to a quarter of its view, fading or not
+279652eac 2026-12-12 A scroll's copy no longer carries a fade along the view's foot up with the content
+cfb8146a1 2026-12-12 An editor's line cache is freed with the editor, and its highlighter with it
+8355e0a2b 2026-12-12 Animations, scroll links and draggables hold their script weakly
+f1bdac5c0 2026-12-12 Shaders that ship with an app can be checked off the thread its scripts load on
+6beab3d12 2026-12-12 zgx-desktop: say whether the main thread is drawing a frame, for a host's profiler
+915542dd7 2026-12-12 zgx: what a host needs to relay a window's scripts from another process
+317334315 2026-12-12 A panel's Command keys reach it when the menus have them too
+096952176 2026-12-12 zgx: ScriptHost::on_image, for a host relaying a window's scripts to another process
+a29880e0c 2026-12-12 zgx: ScriptHost::shared_signals, so a relay can skip unchanged values by version
+3f2b29e48 2026-12-13 Folding text away in a list row no longer selects the rest of the row
+c0432762d 2026-12-12 On Windows, the dots in a name end its words
+ee68a65d9 2026-12-12 A frameless Windows window's corners reach 16 points along its edges
+9c4683b62 2026-12-12 Visual word movement borrows its line's text
+04f4b4c85 2026-12-12 The frameless edge test expects the wider corner beside the close button
+6ce8352ea 2026-12-13 A menu action says whether its shortcut is held and repeating
+477e1d085 2026-12-13 Text changing under a resting press is not dragged over, however it changes
+e7c76cf7c 2026-12-14 Use native macOS momentum starts even when the main thread was blocked
+dbeea12eb 2026-12-14 Limit native phase disambiguation to the matching lifted scroll
+c3f3e1636 2026-12-14 Deliver buffered trackpad motion before a stalled touch resumes
+4e009aca2 2026-12-14 Report the age of buffered trackpad motion while dispatching it
+bb500e13a 2026-12-14 X11 native views: rounded corners and cut-outs, solid overlays cut out too
+1cbf2cb5b 2026-12-14 X11: the keyboard is the window's own wherever the pointer is, and goes back to the native view that had it
+c922858c5 2026-12-14 Linux: a theme scope's font is the family it names
+48cdff2ce 2026-12-14 Linux: a window whose GPU makes no swap chain is drawn on the processor
+87ba3d015 2026-12-14 Linux: a window's snapshot, children included
+471e345ff 2026-12-15 Windows: a focused node going away no longer takes the keyboard from a native view
+4cadfb995 2026-12-15 An image too large for the GPU draws downscaled, and one that can't be made is left out of the frame instead of failing it.
+a059664df 2026-12-15 A frame that fails to draw is skipped instead of closing the app, and a window that can't open closes alone.
+9edf1324a 2026-12-15 Injected failures count down without the deprecated atomic update.
+66b1828d1 2026-12-15 A lost GPU device is told to the app through on_recovery as it is recovered from.
+cfd3c7c1b 2026-12-15 The first image a renderer draws downscaled is said on stderr with its size and the texture's.
+64db9adc2 2026-12-15 An image left out for the budget costs nothing to retry, a layer it was left out of paints again, and a mask too large for a texture is left out rather than drawn from a smaller one.
+1f86a5a8c 2026-12-15 Frames that fail even on new renderers are skipped without redrawing at the display's rate, a window failing to open while the last one closes still reports, and contained panics are told to the app.
+996fd42c9 2026-12-15 A process that never draws makes no GPU device or renderer
+3c0340fd4 2026-12-15 hold_frames: a host can hold its next frame for another process's answer
+f99b643da 2026-12-16 ZGX_GPU_SOFTWARE=1 draws on WARP with no GPU device opened
+2db7c9a58 2026-12-15 A process that never draws doesn't wake for frames' deadlines
+8b7767d65 2026-12-15 ScriptHost::view_unmounted: the scripts running without their view mounted
+e05b10991 2026-12-16 Windows: a page handed the keyboard as a field lets go keeps it
+931c62bc3 2026-12-16 X11: a page handed the keyboard as a field lets go keeps it
+823416726 2026-12-16 Windows: a page handed the keyboard as a field lets go keeps it
+95ec2cf20 2026-12-16 Leave Windows focus on the page when a closing tab's input disappears
+3913a8f76 2026-12-16 Expose the existing X11 keyboard child for direct transfers out of embedded pages
+1e84272c1 2026-12-16 Elements can take and drop a layer shader at runtime
+f37122c86 2026-12-16 zgx-script: ScriptHost::run_function, for a host that answers another process's calls
+1c34d7d12 2026-12-16 zgx-desktop: a panel draws in a process whose windows don't
+3b9b27b99 2026-12-20 Copy the pixel-aligned interior of fractional scroll views
+f811b680a 2026-12-20 Keep repeated module lookups and Windows shader cache writes off the frame path
+7f5524bfe 2026-12-20 Optimize 120Hz pacing, retained rendering, blur culling, layout boundaries, and reactive loops
+5c6219b87 2026-12-20 Eliminate GPU present stalls, throttle idle pointer redraws, fix macOS VoiceOver check, shape/slab/sampler/input/anime hotspots
+b80971e13 2026-12-20 Add EarlyGpu pre-init hook and optimize zgx-script cold load (fstat stamps + CanonicalCache)
+6b7558d4e 2026-12-20 Optimize Windows/macOS idle GPU, VRAM retention, DWM/MPO teardown, and hidden loops
+f0dcb96f0 2026-12-20 Park passive anime timers on timer::sleep instead of waking display link at 120 Hz
+c75d8efcb 2026-12-21 Windows and Linux native hosts answer has_pending too
+a369ed628 2026-12-21 A window stops presenting its retained buffers while NVIDIA's Game Filter is loaded
+f82fd35ec 2026-12-21 A window covered by another app's no longer hovers
+2f94c4a41 2026-12-21 Backdrop blurs render on freshly kept frames too
+ab7b91890 2026-12-21 A button that shrinks under its press still takes the click at its edge
+a9ee1c396 2026-12-21 Backdrop blurs ramp from chosen sides in Rust and Luau
+88d2ebc75 2026-12-21 Directional blur allocates tight per-level strips and skips sharp pixels
+8a070da87 2026-12-21 Multi-side backdrop blur skips dead interior holes in per-level passes
+f87e8d89c 2026-12-21 Factor-1 backdrop blur slots sample the target directly and skip reduce
+321e7cbe6 2026-12-21 Blur shaders skip redundant plateau and outside-corner fetches
+af05bba76 2026-12-21 Tighten directional blur damage to sample_bounds and batch touching blurs
+644ae7db1 2026-12-21 Verify mid-ramp Gaussian fidelity and clear new clippy and fmt warnings
+06bcc6039 2026-12-22 Windows: leave host-managed DWM backdrop and margins untouched in win::set_opaque
+6597e270c 2026-12-22 An animation begun while the engine sleeps on a timer starts at its start, not past the time slept
+1f1948ad8 2026-12-22 Script string patterns leave multibyte characters whole on macOS
+ec348a37b 2026-12-18 X11: a selection this process's embedded engine owns is read ahead, not on the UI thread it answers on
+9d18d91e0 2026-12-18 A window keeps retrying its renderer after making one panics (ASK-821)
+68f0ff0af 2026-12-23 A precision touchpad on Windows scrolls in phases, as a trackpad does on macOS
+9b86e9435 2026-12-26 Windows goes back to the GPU after drawing on the processor

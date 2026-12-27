@@ -2,7 +2,7 @@
 """Owned X11/Wayland desktop: covered-window responsiveness and bounded native stack capture."""
 import argparse, ctypes, json, os, pathlib, re, select, shutil, subprocess, time
 from platform_smoke import private_runtime, stop
-from sway_host import wait_for_openbox, wait_for_sway_host
+from sway_host import openbox_command, wait_for_openbox, wait_for_sway_host, sway_config
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -22,12 +22,12 @@ def main():
             config=pathlib.Path(private,'bus.conf');config.write_text('<busconfig><type>session</type><listen>unix:tmpdir='+private+'</listen><auth>EXTERNAL</auth><policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>')
             bus=launch('bus',['dbus-daemon','--nofork','--config-file='+str(config),'--print-address=1'],stdout=subprocess.PIPE,text=True)
             assert select.select([bus.stdout],[],[],10)[0];env['DBUS_SESSION_BUS_ADDRESS']=bus.stdout.readline().strip()
-            openbox=launch('openbox',['openbox'])
+            openbox=launch('openbox',openbox_command(a.output))
             wait_for_openbox(env,a.output,openbox)
             host=None
             if a.wayland:
                 env.update(WLR_BACKENDS='x11',WLR_X11_OUTPUTS='1',WLR_RENDERER='pixman')
-                config=pathlib.Path(private,'sway.conf');config.write_text('xwayland disable\nseat seat0 fallback true\noutput * mode 1200x800\ndefault_border none\nfor_window [title="zgx cover.* window"] floating enable\n')
+                config=pathlib.Path(private,'sway.conf');sway_config(config, 'xwayland disable\nseat seat0 fallback true\noutput * mode 1200x800\ndefault_border none\nfor_window [title="zgx cover.* window"] floating enable\n')
                 (a.output/'sway.conf').write_text(config.read_text());sway=launch('sway',['sway','--unsupported-gpu','--config',str(config)])
                 host=wait_for_sway_host(env,a.output,sway)
                 deadline=time.monotonic()+10

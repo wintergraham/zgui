@@ -144,6 +144,38 @@ fn outlines_ring_the_box_at_their_offset_without_layout() {
 }
 
 #[test]
+fn outlines_lie_on_whole_device_pixels_at_the_pixel_scale() {
+    let _gpu_fixture = gpu_fixture();
+    for (direct, mut gpu) in renderers() {
+        // As Chrome's: 1.5 wide and 2.5 out is 1 wide and 2 out, the ring
+        // the one column at 47, solid.
+        let mut scene = scene();
+        scene.set_pixel_scale(1.);
+        outlined(&mut scene, 0., 1.5, 2.5);
+        let (_, p) = render(&mut gpu, &mut scene);
+        assert_eq!(pixel(&p, 47, 100), WHITE, "direct {direct}");
+        assert_eq!(pixel(&p, 46, 100), CLEAR);
+        assert_eq!(pixel(&p, 48, 100), CLEAR);
+        assert_eq!(pixel(&p, 152, 100), WHITE);
+        // Under a pixel, a width and an offset are one: half a pixel wide,
+        // a third out, the column at 48.
+        let mut scene = self::scene();
+        scene.set_pixel_scale(1.);
+        outlined(&mut scene, 0., 0.5, 0.3);
+        let (_, p) = render(&mut gpu, &mut scene);
+        assert_eq!(pixel(&p, 48, 100), WHITE);
+        assert_eq!(pixel(&p, 49, 100), CLEAR);
+        // No pixel scale: as given, its edge partly covering a pixel.
+        let mut scene = self::scene();
+        outlined(&mut scene, 0., 1.5, 2.5);
+        let (_, p) = render(&mut gpu, &mut scene);
+        assert_eq!(pixel(&p, 46, 100), WHITE);
+        let edge = pixel(&p, 47, 100);
+        assert!(edge != WHITE && edge != CLEAR, "{edge:?}");
+    }
+}
+
+#[test]
 fn centred_and_inset_strokes_draw_over_content() {
     let _gpu_fixture = gpu_fixture();
     for (direct, mut gpu) in renderers() {
@@ -241,4 +273,31 @@ fn outlines_and_shadows_past_a_clip_repaint_through_layers() {
         set_outline(&mut scene, inner, None);
         render(&mut gpu, &mut scene);
     }
+}
+
+#[test]
+fn an_inner_ring_draws_between_the_box_and_its_outline() {
+    let _gpu = gpu_fixture();
+    let mut gpu = GpuRenderer::new(SIZE, SIZE).unwrap();
+    let mut scene = Scene::new(SIZE as f32, SIZE as f32);
+    // As Windows draws focus: 2 wide, 1 outside, a ring of 1 in the gap.
+    let id = outlined(&mut scene, 8., 2., 1.);
+    let render = |gpu: &mut GpuRenderer, scene: &mut Scene| {
+        let frame = scene.flush();
+        gpu.render(scene, &frame.damage).unwrap();
+        gpu.readback().unwrap()
+    };
+    let single = render(&mut gpu, &mut scene);
+    // The gap left by the offset is clear; the ring white past it.
+    assert_eq!(pixel(&single, 100, 49), CLEAR);
+    assert_eq!(pixel(&single, 100, 47), WHITE);
+    scene.set_outline_inner(id, Some((1., Color(0, 0, 255, 255))));
+    assert_eq!(scene.outline_inner(id), Some((1., Color(0, 0, 255, 255))));
+    let double = render(&mut gpu, &mut scene);
+    assert_eq!(pixel(&double, 100, 49), [0, 0, 255, 255], "the inner ring");
+    assert_eq!(pixel(&double, 100, 47), WHITE, "the outline, as it was");
+    assert_eq!(pixel(&double, 100, 51), DARK, "the box, as it was");
+    // Taken away, the frame is the single ring's again.
+    scene.set_outline_inner(id, None);
+    assert!(render(&mut gpu, &mut scene) == single);
 }

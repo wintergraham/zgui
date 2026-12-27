@@ -4,9 +4,14 @@ example: a menu hanging past its window's bottom edge shows in a window of
 its own, override-redirect, typed a popup menu and transient for its parent,
 its rows past the parent's edge drawn and chosen there; a press on the bare
 desktop closes it (the pointer grab a menu holds); and no popup window
-exists before one is wanted, nor shows once it closed. At a scale of 2
-(`WINIT_X11_SCALE_FACTOR`), its window is its size in the screen's pixels,
-where the scene put it in them, and its last item is chosen there."""
+exists before one is wanted, nor shows once it closed. A popup whose frame
+panics every time it is drawn (`ZGX_PANIC_IN`, debug builds) is reported
+once and skipped while the app runs on and still closes it. With no compositor
+a menu's window is its panel alone, corners cut, and the system reports reduced
+transparency; under picom it keeps its shadow's margin, with no shadow of
+picom's round it. At a scale of 2 (`WINIT_X11_SCALE_FACTOR`), its window is its
+size in the screen's pixels, where the scene put it in them, and its last item
+is chosen there."""
 import argparse
 import json
 import os
@@ -45,7 +50,7 @@ def main():
         env.pop("WAYLAND_DISPLAY", None)
         xvfb = launch("xvfb", ["Xvfb", "-r", "-noreset", "-displayfd", "1", "-screen", "0", "%dx%dx24" % SCREEN, "-ac"], env,
                       stdout=subprocess.PIPE, text=True)
-        if not select.select([xvfb.stdout], [], [], 10)[0]:
+        if not select.select([xvfb.stdout], [], [], 30)[0]:
             raise RuntimeError("Xvfb startup timed out")
         env["DISPLAY"] = ":" + xvfb.stdout.readline().strip()
         launch("openbox", ["openbox"], env)
@@ -75,6 +80,14 @@ def main():
             return (value("Absolute upper-left X"), value("Absolute upper-left Y"),
                     value("Width"), value("Height"))
 
+        def placed(main_window):
+            """The popup's window and its geometry once in its place: a popup
+            window is mapped parked off screen (-10000, -10000) until its
+            first frame, then moved."""
+            popup = next((win for win in windows(True) if win != main_window), None)
+            place = popup and geometry(popup)
+            return place and place[0] > -10000 and (popup, place)
+
         def state():
             lines = [line for line in log.read_text().splitlines() if line.startswith("OPEN ")]
             return lines[-1] if lines else ""
@@ -93,9 +106,7 @@ def main():
         time.sleep(.3)
         run("xdotool", "click", 1)
         until("the menu open", lambda: state().startswith("OPEN true"))
-        popup = until("the menu's window",
-                      lambda: next((win for win in windows(True) if win != main_window), None))
-        px, py, pw, ph = geometry(popup)
+        popup, (px, py, pw, ph) = until("the menu's window in its place", lambda: placed(main_window))
         checks["menu window"] = [px, py, pw, ph]
         assert py + ph > y + h, f"the menu does not reach past the window: {checks}"
         attributes = run("xwininfo", "-id", popup)
@@ -146,12 +157,117 @@ def main():
         assert checks["wakeups at rest (3 s)"] <= 1, checks
         stop(app)
 
+        # A popup's frame that panics every time it is drawn (#950): the
+        # panic is reported once, its frames are skipped, and the app runs
+        # on: the menu still opens over its trigger and a press closes it.
+        # Its stderr (the report) in a file of its own, its stdout in `log`.
+        errors = args.output / "application-panic-stderr.log"
+        log = args.output / "application-panic.log"
+        app = launch("application-panic-stderr", [str(args.binary.resolve())],
+                     dict(env, ZGX_PANIC_IN="a popup's frame"), stdout=log.open("w"))
+        until("READY with a panicking popup", lambda: "READY" in log.read_text())
+        main_window = until("the window", lambda: (windows(True) or [None])[0])
+        run("xdotool", "windowactivate", "--sync", main_window)
+        x, y, w, h = geometry(main_window)
+        run("xdotool", "mousemove", x + 76, y + h - 30)
+        time.sleep(.3)
+        run("xdotool", "click", 1)
+        until("the menu open with a panicking frame", lambda: state().startswith("OPEN true"))
+        # Hover its rows for three seconds: every hover changes its frame.
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            for row in range(8):
+                run("xdotool", "mousemove", x + 76, y + h + 20 + row * 22)
+                time.sleep(.05)
+        checks["running with a panicking popup frame"] = app.poll() is None
+        run("xdotool", "mousemove", SCREEN[0] - 5, 5)
+        time.sleep(.3)
+        run("xdotool", "click", 1)
+        until("the menu closed with a panicking frame", lambda: state().startswith("OPEN false"))
+        stop(app)
+        text = errors.read_text()
+        checks["a panicking popup frame reported once"] = text.count("contained a panic in a popup's frame") == 1
+        assert checks["running with a panicking popup frame"], checks
+        assert checks["a panicking popup frame reported once"], (checks, text[-3000:])
+
+        # A menu with a wide shadow and round corners, with no compositor to
+        # show what it leaves clear: a window the panel's size, not the
+        # shadow's margin in black, its corners cut to what is under them.
+        # The system says nothing shows through.
+        def shadowed(name, extra=None):
+            nonlocal app
+            log = args.output / f"application-{name}.log"
+            app = launch(f"application-{name}", [str(args.binary.resolve())],
+                         dict(env, **(extra or {"POPUP_PROBE_SHADOW": "1"})), stdout=log.open("w"))
+            until(f"READY {name}", lambda: "READY" in log.read_text())
+            main_window = until(f"the window {name}", lambda: (windows(True) or [None])[0])
+            run("xdotool", "windowactivate", "--sync", main_window)
+            x, y, w, h = geometry(main_window)
+            run("xdotool", "mousemove", x + 76, y + h - 30)
+            time.sleep(.3)
+            run("xdotool", "click", 1)
+            popup, place = until(f"the menu's window {name} in its place", lambda: placed(main_window))
+            time.sleep(.5)
+            shot = args.output / f"{name}.png"
+            run("import", "-window", "root", str(shot))
+            return app, log, popup, place, shot
+
+        from PIL import Image
+        run("xsetroot", "-solid", "#3060c0")
+        app, log, popup, (px, py, pw, ph), shot = shadowed("no-compositor")
+        image = Image.open(shot).convert("RGB")
+        checks["no compositor: the menu's window"] = [pw, ph]
+        checks["no compositor: the window is the panel, no shadow's margin"] = [pw, ph] == list(MENU_SIZE)
+        below = image.getpixel((max(px, 0), min(py + ph - 1, image.height - 1)))
+        checks["no compositor: its bottom corner is the desktop's, not black"] = below == (0x30, 0x60, 0xc0)
+        checks["no compositor: the system reports reduced transparency"] = until(
+            "transparency reported", lambda: "TRANSPARENCY reduced=true" in log.read_text(), 5)
+        stop(app)
+        # A rounded panel inset in a root that paints nothing (8 points of
+        # padding), or nested under wrappers: the window is cut to the panel,
+        # its inset and corners the desktop's, not black (Zeron's menus).
+        for panel in ("inset", "nested"):
+            app, log, popup, (px, py, pw, ph), shot = shadowed(f"panel-{panel}", {"POPUP_PROBE_PANEL": panel})
+            image = Image.open(shot).convert("RGB")
+            bottom = min(py + ph - 1, image.height - 1)
+            desktop = (0x30, 0x60, 0xc0)
+            checks[f"{panel} panel: the window's corner is the desktop's"] = image.getpixel((max(px, 0), bottom)) == desktop
+            checks[f"{panel} panel: its own corner is the desktop's"] = image.getpixel((px + 8, bottom - 8)) == desktop
+            middle = image.getpixel((px + pw // 2, py + ph // 2))
+            checks[f"{panel} panel: its middle is drawn"] = middle not in (desktop, (0, 0, 0))
+            stop(app)
+        # Under picom, with its shadows on: the window keeps the margin zgx
+        # draws its shadow in, and asks picom for no shadow of its own, a box
+        # round all of it. Once it composites, the system says so.
+        picom = launch("picom", ["picom", "--backend", "xrender", "--shadow", "--shadow-radius=14",
+                                 "--shadow-opacity=0.9"], env)
+        time.sleep(1.5)
+        assert picom.poll() is None, (args.output / "picom.log").read_text()[-1000:]
+        app, log, popup, (px, py, pw, ph), shot = shadowed("picom")
+        checks["picom: the menu's window"] = [pw, ph]
+        checks["picom: the window keeps its shadow's margin"] = pw > MENU_SIZE[0] and ph > MENU_SIZE[1]
+        checks["picom: no shadow of picom's round it"] = "= 0" in run("xprop", "-id", popup, "_COMPTON_SHADOW")
+        image = Image.open(shot).convert("RGB")
+        # Just above its window, over the app's: picom's shadow would darken
+        # it. (The desktop is no use: picom paints it black, with no wallpaper.)
+        x, y, w, h = geometry(until("the window under picom", lambda: (windows(True) or [None])[0]))
+        checks["picom: the app just above the window is unshaded"] = (
+            image.getpixel((px + pw // 2, py - 3)) == image.getpixel((x + w - 40, y + 40)))
+        checks["picom: the system reports transparency"] = until(
+            "transparency reported", lambda: "TRANSPARENCY reduced=false" in log.read_text(), 5)
+        stop(app)
+        stop(picom)
+        (args.output / "result.json").write_text(json.dumps(checks, indent=2) + "\n")
+        failed = [key for key in checks if key.startswith(("no compositor:", "picom:")) and checks[key] is False]
+        assert not failed, f"failed: {failed}\n{json.dumps(checks, indent=2)}"
+        run("xsetroot", "-solid", "#000000")
+
         # At a scale of 2, on a screen twice the size: the same layout in
         # points, in twice the pixels.
         scaled = dict(env, WINIT_X11_SCALE_FACTOR="2")
         xvfb = launch("xvfb-2x", ["Xvfb", "-r", "-noreset", "-displayfd", "1", "-screen", "0", "%dx%dx24" % (SCREEN[0] * 2, SCREEN[1] * 2),
                                   "-ac"], scaled, stdout=subprocess.PIPE, text=True)
-        if not select.select([xvfb.stdout], [], [], 10)[0]:
+        if not select.select([xvfb.stdout], [], [], 30)[0]:
             raise RuntimeError("Xvfb startup timed out")
         env = scaled
         env["DISPLAY"] = ":" + xvfb.stdout.readline().strip()
@@ -167,9 +283,7 @@ def main():
         time.sleep(.3)
         run("xdotool", "click", 1)
         until("the menu open at 2x", lambda: state().startswith("OPEN true"))
-        popup = until("the menu's window at 2x",
-                      lambda: next((win for win in windows(True) if win != main_window), None))
-        px, py, pw, ph = geometry(popup)
+        popup, (px, py, pw, ph) = until("the menu's window at 2x in its place", lambda: placed(main_window))
         # Its bounds are in pixels: half as many points at 2.
         expected = [MENU_LEFT * 2, (h // 2 - MENU_ABOVE_BOTTOM) * 2, MENU_SIZE[0] * 2, MENU_SIZE[1] * 2]
         checks["2x"] = {"window": [x, y, w, h], "menu window": [px, py, pw, ph], "expected": expected}

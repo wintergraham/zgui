@@ -5,7 +5,8 @@ window covering that strip (xmessage), it does not, and released there it
 is torn off, as over the desktop; tab_windows' tab torn off opens in a
 window of its own with the tab under the pointer where it was grabbed; and
 that window's only tab moves the window itself (`drag_moves_window`),
-following the pointer to the pixel, and dropped on the other window's strip
+following the pointer to the pixel, each step of it when the window has
+caught up with the one before, and dropped on the other window's strip
 merges into it."""
 import argparse
 import json
@@ -42,7 +43,7 @@ def main():
         env.pop("WAYLAND_DISPLAY", None)
         xvfb = launch("xvfb", ["Xvfb", "-r", "-noreset", "-displayfd", "1", "-screen", "0", "%dx%dx24" % SCREEN, "-ac"], env,
                       stdout=subprocess.PIPE, text=True)
-        if not select.select([xvfb.stdout], [], [], 10)[0]:
+        if not select.select([xvfb.stdout], [], [], 30)[0]:
             raise RuntimeError("Xvfb startup timed out")
         env["DISPLAY"] = ":" + xvfb.stdout.readline().strip()
         launch("openbox", ["openbox"], env)
@@ -76,6 +77,23 @@ def main():
             value = lambda name: int(re.search(name + r":\s+(-?\d+)", info).group(1))
             return (value("Absolute upper-left X"), value("Absolute upper-left Y"),
                     value("Width"), value("Height"))
+
+        def settled(window, seconds=10):
+            # Where `window` rests: the same place read three times 100 ms
+            # apart. A window a drag moves lands over the next moments, the
+            # window manager carrying out its moves as the app sends them,
+            # later on a loaded machine: one read at a fixed time can find it
+            # a step short.
+            deadline, last, same = time.monotonic() + seconds, None, 0
+            while True:
+                at = geometry(window)
+                same = same + 1 if at == last else 0
+                if same >= 2:
+                    return at
+                if time.monotonic() > deadline:
+                    raise AssertionError(f"{window} never came to rest: {at}, {checks}")
+                last = at
+                time.sleep(.1)
 
         def drag(start, end):
             run("xdotool", "mousemove", *start, "mousedown", 1)
@@ -129,8 +147,7 @@ def main():
         release = (x + 200, y + h + 120)
         drag((x + grab[0], y + grab[1]), release)
         torn = until("the torn-off window", lambda: named("Inbox"), app, log)[0]
-        time.sleep(.5)
-        tx, ty, _, _ = geometry(torn)
+        tx, ty, _, _ = settled(torn)
         checks["torn-off content at"] = [tx, ty]
         checks["expected at"] = [release[0] - grab[0], release[1] - grab[1]]
         checks["torn off under the pointer"] = (abs(tx - release[0] + grab[0]) <= 1
@@ -140,14 +157,39 @@ def main():
         # the pointer, and left on the desktop stays there.
         start = (tx + grab[0], ty + grab[1])
         end = (start[0] + 160, start[1] + 90)
+        ended = log.read_text().count("TAB_END Inbox")
         drag(start, end)
-        time.sleep(.5)
-        mx, my, _, _ = geometry(torn)
+        # The app says the drag is over; then the window comes to rest.
+        until("the moving drag's end", lambda: log.read_text().count("TAB_END Inbox") > ended, app, log)
+        mx, my, _, _ = settled(torn)
         checks["moved window at"] = [mx, my]
         # The point under the pointer as the drag began (past `drag`'s
         # threshold step) stays under it.
         checks["only tab moves its window"] = (mx - tx, my - ty) == (end[0] - start[0] - 12, end[1] - start[1] - 4)
         checks["moved window stays"] = bool(named("Inbox"))
+        # Step by step, each step waited for until the window has followed
+        # it: the pointer is then at the same place in the window after each
+        # step, which X11 still reports as a move, so the window follows
+        # every step (it stopped a step short when winit took only a move in
+        # the window for one).
+        px, py = mx + grab[0], my + grab[1]
+        ended = log.read_text().count("TAB_END Inbox")
+        run("xdotool", "mousemove", px, py, "mousedown", 1)
+        run("xdotool", "mousemove", px + 12, py + 4)
+        followed = 0
+        for step in range(1, 5):
+            run("xdotool", "mousemove", px + 12 + 20 * step, py + 4 + 10 * step)
+            deadline = time.monotonic() + 5
+            while geometry(torn)[:2] != (mx + 20 * step, my + 10 * step) and time.monotonic() < deadline:
+                time.sleep(.05)
+            if geometry(torn)[:2] != (mx + 20 * step, my + 10 * step):
+                break
+            followed = step
+        run("xdotool", "mouseup", 1)
+        until("the stepped drag's end", lambda: log.read_text().count("TAB_END Inbox") > ended, app, log)
+        checks["steps the window followed, of 4"] = followed
+        checks["follows each step"] = followed == 4
+        mx, my, _, _ = settled(torn)
         # Onto the other window's strip: it merges there, its window gone.
         x, y, _, _ = geometry(one)
         drag((mx + grab[0], my + grab[1]), (x + 400, y + grab[1]))
@@ -157,7 +199,7 @@ def main():
         (args.output / "result.json").write_text(json.dumps(checks, indent=2) + "\n")
         assert all(checks[key] for key in ("not over another app's window", "torn off under the pointer",
                                            "only tab moves its window", "moved window stays",
-                                           "merges into the other strip")), checks
+                                           "follows each step", "merges into the other strip")), checks
         print("PASS: X11 drags between windows: dropped on the other window's strip, not through another app's "
               "window, a tab torn off opens under the pointer, and a window's only tab moves it and merges")
     finally:

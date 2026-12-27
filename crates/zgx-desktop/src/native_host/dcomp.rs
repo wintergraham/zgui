@@ -536,6 +536,22 @@ pub(crate) struct Surfaces {
     focus: Option<NodeId>,
 }
 
+thread_local! {
+    /// Each window's router, by its handle: a page hands zgx the keys it
+    /// left alone (`webview2::Page::left_alone`).
+    static ROUTERS: RefCell<Vec<(isize, std::rc::Weak<Router>)>> = const { RefCell::new(Vec::new()) };
+}
+/// The router of window `hwnd`, if it has native views.
+pub(crate) fn router_of(hwnd: HWND) -> Option<Rc<Router>> {
+    ROUTERS.with(|routers| {
+        routers
+            .borrow()
+            .iter()
+            .find(|(window, _)| *window == hwnd.0 as isize)
+            .and_then(|(_, router)| router.upgrade())
+    })
+}
+
 impl Surfaces {
     pub fn new(
         window: &winit::window::Window,
@@ -555,8 +571,14 @@ impl Surfaces {
                 .map_err(|e| e.to_string())?;
             visual
         };
+        let router = Rc::new(router);
+        ROUTERS.with(|routers| {
+            let mut routers = routers.borrow_mut();
+            routers.retain(|(_, router)| router.strong_count() > 0);
+            routers.push((hwnd.0 as isize, Rc::downgrade(&router)));
+        });
         let pointer = Rc::new(Pointer {
-            router: Rc::new(router),
+            router,
             pressed: Cell::new(None),
             ui_press: Cell::new(false),
             hovered: Cell::new(None),
@@ -661,7 +683,14 @@ impl Surfaces {
         // Pages zoom with the window, as a browser's do (placements come in
         // the zoomed window's points already).
         let zoom = self.pointer.router.zoom.get();
-        let views = natives.views();
+        // The split's native nodes alone: one node a page, the one that
+        // shows (`NativeViews::shown_nodes`); a page's other nodes get no clip
+        // to take its view into.
+        let views: Vec<_> = natives
+            .views()
+            .into_iter()
+            .filter(|(node, _)| split.is_native(*node))
+            .collect();
         // Unmounted: their cuts go (pages stay with their controllers).
         self.clips.retain(|(node, clip)| {
             let kept = views.iter().any(|(other, _)| other == node);
@@ -730,7 +759,8 @@ impl Surfaces {
                 clip,
                 split.native(*node).cloned(),
                 scale,
-                zoom,
+                // Its page at the window's zoom and the zoomed nodes' around it.
+                zoom * split.native_zoom(*node),
             );
         }
         // Shown pages in paint order, between the base and the overlay.

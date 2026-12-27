@@ -149,16 +149,19 @@ impl AppMenu {
         }
     }
 }
-/// An edit command the platform implements for whatever has focus, native
-/// views included: on macOS it is AppKit's own item, sent to the first
-/// responder (so a web page's selection copies). zgx's own view doesn't
-/// answer those actions, so there the item is disabled, and a disabled item
-/// still swallows its shortcut; while zgx's view has the keyboard, its
-/// shortcut goes straight to the view instead (see `edit_keys`), for zgx's
-/// editors to handle. Its shortcut (⌘C for Copy) and its action
-/// (`standard:copy`) are its own: no other item may have them. Elsewhere
-/// it is an ordinary item in zgx's menu bar, whose choosing reaches the
-/// app as that action.
+/// A command the platform implements for whatever has focus, native views
+/// included: an edit command, or full screen. On macOS it is AppKit's own
+/// item. An edit item is sent to the first responder (so a web page's
+/// selection copies); zgx's own view doesn't answer those actions, so there
+/// the item is disabled, and a disabled item still swallows its shortcut;
+/// while zgx's view has the keyboard, its shortcut goes straight to the
+/// view instead (see `edit_keys`), for zgx's editors to handle. Full screen
+/// is sent to the key window, which answers it whatever has focus. Its
+/// shortcut (⌘C for Copy) and its action (`standard:copy`) are its own: no
+/// other item may have them. Elsewhere it is an ordinary item in zgx's menu
+/// bar: choosing it does what its shortcut does to what has focus (an
+/// editor's copy; full screen toggles the window), and with nothing to take
+/// it, it reaches the app as that action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StandardItem {
     /// Undoes the last edit.
@@ -173,8 +176,15 @@ pub enum StandardItem {
     Paste,
     /// Selects everything in the focused view.
     SelectAll,
+<<<<<<< HEAD
     /// Enters or leaves full screen: on macOS AppKit's own item, sent to the
     /// key window, which retitles it "Exit Full Screen" while it is.
+||||||| d919995ea
+=======
+    /// Enters or leaves full screen. On macOS AppKit's own item, sent to
+    /// the key window, which titles it Enter or Exit Full Screen as it is
+    /// (⌃⌘F); elsewhere it toggles the focused window.
+>>>>>>> v0.4.1
     ToggleFullScreen,
 }
 impl StandardItem {
@@ -187,7 +197,12 @@ impl StandardItem {
             Self::Copy => "Copy",
             Self::Paste => "Paste",
             Self::SelectAll => "Select All",
+<<<<<<< HEAD
             Self::ToggleFullScreen => "Enter Full Screen",
+||||||| d919995ea
+=======
+            Self::ToggleFullScreen => "Toggle Full Screen",
+>>>>>>> v0.4.1
         }
     }
     /// Its shortcut, as [`MenuAccelerator`] names one (macOS's).
@@ -201,6 +216,20 @@ impl StandardItem {
             Self::SelectAll => "Super+A",
             Self::ToggleFullScreen => "Ctrl+Super+F",
         }
+    }
+    /// Every standard item.
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Undo,
+        Self::Redo,
+        Self::Cut,
+        Self::Copy,
+        Self::Paste,
+        Self::SelectAll,
+        Self::ToggleFullScreen,
+    ];
+    /// The standard item whose action `action` is.
+    pub(crate) fn of(action: &MenuAction) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.action() == *action)
     }
     /// The action a rendered menu bar dispatches for it.
     pub fn action(self) -> MenuAction {
@@ -282,6 +311,12 @@ impl fmt::Display for AppMenuError {
     }
 }
 impl std::error::Error for AppMenuError {}
+/// The menu whose items are the app's own in the application menu (macOS's
+/// first menu, titled with the app's name): About, Check for Updates…,
+/// Settings…. They come first in it, over Services, Hide and Quit, and no
+/// menu of this name shows in the bar. Elsewhere, where there is no
+/// application menu, it is a menu like any other.
+pub const APPLICATION_MENU: &str = "Application";
 /// macOS exposes the application menu in the system menu bar. Linux windows use
 /// [`app_menu_bar`], as winit has no GTK menubar host or universal Wayland app menu.
 pub fn has_native_app_menu() -> bool {
@@ -347,6 +382,108 @@ pub(crate) fn validate(menus: &[AppMenu]) -> Result<(), AppMenuError> {
     }
     visit(menus, &mut HashSet::new(), &mut HashSet::new())
 }
+/// `menus` with what can't be shown left out, and why each thing was, so one
+/// bad item never costs the rest of the bar: a menu or item with no label
+/// (or a NUL in it), an item whose action is empty or another item's, a
+/// standard item twice or on another's shortcut. An accelerator no key
+/// names (⌘é, ⌘?) or another item has is dropped from its item alone: the
+/// item stays, chosen from the menu. What `validate` then accepts.
+pub(crate) fn sanitize(menus: Vec<AppMenu>) -> (Vec<AppMenu>, Vec<String>) {
+    fn usable(text: &str) -> bool {
+        !text.is_empty() && !text.contains('\0')
+    }
+    fn clean(
+        menu: AppMenu,
+        ids: &mut HashSet<String>,
+        shortcuts: &mut HashSet<String>,
+        problems: &mut Vec<String>,
+    ) -> Option<AppMenu> {
+        if !usable(&menu.label) {
+            problems.push(format!(
+                "a menu with no label (or a NUL in it) is left out, with its {} items",
+                menu.entries.len()
+            ));
+            return None;
+        }
+        let label = menu.label;
+        let mut entries = Vec::with_capacity(menu.entries.len());
+        for entry in menu.entries {
+            match entry {
+                AppMenuEntry::Item {
+                    label: title,
+                    action,
+                    enabled,
+                    checked,
+                    mut accelerator,
+                } => {
+                    if !usable(&title) || !usable(&action.0) {
+                        problems.push(format!(
+                            "an item in {label} with no label or action ({:?}, {:?}) is left out",
+                            title, action.0
+                        ));
+                        continue;
+                    }
+                    if !ids.insert(action.0.clone()) {
+                        problems.push(format!(
+                            "{label} › {title}: its action {:?} is another item's, so it is left out",
+                            action.0
+                        ));
+                        continue;
+                    }
+                    if let Some(shortcut) = &accelerator {
+                        match shortcut.name() {
+                            Err(_) => {
+                                problems.push(format!(
+                                    "{label} › {title}: no key names its shortcut, so it has none"
+                                ));
+                                accelerator = None;
+                            }
+                            Ok(name) if !shortcuts.insert(name.clone()) => {
+                                problems.push(format!(
+                                    "{label} › {title}: its shortcut {name} is another item's, so it has none"
+                                ));
+                                accelerator = None;
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                    entries.push(AppMenuEntry::Item {
+                        label: title,
+                        action,
+                        enabled,
+                        checked,
+                        accelerator,
+                    });
+                }
+                AppMenuEntry::Submenu(child) => {
+                    if let Some(child) = clean(child, ids, shortcuts, problems) {
+                        entries.push(AppMenuEntry::Submenu(child));
+                    }
+                }
+                AppMenuEntry::Standard(item) => {
+                    if shortcuts.contains(item.shortcut_name()) || ids.contains(&item.action().0) {
+                        problems.push(format!(
+                            "{label}: the standard {} item is there already, or its shortcut or action is another item's, so it is left out",
+                            item.label()
+                        ));
+                        continue;
+                    }
+                    shortcuts.insert(item.shortcut_name().to_owned());
+                    ids.insert(item.action().0);
+                    entries.push(AppMenuEntry::Standard(item));
+                }
+                AppMenuEntry::Separator => entries.push(AppMenuEntry::Separator),
+            }
+        }
+        Some(AppMenu { label, entries })
+    }
+    let (mut ids, mut shortcuts, mut problems) = (HashSet::new(), HashSet::new(), Vec::new());
+    let menus = menus
+        .into_iter()
+        .filter_map(|menu| clean(menu, &mut ids, &mut shortcuts, &mut problems))
+        .collect();
+    (menus, problems)
+}
 pub(crate) fn enabled_action(menus: &[AppMenu], action: &MenuAction) -> bool {
     menus
         .iter()
@@ -358,7 +495,10 @@ pub(crate) fn enabled_action(menus: &[AppMenu], action: &MenuAction) -> bool {
                 ..
             } => *enabled && id == action,
             AppMenuEntry::Submenu(menu) => enabled_action(std::slice::from_ref(menu), action),
-            AppMenuEntry::Separator | AppMenuEntry::Standard(_) => false,
+            // AppKit's own on macOS (sent to the first responder); elsewhere
+            // an item of zgx's menu bar like any other.
+            AppMenuEntry::Standard(item) => !cfg!(target_os = "macos") && item.action() == *action,
+            AppMenuEntry::Separator => false,
         })
 }
 /// Accessible retained menus with keyboard traversal, Escape dismissal, focus
@@ -408,26 +548,17 @@ fn entries(
                 checked,
                 accelerator,
             } => {
-                let label = format!(
-                    "{}{}{}",
-                    if checked == Some(true) {
-                        "✓ "
-                    } else if checked.is_some() {
-                        "  "
-                    } else {
-                        ""
-                    },
-                    label,
-                    accelerator
-                        .map(|a| format!("    {}", a.label()))
-                        .unwrap_or_default()
-                );
                 let dispatch = dispatch.clone();
+                // Its check is the menu's gutter (`menu_checked`), its
+                // shortcut at its end in the menu's own style (`shortcut`).
                 let item = compose::menu_item(label);
-                let item = if let Some(checked) = checked {
-                    item.menu_checked(checked)
-                } else {
-                    item
+                let item = match checked {
+                    Some(checked) => item.menu_checked(checked),
+                    None => item,
+                };
+                let item = match accelerator {
+                    Some(accelerator) => item.shortcut(accelerator.label()),
+                    None => item,
                 };
                 item.h(30.)
                     .p(6.)
@@ -436,9 +567,11 @@ fn entries(
             }
             AppMenuEntry::Submenu(menu) => compose::submenu(localized(&menu.label), cx.state(false))
                 .children(self::entries(cx, menu.entries, dispatch.clone())),
+            // As zgx's separator draws one, in the theme's divider colour.
             AppMenuEntry::Separator => compose::row()
                 .h(1.)
-                .bg(zgx::scene::Color(100, 100, 100, 255)),
+                .my(4.)
+                .bg(zgx::theme::tok::BORDER_STRONG),
             AppMenuEntry::Standard(item) => {
                 let dispatch = dispatch.clone();
                 compose::menu_item(localized(item.label()))
@@ -450,9 +583,33 @@ fn entries(
         .collect()
 }
 
-pub(crate) fn keymap(menus: &[AppMenu]) -> zgx::actions::Keymap {
-    use zgx::actions::{Action, KeyBinding, Keymap};
-    fn collect(menus: &[AppMenu], mut map: Keymap) -> Keymap {
+/// The menus' shortcuts as key bindings; those on a `reserved` keystroke
+/// (`Application::reserved_shortcuts`) reserved, a letter in either case.
+pub(crate) fn keymap(
+    menus: &[AppMenu],
+    reserved: &[zgx::actions::Keystroke],
+) -> zgx::actions::Keymap {
+    use zgx::actions::{Action, KeyBinding, Keymap, Keystroke};
+    let reserved_stroke = |stroke: &Keystroke| {
+        let lower = |key: &zgx::input::Key| match key {
+            zgx::input::Key::Character(c) => zgx::input::Key::Character(c.to_ascii_lowercase()),
+            key => key.clone(),
+        };
+        reserved
+            .iter()
+            .any(|r| r.modifiers == stroke.modifiers && lower(&r.key) == lower(&stroke.key))
+    };
+    let bind = |stroke: Keystroke, action: &MenuAction| {
+        let reserve = reserved_stroke(&stroke);
+        let binding =
+            KeyBinding::new([stroke], Action::new(action.clone())).expect("single menu shortcut");
+        if reserve { binding.reserved() } else { binding }
+    };
+    fn collect(
+        menus: &[AppMenu],
+        mut map: Keymap,
+        bind: &dyn Fn(Keystroke, &MenuAction) -> KeyBinding,
+    ) -> Keymap {
         for menu in menus {
             for entry in &menu.entries {
                 match entry {
@@ -466,29 +623,25 @@ pub(crate) fn keymap(menus: &[AppMenu]) -> zgx::actions::Keymap {
                         if let zgx::input::Key::Character(s) = &mut stroke.key {
                             *s = s.to_ascii_lowercase();
                         }
-                        map = map.bind(
-                            KeyBinding::new([stroke.clone()], Action::new(action.clone()))
-                                .expect("single menu shortcut"),
-                        );
+                        map = map.bind(bind(stroke.clone(), action));
                         if let zgx::input::Key::Character(s) = &mut stroke.key {
                             let upper = s.to_ascii_uppercase();
                             if upper != *s {
                                 *s = upper;
-                                map = map.bind(
-                                    KeyBinding::new([stroke], Action::new(action.clone()))
-                                        .expect("single menu shortcut"),
-                                );
+                                map = map.bind(bind(stroke, action));
                             }
                         }
                     }
-                    AppMenuEntry::Submenu(menu) => map = collect(std::slice::from_ref(menu), map),
+                    AppMenuEntry::Submenu(menu) => {
+                        map = collect(std::slice::from_ref(menu), map, bind)
+                    }
                     _ => {}
                 }
             }
         }
         map
     }
-    collect(menus, Keymap::new())
+    collect(menus, Keymap::new(), &bind)
 }
 pub(crate) fn update_entry(
     menus: &mut [AppMenu],
@@ -642,11 +795,69 @@ fn binds_zoom_keys(menus: &[AppMenu]) -> bool {
 /// standard edit items and nested submenus.
 #[cfg(target_os = "macos")]
 fn native_submenu(model: &AppMenu) -> Result<muda::Submenu, AppMenuError> {
+<<<<<<< HEAD
     let menu = muda::Submenu::new(localized(&model.label), true);
     append_entries(&menu, &model.entries)?;
     Ok(menu)
 }
 /// Appends `entries` to the AppKit menu `menu`.
+||||||| d919995ea
+    let menu = muda::Submenu::new(&model.label, true);
+    for entry in &model.entries {
+=======
+    let menu = muda::Submenu::new(&model.label, true);
+    append_entries(&menu, &model.entries)?;
+    Ok(menu)
+}
+
+/// A Window menu holding `entries`, AppKit's items around them: Minimize
+/// and Zoom over them, Bring All to Front under, as AppKit apps have them.
+/// One the app put there itself (by its title, or Minimize's ⌘M) is left
+/// to the app's, not shown twice.
+#[cfg(target_os = "macos")]
+fn window_submenu(entries: &[AppMenuEntry]) -> Result<muda::Submenu, AppMenuError> {
+    let has = |title: &str, shortcut: Option<&str>| {
+        entries.iter().any(|entry| {
+            matches!(entry, AppMenuEntry::Item { label, accelerator, .. }
+            if label == title
+                || shortcut.is_some_and(|shortcut| {
+                    accelerator.as_ref().is_some_and(|a| a.label() == shortcut)
+                }))
+        })
+    };
+    let mut over = Vec::new();
+    if !has("Minimize", Some("Super+M")) {
+        over.push(muda::PredefinedMenuItem::minimize(None));
+    }
+    if !has("Zoom", None) {
+        over.push(muda::PredefinedMenuItem::maximize(Some("Zoom")));
+    }
+    let under = (!has("Bring All to Front", None))
+        .then(|| muda::PredefinedMenuItem::bring_all_to_front(None));
+    let menu = muda::Submenu::new("Window", true);
+    let separator = |menu: &muda::Submenu| {
+        menu.append(&muda::PredefinedMenuItem::separator())
+            .map_err(|e| AppMenuError(e.to_string()))
+    };
+    for item in &over {
+        menu.append(item).map_err(|e| AppMenuError(e.to_string()))?;
+    }
+    if !over.is_empty() && !entries.is_empty() {
+        separator(&menu)?;
+    }
+    append_entries(&menu, entries)?;
+    if let Some(under) = under {
+        if !over.is_empty() || !entries.is_empty() {
+            separator(&menu)?;
+        }
+        menu.append(&under)
+            .map_err(|e| AppMenuError(e.to_string()))?;
+    }
+    Ok(menu)
+}
+
+/// `entries` added to `menu`, in order.
+>>>>>>> v0.4.1
 #[cfg(target_os = "macos")]
 fn append_entries(menu: &muda::Submenu, entries: &[AppMenuEntry]) -> Result<(), AppMenuError> {
     for entry in entries {
@@ -686,6 +897,7 @@ fn append_entries(menu: &muda::Submenu, entries: &[AppMenuEntry]) -> Result<(), 
             }
             AppMenuEntry::Submenu(child) => menu.append(&native_submenu(child)?),
             AppMenuEntry::Separator => menu.append(&muda::PredefinedMenuItem::separator()),
+<<<<<<< HEAD
             AppMenuEntry::Standard(item) => {
                 let title = localized_some(item.label());
                 let title = title.as_deref();
@@ -701,6 +913,29 @@ fn append_entries(menu: &muda::Submenu, entries: &[AppMenuEntry]) -> Result<(), 
                     }
                 })
             }
+||||||| d919995ea
+            AppMenuEntry::Standard(item) => menu.append(&match item {
+                StandardItem::Undo => muda::PredefinedMenuItem::undo(None),
+                StandardItem::Redo => muda::PredefinedMenuItem::redo(None),
+                StandardItem::Cut => muda::PredefinedMenuItem::cut(None),
+                StandardItem::Copy => muda::PredefinedMenuItem::copy(None),
+                StandardItem::Paste => muda::PredefinedMenuItem::paste(None),
+                StandardItem::SelectAll => muda::PredefinedMenuItem::select_all(None),
+            }),
+=======
+            AppMenuEntry::Standard(item) => menu.append(&match item {
+                StandardItem::Undo => muda::PredefinedMenuItem::undo(None),
+                StandardItem::Redo => muda::PredefinedMenuItem::redo(None),
+                StandardItem::Cut => muda::PredefinedMenuItem::cut(None),
+                StandardItem::Copy => muda::PredefinedMenuItem::copy(None),
+                StandardItem::Paste => muda::PredefinedMenuItem::paste(None),
+                StandardItem::SelectAll => muda::PredefinedMenuItem::select_all(None),
+                // AppKit retitles it Exit Full Screen while the window is.
+                StandardItem::ToggleFullScreen => {
+                    muda::PredefinedMenuItem::fullscreen(Some("Enter Full Screen"))
+                }
+            }),
+>>>>>>> v0.4.1
         };
         result.map_err(|e| AppMenuError(e.to_string()))?;
     }
@@ -743,14 +978,24 @@ pub(crate) struct NativeMenu {
     /// The Window menu AppKit keeps: the app's own (titled "Window"), else
     /// a standard one after the app's menus.
     window: Option<muda::Submenu>,
+<<<<<<< HEAD
     /// The app's menu titled "Help", where AppKit adds its menu search.
+||||||| d919995ea
+=======
+    /// The app's menu titled "Help", which AppKit makes its help menu: it
+    /// holds the menu bar's search.
+>>>>>>> v0.4.1
     help: Option<muda::Submenu>,
     /// The standard edit items it has, whose shortcuts zgx's view takes.
     standard: Vec<StandardItem>,
     /// The model it shows.
     model: Vec<AppMenu>,
+<<<<<<< HEAD
     /// The localizer's generation it was built with (`set_menu_localizer`).
     generation: u64,
+||||||| d919995ea
+=======
+>>>>>>> v0.4.1
 }
 /// `menus` with every item untitled, enabled and unchecked: two models of one
 /// shape differ only in their items' titles and states.
@@ -791,7 +1036,12 @@ impl NativeMenu {
     /// makes AppKit draw the whole bar again, a flash across it. Whether it
     /// could.
     pub(crate) fn update_states(&mut self, menus: &[AppMenu]) -> bool {
+<<<<<<< HEAD
         if shape(&self.model) != shape(menus) || self.generation != LOCALIZER_GENERATION.get() {
+||||||| d919995ea
+=======
+        if shape(&self.model) != shape(menus) {
+>>>>>>> v0.4.1
             return false;
         }
         type Wanted = std::collections::HashMap<String, (String, bool, Option<bool>)>;
@@ -860,6 +1110,7 @@ impl NativeMenu {
         // its title with the process name. Keep user menus in subsequent slots,
         // including after dynamic model replacement.
         let application = muda::Submenu::new("Application", true);
+<<<<<<< HEAD
         // The app's own items lead it (`AppMenu::APPLICATION`).
         if let Some(own) = menus.iter().find(|m| m.label == AppMenu::APPLICATION) {
             append_entries(&application, &own.entries)?;
@@ -868,6 +1119,19 @@ impl NativeMenu {
                     .append(&muda::PredefinedMenuItem::separator())
                     .map_err(|e| AppMenuError(e.to_string()))?;
             }
+||||||| d919995ea
+=======
+        // The app's own items first (`APPLICATION_MENU`), as AppKit apps
+        // have About and Settings… over Services.
+        if let Some(own) = menus
+            .iter()
+            .find(|m| m.label == APPLICATION_MENU && !m.entries.is_empty())
+        {
+            append_entries(&application, &own.entries)?;
+            application
+                .append(&muda::PredefinedMenuItem::separator())
+                .map_err(|e| AppMenuError(e.to_string()))?;
+>>>>>>> v0.4.1
         }
         application
             .append_items(&[
@@ -886,10 +1150,15 @@ impl NativeMenu {
         menu.append(&application)
             .map_err(|e| AppMenuError(e.to_string()))?;
         let mut window = None;
+<<<<<<< HEAD
         // AppKit puts its menu search in the Help menu.
+||||||| d919995ea
+=======
+>>>>>>> v0.4.1
         let mut help = None;
         let find = !binds_find_keys(menus);
         let zoom = !binds_zoom_keys(menus);
+<<<<<<< HEAD
         for model in menus.iter().filter(|m| m.label != AppMenu::APPLICATION) {
             let submenu = if model.label == "Window" {
                 // The app's Window menu keeps the standard items around its
@@ -910,6 +1179,17 @@ impl NativeMenu {
                     ])
                     .map_err(|e| AppMenuError(e.to_string()))?;
                 submenu
+||||||| d919995ea
+        for model in menus {
+            let submenu = native_submenu(model)?;
+=======
+        for model in menus {
+            if model.label == APPLICATION_MENU {
+                continue;
+            }
+            let submenu = if model.label == "Window" {
+                window_submenu(&model.entries)?
+>>>>>>> v0.4.1
             } else {
                 native_submenu(model)?
             };
@@ -948,6 +1228,7 @@ impl NativeMenu {
         // Every Mac app has a Window menu: AppKit lists the app's windows in
         // it (with its tabs' commands, and tiling), and ⌘` cycles them.
         if window.is_none() {
+<<<<<<< HEAD
             let standard = muda::Submenu::new(localized("Window"), true);
             standard
                 .append_items(&[
@@ -957,6 +1238,19 @@ impl NativeMenu {
                     &muda::PredefinedMenuItem::bring_all_to_front(localized_some("Bring All to Front").as_deref()),
                 ])
                 .map_err(|e| AppMenuError(e.to_string()))?;
+||||||| d919995ea
+            let standard = muda::Submenu::new("Window", true);
+            standard
+                .append_items(&[
+                    &muda::PredefinedMenuItem::minimize(None),
+                    &muda::PredefinedMenuItem::maximize(Some("Zoom")),
+                    &muda::PredefinedMenuItem::separator(),
+                    &muda::PredefinedMenuItem::bring_all_to_front(None),
+                ])
+                .map_err(|e| AppMenuError(e.to_string()))?;
+=======
+            let standard = window_submenu(&[])?;
+>>>>>>> v0.4.1
             menu.append(&standard)
                 .map_err(|e| AppMenuError(e.to_string()))?;
             window = Some(standard);
@@ -980,7 +1274,11 @@ impl NativeMenu {
             help,
             standard,
             model: menus.to_vec(),
+<<<<<<< HEAD
             generation: LOCALIZER_GENERATION.get(),
+||||||| d919995ea
+=======
+>>>>>>> v0.4.1
         })
     }
     pub(crate) fn install(&self) {
@@ -988,16 +1286,29 @@ impl NativeMenu {
         if let Some(window) = &self.window {
             window.set_as_windows_menu_for_nsapp();
         }
+<<<<<<< HEAD
         if let Some(help) = &self.help {
             help.set_as_help_menu_for_nsapp();
+||||||| d919995ea
+=======
+        match &self.help {
+            Some(help) => help.set_as_help_menu_for_nsapp(),
+            // Not the last bar's, gone from this one.
+            None => {
+                if let Some(mtm) = objc2::MainThreadMarker::new() {
+                    objc2_app_kit::NSApplication::sharedApplication(mtm).setHelpMenu(None);
+                }
+            }
+>>>>>>> v0.4.1
         }
         services_menu_for_nsapp();
         list_open_windows();
         edit_keys::watch(&self.standard);
     }
 }
-/// Make the menu bar's Services submenu (the application menu's first item,
-/// `NativeMenu::new`) the one AppKit fills with the system's services.
+/// Make the menu bar's Services submenu (the application menu's item so
+/// titled, after the app's own items: `NativeMenu::new`) the one AppKit
+/// fills with the system's services.
 /// AppKit keeps the first menu it is given, so a menu bar made later (the
 /// app's menus changed) takes that one over from the last.
 #[cfg(target_os = "macos")]
@@ -1057,9 +1368,28 @@ fn menu_bar_services_item() -> Option<objc2::rc::Retained<objc2_app_kit::NSMenuI
         .mainMenu()?
         .itemAtIndex(0)?
         .submenu()?;
+<<<<<<< HEAD
     // `NativeMenu::new`'s: the app's own items (`AppMenu::APPLICATION`) may
     // come before it.
     application.itemWithTitle(&objc2_foundation::NSString::from_str(&localized("Services")))
+||||||| d919995ea
+        .submenu()?
+        .itemAtIndex(0)
+=======
+    // After the app's own items (`APPLICATION_MENU`), when it has some: the
+    // last item so titled, as theirs come first.
+    (0..application.numberOfItems())
+        .rev()
+        .filter_map(|i| application.itemAtIndex(i))
+        .find(|item| item.title().to_string() == "Services")
+}
+/// While `on` (focus in a node that records a shortcut,
+/// `InputDispatcher::captures_keys`), every key goes to zgx's view and the
+/// menu bar takes none: ⌘Q is the key recorded, not Quit.
+#[cfg(target_os = "macos")]
+pub(crate) fn capture_keys(on: bool) {
+    edit_keys::capture(on);
+>>>>>>> v0.4.1
 }
 /// Offer the key AppKit is dispatching to the menu bar, as AppKit offers
 /// every key before the window has it: whether an item took it.
@@ -1072,15 +1402,181 @@ pub(crate) fn offer_current_key() -> bool {
         .currentEvent()
         .is_some_and(|event| offer_key(&event))
 }
+/// `ZGX_TRACE_KEYS`: where the app's shortcuts go, on stderr (macOS),
+/// read once.
 #[cfg(target_os = "macos")]
-fn offer_key(event: &objc2_app_kit::NSEvent) -> bool {
+pub(crate) fn trace_keys() -> bool {
+    static TRACE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_TRACE_KEYS").is_some());
+    *TRACE
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn offer_key(event: &objc2_app_kit::NSEvent) -> bool {
     let Some(mtm) = objc2::MainThreadMarker::new() else {
         return false;
     };
-    event.r#type() == objc2_app_kit::NSEventType::KeyDown
-        && objc2_app_kit::NSApplication::sharedApplication(mtm)
-            .mainMenu()
-            .is_some_and(|menu| menu.performKeyEquivalent(event))
+    if event.r#type() != objc2_app_kit::NSEventType::KeyDown {
+        return false;
+    }
+    let Some(menu) = objc2_app_kit::NSApplication::sharedApplication(mtm).mainMenu() else {
+        return false;
+    };
+    let _guard = MenuKeyEquivalentGuard::enter();
+    menu.performKeyEquivalent(event)
+}
+
+/// Pure state machine for retiring replaced native menus on the next idle
+/// main-queue turn without spinning while a menu/event dispatch is on the stack.
+#[cfg(any(target_os = "macos", test))]
+struct RetireQueue<T> {
+    items: Vec<T>,
+    scheduled: bool,
+    deferred: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<T> RetireQueue<T> {
+    const fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            scheduled: false,
+            deferred: false,
+        }
+    }
+    /// Enqueue a replaced menu; returns `true` when the caller should schedule
+    /// a single asynchronous drain.
+    fn push(&mut self, item: T) -> bool {
+        self.items.push(item);
+        if self.scheduled {
+            false
+        } else {
+            self.scheduled = true;
+            self.deferred = false;
+            true
+        }
+    }
+    /// Called when the scheduled async drain fires. If AppKit is still busy
+    /// dispatching an event/shortcut, leaves items queued and marks `deferred`
+    /// without re-scheduling (no spin); otherwise returns all queued items to
+    /// drop outside any borrow.
+    fn run_scheduled(&mut self, busy: bool) -> Option<Vec<T>> {
+        self.scheduled = false;
+        if self.items.is_empty() {
+            self.deferred = false;
+            return None;
+        }
+        if busy {
+            self.deferred = true;
+            None
+        } else {
+            self.deferred = false;
+            Some(std::mem::take(&mut self.items))
+        }
+    }
+    /// Called once AppKit is no longer busy; returns `true` if a deferred drain
+    /// should now be scheduled.
+    fn reschedule_if_deferred(&mut self) -> bool {
+        if self.deferred && !self.scheduled && !self.items.is_empty() {
+            self.deferred = false;
+            self.scheduled = true;
+            true
+        } else {
+            self.deferred = false;
+            false
+        }
+    }
+    /// Immediately take all retired items (used on shutdown).
+    fn drain_all(&mut self) -> Vec<T> {
+        self.deferred = false;
+        std::mem::take(&mut self.items)
+    }
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static MENU_EQUIVALENT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RETIRED_MENUS: std::cell::RefCell<RetireQueue<NativeMenu>> =
+        const { std::cell::RefCell::new(RetireQueue::new()) };
+}
+
+#[cfg(target_os = "macos")]
+struct MenuKeyEquivalentGuard;
+
+#[cfg(target_os = "macos")]
+impl MenuKeyEquivalentGuard {
+    fn enter() -> Self {
+        let _ = MENU_EQUIVALENT_DEPTH.try_with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MenuKeyEquivalentGuard {
+    fn drop(&mut self) {
+        let _ = MENU_EQUIVALENT_DEPTH.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Whether AppKit is currently inside `-[NSApplication sendEvent:]` or
+/// `-[NSMenu performKeyEquivalent:]`, where mutating or tearing down the main
+/// menu can free objects still referenced by AppKit's shortcut dispatch
+/// (`-[NSMenu _performActionForItem:atIndex:fromEvent:]` ->
+/// `recordKeyboardShortcutEvent:`).
+#[cfg(target_os = "macos")]
+pub(crate) fn is_busy() -> bool {
+    let in_offer = MENU_EQUIVALENT_DEPTH
+        .try_with(|depth| depth.get() > 0)
+        .unwrap_or(false);
+    #[cfg(zgx_winit_patched)]
+    let in_send = winit::platform::macos::in_send_event();
+    #[cfg(not(zgx_winit_patched))]
+    let in_send = false;
+    in_offer || in_send
+}
+
+#[cfg(target_os = "macos")]
+fn schedule_retired_drain() {
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        let to_drop = RETIRED_MENUS
+            .try_with(|queue| queue.borrow_mut().run_scheduled(is_busy()))
+            .ok()
+            .flatten();
+        drop(to_drop);
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn retire_menu(menu: NativeMenu) {
+    let schedule = RETIRED_MENUS
+        .try_with(|queue| queue.borrow_mut().push(menu))
+        .unwrap_or(false);
+    if schedule {
+        schedule_retired_drain();
+    }
+}
+
+/// Schedule draining any retired menus whose async drop fired while AppKit was
+/// busy dispatching an event.
+#[cfg(target_os = "macos")]
+pub(crate) fn flush_deferred_retire() {
+    if is_busy() {
+        return;
+    }
+    let schedule = RETIRED_MENUS
+        .try_with(|queue| queue.borrow_mut().reschedule_if_deferred())
+        .unwrap_or(false);
+    if schedule {
+        schedule_retired_drain();
+    }
+}
+
+/// Drop all retired menus immediately (called on application shutdown).
+#[cfg(target_os = "macos")]
+pub(crate) fn drain_retired() {
+    let to_drop = RETIRED_MENUS
+        .try_with(|queue| queue.borrow_mut().drain_all())
+        .ok();
+    drop(to_drop);
 }
 /// Test hook: ⌘`key` pressed before the menu bar is made, as the host
 /// Whether AppKit is dispatching a key that is held and repeating.
@@ -1120,6 +1616,145 @@ pub fn debug_key_before_menu_bar(menus: &[AppMenu], key: &str) -> Result<bool, A
     .ok_or_else(|| AppMenuError("no key event".into()))?;
     Ok(offer_key(&event))
 }
+/// Show `menus` as the menu bar in `current`'s place: in place where only
+/// its items' titles and states differ (`NativeMenu::update_states`), else
+/// a new bar; whether in place. A bar AppKit can't make leaves `current` as
+/// it was, the last good bar showing, and says why: the app goes on.
+#[cfg(target_os = "macos")]
+pub(crate) fn show_menus(
+    current: &mut Option<NativeMenu>,
+    menus: &[AppMenu],
+) -> Result<bool, AppMenuError> {
+    if current
+        .as_mut()
+        .is_some_and(|menu| menu.update_states(menus))
+    {
+        return Ok(true);
+    }
+    let replacement = NativeMenu::new(menus)?;
+    // Install the replacement atomically before retiring the old menu so
+    // NSApp.mainMenu is never temporarily nil and AppKit cannot dereference
+    // a freed NSMenu/NSMenuItem while unwinding a key-equivalent dispatch.
+    replacement.install();
+    if let Some(old) = current.replace(replacement) {
+        retire_menu(old);
+    }
+    Ok(false)
+}
+/// What `debug_menu_change` saw.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct MenuChange {
+    /// Shown in place (`NativeMenu::update_states`).
+    pub in_place: bool,
+    /// The main menu AppKit shows is still the one it was: no new bar drawn.
+    pub kept: bool,
+    /// Why the change couldn't be shown, the last good bar left showing.
+    pub failed: Option<String>,
+    /// Each item of the bar's menus after, as (title, enabled, checked).
+    pub items: Vec<(String, bool, bool)>,
+}
+/// Test hook: install `first` as the application's menu bar, then show
+/// `second` as a change of the app's menus does (`Event::MenusChanged`,
+/// through `show_menus`). Main thread only.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn debug_menu_change(
+    first: &[AppMenu],
+    second: &[AppMenu],
+) -> Result<MenuChange, AppMenuError> {
+    let mut current = None;
+    show_menus(&mut current, first)?;
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return Ok(MenuChange {
+            in_place: false,
+            kept: false,
+            failed: None,
+            items: Vec::new(),
+        });
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let before = app.mainMenu();
+    let (in_place, failed) = match show_menus(&mut current, second) {
+        Ok(in_place) => (in_place, None),
+        Err(error) => (false, Some(error.0)),
+    };
+    let after = app.mainMenu();
+    let kept = before
+        .as_ref()
+        .zip(after.as_ref())
+        .is_some_and(|(before, after)| {
+            objc2::rc::Retained::as_ptr(before) == objc2::rc::Retained::as_ptr(after)
+        });
+    let mut items = Vec::new();
+    if let Some(bar) = &after {
+        for top in (0..bar.numberOfItems()).filter_map(|i| bar.itemAtIndex(i)) {
+            let Some(submenu) = top.submenu() else {
+                continue;
+            };
+            for item in (0..submenu.numberOfItems()).filter_map(|i| submenu.itemAtIndex(i)) {
+                // NSControlStateValueOn.
+                items.push((
+                    item.title().to_string(),
+                    item.isEnabled(),
+                    item.state() == 1,
+                ));
+            }
+        }
+    }
+    drop(current);
+    drain_retired();
+    Ok(MenuChange {
+        in_place,
+        kept,
+        failed,
+        items,
+    })
+}
+/// Test hook: install `menus` as the application's menu bar, and the titles
+/// of the menus it shows, in order. Main thread only.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn debug_menu_bar_titles(menus: &[AppMenu]) -> Result<Vec<String>, AppMenuError> {
+    let menu = NativeMenu::new(menus)?;
+    menu.install();
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return Ok(Vec::new());
+    };
+    let Some(bar) = objc2_app_kit::NSApplication::sharedApplication(mtm).mainMenu() else {
+        return Ok(Vec::new());
+    };
+    Ok((0..bar.numberOfItems())
+        .filter_map(|i| bar.itemAtIndex(i))
+        .map(|item| item.title().to_string())
+        .collect())
+}
+/// Test hook: install `menus` as the application's menu bar, and the titles
+/// of the items in AppKit's Window menu, and of its help menu (where its
+/// menu search goes). Main thread only.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn debug_menu_bar_window_and_help(
+    menus: &[AppMenu],
+) -> Result<(Vec<String>, Option<String>), AppMenuError> {
+    let menu = NativeMenu::new(menus)?;
+    menu.install();
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return Ok((Vec::new(), None));
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let window = app
+        .windowsMenu()
+        .map(|menu| {
+            (0..menu.numberOfItems())
+                .filter_map(|i| menu.itemAtIndex(i))
+                .map(|item| item.title().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((window, app.helpMenu().map(|menu| menu.title().to_string())))
+}
 /// Test hook: install `menus` as the application's menu bar, and whether
 /// AppKit then fills the Services submenu shown in it. Main thread only.
 #[cfg(target_os = "macos")]
@@ -1130,8 +1765,24 @@ pub fn debug_menu_bar_services_filled(menus: &[AppMenu]) -> Result<bool, AppMenu
     let Some(mtm) = objc2::MainThreadMarker::new() else {
         return Ok(false);
     };
-    let filled = objc2_app_kit::NSApplication::sharedApplication(mtm).servicesMenu();
-    Ok(filled.is_some() && filled == menu_bar_services_item().and_then(|item| item.submenu()))
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let Some(filled) = app.servicesMenu() else {
+        return Ok(false);
+    };
+    let Some(application) = app
+        .mainMenu()
+        .and_then(|bar| bar.itemAtIndex(0))
+        .and_then(|item| item.submenu())
+    else {
+        return Ok(false);
+    };
+    // Shown by the application menu's Services item, and by no other item.
+    let shown_by: Vec<String> = (0..application.numberOfItems())
+        .filter_map(|i| application.itemAtIndex(i))
+        .filter(|item| item.submenu().as_deref() == Some(&*filled))
+        .map(|item| item.title().to_string())
+        .collect();
+    Ok(shown_by == ["Services"])
 }
 /// The standard edit items' shortcuts while zgx's own view has the keyboard.
 /// AppKit offers a ⌘ key to the menu bar before the view, and the item for it
@@ -1152,12 +1803,22 @@ mod edit_keys {
 
     thread_local! {
         static WATCHING: Cell<bool> = const { Cell::new(false) };
+        /// Focus is in a node that takes every key (`capture_keys`).
+        static CAPTURING: Cell<bool> = const { Cell::new(false) };
         /// (key, shift) for each standard item in the installed menu bar.
         static SHORTCUTS: RefCell<Vec<(&'static str, bool)>> = const { RefCell::new(Vec::new()) };
     }
 
+<<<<<<< HEAD
     /// The edit item's ⌘ key, and whether it takes Shift; `None` for an
     /// item that is no edit (full screen), which the window answers itself.
+||||||| d919995ea
+    fn shortcut(item: StandardItem) -> (&'static str, bool) {
+        match item {
+=======
+    /// The edit item's ⌘ key, and whether it takes Shift; `None` for full
+    /// screen, which the window answers itself, so its key stays the menu's.
+>>>>>>> v0.4.1
     fn shortcut(item: StandardItem) -> Option<(&'static str, bool)> {
         Some(match item {
             StandardItem::Undo => ("z", false),
@@ -1251,6 +1912,12 @@ mod edit_keys {
         );
     }
 
+    /// Every key to zgx's view, none to the menu bar, while `on`: focus is
+    /// in a node recording a shortcut (`InputDispatcher::captures_keys`).
+    pub(super) fn capture(on: bool) {
+        CAPTURING.set(on);
+    }
+
     pub(super) fn watch(items: &[StandardItem]) {
         SHORTCUTS.with(|keys| {
             *keys.borrow_mut() = items.iter().filter_map(|item| shortcut(*item)).collect()
@@ -1261,12 +1928,10 @@ mod edit_keys {
         let block = block2::RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: AppKit passes a valid event for the handler's duration.
             let key = unsafe { event.as_ref() };
-            if zgx::env::var_os("ZGX_TRACE_KEYS").is_some()
-                && key.modifierFlags().contains(NSEventModifierFlags::Command)
-            {
+            if super::trace_keys() && key.modifierFlags().contains(NSEventModifierFlags::Command) {
                 trace(key);
             }
-            if is_edit_shortcut(key)
+            if (CAPTURING.get() || is_edit_shortcut(key))
                 && let Some(view) = zgx_view(key)
             {
                 // To the view, not the menu bar: taken here, AppKit sends it nowhere else.
@@ -1350,13 +2015,108 @@ mod edit_keys {
 #[cfg(target_os = "macos")]
 impl Drop for NativeMenu {
     fn drop(&mut self) {
-        self.menu.remove_for_nsapp();
+        use muda::ContextMenu;
+        // Only remove from NSApp if this menu is still the installed main menu;
+        // a replaced menu's deferred drop must not clear the replacement.
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            if app.mainMenu().is_some_and(|current| {
+                std::ptr::eq(
+                    objc2::rc::Retained::as_ptr(&current).cast::<std::ffi::c_void>(),
+                    self.menu.ns_menu().cast_const(),
+                )
+            }) {
+                self.menu.remove_for_nsapp();
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// One bad item costs that item (or its shortcut), never the bar: what
+    /// `set_menus` shows is the rest, which `validate` then accepts.
+    #[test]
+    fn a_bar_with_bad_items_keeps_the_good_ones() {
+        use zgx::input::{Key, Modifiers};
+        let command = Modifiers {
+            meta: true,
+            ..Default::default()
+        };
+        let key = |key: &str| MenuAccelerator::new(Key::Character(key.into()), command);
+        let menus = vec![
+            AppMenu::new(
+                "File",
+                [
+                    AppMenuEntry::item("New Tab", "new-tab").accelerator(key("t")),
+                    // A second ⌘T: kept, without it.
+                    AppMenuEntry::item("New Terminal", "new-terminal").accelerator(key("t")),
+                    // No key names ⌘é or ⌘?: kept, without them.
+                    AppMenuEntry::item("Accent", "accent").accelerator(key("é")),
+                    AppMenuEntry::item("Help", "help").accelerator(key("?")),
+                    // No label, or the action of another: left out.
+                    AppMenuEntry::item("", "nameless"),
+                    AppMenuEntry::item("New Tab Again", "new-tab"),
+                    AppMenuEntry::Separator,
+                    AppMenuEntry::item("Close", "close").accelerator(key("w")),
+                ],
+            ),
+            // A menu with no label: left out, its items with it.
+            AppMenu::new("", [AppMenuEntry::item("Lost", "lost")]),
+            AppMenu::new(
+                "Edit",
+                [
+                    AppMenuEntry::Standard(StandardItem::Copy),
+                    AppMenuEntry::Standard(StandardItem::Copy),
+                    AppMenuEntry::item("Copy Path", "copy-path").accelerator(key("c")),
+                ],
+            ),
+        ];
+        assert!(validate(&menus).is_err(), "all or nothing before");
+        let (shown, left_out) = sanitize(menus);
+        assert_eq!(validate(&shown), Ok(()), "{left_out:?}");
+        let items: Vec<(String, String, bool)> = shown
+            .iter()
+            .flat_map(|menu| &menu.entries)
+            .filter_map(|entry| match entry {
+                AppMenuEntry::Item {
+                    label,
+                    action,
+                    accelerator,
+                    ..
+                } => Some((label.clone(), action.0.clone(), accelerator.is_some())),
+                _ => None,
+            })
+            .collect();
+        let item = |label: &str, action: &str, key| (label.to_owned(), action.to_owned(), key);
+        assert_eq!(
+            items,
+            [
+                item("New Tab", "new-tab", true),
+                item("New Terminal", "new-terminal", false),
+                item("Accent", "accent", false),
+                item("Help", "help", false),
+                item("Close", "close", true),
+                item("Copy Path", "copy-path", false),
+            ]
+        );
+        assert_eq!(
+            shown
+                .iter()
+                .map(|menu| menu.label.as_str())
+                .collect::<Vec<_>>(),
+            ["File", "Edit"]
+        );
+        let standards = shown[1]
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry, AppMenuEntry::Standard(_)))
+            .count();
+        assert_eq!(standards, 1, "the second Copy is left out");
+        // Each left out, or each shortcut dropped, is said.
+        assert_eq!(left_out.len(), 8, "{left_out:#?}");
+    }
     #[test]
     fn a_standard_items_shortcut_and_action_are_its_own() {
         use zgx::input::{Key, Modifiers};
@@ -1425,6 +2185,74 @@ mod tests {
             ui.prepare_frame();
         }
         assert_eq!(*actions.borrow(), vec![MenuAction::from("save")]);
+    }
+    #[test]
+    fn rendered_items_show_their_shortcut_and_check_as_menus_do() {
+        use zgx::{
+            input::{InputEvent, Key, Modifiers},
+            semantics::Role,
+            widgets::Ui,
+        };
+        let mut ui = Ui::new(600., 400.);
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let menus = vec![AppMenu::new(
+            "View",
+            [
+                AppMenuEntry::item("Word wrap", "wrap")
+                    .checked(true)
+                    .accelerator(MenuAccelerator::new(Key::Character("w".into()), ctrl)),
+                AppMenuEntry::Separator,
+                AppMenuEntry::item("Zoom", "zoom"),
+            ],
+        )];
+        let _view = ui.mount(app_menu_bar(menus, |_| {}).unwrap());
+        ui.prepare_frame();
+        for key in [Key::Tab, Key::Enter] {
+            ui.dispatch(InputEvent::KeyDown {
+                key,
+                modifiers: Modifiers::default(),
+                repeat: false,
+            });
+            ui.prepare_frame();
+        }
+        fn walk(
+            scene: &zgx::scene::Scene,
+            id: zgx::scene::NodeId,
+            out: &mut Vec<zgx::scene::NodeId>,
+        ) {
+            out.push(id);
+            for &child in scene.children(id) {
+                walk(scene, child, out);
+            }
+        }
+        let mut nodes = Vec::new();
+        let root = ui.scene.borrow().root();
+        walk(&ui.scene.borrow(), root, &mut nodes);
+        let semantics = ui.semantics.borrow();
+        let items: Vec<_> = nodes
+            .iter()
+            .filter_map(|&id| semantics.get(id))
+            .filter(|node| node.role == Role::MenuItem)
+            .collect();
+        let wrap = items
+            .iter()
+            .find(|node| node.label.contains("Word wrap"))
+            .expect("the item, its menu open");
+        // Its label alone: the check in the menu's gutter, the shortcut at
+        // its end and told as one, not written into the label.
+        assert_eq!(wrap.label, "Word wrap");
+        assert_eq!(wrap.checked, Some(true));
+        assert_eq!(
+            wrap.shortcut.as_deref(),
+            Some(
+                MenuAccelerator::new(Key::Character("w".into()), ctrl)
+                    .label()
+                    .as_str()
+            )
+        );
     }
     #[test]
     fn duplicate_nested_actions_are_rejected_before_mount_or_native_creation() {
@@ -1535,7 +2363,7 @@ mod dynamic_tests {
             [AppMenuEntry::item("Find…", "find")
                 .accelerator(MenuAccelerator::primary(Key::Character("f".into())))],
         )];
-        let _binding = ui.input.bind_keys(root, keymap(&model));
+        let _binding = ui.input.bind_keys(root, keymap(&model, &[]));
         let view = ui.mount(compose::column().child(compose::text("apple")));
         ui.prepare_frame();
         let command = Modifiers {
@@ -1649,7 +2477,7 @@ mod dynamic_tests {
             [AppMenuEntry::item("Save", "save")
                 .accelerator(MenuAccelerator::primary(Key::Character("s".into())))],
         )];
-        let binding = ui.input.bind_keys(root, keymap(&model));
+        let binding = ui.input.bind_keys(root, keymap(&model, &[]));
         let override_count = Rc::new(std::cell::Cell::new(0));
         let count = override_count.clone();
         let view = ui.mount(compose::button().child("Focused").on_action::<MenuAction>(
@@ -1683,7 +2511,7 @@ mod dynamic_tests {
                 .enabled(false)
                 .accelerator(MenuAccelerator::primary(Key::Character("s".into())))],
         )];
-        let _binding = ui.input.bind_keys(root, keymap(&replacement));
+        let _binding = ui.input.bind_keys(root, keymap(&replacement, &[]));
         ui.dispatch(press());
         assert_eq!(*output.borrow(), ["save"]);
         // Direct application actions still route through the same typed channel.
@@ -1750,5 +2578,29 @@ mod live_model_test {
         )]);
         ui.prepare_frame();
         view.unmount();
+    }
+
+    #[test]
+    fn retire_queue_defers_while_busy_without_spinning_and_drains_when_idle() {
+        let mut queue = RetireQueue::new();
+        // First push requests a single async drain; second coalesces into it.
+        assert!(queue.push(1));
+        assert!(!queue.push(2));
+        // If the async drain fires while AppKit is inside sendEvent:/performKeyEquivalent:,
+        // it keeps items alive and marks deferred without re-scheduling.
+        assert_eq!(queue.run_scheduled(true), None);
+        assert!(queue.deferred);
+        assert!(!queue.scheduled);
+        // Once idle, a single drain is rescheduled and drops both retired menus.
+        assert!(queue.reschedule_if_deferred());
+        assert!(!queue.reschedule_if_deferred(), "already scheduled");
+        assert_eq!(queue.run_scheduled(false), Some(vec![1, 2]));
+        assert!(!queue.deferred);
+        assert!(!queue.scheduled);
+        assert!(!queue.reschedule_if_deferred(), "nothing pending");
+        // Shutdown drains immediately regardless of scheduling state.
+        assert!(queue.push(3));
+        assert_eq!(queue.drain_all(), vec![3]);
+        assert_eq!(queue.run_scheduled(false), None);
     }
 }

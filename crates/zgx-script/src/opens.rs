@@ -4,6 +4,7 @@
 //! app, a link to it, a second launch's), as [`crate::ScriptHost::open`]
 //! delivers them. Files it is given are the user's choice, as a dialog's
 //! are: `ui.read_file` and `ui.write_file` take them.
+use crate::Str;
 use crate::{Vm, io::Picked, value::Value};
 use mlua::{Function, Lua, Table};
 use std::{
@@ -46,7 +47,8 @@ impl Opens {
         }
         let event = event(&files, &urls);
         for (vm, handler) in handlers {
-            if let Err(error) = vm.call::<()>(&handler, event.clone()) {
+            if let Err(error) = vm.call_as::<()>("the ui.on_open handler", &handler, event.clone())
+            {
                 vm.report(error);
             }
         }
@@ -80,27 +82,22 @@ fn event(files: &[PathBuf], urls: &[String]) -> Value {
         .collect();
     Value::Map(
         vec![
-            (Rc::from("files"), Value::List(files.into())),
-            (Rc::from("urls"), Value::List(urls.into())),
+            (Str::from("files"), Value::List(files.into())),
+            (Str::from("urls"), Value::List(urls.into())),
         ]
         .into(),
     )
 }
 
-/// Installs `ui.args` and `ui.on_open` (a plugin's `ui.on_open` is an
-/// error: what the system opens is the app's).
-pub(crate) fn install(lua: &Lua, ui: &Table, opens: Rc<Opens>, plugin: bool) -> mlua::Result<()> {
+/// Installs `ui.args` and `ui.on_open`.
+pub(crate) fn install(lua: &Lua, ui: &Table, opens: Rc<Opens>) -> mlua::Result<()> {
     let args = lua.create_sequence_from(opens.args.borrow().iter().cloned())?;
     args.set_readonly(true);
     ui.set("args", args)?;
     ui.set(
         "on_open",
         lua.create_function(move |lua, handler: Function| {
-            if plugin {
-                return Err(mlua::Error::runtime(
-                    "ui.on_open is the app's: a plugin is not handed the files the system opens",
-                ));
-            }
+            crate::reloads::top_level(lua, "ui.on_open");
             let vm = crate::node::env(lua)?.vm.clone();
             opens.handlers.borrow_mut().push((vm, handler));
             Ok(())

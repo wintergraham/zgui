@@ -95,6 +95,14 @@ pub(crate) struct KeptQuads {
     /// found it as long.
     drawn_bytes: usize,
     steady: u8,
+    /// On staging adapters, a glass frame's device buffer survives intervening
+    /// frames drawn through the ordinary vertex buffer.
+    staged: Option<Box<StagedQuads>>,
+}
+
+struct StagedQuads {
+    buffer: wgpu::Buffer,
+    held: Option<(u64, u64, usize)>,
 }
 impl KeptQuads {
     pub(crate) fn new() -> Self {
@@ -123,6 +131,71 @@ impl KeptQuads {
             self.writing.clear();
             self.tracking = true;
         }
+    }
+    pub(crate) fn staged_bytes(&self) -> usize {
+        self.staged.as_ref().map_or(0, |s| s.buffer.size() as usize)
+    }
+    pub(crate) fn trim(&mut self) {
+        self.staged = None;
+    }
+    /// Stage the changed instances into this kept frame's own device buffer.
+    /// The encoder orders these copies before the draws that consume them.
+    pub(crate) fn stage(
+        &mut self,
+        device: &wgpu::Device,
+        belt: &mut wgpu::util::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
+        bytes: &[u8],
+        kept_bytes: usize,
+        records: &[u8],
+    ) -> (wgpu::Buffer, bool) {
+        let needed = (bytes.len() + records.len()) as u64;
+        let allocated = self
+            .staged
+            .as_ref()
+            .is_none_or(|s| s.buffer.size() < needed);
+        if allocated {
+            self.staged = Some(Box::new(StagedQuads {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("kept backdrop vertices"),
+                    size: needed.next_power_of_two(),
+                    usage: wgpu::BufferUsages::VERTEX
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }),
+                held: None,
+            }));
+        }
+        let staged = self.staged.as_ref().expect("allocated above");
+        let buffer = staged.buffer.clone();
+        // One staging copy, including the records at the end. Prefix quads
+        // before the earliest patch already reside in this buffer.
+        let start = staged
+            .held
+            .and_then(|(generation, version, len)| {
+                if !self.tracking || generation != self.generation || len != kept_bytes {
+                    return None;
+                }
+                let changed = self.since(version)?;
+                Some(
+                    changed
+                        .map(|(at, _)| at as usize * size_of::<super::Quad>())
+                        .min()
+                        .unwrap_or(kept_bytes),
+                )
+            })
+            .unwrap_or(0);
+        let tail = &bytes[start..];
+        if let Some(size) = wgpu::BufferSize::new((tail.len() + records.len()) as u64) {
+            let mut view = belt.write_buffer(encoder, &buffer, start as u64, size);
+            view.slice(..tail.len()).copy_from_slice(tail);
+            view.slice(tail.len()..).copy_from_slice(records);
+        }
+        self.staged.as_mut().expect("allocated above").held =
+            self.tracking
+                .then_some((self.generation, self.version, kept_bytes));
+        (buffer, allocated)
     }
     /// A patch begins: what it writes counts as one version (nothing to
     /// count while writes go unremembered).
@@ -157,9 +230,16 @@ impl KeptQuads {
             _ => self.writing.push((start, end)),
         }
     }
+    /// What a buffer written with its quads now holds of them, while its
+    /// writes are remembered: which kept frame, as of which patch
+    /// (d3d11_frame.rs's ring keeps it as `MappedRing` does).
+    #[cfg(d3d11)]
+    pub(crate) fn held(&self) -> Option<(u64, u64)> {
+        (self.generation != 0 && self.tracking).then_some((self.generation, self.version))
+    }
     /// The runs of quads written after `version`, if it is one it knows
     /// (no older than the patch before the first it remembers).
-    fn since(&self, version: u64) -> Option<impl Iterator<Item = (u32, u32)> + '_> {
+    pub(crate) fn since(&self, version: u64) -> Option<impl Iterator<Item = (u32, u32)> + '_> {
         // (The open patch's writes are remembered too.)
         let first = self
             .changes
@@ -355,6 +435,7 @@ impl MappedRing {
     pub(crate) fn last_metal(&self) -> &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer> {
         &self.slots[self.last].metal
     }
+<<<<<<< HEAD
     /// Track the direct Metal command buffer reading every written slot so it
     /// becomes writable again once the GPU finishes that command buffer,
     /// without stalling the main thread at present.
@@ -380,6 +461,26 @@ impl MappedRing {
                 slot.mapped.store(true, Ordering::Release);
             }
         }
+||||||| d919995ea
+=======
+    /// Whether writing `len` bytes can proceed without waiting for an in-flight
+    /// direct-Metal submission (either a ready slot fits or the ring can grow).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_ready(&self, len: u64) -> bool {
+        self.slots.len() < RING || self.ready(len).is_some()
+    }
+    /// Take the readiness flags of every slot written for the direct-Metal
+    /// submission about to commit, so its completion handler releases them
+    /// asynchronously once the GPU finishes reading them.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn take_remap(&mut self) -> Vec<Arc<AtomicBool>> {
+        let mut written = Vec::new();
+        for slot in self.slots.iter_mut().filter(|slot| slot.remap) {
+            slot.remap = false;
+            written.push(slot.mapped.clone());
+        }
+        written
+>>>>>>> v0.4.1
     }
     /// The GPU has finished every frame written so far (one encoded with
     /// Metal directly, waited for): their buffers are writable again.
@@ -503,6 +604,11 @@ impl MappedRing {
     pub(crate) fn bytes(&self) -> usize {
         self.slots.iter().map(|slot| slot.capacity as usize).sum()
     }
+    /// Whether `buffer` is one of its own (not one it has let go): what a
+    /// bind group made for it may still be drawn with.
+    pub(crate) fn holds(&self, buffer: &wgpu::Buffer) -> bool {
+        self.slots.iter().any(|slot| slot.buffer == *buffer)
+    }
     fn ready(&self, len: u64) -> Option<usize> {
         self.slots
             .iter()
@@ -572,13 +678,19 @@ pub(crate) fn init_buffer(
 /// the CPU in place (`write_texels`). No upload pass, so no command buffer of
 /// its own: the driver keeps memory for as many command buffers as were ever
 /// alive at once, for good. Made through the HAL, wgpu takes it as
-/// initialized and never clears it first either.
+/// initialized and never clears it first either. `levels`: its mip levels
+/// (an image drawn smaller than it is held, `GpuRenderer::mip_image`).
 #[cfg(target_os = "macos")]
 pub(crate) fn shared_texture(
     device: &wgpu::Device,
     width: u32,
     height: u32,
+<<<<<<< HEAD
     mip_levels: u32,
+||||||| d919995ea
+=======
+    levels: u32,
+>>>>>>> v0.4.1
     label: &str,
 ) -> wgpu::Texture {
     use objc2_metal::{
@@ -599,22 +711,40 @@ pub(crate) fn shared_texture(
     };
     descriptor.setUsage(MTLTextureUsage::ShaderRead);
     descriptor.setStorageMode(MTLStorageMode::Shared);
+    // SAFETY: At most the levels a texture this size has (`mip_levels`).
+    unsafe { descriptor.setMipmapLevelCount(levels as usize) };
     let metal = hal
         .raw_device()
         .newTextureWithDescriptor(&descriptor)
         .expect("a shared texture");
     drop(hal);
     // SAFETY: Metal made this texture on this device, in `FORMAT`, this size,
+<<<<<<< HEAD
     // `mip_levels` levels and one layer, readable by shaders as the descriptor
     // says; wgpu takes ownership of it. It takes it as initialized too: texels
     // not yet written are only ever read as pixels.
+||||||| d919995ea
+    // one mip level and layer, readable by shaders as the descriptor says;
+    // wgpu takes ownership of it. It takes it as initialized too: texels not
+    // yet written are only ever read as pixels.
+=======
+    // `levels` mip levels and one layer, readable by shaders as the
+    // descriptor says; wgpu takes ownership of it. It takes it as initialized too: texels not
+    // yet written are only ever read as pixels.
+>>>>>>> v0.4.1
     unsafe {
         let raw = wgpu::hal::metal::Device::texture_from_raw(
             metal,
             crate::FORMAT,
             MTLTextureType::Type2D,
             1,
+<<<<<<< HEAD
             mip_levels,
+||||||| d919995ea
+            1,
+=======
+            levels,
+>>>>>>> v0.4.1
             wgpu::hal::CopyExtent {
                 width,
                 height,
@@ -630,7 +760,13 @@ pub(crate) fn shared_texture(
                     height,
                     depth_or_array_layers: 1,
                 },
+<<<<<<< HEAD
                 mip_level_count: mip_levels,
+||||||| d919995ea
+                mip_level_count: 1,
+=======
+                mip_level_count: levels,
+>>>>>>> v0.4.1
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: crate::FORMAT,
@@ -641,6 +777,93 @@ pub(crate) fn shared_texture(
     }
 }
 
+/// macOS: a texture copied into in parts and sampled straight after (a
+/// backdrop reader's copy of what lies behind it), without the GPU's lossless
+/// compression. On Apple GPUs draws sampling a compressed texture after a
+/// blit into part of it, in order on one queue (behind a fence, even), now
+/// and then read 16-pixel blocks of it as they were before the copy: cleared,
+/// or the last frame's. Uncompressed, every read sees the copy. Made through
+/// the HAL, wgpu takes it as initialized: the caller clears it (`written`).
+#[cfg(target_os = "macos")]
+pub(crate) fn uncompressed_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> wgpu::Texture {
+    use objc2_metal::{
+        MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
+        MTLTextureUsage,
+    };
+    // SAFETY: The raw device only makes a texture; nothing destroys it, and
+    // the guard is dropped before wgpu is called again.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.expect("a Metal device");
+    // SAFETY: A plain 2D texture descriptor of this size.
+    let descriptor = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::BGRA8Unorm,
+            width.max(1) as usize,
+            height.max(1) as usize,
+            false,
+        )
+    };
+    descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
+    descriptor.setStorageMode(MTLStorageMode::Private);
+    descriptor.setAllowGPUOptimizedContents(false);
+    let metal = hal
+        .raw_device()
+        .newTextureWithDescriptor(&descriptor)
+        .expect("an uncompressed texture");
+    drop(hal);
+    // SAFETY: Metal made this texture on this device, in `FORMAT`, this size,
+    // one mip level and layer, readable by shaders and drawn into as the
+    // descriptor says (copies need no usage); wgpu takes ownership of it.
+    unsafe {
+        let raw = wgpu::hal::metal::Device::texture_from_raw(
+            metal,
+            crate::FORMAT,
+            MTLTextureType::Type2D,
+            1,
+            1,
+            wgpu::hal::CopyExtent {
+                width: width.max(1),
+                height: height.max(1),
+                depth: 1,
+            },
+        );
+        device.create_texture_from_hal::<wgpu::hal::api::Metal>(
+            raw,
+            &wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: width.max(1),
+                    height: height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: crate::FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        )
+    }
+}
+
+/// Whether `texture`, made by `uncompressed_texture` or by wgpu, may be
+/// compressed by the GPU.
+#[cfg(target_os = "macos")]
+pub(crate) fn may_compress(texture: &wgpu::Texture) -> bool {
+    use objc2_metal::MTLTexture as _;
+    // SAFETY: Only reads a property of the raw texture, which the guard keeps.
+    let hal = unsafe { texture.as_hal::<wgpu::hal::api::Metal>() }.expect("a Metal texture");
+    hal.raw_handle().allowGPUOptimizedContents()
+}
+
 /// Write premultiplied RGBA texels (reordered in place to the texture's
 /// BGRA) to `(x, y, width, height)` of mip `level` of a `shared_texture`. No
 /// submission may still read that region: the caller writes only cells no
@@ -648,6 +871,7 @@ pub(crate) fn shared_texture(
 #[cfg(target_os = "macos")]
 pub(crate) fn write_texels(
     texture: &wgpu::Texture,
+    level: u32,
     (x, y, width, height): (u32, u32, u32, u32),
     level: u32,
     rgba: &mut [u8],
@@ -656,12 +880,24 @@ pub(crate) fn write_texels(
     // Metal copies on the CPU, unchecked: these keep it in both buffers.
     assert_eq!(rgba.len() as u64, u64::from(width) * u64::from(height) * 4);
     assert!(
+<<<<<<< HEAD
         u64::from(x) + u64::from(width) <= u64::from((texture.width() >> level).max(1))
             && u64::from(y) + u64::from(height) <= u64::from((texture.height() >> level).max(1)),
         "texels within the mip level"
+||||||| d919995ea
+        u64::from(x) + u64::from(width) <= u64::from(texture.width())
+            && u64::from(y) + u64::from(height) <= u64::from(texture.height()),
+        "texels within the texture"
+=======
+        level < texture.mip_level_count()
+            && u64::from(x) + u64::from(width) <= u64::from((texture.width() >> level).max(1))
+            && u64::from(y) + u64::from(height) <= u64::from((texture.height() >> level).max(1)),
+        "texels within the texture"
+>>>>>>> v0.4.1
     );
+    // RGBA to the texture's BGRA: red and blue swapped a pixel a word.
     for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
+        *pixel = crate::bgra_to_rgba(u32::from_le_bytes(*pixel)).to_le_bytes();
     }
     // SAFETY: The raw texture is only written through; nothing destroys it.
     let hal = unsafe { texture.as_hal::<wgpu::hal::api::Metal>() }.expect("a Metal texture");
@@ -677,16 +913,77 @@ pub(crate) fn write_texels(
             depth: 1,
         },
     };
-    // SAFETY: A region within a shared texture's bounds (asserted above), of
-    // a BGRA8 texture, from `rgba` holding `height` rows of `width * 4`
-    // bytes (asserted); the caller writes only cells no submitted frame
-    // samples.
+    // SAFETY: A region within a level of a shared texture's bounds (asserted
+    // above), of a BGRA8 texture, from `rgba` holding `height` rows of
+    // `width * 4` bytes (asserted); the caller writes only cells no submitted
+    // frame samples.
     unsafe {
         hal.raw_handle()
             .replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                 region,
                 level as usize,
                 std::ptr::NonNull::from(&mut *rgba).cast(),
+                (width * 4) as usize,
+            )
+    };
+}
+
+/// Copy `(x, y, width, height)` of one `shared_texture` to `to` in another,
+/// on the CPU, as the texels are: what a GPU copy would do, for textures the
+/// CPU writes in place (`write_texels`), which have no copy usage.
+#[cfg(target_os = "macos")]
+pub(crate) fn copy_texels(
+    from: &wgpu::Texture,
+    into: &wgpu::Texture,
+    (x, y, width, height): (u32, u32, u32, u32),
+    (to_x, to_y): (u32, u32),
+) {
+    use objc2_metal::{MTLOrigin, MTLRegion, MTLSize, MTLTexture};
+    assert!(
+        u64::from(x) + u64::from(width) <= u64::from(from.width())
+            && u64::from(y) + u64::from(height) <= u64::from(from.height())
+            && u64::from(to_x) + u64::from(width) <= u64::from(into.width())
+            && u64::from(to_y) + u64::from(height) <= u64::from(into.height()),
+        "texels within both textures"
+    );
+    let region = |x: u32, y: u32| MTLRegion {
+        origin: MTLOrigin {
+            x: x as usize,
+            y: y as usize,
+            z: 0,
+        },
+        size: MTLSize {
+            width: width as usize,
+            height: height as usize,
+            depth: 1,
+        },
+    };
+    let mut texels = vec![0_u8; (width * height * 4) as usize];
+    // SAFETY: The raw textures are only read and written through; nothing
+    // destroys them meanwhile.
+    let from = unsafe { from.as_hal::<wgpu::hal::api::Metal>() }.expect("a Metal texture");
+    // SAFETY: A region within the shared texture's bounds (asserted), of
+    // BGRA8 texels, into `texels`, `height` rows of `width * 4` bytes; the
+    // CPU wrote it, and no GPU work writes it.
+    unsafe {
+        from.raw_handle()
+            .getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                std::ptr::NonNull::from(&mut *texels).cast(),
+                (width * 4) as usize,
+                region(x, y),
+                0,
+            )
+    };
+    drop(from);
+    // SAFETY: as above, for the texture written: a new one no frame samples.
+    let into = unsafe { into.as_hal::<wgpu::hal::api::Metal>() }.expect("a Metal texture");
+    // SAFETY: A region within its bounds (asserted), from `texels`.
+    unsafe {
+        into.raw_handle()
+            .replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region(to_x, to_y),
+                0,
+                std::ptr::NonNull::from(&mut *texels).cast(),
                 (width * 4) as usize,
             )
     };
@@ -747,7 +1044,7 @@ impl TextureUploads {
         let pipeline = self.pipeline.get_or_insert_with(|| {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("texture upload"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("texture_upload.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(wgsl!("texture_upload.wgsl").into()),
             });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("texture upload"),

@@ -29,6 +29,22 @@ const COAST: f32 = 0.325;
 const STILL: f32 = 40.;
 /// How far back a lift looks for the finger's speed.
 const SPEED_WINDOW: Duration = Duration::from_millis(80);
+/// A touchpad's scroll, as GTK 4 scrolls one (`gtkscrolledwindow.c`,
+/// `gtkkineticscrolling.c`): its pixels count 2.5 times (`MAGIC_SCROLL_FACTOR`),
+/// its speed at lift is all it scrolled in the last 150 milliseconds
+/// (`SCROLL_CAPTURE_THRESHOLD_MS`), and its coast's speed falls as e^(-4t)
+/// (`DECELERATION_FRICTION`). GTK coasts until the speed is a tenth of a
+/// pixel a second; this, until what is left is under half a pixel.
+/// Measured against GTK 4.22 on Wayland (`scripts/linux_scroll_feel.py`):
+/// pixels at par, zgx had coasted a third as far, stopping in half the time.
+#[cfg(target_os = "linux")]
+pub(crate) const TOUCHPAD_FACTOR: f32 = 2.5;
+#[cfg(target_os = "linux")]
+const TOUCHPAD_COAST: f32 = 0.25;
+#[cfg(target_os = "linux")]
+const TOUCHPAD_STILL: f32 = 2.;
+#[cfg(target_os = "linux")]
+const TOUCHPAD_SPEED_WINDOW: Duration = Duration::from_millis(150);
 
 /// What the host does for a touch.
 #[derive(Debug, PartialEq)]
@@ -38,6 +54,8 @@ pub(crate) enum Step {
     /// to what had it before the finger landed (a pan focuses nothing, as
     /// in a browser).
     Unpress,
+    /// A pan's fingers lifted: what a scroll view that pages goes by.
+    PanLifted,
     /// Offer this movement to the scroll views at (`x`, `y`) as a scroll and
     /// say whether one took it (`Touches::decided`): a pan, or a drag.
     TryPan {
@@ -73,6 +91,9 @@ struct Fling {
     began: Instant,
     /// How far into the fling its last step went, in seconds.
     elapsed: f32,
+    /// How long its speed takes to fall to 1/e, and below what it stops.
+    coast: f32,
+    still: f32,
 }
 
 pub(crate) struct Touches {
@@ -86,7 +107,13 @@ pub(crate) struct Touches {
     /// A touchpad scroll's recent steps (`wheel`), for its speed at lift.
     #[cfg(target_os = "linux")]
     wheel_trail: Vec<(Instant, (f32, f32))>,
+    /// A touchpad scroll's whole motion so far, its fingers' and its
+    /// coast's: it comes to rest on a whole device pixel (`settle`).
+    #[cfg(target_os = "linux")]
+    wheel_sum: Option<(f32, f32)>,
     fling: Option<Fling>,
+    /// The host has heard this fling began (`take_coast_began`).
+    coast_told: bool,
     /// The press has been held long enough, and the host told (`hold`).
     held: bool,
 }
@@ -100,7 +127,10 @@ impl Default for Touches {
             trail: Vec::new(),
             #[cfg(target_os = "linux")]
             wheel_trail: Vec::new(),
+            #[cfg(target_os = "linux")]
+            wheel_sum: None,
             fling: None,
+            coast_told: false,
             held: false,
         }
     }
@@ -299,12 +329,14 @@ impl Touches {
                     }
                     Mode::Panning => {
                         self.fling = self.lift_speed(now).map(|speed| Fling {
+                            coast: COAST,
+                            still: STILL,
                             at: self.pan,
                             speed,
                             began: now,
                             elapsed: 0.,
                         });
-                        Vec::new()
+                        vec![Step::PanLifted]
                     }
                     Mode::Idle | Mode::Pen => Vec::new(),
                 };
@@ -374,32 +406,70 @@ impl Touches {
         (speed.0.hypot(speed.1) >= STILL).then_some(speed)
     }
 
+    /// Whether a fling has begun since last asked.
+    pub(crate) fn take_coast_began(&mut self) -> bool {
+        let coasting = self.fling.is_some();
+        let began = coasting && !self.coast_told;
+        self.coast_told = coasting;
+        began
+    }
+
     /// Whether a fling is coasting: frames should follow until it stops.
     pub(crate) fn flinging(&self) -> bool {
         self.fling.is_some()
     }
 
     /// The fling's scroll since its last step, at `now`: where, and how far.
-    pub(crate) fn coast(&mut self, now: Instant) -> Option<(f32, f32, f32, f32)> {
+    /// A touchpad scroll's last step comes to rest on a whole device pixel
+    /// (`unit` points long): content rests crisp, as the wheel's does.
+    pub(crate) fn coast(&mut self, now: Instant, unit: f32) -> Option<(f32, f32, f32, f32)> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = unit;
         let fling = self.fling.as_mut()?;
         let t = now.duration_since(fling.began).as_secs_f32();
-        // Distance travelled is the speed's integral: speed · COAST · (1 - e^(-t/COAST)).
-        let along = |t: f32| COAST * (1. - (-t / COAST).exp());
+        // Distance travelled is the speed's integral: speed · coast · (1 - e^(-t/coast)).
+        let coast = fling.coast;
+        let along = |t: f32| coast * (1. - (-t / coast).exp());
         let step = along(t) - along(fling.elapsed);
         fling.elapsed = t;
-        let speed = (-t / COAST).exp() * fling.speed.0.hypot(fling.speed.1);
+        let speed = (-t / coast).exp() * fling.speed.0.hypot(fling.speed.1);
         let (x, y) = fling.at;
-        let delta = (fling.speed.0 * step, fling.speed.1 * step);
-        if speed < STILL {
+        #[allow(unused_mut)]
+        let mut delta = (fling.speed.0 * step, fling.speed.1 * step);
+        #[cfg(target_os = "linux")]
+        if let Some(sum) = &mut self.wheel_sum {
+            *sum = (sum.0 + delta.0, sum.1 + delta.1);
+        }
+        if speed < fling.still {
             self.fling = None;
+            #[cfg(target_os = "linux")]
+            if let Some(rest) = self.settle(unit) {
+                delta = (delta.0 + rest.0, delta.1 + rest.1);
+            }
         }
         Some((x, y, delta.0, delta.1))
+    }
+
+    /// What brings a touchpad scroll's whole motion to a whole number of
+    /// device pixels (`unit` points each), at most half of one either way:
+    /// its view, crisp before it, rests crisp after. Once a scroll.
+    #[cfg(target_os = "linux")]
+    fn settle(&mut self, unit: f32) -> Option<(f32, f32)> {
+        let (x, y) = self.wheel_sum.take()?;
+        if !(unit > 0. && unit.is_finite()) {
+            return None;
+        }
+        let whole = |v: f32| (v / unit).round() * unit - v;
+        let rest = (whole(x), whole(y));
+        (rest.0.abs() > 1e-4 || rest.1.abs() > 1e-4).then_some(rest)
     }
 
     /// A touchpad's two-finger scroll of `delta` at `at` (Linux, where
     /// Wayland reports the fingers lifting: libinput's axis stop, `Ended`).
     /// The fingers lifting at speed fling it, as GTK coasts it; fingers
     /// back on the touchpad stop the fling, as does a click (`stop`).
+    /// Lifted without a fling, the scroll's last step to rest on a whole
+    /// device pixel (`unit` points), for the host to send.
     #[cfg(target_os = "linux")]
     pub(crate) fn wheel(
         &mut self,
@@ -407,13 +477,18 @@ impl Touches {
         at: (f32, f32),
         delta: (f32, f32),
         now: Instant,
-    ) {
+        unit: f32,
+    ) -> Option<(f32, f32)> {
         if phase == TouchPhase::Started {
             self.fling = None;
             self.wheel_trail.clear();
+            self.wheel_sum = Some((0., 0.));
+        }
+        if let Some(sum) = &mut self.wheel_sum {
+            *sum = (sum.0 + delta.0, sum.1 + delta.1);
         }
         self.wheel_trail
-            .retain(|(t, _)| now.duration_since(*t) <= SPEED_WINDOW);
+            .retain(|(t, _)| now.duration_since(*t) <= TOUCHPAD_SPEED_WINDOW);
         self.wheel_trail.push((now, delta));
         match phase {
             TouchPhase::Ended => {
@@ -425,36 +500,52 @@ impl Touches {
                         speed,
                         began: now,
                         elapsed: 0.,
+                        coast: TOUCHPAD_COAST,
+                        still: TOUCHPAD_STILL,
                     });
                 }
                 self.wheel_trail.clear();
+                // A fling settles as it stops (`coast`).
+                if self.fling.is_none() {
+                    return self.settle(unit);
+                }
             }
-            TouchPhase::Cancelled => self.wheel_trail.clear(),
+            TouchPhase::Cancelled => {
+                self.wheel_trail.clear();
+                self.wheel_sum = None;
+            }
             _ => {}
         }
+        None
     }
 
-    /// The fling hit the end of what it scrolls: it stops.
+    /// The fling hit the end of what it scrolls, or a click stopped it: it
+    /// stops where it is.
     pub(crate) fn stop(&mut self) {
         self.fling = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.wheel_sum = None;
+        }
     }
 }
 
-/// A touchpad scroll's speed over its last steps (`SPEED_WINDOW`), in the
-/// scroll's direction; `None` below `STILL`. Each step is the scroll since
-/// the one before, so the first only marks when the span starts.
+/// A touchpad scroll's speed over its last steps (`TOUCHPAD_SPEED_WINDOW`),
+/// in the scroll's direction; `None` below `TOUCHPAD_STILL`. As GTK's
+/// `scroll_history_finish`: all the steps over the time from the first to
+/// the last (the lift's).
 #[cfg(target_os = "linux")]
 fn wheel_speed(trail: &[(Instant, (f32, f32))]) -> Option<(f32, f32)> {
     let ((first, _), (last, _)) = (trail.first()?, trail.last()?);
     let seconds = last.duration_since(*first).as_secs_f32();
-    if seconds < 0.008 {
+    if seconds < 0.001 {
         return None;
     }
-    let (dx, dy) = trail[1..]
+    let (dx, dy) = trail
         .iter()
         .fold((0., 0.), |(x, y), (_, (dx, dy))| (x + dx, y + dy));
     let speed = (dx / seconds, dy / seconds);
-    (speed.0.hypot(speed.1) >= STILL).then_some(speed)
+    (speed.0.hypot(speed.1) >= TOUCHPAD_STILL).then_some(speed)
 }
 
 /// Whether contact `id` is a pen's (Windows tells; elsewhere a touch).
@@ -493,12 +584,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn swipe(touches: &mut Touches, t: Instant, step: f32, n: u64) -> Instant {
         let at = |i: u64| t + Duration::from_micros(8333 * i);
-        touches.wheel(Started, (50., 50.), (0., step), at(0));
+        touches.wheel(Started, (50., 50.), (0., step), at(0), 1.);
         for i in 1..n {
-            touches.wheel(Moved, (50., 50.), (0., step), at(i));
+            touches.wheel(Moved, (50., 50.), (0., step), at(i), 1.);
         }
         // libinput's axis stop: the fingers lift, nothing more scrolled.
-        touches.wheel(Ended, (50., 50.), (0., 0.), at(n));
+        touches.wheel(Ended, (50., 50.), (0., 0.), at(n), 1.);
         at(n)
     }
 
@@ -508,22 +599,104 @@ mod tests {
         let mut touches = Touches::default();
         let lifted = swipe(&mut touches, Instant::now(), 20., 12);
         assert!(touches.flinging(), "20 points a frame at 120 Hz is a flick");
-        let (_, _, dx, dy) = touches.coast(lifted + Duration::from_millis(16)).unwrap();
+        let (_, _, dx, dy) = touches
+            .coast(lifted + Duration::from_millis(16), 1.)
+            .unwrap();
         assert_eq!(dx, 0.);
         assert!(dy > 20., "on in the scroll's direction, at its speed: {dy}");
         // It slows, and stops.
-        let (_, _, _, later) = touches.coast(lifted + Duration::from_millis(400)).unwrap();
+        let (_, _, _, later) = touches
+            .coast(lifted + Duration::from_millis(400), 1.)
+            .unwrap();
         assert!(later > 0.);
         let mut at = lifted + Duration::from_millis(400);
         while touches.flinging() {
             at += Duration::from_millis(16);
-            touches.coast(at);
+            touches.coast(at, 1.);
             assert!(at < lifted + Duration::from_secs(5), "never stopped");
         }
 
         let mut touches = Touches::default();
-        swipe(&mut touches, Instant::now(), 0.2, 12);
-        assert!(!touches.flinging(), "24 points a second only scrolls");
+        swipe(&mut touches, Instant::now(), 0.01, 12);
+        assert!(!touches.flinging(), "1.2 points a second only scrolls");
+    }
+
+    /// GTK 4's coast (`TOUCHPAD_FACTOR`): at its speed over 150 ms, falling as
+    /// e^(-4t), on until under half a pixel is left. 12 steps of 20 points
+    /// at 120 Hz lifted at 2,400 points a second: 600 points on, for 1.77 s.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_touchpad_flick_coasts_as_far_and_as_long_as_gtk() {
+        let mut touches = Touches::default();
+        let lifted = swipe(&mut touches, Instant::now(), 20., 12);
+        let (mut now, mut coasted) = (lifted, 0.);
+        while touches.flinging() {
+            now += Duration::from_millis(8);
+            coasted += touches.coast(now, 1.).unwrap().3;
+            assert!(now < lifted + Duration::from_secs(5), "never stopped");
+        }
+        assert!((coasted - 600.).abs() <= 1., "coasted {coasted}");
+        let took = now.duration_since(lifted).as_secs_f32();
+        assert!((1.7..1.85).contains(&took), "stopped after {took} s");
+    }
+
+    /// A touchpad scroll comes to rest on a whole device pixel, coasting or
+    /// not: its fingers' and its coast's motion together sum to whole device
+    /// pixels (at 1x, and at 1.5x, where one is 2/3 of a point), the last
+    /// step putting it there by under half of one. Moving, fractions stay.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_touchpad_scroll_rests_on_a_whole_device_pixel() {
+        for unit in [1., 2. / 3.] {
+            // Coasting: 3.3 points a frame, then on after the lift.
+            let mut touches = Touches::default();
+            let t = Instant::now();
+            let at = |i: u64| t + Duration::from_micros(8333 * i);
+            let mut total = 0.;
+            for i in 0..8 {
+                let phase = if i == 0 { Started } else { Moved };
+                touches.wheel(phase, (50., 50.), (0., 3.3), at(i), unit);
+                total += 3.3;
+            }
+            assert_eq!(
+                touches.wheel(Ended, (50., 50.), (0., 0.), at(8), unit),
+                None
+            );
+            assert!(touches.flinging());
+            let (mut now, mut fraction_seen) = (at(8), false);
+            while touches.flinging() {
+                now += Duration::from_millis(16);
+                let step = touches.coast(now, unit).unwrap().3;
+                total += step;
+                fraction_seen |= (total / unit).fract().abs() > 1e-3;
+            }
+            assert!(fraction_seen, "fractions while it moves");
+            let off = (total / unit).round() * unit - total;
+            assert!(
+                off.abs() < 1e-3,
+                "coasted to rest at {total} ({unit} a pixel)"
+            );
+
+            // Lifted slowly, no coast: the lift's step settles it.
+            let mut touches = Touches::default();
+            let mut total = 0.;
+            for i in 0..8 {
+                let phase = if i == 0 { Started } else { Moved };
+                touches.wheel(phase, (50., 50.), (0., 0.137), at(i * 10), unit);
+                total += 0.137;
+            }
+            let rest = touches
+                .wheel(Ended, (50., 50.), (0., 0.), at(81), unit)
+                .expect("a step to rest");
+            assert!(!touches.flinging());
+            assert!(
+                rest.1.abs() <= unit / 2. + 1e-4,
+                "under half a pixel: {rest:?}"
+            );
+            total += rest.1;
+            let off = (total / unit).round() * unit - total;
+            assert!(off.abs() < 1e-3, "rests at {total} ({unit} a pixel)");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -537,6 +710,7 @@ mod tests {
             (50., 50.),
             (0., 1.),
             lifted + Duration::from_millis(100),
+            1.,
         );
         assert!(!touches.flinging());
     }
@@ -625,6 +799,27 @@ mod tests {
         assert_eq!(up[0], PointerCancel);
     }
 
+    /// A pan is a gesture to a scroll view that pages (and only to one: it reaches
+    /// no latch, nor other views): its lift says so, and the coast after it says it
+    /// began, once, as a trackpad's momentum does.
+    #[test]
+    fn lifting_a_pan_ends_its_gesture_and_a_coast_is_its_momentum() {
+        let t = Instant::now();
+        let mut touches = Touches::default();
+        touches.touch(1, Started, (100., 100.), false, t);
+        touches.touch(1, Moved, (100., 80.), false, t);
+        touches.decided(true);
+        touches.touch(1, Moved, (100., 60.), false, t + Duration::from_millis(8));
+        assert!(!touches.take_coast_began());
+        let up = touches.touch(1, Ended, (100., 40.), false, t + Duration::from_millis(16));
+        assert_eq!(up[0], Step::PanLifted);
+        assert!(touches.flinging());
+        assert!(touches.take_coast_began());
+        assert!(!touches.take_coast_began(), "said once");
+        touches.stop();
+        assert!(!touches.take_coast_began());
+    }
+
     #[test]
     fn a_move_past_the_slop_pans_what_scrolls_and_drags_the_rest() {
         let t = Instant::now();
@@ -686,13 +881,13 @@ mod tests {
         touches.touch(1, Ended, (100., 180.), false, t + Duration::from_millis(60));
         assert!(touches.flinging());
         let lift = t + Duration::from_millis(60);
-        let (_, _, _, first) = touches.coast(lift + Duration::from_millis(16)).unwrap();
+        let (_, _, _, first) = touches.coast(lift + Duration::from_millis(16), 1.).unwrap();
         assert!(first > 0., "it scrolls on the way the finger went: {first}");
         let mut total = first;
         let mut at = lift + Duration::from_millis(16);
         while touches.flinging() {
             at += Duration::from_millis(16);
-            total += touches.coast(at).unwrap().3;
+            total += touches.coast(at, 1.).unwrap().3;
             assert!(at < lift + Duration::from_secs(5), "it stops");
         }
         // 2000 px/s coasting 0.325 s: about 650 px, less what is cut short.

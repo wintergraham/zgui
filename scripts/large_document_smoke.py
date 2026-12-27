@@ -45,7 +45,7 @@ def main():
         try:
             with (args.output / "xvfb.log").open("w") as log:
                 xvfb = subprocess.Popen(["Xvfb", "-r", "-noreset", "-displayfd", "1", "-screen", "0", "1200x900x24", "-ac"], stdout=subprocess.PIPE, stderr=log, text=True)
-                if not select.select([xvfb.stdout], [], [], 10)[0]:
+                if not select.select([xvfb.stdout], [], [], 30)[0]:
                     raise RuntimeError("Xvfb startup timed out")
                 display = ":" + xvfb.stdout.readline().strip()
             env = dict(os.environ, DISPLAY=display, XDG_RUNTIME_DIR=private,
@@ -152,6 +152,11 @@ def main():
                 assert opened["first_line"] == lines[0] and opened["last_line"] == lines[-1], opened
                 capture("opened")
                 xdo("mousemove", "--sync", "--window", window, 200, 70, "click", 1)
+                # The click lands mid-line: once it has, the caret at 0 is
+                # ctrl+Home's. A loaded runner's report from before the click
+                # (caret 0 as it opened) was taken for it; the composition
+                # then went in where the click put the caret.
+                until("the click places the caret", lambda s: s["focus"] > 0)
                 key("ctrl+Home")
                 until("the caret at the start", lambda s: s["focus"] == 0)
                 use_ibus_engine(env, "libpinyin", ime)

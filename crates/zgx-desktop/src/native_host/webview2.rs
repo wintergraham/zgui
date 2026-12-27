@@ -36,8 +36,9 @@ use windows::{
     core::{HRESULT, HSTRING, Interface, PCWSTR, PWSTR},
 };
 use zgx::web_view::{
-    NavigationKind, NavigationRequest, SchemeRequest, SchemeResponder, SchemeResponse,
-    ScriptResult, WeakWebView, WebProfile, WebView, WebViewBackend, WebViewCommand, WebViewEvent,
+    FindOptions, FindResult, NavigationKind, NavigationRequest, SchemeRequest, SchemeResponder,
+    SchemeResponse, ScriptResult, WeakWebView, WebProfile, WebView, WebViewBackend, WebViewCommand,
+    WebViewEvent,
 };
 
 // The loader linked in (webview2-com-sys ships it): no DLL beside the app.
@@ -88,6 +89,79 @@ pub(crate) fn available() -> bool {
     })
 }
 
+/// The number after `"key":` in `json` (DevTools' answers, read without a
+/// parser).
+fn json_number(json: &str, key: &str) -> Option<f64> {
+    let rest = json.split(&format!("\"{key}\":")).nth(1)?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+')))
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+/// `Page.captureScreenshot`'s answer, `{"data":"<base64 PNG>"}`, decoded.
+fn snapshot_png(json: &str) -> zgx::web_view::SnapshotResult {
+    let data = json
+        .split("\"data\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .ok_or("WebView2's snapshot had no data")?;
+    let png = base64_decode(data).ok_or("WebView2's snapshot wasn't base64")?;
+    zgx_gpu::assets::decode_image(&png).map_err(|error| error.to_string())
+}
+/// Standard base64 (with or without padding), `None` if it isn't.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut count) = (0u32, 0);
+    for c in text.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b'\\' | b'\n' | b'\r' => continue,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+        }
+    }
+    Some(out)
+}
+/// WebView2's certificate error status in words.
+fn certificate_status(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> String {
+    match status {
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT => "wrong host".into(),
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED => "expired".into(),
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED => "revoked".into(),
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => "invalid".into(),
+        COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS => {
+            "client certificate".into()
+        }
+        other => format!("certificate error ({})", other.0),
+    }
+}
+/// A `WWW-Authenticate` header's scheme (lowercase) and realm.
+fn auth_header(header: &str) -> (String, String) {
+    let scheme = header
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let realm = header
+        .split("realm=")
+        .nth(1)
+        .map(|rest| {
+            let rest = rest.trim_start_matches('"');
+            rest.split(['"', ',']).next().unwrap_or("").to_owned()
+        })
+        .unwrap_or_default();
+    (scheme, realm)
+}
 fn take(get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
     let mut value = PWSTR::null();
     match get(&mut value) {
@@ -429,10 +503,37 @@ pub(crate) struct Page {
     /// Commits the tree of the window it shows in, for changes made outside
     /// that window's frames (the page becoming ready, or going).
     commit: RefCell<Option<Rc<dyn Fn()>>>,
+    /// The text and case last searched for (`WebView::find`), so the same
+    /// again steps to the next match.
+    finding: RefCell<Option<(String, bool)>>,
+    /// Keys WebView2 saw pressed in it, for the page's word that it left
+    /// them alone (`webview2_keys`).
+    pressed: RefCell<super::webview2_keys::Pressed>,
+    /// The keys whose presses the app took from it (reserved): their
+    /// releases are the app's too.
+    swallowed: RefCell<super::webview2_keys::Swallowed>,
 }
 
 /// The `WebViewBackend` of a page (its `as_any` finds the page).
 pub(crate) struct Backend(pub Rc<Page>);
+impl Backend {
+    /// Call a DevTools method on the page, its answer unread.
+    fn devtools(&self, method: &str, params: String) -> std::result::Result<(), String> {
+        let ready = self.0.ready.borrow();
+        let Some(ready) = ready.as_ref() else {
+            return Err("the web view isn't showing yet".into());
+        };
+        // SAFETY: WebView2 on the UI thread.
+        unsafe {
+            ready.view.CallDevToolsProtocolMethod(
+                &HSTRING::from(method),
+                &HSTRING::from(params),
+                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+            )
+        }
+        .map_err(|error| error.message())
+    }
+}
 impl WebViewBackend for Backend {
     fn run(&self, command: WebViewCommand) {
         // Queued until its scripts are in: then in order.
@@ -444,6 +545,362 @@ impl WebViewBackend for Backend {
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+    fn print(&self) {
+        if let Some(ready) = self.0.ready.borrow().as_ref() {
+            // SAFETY: WebView2 on the UI thread. Its print preview, as the
+            // page's `window.print()` shows.
+            unsafe {
+                if let Ok(view) = ready.view.cast::<ICoreWebView2_16>() {
+                    let _ = view.ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER);
+                }
+            }
+        }
+    }
+    fn find(&self, text: &str, options: &FindOptions, reply: Box<dyn FnOnce(FindResult)>) {
+        let page = &self.0;
+        let reply = Rc::new(Cell::new(Some(reply)));
+        let answer = {
+            let reply = reply.clone();
+            move |result: FindResult| {
+                if let Some(reply) = reply.take() {
+                    reply(result);
+                }
+            }
+        };
+        let ready = page.ready.borrow();
+        let Some(ready) = ready.as_ref().filter(|_| page.started.get()) else {
+            return answer(FindResult::default());
+        };
+        // SAFETY: WebView2 objects on the UI thread, where it calls the
+        // completion back.
+        let started = unsafe {
+            (|| -> windows::core::Result<()> {
+                let finder = ready.view.cast::<ICoreWebView2_28>()?.Find()?;
+                let search = (text.to_owned(), options.case_sensitive);
+                if page.finding.borrow().as_ref() == Some(&search) {
+                    if options.backwards {
+                        finder.FindPrevious()?;
+                    } else {
+                        finder.FindNext()?;
+                    }
+                    answer(found(&finder));
+                    return Ok(());
+                }
+                let find = ready
+                    .environment
+                    .cast::<ICoreWebView2Environment15>()?
+                    .CreateFindOptions()?;
+                find.SetFindTerm(&HSTRING::from(text))?;
+                find.SetIsCaseSensitive(options.case_sensitive)?;
+                find.SetShouldHighlightAllMatches(true)?;
+                // zgx's app shows what it found, not WebView2's own bar.
+                find.SetSuppressDefaultFindDialog(true)?;
+                *page.finding.borrow_mut() = Some(search);
+                let backwards = options.backwards;
+                let session = finder.clone();
+                let answer = answer.clone();
+                finder.Start(
+                    &find,
+                    &FindStartCompletedHandler::create(Box::new(move |_| {
+                        // Started at the first match: the last, backwards.
+                        if backwards {
+                            let _ = session.FindPrevious();
+                        }
+                        answer(found(&session));
+                        Ok(())
+                    })),
+                )
+            })()
+        };
+        if started.is_err() {
+            *page.finding.borrow_mut() = None;
+            answer(FindResult::default());
+        }
+    }
+    /// WebView2 keeps no site's records apart: the host's origins' storage
+    /// goes through DevTools' `Storage.clearDataForOrigin`, and the cookies
+    /// a request to the host would carry (its own and its parent domains',
+    /// which a browser never sets on a public suffix) one by one. Another
+    /// subdomain's storage, and cookies one set for itself alone, stay.
+    fn edit(&self, command: zgx::web_view::EditCommand) -> std::result::Result<(), String> {
+        use zgx::web_view::EditCommand;
+        // Chromium's editing commands, which DevTools sends with a key event
+        // (WebView2 has no call of its own for them).
+        let name = match command {
+            EditCommand::Copy => "copy",
+            EditCommand::Cut => "cut",
+            EditCommand::Paste => "paste",
+            EditCommand::SelectAll => "selectAll",
+            EditCommand::Undo => "undo",
+            EditCommand::Redo => "redo",
+            _ => return Err("WebView2 has no such editing command".into()),
+        };
+        self.devtools(
+            "Input.dispatchKeyEvent",
+            format!(r#"{{"type":"rawKeyDown","commands":["{name}"]}}"#),
+        )
+    }
+    fn reload_ignoring_cache(&self) -> std::result::Result<(), String> {
+        self.devtools("Page.reload", r#"{"ignoreCache":true}"#.into())
+    }
+    fn snapshot(
+        &self,
+        area: zgx::web_view::SnapshotArea,
+        reply: Box<dyn FnOnce(zgx::web_view::SnapshotResult)>,
+    ) {
+        let ready = self.0.ready.borrow();
+        let Some(ready) = ready.as_ref() else {
+            return reply(Err("the web view isn't showing yet".into()));
+        };
+        let view = ready.view.clone();
+        let reply = Rc::new(Cell::new(Some(reply)));
+        let answer = {
+            let reply = reply.clone();
+            move |result: zgx::web_view::SnapshotResult| {
+                if let Some(reply) = reply.take() {
+                    reply(result);
+                }
+            }
+        };
+        // DevTools' screenshot: what shows, or (after asking the page's size)
+        // the whole document, rendered beyond the viewport.
+        let capture =
+            move |view: &ICoreWebView2,
+                  params: String,
+                  answer: Rc<dyn Fn(zgx::web_view::SnapshotResult)>| {
+                // SAFETY: WebView2 on the UI thread, where it calls back.
+                let called = unsafe {
+                    view.CallDevToolsProtocolMethod(
+                        &HSTRING::from("Page.captureScreenshot"),
+                        &HSTRING::from(params),
+                        &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                            move |result, json| {
+                                answer(
+                                    result
+                                        .map_err(|error| error.message())
+                                        .and_then(|()| snapshot_png(&json)),
+                                );
+                                Ok(())
+                            },
+                        )),
+                    )
+                };
+                if let Err(error) = called {
+                    eprintln!("zgx: WebView2 snapshot: {}", error.message());
+                }
+            };
+        let answer: Rc<dyn Fn(zgx::web_view::SnapshotResult)> = Rc::new(answer);
+        match area {
+            zgx::web_view::SnapshotArea::Visible => {
+                capture(&view, r#"{"format":"png"}"#.into(), answer);
+            }
+            zgx::web_view::SnapshotArea::FullPage => {
+                let page_view = view.clone();
+                // SAFETY: as above.
+                let called = unsafe {
+                    view.CallDevToolsProtocolMethod(
+                        &HSTRING::from("Page.getLayoutMetrics"),
+                        &HSTRING::from("{}"),
+                        &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                            move |result, json| {
+                                let size = result.ok().and_then(|()| {
+                                    let content = json.split("\"cssContentSize\"").nth(1)?;
+                                    Some((json_number(content, "width")?, json_number(content, "height")?))
+                                });
+                                match size {
+                                    Some((width, height)) => capture(
+                                        &page_view,
+                                        format!(
+                                            r#"{{"format":"png","captureBeyondViewport":true,"clip":{{"x":0,"y":0,"width":{width},"height":{height},"scale":1}}}}"#
+                                        ),
+                                        answer.clone(),
+                                    ),
+                                    None => answer(Err("WebView2 gave no size for the page".into())),
+                                }
+                                Ok(())
+                            },
+                        )),
+                    )
+                };
+                if let Err(error) = called
+                    && let Some(reply) = reply.take()
+                {
+                    reply(Err(error.message()));
+                }
+            }
+        }
+    }
+    fn clear_site_data(&self, url: &str, done: SiteAnswer) {
+        let Some(host) = zgx::web_view::site_host(url) else {
+            return done(Err(format!("{url} has no site")));
+        };
+        let page = &self.0;
+        let ready = page.ready.borrow();
+        let Some(ready) = ready.as_ref() else {
+            return done(Err("the web view isn't showing yet".into()));
+        };
+        // The url's own origin (its port included) and the host's plain ones.
+        let named = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        let mut origins = vec![origin_of(url)];
+        for scheme in ["https", "http"] {
+            let origin = format!("{scheme}://{named}");
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+        let tally = Rc::new(SiteClear {
+            answered: Cell::new(0),
+            expected: Cell::new(None),
+            removed: Cell::new(0),
+            error: RefCell::new(None),
+            done: Cell::new(Some(done)),
+        });
+        // Calls started: each answers once.
+        let launched = Cell::new(0);
+        // SAFETY: WebView2 objects on the UI thread, where it calls each
+        // completion back.
+        let started = unsafe {
+            (|| -> windows::core::Result<()> {
+                for origin in &origins {
+                    let params = format!(
+                        r#"{{"origin":"{}","storageTypes":"all"}}"#,
+                        origin.replace('\\', "\\\\").replace('"', "\\\"")
+                    );
+                    let tally = tally.clone();
+                    ready.view.CallDevToolsProtocolMethod(
+                        &HSTRING::from("Storage.clearDataForOrigin"),
+                        &HSTRING::from(params),
+                        &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                            move |result, _| {
+                                tally.finished(result.map(|()| 1));
+                                Ok(())
+                            },
+                        )),
+                    )?;
+                    launched.set(launched.get() + 1);
+                }
+                let cookies = ready.view.cast::<ICoreWebView2_2>()?.CookieManager()?;
+                let deleter = cookies.clone();
+                let tally = tally.clone();
+                cookies.GetCookies(
+                    &HSTRING::from(format!("https://{named}/")),
+                    &GetCookiesCompletedHandler::create(Box::new(move |result, list| {
+                        let deleted = result.and_then(|()| {
+                            let Some(list) = list else { return Ok(0) };
+                            let mut count = 0;
+                            list.Count(&mut count)?;
+                            for i in 0..count {
+                                deleter.DeleteCookie(&list.GetValueAtIndex(i)?)?;
+                            }
+                            Ok(count as usize)
+                        });
+                        tally.finished(deleted);
+                        Ok(())
+                    })),
+                )?;
+                launched.set(launched.get() + 1);
+                Ok(())
+            })()
+        };
+        // The calls that started answer; a failure to start one (it never
+        // answers) is answered here.
+        match started {
+            Ok(()) => {
+                tally.expected.set(Some(launched.get()));
+                tally.answer();
+            }
+            Err(error) => {
+                // The calls that started, and this failure.
+                tally.expected.set(Some(launched.get() + 1));
+                tally.finished(Err(error));
+            }
+        }
+    }
+    fn clear_find(&self) {
+        let page = &self.0;
+        *page.finding.borrow_mut() = None;
+        if let Some(ready) = page.ready.borrow().as_ref() {
+            // SAFETY: WebView2's find on the UI thread.
+            unsafe {
+                if let Ok(finder) = ready
+                    .view
+                    .cast::<ICoreWebView2_28>()
+                    .and_then(|view| view.Find())
+                {
+                    let _ = finder.Stop();
+                }
+            }
+        }
+    }
+}
+/// What a find session has found: its matches, as WebView2 counts them.
+///
+/// # Safety
+/// On the UI thread.
+unsafe fn found(finder: &ICoreWebView2Find) -> FindResult {
+    let mut count = -1;
+    // SAFETY: as the caller promises.
+    let _ = unsafe { finder.MatchCount(&mut count) };
+    let mut result = FindResult::default();
+    result.found = count > 0;
+    result.matches = u32::try_from(count).ok();
+    result
+}
+/// Tell `status` how a download the app saves goes: its bytes as they
+/// come, then its end.
+///
+/// # Safety
+/// On the UI thread.
+unsafe fn follow_download(
+    operation: &ICoreWebView2DownloadOperation,
+    status: zgx::web_view::DownloadStatusFn,
+) {
+    let status = Rc::new(RefCell::new(status));
+    let mut token = 0;
+    // SAFETY: as the caller promises; WebView2 calls the handlers there.
+    unsafe {
+        let hear = status.clone();
+        let _ = operation.add_BytesReceivedChanged(
+            &BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(operation) = sender {
+                    let (mut received, mut total) = (0_i64, 0_i64);
+                    let _ = operation.BytesReceived(&mut received);
+                    let _ = operation.TotalBytesToReceive(&mut total);
+                    (hear.borrow_mut())(zgx::web_view::DownloadStatus::Progress {
+                        received: received.max(0) as u64,
+                        total: (total > 0).then_some(total as u64),
+                    });
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+        let _ = operation.add_StateChanged(
+            &StateChangedEventHandler::create(Box::new(move |sender, _| {
+                let Some(operation) = sender else {
+                    return Ok(());
+                };
+                let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                let _ = operation.State(&mut state);
+                if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                    (status.borrow_mut())(zgx::web_view::DownloadStatus::Finished);
+                } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
+                    let _ = operation.InterruptReason(&mut reason);
+                    (status.borrow_mut())(zgx::web_view::DownloadStatus::Failed(format!(
+                        "interrupted (WebView2 reason {})",
+                        reason.0
+                    )));
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
     }
 }
 impl Drop for Backend {
@@ -503,6 +960,9 @@ pub(crate) fn backend(web: &WebView, parent: HWND, scale: f32) -> Option<Rc<Page
         files: RefCell::new(None),
         schemes: RefCell::new(Vec::new()),
         commit: RefCell::new(None),
+        pressed: RefCell::default(),
+        swallowed: RefCell::default(),
+        finding: RefCell::default(),
     });
     web.attach(Rc::new(Backend(page.clone())));
     let mut schemes: Vec<String> = Vec::new();
@@ -632,6 +1092,18 @@ impl Page {
                 settings.SetAreDevToolsEnabled(options.inspectable)?;
                 // WebKit shows no link status bar.
                 settings.SetIsStatusBarEnabled(false)?;
+                // Find, print, reload, zoom, history and devtools keys are
+                // the app's, as on macOS and Linux: `WebView::find` finds.
+                if let Ok(settings) = settings.cast::<ICoreWebView2Settings3>() {
+                    settings.SetAreBrowserAcceleratorKeysEnabled(false)?;
+                    // `ZGX_WEB_SETTINGS=1`: the setting as WebView2 reads it
+                    // back, on stderr (`windows_webview_smoke.py
+                    // --no-foreground` checks it, sending no key).
+                    if std::env::var_os("ZGX_WEB_SETTINGS").is_some() {
+                        let on = flag(|v| settings.AreBrowserAcceleratorKeysEnabled(v));
+                        eprintln!("WEB_SETTINGS browser_keys={on}");
+                    }
+                }
                 if let Some(agent) = &options.user_agent
                     && let Ok(settings) = settings.cast::<ICoreWebView2Settings2>()
                 {
@@ -714,6 +1186,8 @@ impl Page {
         if options.messages {
             scripts.push(CHANNEL_SCRIPT.into());
         }
+        // The keys the page leaves alone, for the app's shortcuts.
+        scripts.push(super::webview2_keys::SCRIPT.into());
         let view = ready.view.clone();
         *self.ready.borrow_mut() = Some(ready);
         self.apply_target();
@@ -843,24 +1317,268 @@ impl Page {
                 })),
                 &mut token,
             );
-            // As WebKit with no delegate for them: pages save no files and
-            // get no permission (camera, location, notifications, the
-            // clipboard) in the app's name.
+            // A page's full screen fills its node: the app hears, to grow it.
+            let page = on.clone();
+            let _ = view.add_ContainsFullScreenElementChanged(
+                &ContainsFullScreenElementChangedEventHandler::create(Box::new(
+                    move |sender, _| {
+                        let full =
+                            sender.is_some_and(|view| flag(|v| view.ContainsFullScreenElement(v)));
+                        page(&|page| {
+                            page.post(move |web| {
+                                web.update_state(|state| state.full_screen = full)
+                            });
+                        });
+                        Ok(())
+                    },
+                )),
+                &mut token,
+            );
+            // As WebKit with no delegate for them: pages get no permission
+            // (camera, location, notifications, the clipboard) in the app's
+            // name. All but a page's further downloads, should WebView2 ask
+            // to let a page start more on its own: each is the app's to save
+            // or cancel (`DownloadStarting` below). (WebView2 also holds a
+            // page's second download started without a gesture back until
+            // it navigates, asking nothing: that is its own.)
+            // `ZGX_WEB_SETTINGS=1` also tells each permission asked and each
+            // download started, on stderr (`windows_webview_smoke.py`).
+            let report = std::env::var_os("ZGX_WEB_SETTINGS").is_some();
             let _ = view.add_PermissionRequested(
-                &PermissionRequestedEventHandler::create(Box::new(|_, args| {
+                &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
-                        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                        let _ = args.PermissionKind(&mut kind);
+                        let allow =
+                            kind == COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS;
+                        if report {
+                            eprintln!("WEB_PERMISSION kind={} allowed={allow}", kind.0);
+                        }
+                        let _ = args.SetState(if allow {
+                            COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                        } else {
+                            COREWEBVIEW2_PERMISSION_STATE_DENY
+                        });
                     }
                     Ok(())
                 })),
                 &mut token,
             );
+            // The status bar's text (hidden above) is the link under the
+            // pointer: the page's hovered link.
+            if let Ok(view) = view.cast::<ICoreWebView2_12>() {
+                let page = on.clone();
+                let _ = view.add_StatusBarTextChanged(
+                    &StatusBarTextChangedEventHandler::create(Box::new(move |sender, _| {
+                        let text = sender
+                            .and_then(|sender| sender.cast::<ICoreWebView2_12>().ok())
+                            .map(|view| take(|v| view.StatusBarText(v)))
+                            .unwrap_or_default();
+                        let link = (!text.is_empty()).then_some(text);
+                        page(&|page| {
+                            let link = link.clone();
+                            page.post(move |web| {
+                                web.update_state(|state| state.hovered_link = link)
+                            });
+                        });
+                        Ok(())
+                    })),
+                    &mut token,
+                );
+            }
+            // Certificate errors are the app's to hear, never to load past:
+            // WebView2 keeps a proceed for the host and certificate, and even
+            // with its decisions cleared at once, the same view's next load
+            // from that server went through unasked (a TLS session or
+            // connection kept). A proceed that can't be held to one load is
+            // refused: each error is cancelled and the app told it can't
+            // proceed, as on WebKitGTK.
+            if let Ok(view14) = view.cast::<ICoreWebView2_14>() {
+                let page = on.clone();
+                let _ = view14.add_ServerCertificateErrorDetected(
+                    &ServerCertificateErrorDetectedEventHandler::create(Box::new(
+                        move |_, args| {
+                            let Some(args) = args else { return Ok(()) };
+                            let _ =
+                                args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL);
+                            let url = take(|v| args.RequestUri(v));
+                            let host = zgx::web_view::site_host(&url).unwrap_or_default();
+                            let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                            let _ = args.ErrorStatus(&mut status);
+                            let error = certificate_status(status);
+                            page(&|page| {
+                                let (url, host, error) = (url.clone(), host.clone(), error.clone());
+                                page.post(move |web| {
+                                    web.certificate_error(
+                                        zgx::web_view::CertificateError::new(
+                                            url, host, error, false,
+                                        ),
+                                        zgx::web_view::CertificateResponder::new(false, |_| {}),
+                                    );
+                                });
+                            });
+                            Ok(())
+                        },
+                    )),
+                    &mut token,
+                );
+            }
+            // Credentials a server asks for are the app's, for that
+            // challenge; without an answer the page gets the refusal.
+            if let Ok(view10) = view.cast::<ICoreWebView2_10>() {
+                let page = on.clone();
+                let _ = view10.add_BasicAuthenticationRequested(
+                    &BasicAuthenticationRequestedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let url = take(|v| args.Uri(v));
+                        let header = take(|v| args.Challenge(v));
+                        let (scheme, realm) = auth_header(&header);
+                        let host = zgx::web_view::site_host(&url).unwrap_or_default();
+                        let deferral = args.GetDeferral()?;
+                        let answer = move |credentials: Option<(String, String)>| {
+                            // WebView2 on the UI thread, where answers come
+                            // (inside the handlers' `unsafe` block).
+                            match credentials {
+                                Some((user, password)) => {
+                                    if let Ok(response) = args.Response() {
+                                        let _ = response.SetUserName(&HSTRING::from(user));
+                                        let _ = response.SetPassword(&HSTRING::from(password));
+                                    }
+                                }
+                                None => {
+                                    let _ = args.SetCancel(true);
+                                }
+                            }
+                            let _ = deferral.Complete();
+                        };
+                        let answer = Rc::new(RefCell::new(Some(answer)));
+                        page(&|page| {
+                            let answer = answer.clone();
+                            let challenge = zgx::web_view::AuthChallenge::new(
+                                url.clone(),
+                                host.clone(),
+                                realm.clone(),
+                                scheme.clone(),
+                                false,
+                                false,
+                            );
+                            page.post(move |web| {
+                                let responder =
+                                    zgx::web_view::AuthResponder::new(move |credentials| {
+                                        if let Some(answer) = answer.borrow_mut().take() {
+                                            answer(credentials);
+                                        }
+                                    });
+                                web.auth_challenge(challenge, responder);
+                            });
+                        });
+                        Ok(())
+                    })),
+                    &mut token,
+                );
+            }
+            // The page's icon, where the app shows it (`favicons`): WebView2
+            // says it changed, then hands it over as a PNG.
+            if options.favicons
+                && let Ok(view) = view.cast::<ICoreWebView2_15>()
+            {
+                let page = on.clone();
+                let _ = view.add_FaviconChanged(
+                    &FaviconChangedEventHandler::create(Box::new(move |sender, _| {
+                        let Some(sender) =
+                            sender.and_then(|sender| sender.cast::<ICoreWebView2_15>().ok())
+                        else {
+                            return Ok(());
+                        };
+                        let page = page.clone();
+                        let _ = sender.GetFavicon(
+                            COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+                            &GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
+                                let mut png = Vec::new();
+                                if let (Ok(()), Some(stream)) = (result, stream) {
+                                    let mut chunk = [0u8; 16 * 1024];
+                                    loop {
+                                        let mut read = 0u32;
+                                        let done = stream.Read(
+                                            chunk.as_mut_ptr() as *mut c_void,
+                                            chunk.len() as u32,
+                                            Some(&mut read),
+                                        );
+                                        if done.is_err() || read == 0 {
+                                            break;
+                                        }
+                                        png.extend_from_slice(&chunk[..read as usize]);
+                                    }
+                                }
+                                // An empty stream: the page has no icon.
+                                let favicon = (!png.is_empty())
+                                    .then(|| zgx_gpu::assets::decode_image(&png).ok())
+                                    .flatten();
+                                page(&|page| {
+                                    let favicon = favicon.clone();
+                                    page.post(move |web| {
+                                        web.update_state(|state| state.favicon = favicon);
+                                        web.emit(WebViewEvent::FaviconChanged);
+                                    });
+                                });
+                                Ok(())
+                            })),
+                        );
+                        Ok(())
+                    })),
+                    &mut token,
+                );
+            }
+            // A download is the app's (`WebView::download`): saved where
+            // it says, or cancelled, as with no handler. WebView2's own
+            // download bar stays hidden.
             if let Ok(view) = view.cast::<ICoreWebView2_4>() {
+                let page = on.clone();
                 let _ = view.add_DownloadStarting(
-                    &DownloadStartingEventHandler::create(Box::new(|_, args| {
-                        if let Some(args) = args {
-                            let _ = args.SetCancel(true);
+                    &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let _ = args.SetHandled(true);
+                        let operation = args.DownloadOperation()?;
+                        let suggested = take(|v| args.ResultFilePath(v));
+                        if report {
+                            eprintln!("WEB_DOWNLOAD_STARTING {}", take(|v| operation.Uri(v)));
                         }
+                        let request = zgx::web_view::DownloadRequest::new(
+                            take(|v| operation.Uri(v)),
+                            std::path::Path::new(&suggested)
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            take(|v| operation.MimeType(v)),
+                        );
+                        let deferral = args.GetDeferral()?;
+                        page(&|page| {
+                            let (args, operation, deferral, request) = (
+                                args.clone(),
+                                operation.clone(),
+                                deferral.clone(),
+                                request.clone(),
+                            );
+                            page.post(move |web| {
+                                web.download(
+                                    request,
+                                    zgx::web_view::DownloadResponder::new(move |answer| {
+                                        match answer {
+                                            Some((path, status)) => {
+                                                let _ = args.SetResultFilePath(&HSTRING::from(
+                                                    path.as_os_str(),
+                                                ));
+                                                follow_download(&operation, status);
+                                            }
+                                            None => {
+                                                let _ = args.SetCancel(true);
+                                            }
+                                        }
+                                        let _ = deferral.Complete();
+                                    }),
+                                )
+                            });
+                        });
                         Ok(())
                     })),
                     &mut token,
@@ -886,8 +1604,9 @@ impl Page {
                 })),
                 &mut token,
             );
-            if options.messages {
+            {
                 let page = on.clone();
+                let messages = options.messages;
                 let _ = view.add_WebMessageReceived(
                     &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                         let Some(args) = args else { return Ok(()) };
@@ -896,6 +1615,13 @@ impl Page {
                             Ok(()) if !text.is_null() => take_pwstr(text),
                             _ => take(|v| args.WebMessageAsJson(v)),
                         };
+                        if let Some(key) = super::webview2_keys::parse(&body) {
+                            page(&|page| page.left_alone(&key));
+                            return Ok(());
+                        }
+                        if !messages {
+                            return Ok(());
+                        }
                         let origin = origin_of(&take(|v| args.Source(v)));
                         page(&|page| {
                             let (body, origin) = (body.clone(), origin.clone());
@@ -916,19 +1642,46 @@ impl Page {
             let _ = view.add_ProcessFailed(
                 &ProcessFailedEventHandler::create(Box::new(move |_, args| {
                     let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                    let mut reason = COREWEBVIEW2_PROCESS_FAILED_REASON::default();
                     if let Some(args) = args {
                         let _ = args.ProcessFailedKind(&mut kind);
+                        if let Ok(args) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() {
+                            let _ = args.Reason(&mut reason);
+                        }
+                    }
+                    // A renderer that stopped answering still runs: the page
+                    // is unresponsive, not ended.
+                    if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE {
+                        page(&|page| {
+                            page.post(|web| {
+                                web.update_state(|state| state.unresponsive = true);
+                                web.emit(WebViewEvent::Unresponsive);
+                            });
+                        });
+                        return Ok(());
                     }
                     let ended = kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
-                        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
-                        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE;
+                        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
+                    let termination = if reason == COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED {
+                        zgx::web_view::Termination::Crashed
+                    } else if reason == COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY {
+                        zgx::web_view::Termination::OutOfMemory
+                    } else if reason == COREWEBVIEW2_PROCESS_FAILED_REASON_TERMINATED
+                        || reason == COREWEBVIEW2_PROCESS_FAILED_REASON_UNRESPONSIVE
+                    {
+                        zgx::web_view::Termination::Killed
+                    } else {
+                        zgx::web_view::Termination::Unknown
+                    };
                     if ended {
                         page(&|page| {
                             page.loading.set(false);
-                            page.post(|web| {
+                            page.post(move |web| {
                                 web.update_state(|state| {
                                     state.loading = false;
                                     state.error = Some("The page stopped responding.".into());
+                                    state.termination = Some(termination);
+                                    state.unresponsive = false;
                                 });
                                 web.emit(WebViewEvent::ProcessTerminated);
                             });
@@ -943,6 +1696,49 @@ impl Page {
                 &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
                         page(&|page| page.serve(&args));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+            let page = on.clone();
+            let _ = ready.controller.add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                    let mut vk = 0u32;
+                    let _ = args.KeyEventKind(&mut kind);
+                    let _ = args.VirtualKey(&mut vk);
+                    if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                    {
+                        let held = held_modifiers();
+                        let reserved = Cell::new(false);
+                        page(&|page| {
+                            if page.take_reserved(vk, held) {
+                                page.swallowed.borrow_mut().press(vk);
+                                reserved.set(true);
+                            } else {
+                                page.pressed.borrow_mut().record(
+                                    vk,
+                                    held,
+                                    std::time::Instant::now(),
+                                )
+                            }
+                        });
+                        // The app's: neither the page nor Edge has it.
+                        if reserved.get() {
+                            let _ = args.SetHandled(true);
+                        }
+                    } else if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP
+                        || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP
+                    {
+                        // The release of a press the app took is the app's.
+                        let taken = Cell::new(false);
+                        page(&|page| taken.set(page.swallowed.borrow_mut().release(vk)));
+                        if taken.get() {
+                            let _ = args.SetHandled(true);
+                        }
                     }
                     Ok(())
                 })),
@@ -983,6 +1779,84 @@ impl Page {
                 &mut token,
             );
         }
+    }
+    /// The page's script says it left `key` alone: the app's shortcut, if
+    /// it was pressed in the page (`Pressed::take`), is not the browser's
+    /// own, and a key binding of the app's takes it (menus' included).
+    fn left_alone(&self, key: &super::webview2_keys::Forwarded) {
+        if !self
+            .pressed
+            .borrow_mut()
+            .take(key.vk, key.modifiers, std::time::Instant::now())
+            || super::webview2_keys::browsers(&key.key, key.modifiers)
+        {
+            return;
+        }
+        let Some(router) = super::dcomp::router_of(self.parent.get()) else {
+            return;
+        };
+        let (key, modifiers) = (key.key.clone(), key.modifiers);
+        zgx::native_view::post(move || {
+            let Some(scene) = router.scene.upgrade() else {
+                return;
+            };
+            if !router.input.binds_key(&scene.borrow(), &key, modifiers) {
+                return;
+            }
+            use zgx::input::InputEvent;
+            router.input.dispatch(
+                &scene,
+                InputEvent::KeyDown {
+                    key: key.clone(),
+                    modifiers,
+                    repeat: false,
+                },
+            );
+            router
+                .input
+                .dispatch(&scene, InputEvent::KeyUp { key, modifiers });
+        });
+    }
+    /// Virtual key `vk` with `modifiers`, pressed in the page: if it is a
+    /// shortcut the app keeps (`KeyBinding::reserved`), the app has it now,
+    /// before the page or Edge. Whether it did.
+    fn take_reserved(&self, vk: u32, modifiers: zgx::input::Modifiers) -> bool {
+        let Some(key) = super::webview2_keys::key_of_vk(vk) else {
+            return false;
+        };
+        let Some(router) = super::dcomp::router_of(self.parent.get()) else {
+            return false;
+        };
+        let Some(scene) = router.scene.upgrade() else {
+            return false;
+        };
+        // A letter bound in either case.
+        let upper = match &key {
+            zgx::input::Key::Character(c) => zgx::input::Key::Character(c.to_ascii_uppercase()),
+            key => key.clone(),
+        };
+        let Some(key) = [key, upper].into_iter().find(|key| {
+            scene
+                .try_borrow()
+                .is_ok_and(|scene| router.input.reserves_key(&scene, key, modifiers))
+        }) else {
+            return false;
+        };
+        zgx::native_view::post(move || {
+            use zgx::input::InputEvent;
+            router.input.dispatch(
+                &scene,
+                InputEvent::KeyDown {
+                    key: key.clone(),
+                    modifiers,
+                    repeat: false,
+                },
+            );
+            router
+                .input
+                .dispatch(&scene, InputEvent::KeyUp { key, modifiers });
+        });
+        true
     }
     fn focus_changed(&self, focused: bool) {
         self.focused.set(focused);
@@ -1736,6 +2610,49 @@ fn normalized(url: &str) -> String {
     )
 }
 
+/// Who hears what `clear_site_data` removed (`std`'s `Result`: this file's
+/// glob import has webview2_com's).
+type SiteAnswer = Box<dyn FnOnce(std::result::Result<usize, String>)>;
+/// A `clear_site_data` on WebView2: its calls answered and how many will
+/// (known once all have started), the records they removed, the first
+/// failure, and who gets the answer.
+struct SiteClear {
+    answered: Cell<usize>,
+    expected: Cell<Option<usize>>,
+    removed: Cell<usize>,
+    error: RefCell<Option<String>>,
+    done: Cell<Option<SiteAnswer>>,
+}
+impl SiteClear {
+    /// One call answered.
+    fn finished(&self, result: windows::core::Result<usize>) {
+        match result {
+            Ok(n) => self.removed.set(self.removed.get() + n),
+            Err(error) => {
+                self.error.borrow_mut().get_or_insert(error.message());
+            }
+        }
+        self.answered.set(self.answered.get() + 1);
+        self.answer();
+    }
+    /// Once every call has answered (however their answers and the count
+    /// of them came in order), the caller hears the count, or the first
+    /// failure.
+    fn answer(&self) {
+        if self
+            .expected
+            .get()
+            .is_some_and(|n| self.answered.get() >= n)
+            && let Some(done) = self.done.take()
+        {
+            done(match self.error.borrow_mut().take() {
+                Some(error) => Err(error),
+                None => Ok(self.removed.get()),
+            });
+        }
+    }
+}
+
 /// The origin of `url`: `https://example.com`, `myapp://settings` (a port
 /// only when it is in the URL).
 fn origin_of(url: &str) -> String {
@@ -1779,4 +2696,21 @@ fn error_message(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> String {
         _ => "The page could not be loaded.",
     };
     message.into()
+}
+
+/// The modifiers held now, as the thread's keyboard state has them.
+fn held_modifiers() -> zgx::input::Modifiers {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    // SAFETY: reads this thread's keyboard state.
+    let down = |key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
+        GetKeyState(i32::from(key.0)) < 0
+    };
+    zgx::input::Modifiers {
+        shift: down(VK_SHIFT),
+        control: down(VK_CONTROL),
+        alt: down(VK_MENU),
+        meta: down(VK_LWIN) || down(VK_RWIN),
+    }
 }

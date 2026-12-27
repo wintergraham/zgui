@@ -1,14 +1,38 @@
 use zgx::scene::*;
 use zgx_gpu::GpuRenderer;
-// These tests create independent devices on the same adapter. Keep their resource
-// lifetimes separate rather than multiplying driver threads/caches by the test
-// runner's CPU count. Tests that exercise shared devices still create multiple
-// renderers within one fixture.
-fn gpu_fixture() -> std::sync::MutexGuard<'static, ()> {
-    static DEVICE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    DEVICE_TEST
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+// These tests create independent devices on the same adapter. Bound concurrent
+// device lifetimes to at most 4 (rather than serializing to 1 or multiplying
+// driver threads/caches by a 32-core host).
+struct GpuFixture;
+
+impl Drop for GpuFixture {
+    fn drop(&mut self) {
+        let (lock, cvar) = gpu_slots();
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        cvar.notify_one();
+    }
+}
+
+fn gpu_slots() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+    static SLOTS: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let limit = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4);
+        (std::sync::Mutex::new(limit), std::sync::Condvar::new())
+    })
+}
+
+fn gpu_fixture() -> GpuFixture {
+    let (lock, cvar) = gpu_slots();
+    let mut free = lock.lock().unwrap_or_else(|p| p.into_inner());
+    while *free == 0 {
+        free = cvar.wait(free).unwrap_or_else(|p| p.into_inner());
+    }
+    *free -= 1;
+    GpuFixture
 }
 fn fixed(w: f32, h: f32) -> Style {
     Style {
@@ -300,8 +324,13 @@ fn image_and_svg_decoding_are_bounded_and_alpha_correct() {
 fn text_metrics_match_editor_line_pitch() {
     let _gpu_fixture = gpu_fixture();
     let mut fonts = cosmic_text::FontSystem::new();
-    assert_eq!(zgx_gpu::measure_text(&mut fonts, "", 14., None).1, 20.);
-    assert_eq!(zgx_gpu::measure_text(&mut fonts, "a\nb", 14., None).1, 40.);
+    // `normal`: the default face's own pitch (`line_pitch_is_the_fonts_own`).
+    let pitch = zgx_gpu::text::line_pitch(&mut fonts, &Default::default(), 14.);
+    assert_eq!(zgx_gpu::measure_text(&mut fonts, "", 14., None).1, pitch);
+    assert_eq!(
+        zgx_gpu::measure_text(&mut fonts, "a\nb", 14., None).1,
+        2. * pitch
+    );
 }
 
 #[test]
@@ -338,6 +367,11 @@ fn thousand_streaming_frames_keep_caches_bounded_and_reuse_vertices() {
         let d = scene.flush().damage;
         gpu.render(&scene, &d).unwrap();
     }
+    // Below its four buffers the ring grows rather than waits whenever every
+    // buffer is still being read (d3d11_frame.rs `Ring::write_parts`), so a
+    // GPU busy with other work can add one at any frame here. Warm means the
+    // GPU has caught up: a readback waits for it, and the frame after reuses.
+    gpu.readback().unwrap();
     let initial = gpu.debug_cache_stats().vertex_buffer_bytes;
     // Vertices written in place (unified memory, Direct3D 12) go round a
     // ring of up to four buffers in flight; a staging copy keeps one. Each
@@ -380,7 +414,9 @@ fn thousand_streaming_frames_keep_caches_bounded_and_reuse_vertices() {
         let c = gpu.debug_cache_stats();
         assert!(c.shaped_nodes <= 2);
         assert!(c.shaped_bytes <= 8 * 1024 * 1024);
-        assert_eq!(c.swash_images, 0);
+        // Glyphs' coverage kept for their other classes (white and red text
+        // on Windows and Linux: `text::glyph_coverage`), at most 1024.
+        assert!(c.swash_images <= 1024, "{} kept", c.swash_images);
         assert_eq!(c.swash_outlines, 0);
         assert!(
             c.vertex_buffers <= 4,
@@ -496,7 +532,8 @@ fn shaped_hit_caret_and_disjoint_bidi_selection_use_visual_clusters() {
         assert!([0, 3, 4].contains(&cursor.byte_index));
     }
     let lines = ShapedText::new(&mut fonts, "a\r\nb", 14., None);
-    assert_eq!(lines.hit_test(0., 25.).unwrap().byte_index, 3);
+    let pitch = zgx_gpu::text::line_pitch(&mut fonts, &Default::default(), 14.);
+    assert_eq!(lines.hit_test(0., pitch + 5.).unwrap().byte_index, 3);
     assert_eq!(
         lines
             .caret(TextCursor {
@@ -505,7 +542,7 @@ fn shaped_hit_caret_and_disjoint_bidi_selection_use_visual_clusters() {
             })
             .unwrap()
             .y,
-        20.
+        pitch
     );
 }
 
@@ -513,6 +550,7 @@ fn shaped_hit_caret_and_disjoint_bidi_selection_use_visual_clusters() {
 fn scene_installs_native_text_geometry() {
     let _gpu_fixture = gpu_fixture();
     let fonts = std::rc::Rc::new(std::cell::RefCell::new(cosmic_text::FontSystem::new()));
+    let pitch = zgx_gpu::text::line_pitch(&mut fonts.borrow_mut(), &Default::default(), 14.);
     let mut scene = Scene::new(100., 100.);
     scene.set_text_shaper(
         move |text: &str, size: f32, width: Option<f32>| -> Box<dyn zgx::text_layout::TextLayout> {
@@ -526,11 +564,11 @@ fn scene_installs_native_text_geometry() {
     );
     let layout = scene.shape_text("אבג", 14., None);
     assert!(layout.caret(0).x > layout.caret(6).x);
-    assert_eq!(scene.measure_text("a\nb", 14., None).1, 40.);
+    assert_eq!(scene.measure_text("a\nb", 14., None).1, 2. * pitch);
 }
 
 #[test]
-fn image_cache_reclaims_removed_nodes_and_rejects_oversized_allocations() {
+fn image_cache_reclaims_removed_nodes_and_leaves_out_oversized_allocations() {
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
     let mut scene = Scene::new(8., 8.);
@@ -543,6 +581,9 @@ fn image_cache_reclaims_removed_nodes_and_rejects_oversized_allocations() {
     scene.remove(node);
     let d = scene.flush().damage;
     gpu.render(&scene, &d).unwrap();
+    // Kept to come back to (a list's row), until the window goes idle.
+    assert_eq!(gpu.debug_cache_stats().image_textures, 1);
+    gpu.trim();
     assert_eq!(gpu.debug_cache_stats().image_textures, 0);
     let huge = std::sync::Arc::new(
         zgx::image::ImageData::new(4096, 4097, vec![0; 4096 * 4097 * 4]).unwrap(),
@@ -560,8 +601,20 @@ fn image_cache_reclaims_removed_nodes_and_rejects_oversized_allocations() {
     assert_eq!(gpu.debug_cache_stats().image_bytes, 0);
     scene.set_effects(hidden, Effects::default());
     let d = scene.flush().damage;
+<<<<<<< HEAD
     // Shown, it draws: one image never fails the frame.
     assert_eq!(gpu.render(&scene, &d).unwrap().images_dropped, 0);
+||||||| d919995ea
+    let error = gpu.render(&scene, &d).unwrap_err();
+    assert!(error.0.contains("64 MiB"));
+    assert_eq!(gpu.debug_cache_stats().image_bytes, 0);
+=======
+    gpu.render(&scene, &d).unwrap();
+    // Shown in 8 by 8: held at 8 by 9 (its halving at least that), not
+    // 4096 by 4097.
+    assert!(gpu.take_issues().is_empty());
+    assert_eq!(gpu.debug_cache_stats().image_bytes, 8 * 9 * 4);
+>>>>>>> v0.4.1
 }
 
 #[test]
@@ -729,6 +782,7 @@ fn isolated_overflow_and_fractional_translation_reuse_content() {
 }
 
 #[test]
+<<<<<<< HEAD
 fn layer_over_the_texture_budget_renders_coarser_or_fails_and_recovers() {
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
@@ -757,6 +811,11 @@ fn layer_over_the_texture_budget_renders_coarser_or_fails_and_recovers() {
 /// texture does, instead of failing every frame.
 #[test]
 fn layer_over_the_budget_alone_renders_coarser() {
+||||||| d919995ea
+fn layer_texture_budget_fails_before_allocation_and_recovers_after_removal() {
+=======
+fn layer_texture_budget_rasterizes_coarser_and_recovers_after_removal() {
+>>>>>>> v0.4.1
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
     let mut scene = Scene::new(8., 8.);
@@ -771,6 +830,7 @@ fn layer_over_the_budget_alone_renders_coarser() {
     scene.set_isolated(huge, true);
     let d = scene.flush().damage;
     gpu.render(&scene, &d).unwrap();
+<<<<<<< HEAD
     let stats = gpu.debug_cache_stats();
     assert_eq!(stats.layer_textures, 1);
     assert!(stats.layer_bytes <= 64 * 1024 * 1024);
@@ -844,6 +904,17 @@ fn layer_too_large_at_any_scale_draws_nothing_and_the_rest_draws() {
         },
     );
     scene.set_isolated(endless, true);
+||||||| d919995ea
+    assert!(gpu.render(&scene, &d).unwrap_err().0.contains("64 MiB"));
+    assert_eq!(gpu.debug_cache_stats().layer_bytes, 0);
+    scene.remove(huge);
+=======
+    assert_eq!(gpu.take_issues(), Vec::<String>::new());
+    assert_eq!(gpu.debug_cache_stats().layers_coarser, 1);
+    let bytes = gpu.debug_cache_stats().layer_bytes;
+    assert!(bytes > 0 && bytes <= 64 * 1024 * 1024, "{bytes}");
+    scene.remove(huge);
+>>>>>>> v0.4.1
     let d = scene.flush().damage;
     gpu.render(&scene, &d).unwrap();
     assert_eq!(gpu.debug_cache_stats().layer_textures, 0);
@@ -884,6 +955,7 @@ fn layers_over_the_budget_together_still_draw() {
 }
 
 #[test]
+<<<<<<< HEAD
 fn layer_longer_than_a_texture_renders_coarser() {
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
@@ -903,15 +975,22 @@ fn layer_longer_than_a_texture_renders_coarser() {
 
 #[test]
 fn image_count_budget_drops_one_image_and_recovers_after_removal() {
+||||||| d919995ea
+fn image_count_budget_fails_the_frame_and_recovers_after_removal() {
+=======
+fn image_count_budget_leaves_images_out_and_recovers_after_removal() {
+>>>>>>> v0.4.1
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
+    // A budget of 64 does what 16,384 does (the next test holds that many).
+    gpu.debug_set_max_images(64);
     let mut scene = Scene::new(8., 8.);
     let stack = scene.append(
         scene.root(),
         NodeKind::Container(Layout::Overlay),
         fixed(8., 8.),
     );
-    let images: Vec<_> = (0..16_385)
+    let images: Vec<_> = (0..65)
         .map(|_| {
             let image = zgx::image::ImageData::new(1, 1, vec![255, 0, 0, 255]).unwrap();
             scene.append(
@@ -922,12 +1001,61 @@ fn image_count_budget_drops_one_image_and_recovers_after_removal() {
         })
         .collect();
     let d = scene.flush().damage;
+<<<<<<< HEAD
     // The image past the count is left out; the frame draws the rest.
     assert_eq!(gpu.render(&scene, &d).unwrap().images_dropped, 1);
+||||||| d919995ea
+    assert!(gpu.render(&scene, &d).unwrap_err().0.contains("16384"));
+=======
+    gpu.render(&scene, &d).unwrap();
+    assert!(gpu.take_issues()[0].contains("16,384"));
+>>>>>>> v0.4.1
     scene.remove(images[0]);
     let d = scene.flush().damage;
     gpu.render(&scene, &d).unwrap();
     assert_eq!(gpu.readback().unwrap()[..4], [255, 0, 0, 255]);
+}
+
+/// At the count of images a window may hold, those not drawn this frame give
+/// way: a page of small pictures scrolled through leaves none out.
+#[test]
+fn image_count_budget_lets_images_not_drawn_go_first() {
+    let _gpu_fixture = gpu_fixture();
+    let mut gpu = GpuRenderer::new(8, 8).unwrap();
+    let mut scene = Scene::new(8., 8.);
+    let stack = scene.append(
+        scene.root(),
+        NodeKind::Container(Layout::Overlay),
+        fixed(8., 8.),
+    );
+    let image = || {
+        let image = zgx::image::ImageData::new(1, 1, vec![255, 0, 0, 255]).unwrap();
+        NodeKind::Image(std::sync::Arc::new(image))
+    };
+    let first: Vec<_> = (0..16_384)
+        .map(|_| scene.append(stack, image(), fixed(1., 1.)))
+        .collect();
+    let d = scene.flush().damage;
+    gpu.render(&scene, &d).unwrap();
+    assert_eq!(gpu.debug_cache_stats().image_textures, 16_384);
+    // Still in the scene, far out of view, and a new one comes.
+    scene.set_style(
+        stack,
+        Style {
+            margin: Insets {
+                top: -100_000.,
+                ..Default::default()
+            },
+            ..fixed(8., 8.)
+        },
+    );
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+    let later = scene.append(scene.root(), image(), fixed(8., 8.));
+    let d = scene.flush().damage;
+    gpu.render(&scene, &d).unwrap();
+    assert_eq!(gpu.take_issues(), Vec::<String>::new());
+    assert_eq!(gpu.readback().unwrap()[..4], [255, 0, 0, 255]);
+    drop((first, later));
 }
 
 #[test]
@@ -1107,6 +1235,10 @@ fn shared_device_and_fonts_outlive_individual_renderers_with_lazy_atlases() {
     assert_eq!(second.debug_cache_stats().atlas_bytes, 512 * 512 * 4);
     second.readback().unwrap();
     drop(second);
+    // The scene measures its text with them (a renderer's, taken as it had
+    // none): they go with it.
+    assert!(fonts.upgrade().is_some());
+    drop(scene);
     assert!(fonts.upgrade().is_none());
 }
 
@@ -1829,18 +1961,21 @@ fn declarative_scroll_clips_children_and_repairs_damage_without_relayout() {
             "scroll={position}, height={allocation}"
         );
         let pixel = |x: usize, y: usize| &partial[(y * 128 + x) * 4..(y * 128 + x) * 4 + 4];
-        assert_eq!(pixel(64, 4), &[16, 32, 48, 255]);
-        assert_eq!(pixel(64, allocation as usize - 4), &[16, 32, 48, 255]);
-        let row = ((offset.get() + 2.) / 20.).floor() as usize;
-        assert_eq!(
-            pixel(64, 10),
-            if row.is_multiple_of(2) {
-                &[238, 51, 34, 255]
-            } else {
-                &[34, 68, 238, 255]
+        // Its padding scrolls with its rows, as a CSS scroll container's:
+        // down `y`, the background in the padding before and after them,
+        // otherwise the row there.
+        let shown = |y: usize| {
+            let along = y as f32 + offset.get() - 8.;
+            match (0. ..160.).contains(&along) {
+                false => [16, 32, 48, 255],
+                true if ((along / 20.).floor() as usize).is_multiple_of(2) => [238, 51, 34, 255],
+                true => [34, 68, 238, 255],
             }
-        );
-        assert!(offset.get() <= (160. - (allocation - 16.)).max(0.));
+        };
+        for y in [4, 10, allocation as usize - 4] {
+            assert_eq!(pixel(64, y), &shown(y), "scroll={position}, y={y}");
+        }
+        assert!(offset.get() <= (176. - allocation).max(0.));
     }
 }
 
@@ -1950,19 +2085,22 @@ fn horizontal_scroll_clips_padding_and_repairs_compositor_damage() {
             "offset={position} width={allocation}"
         );
         let pixel = |x: usize, y: usize| &partial[(y * 176 + x) * 4..(y * 176 + x) * 4 + 4];
-        assert_eq!(pixel(4, 40), &[16, 32, 48, 255]);
-        assert_eq!(pixel(allocation as usize - 4, 40), &[16, 32, 48, 255]);
-        assert_eq!(pixel(12, 4), &[16, 32, 48, 255]);
-        let cell = ((offset.get() + 2.) / 40.).floor() as usize;
-        assert_eq!(
-            pixel(10, 40),
-            if cell.is_multiple_of(2) {
-                &[238, 51, 34, 255]
-            } else {
-                &[34, 68, 238, 255]
+        // Its padding scrolls across with its cells (CSS's): across `x`,
+        // the background in the padding before and after them, otherwise
+        // the cell there. Above them its padding stays.
+        let shown = |x: usize| {
+            let along = x as f32 + offset.get() - 8.;
+            match (0. ..320.).contains(&along) {
+                false => [16, 32, 48, 255],
+                true if ((along / 40.).floor() as usize).is_multiple_of(2) => [238, 51, 34, 255],
+                true => [34, 68, 238, 255],
             }
-        );
-        assert!(offset.get() <= 320. - (allocation - 16.));
+        };
+        for x in [4, 10, allocation as usize - 4] {
+            assert_eq!(pixel(x, 40), &shown(x), "offset={position}, x={x}");
+        }
+        assert_eq!(pixel(12, 4), &[16, 32, 48, 255]);
+        assert!(offset.get() <= 336. - allocation);
     }
 }
 
@@ -1988,12 +2126,27 @@ fn overlay_scrollbar_thumb_translates_and_clears_when_content_shrinks() {
             ),
     );
     let mut previous_extent = 0.;
-    for (position, height, thumb_y) in [
-        (0., 400., Some(8)),
-        (168., 400., Some(28)),
-        (336., 400., Some(48)),
-        (0., 40., None),
-        (0., 400., Some(8)),
+    // The platform's thumb at rest where scrollbars always show (a `Ui`'s
+    // default), in a track at the padding box's edge (128), its padding
+    // scrolling with its content as CSS's: Chrome's classic one, 15 across.
+    // On Windows and Linux its Fluent one: 9 across, centred, at least 17,
+    // between arrow buttons 18 long at each end, in Chrome's dark grey (the
+    // built-in theme is dark). On macOS its legacy one: 8 across, 4 from the
+    // track's inner border, at least 20 long, drawn 3 in from either end
+    // unless that leaves it under 18 (here 1), in its dark grey. (track,
+    // across, its left in the track, least, arrows, inset, colour)
+    let (track, across, side, least, arrows, inset, color) = if cfg!(target_os = "macos") {
+        (15, 8, 4, 20, 0, 1, [0x6b, 0x6b, 0x6b, 255])
+    } else {
+        (15, 9, 3, 17, 18, 0, [0x9f, 0x9f, 0x9f, 255])
+    };
+    let left = 128 - track + side;
+    for (position, height, shown) in [
+        (0., 400., true),
+        (168., 400., true),
+        (336., 400., true),
+        (0., 40., false),
+        (0., 400., true),
     ] {
         extent.set(height);
         offset.set(position);
@@ -2008,30 +2161,34 @@ fn overlay_scrollbar_thumb_translates_and_clears_when_content_shrinks() {
         gpu.render(&ui.scene.borrow(), &[Rect::new(0., 0., 128., 96.)])
             .unwrap();
         assert_eq!(partial, gpu.readback().unwrap());
-        let accent = [94, 165, 255, 255];
+        // (Its arrows' carets, in the thumb's colour too, left out.)
         let visible: Vec<_> = partial
             .as_chunks::<4>()
             .0
             .iter()
             .enumerate()
-            .filter(|(_, p)| **p == accent)
+            .filter(|(_, p)| **p == color)
             .map(|(i, _)| (i % 128, i / 128))
+            .filter(|(_, row)| *row >= arrows && *row < 80 - arrows)
             .collect();
-        match thumb_y {
-            // A rounded thumb 6 px across the 8 px track, its ends 2 px in
-            // from the 24 px its position spans.
-            Some(y) => {
-                assert!(
-                    visible.contains(&(116, y + 12)),
-                    "thumb at {y}: {visible:?}"
-                );
-                assert!(
-                    visible
-                        .iter()
-                        .all(|(x, row)| *x >= 113 && *x < 119 && *row >= y + 2 && *row < y + 22)
-                );
-            }
-            None => assert!(visible.is_empty()),
+        if shown {
+            // Along its 80 (less its arrows), over the 336 it scrolls (its
+            // 400 and its padding's 16, less its 80).
+            let along = 80 - 2 * arrows;
+            let y = arrows + ((along - least) as f32 * position / 336.) as usize;
+            assert!(
+                visible.contains(&(left + across / 2, y + least / 2)),
+                "thumb at {y}: {visible:?}"
+            );
+            assert!(
+                visible.iter().all(|(x, row)| *x >= left
+                    && *x < left + across
+                    && *row >= y + inset
+                    && *row < y + least - inset),
+                "thumb at {y}: {visible:?}"
+            );
+        } else {
+            assert!(visible.is_empty());
         }
     }
 }
@@ -2377,7 +2534,10 @@ fn overflowing_menu_keeps_keyboard_focus_pixels_inside_padded_viewport() {
         let focused = view.find(id).unwrap();
         assert_eq!(ui.input.focused(), Some(focused));
         let bounds = ui.scene.borrow().bounds(focused);
-        let index = ((bounds.y as usize + 8) * 128 + bounds.x as usize + 80) * 4;
+        // Its last column, however wide the platform's item margins leave
+        // it (Windows keeps 4 each side).
+        let right = (bounds.x + bounds.width) as usize - 1;
+        let index = ((bounds.y as usize + 8) * 128 + right) * 4;
         assert_eq!(&partial[index..index + 4], &[238, 170, 34, 255]);
         let panel = ui.scene.borrow().bounds(view.find("panel").unwrap());
         for y in [panel.y as usize + 2, (panel.y + panel.height) as usize - 2] {
@@ -2454,7 +2614,11 @@ fn submenu_side_flip_and_dismissal_match_full_repaint_without_layout() {
     let parent = view.find("parent").unwrap();
     let bounds = ui.scene.borrow().bounds(child);
     let parent_bounds = ui.scene.borrow().bounds(parent);
-    assert!(bounds.x >= parent_bounds.x + parent_bounds.width);
+    // Beside its parent: on Windows, its trigger inset by the item's margin
+    // and the submenu opened beside that, over the parent's edge by 4, as a
+    // Windows submenu laps its parent.
+    let overlap = if cfg!(windows) { 4. } else { 0. };
+    assert!(bounds.x >= parent_bounds.x + parent_bounds.width - overlap);
     let pixel = |pixels: &[u8], rect: Rect| {
         let i = ((rect.y as usize + 50) * 400 + rect.x as usize + 90) * 4;
         pixels[i..i + 4].to_vec()
@@ -2465,7 +2629,7 @@ fn submenu_side_flip_and_dismissal_match_full_repaint_without_layout() {
     assert_eq!(layout, 0);
     let bounds = ui.scene.borrow().bounds(child);
     let parent_bounds = ui.scene.borrow().bounds(parent);
-    assert!(bounds.x + bounds.width <= parent_bounds.x);
+    assert!(bounds.x + bounds.width <= parent_bounds.x + overlap);
     assert_eq!(pixel(&flipped, bounds), [238, 51, 34, 255]);
     ui.dispatch(InputEvent::KeyDown {
         key: Key::ArrowLeft,
@@ -2730,7 +2894,16 @@ fn inherited_line_height_reflows_glyphs_and_editor_without_rasterizing_again() {
     };
     let (initial, _) = render(&ui, &mut gpu);
     let mut previous = initial.clone();
-    for (height, expected) in [(Some(40.), 40.), (Some(12.), 12.), (None, 28.)] {
+    // `normal`: the monospaced face's own pitch at 20.
+    let normal = zgx_gpu::text::line_pitch(
+        &mut gpu.text_system().borrow_mut(),
+        &zgx::text_layout::FontStyle {
+            family: FontFamily::Monospace,
+            ..Default::default()
+        },
+        20.,
+    );
+    for (height, expected) in [(Some(40.), 40.), (Some(12.), 12.), (None, normal)] {
         pitch.set(height);
         let (pixels, stats) = render(&ui, &mut gpu);
         assert!(
@@ -3146,6 +3319,8 @@ fn object_fit_pixels_crop_center_and_reuse_uploaded_image_across_transitions() {
     gpu.render(&ui.scene.borrow(), &[Rect::new(0., 0., 112., 104.)])
         .unwrap();
     assert_eq!(partial, gpu.readback().unwrap());
+    // (Those no node shows are kept until the window goes idle.)
+    gpu.trim();
     assert_eq!(gpu.debug_cache_stats().image_textures, 1);
 }
 
@@ -3520,6 +3695,119 @@ fn assert_blur_matches_fresh(
         partial == fresh.readback().unwrap(),
         "bounded blur reconstruction differs from a fresh full frame"
     );
+}
+
+/// A blurred frame walks only where its damage reaches through the filters
+/// (`Scene::backdrop_filters`), not the window: what it draws must still be
+/// what the whole frame draws, even where the damage reaches a filter only
+/// through another (a change under one filter whose output meets a second,
+/// the second's backdrop reaching past both), with boxes under a moved
+/// ancestor and far from every filter changing too.
+#[test]
+fn a_blurred_frame_walked_within_its_reach_is_the_frame_drawn_afresh() {
+    let _fixture = gpu_fixture();
+    let mut gpu = GpuRenderer::new(320, 200).unwrap();
+    let mut scene = Scene::new(320., 200.);
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+    scene.append(
+        scene.root(),
+        NodeKind::Rect(Color(20, 30, 50, 255)),
+        fixed(320., 200.),
+    );
+    let rect = |scene: &mut Scene, parent, color, w, h, x, y| {
+        let node = scene.append(parent, NodeKind::Rect(color), fixed(w, h));
+        scene.set_transform(node, Transform { x, y });
+        node
+    };
+    let root = scene.root();
+    // Under the first filter alone, and under the second alone, past the
+    // first's output and the damage.
+    let under_first = rect(
+        &mut scene,
+        root,
+        Color(240, 200, 60, 255),
+        10.,
+        10.,
+        30.,
+        40.,
+    );
+    let under_second = rect(
+        &mut scene,
+        root,
+        Color(60, 220, 120, 255),
+        10.,
+        10.,
+        150.,
+        40.,
+    );
+    // A group of boxes moved as one, far from both filters.
+    let group = scene.append(root, NodeKind::Container(Layout::Overlay), fixed(60., 60.));
+    scene.set_transform(group, Transform { x: 240., y: 120. });
+    let mut far = Vec::new();
+    for i in 0..12 {
+        let box_ = rect(
+            &mut scene,
+            group,
+            Color(30 + i * 15, 90, 200 - i * 10, 255),
+            8.,
+            8.,
+            (i % 4) as f32 * 14.,
+            (i / 4) as f32 * 14.,
+        );
+        far.push(box_);
+    }
+    // The first filter's output meets the second's: damage under the
+    // first re-blurs the second too, so its backdrop is drawn again.
+    for (x, w) in [(24., 90.), (100., 80.)] {
+        let blur = rect(&mut scene, root, Color(230, 40, 70, 40), w, 60., x, 24.);
+        scene.set_effects(
+            blur,
+            Effects {
+                blur_radius: 5.,
+                ..Effects::default()
+            },
+        );
+    }
+    let damage = scene.flush().damage;
+    gpu.render(&scene, &damage).unwrap();
+    assert_blur_matches_fresh(&gpu, &scene, 320, 200, 1.);
+    // Under the first filter alone: the second's backdrop (`under_second`)
+    // is drawn again within its blur, though nothing near it changed. The
+    // renderer is given the box alone (the scene's flush grows its damage
+    // through the filters too, but the renderer reconstructs blur from what
+    // it's given), so the reach it walks must be its own.
+    scene.set_kind(under_first, NodeKind::Rect(Color(20, 160, 240, 255)));
+    scene.flush();
+    gpu.render(&scene, &[Rect::new(30., 40., 10., 10.)])
+        .unwrap();
+    assert_blur_matches_fresh(&gpu, &scene, 320, 200, 1.);
+    // Under the second alone.
+    scene.set_kind(under_second, NodeKind::Rect(Color(220, 60, 200, 255)));
+    let damage = scene.flush().damage;
+    gpu.render(&scene, &damage).unwrap();
+    assert_blur_matches_fresh(&gpu, &scene, 320, 200, 1.);
+    // Far from both: the group slides a step at a time, as rows do, and
+    // one of its boxes changes on the way.
+    for step in 1..=6 {
+        scene.set_transform(
+            group,
+            Transform {
+                x: 240. - step as f32 * 3.5,
+                y: 120. + step as f32 * 1.5,
+            },
+        );
+        if step == 3 {
+            scene.set_kind(far[5], NodeKind::Rect(Color(250, 250, 250, 255)));
+        }
+        let damage = scene.flush().damage;
+        gpu.render(&scene, &damage).unwrap();
+        assert_blur_matches_fresh(&gpu, &scene, 320, 200, 1.);
+    }
+    // And slid under the second filter: it is backdrop now.
+    scene.set_transform(group, Transform { x: 120., y: 30. });
+    let damage = scene.flush().damage;
+    gpu.render(&scene, &damage).unwrap();
+    assert_blur_matches_fresh(&gpu, &scene, 320, 200, 1.);
 }
 
 #[test]
@@ -4072,13 +4360,23 @@ fn variable_virtual_rows_height_anchor_focus_and_resize_match_full_repaint() {
         for y in 0..height {
             if y < 8 || y >= height - 8 {
                 // Removing a focused row returns focus to the list, whose
-                // default focus variant paints a one-pixel outer border.
-                let padding =
-                    if ui.input.focused() == Some(mounted.node()) && (y == 0 || y == height - 1) {
-                        [94, 165, 255, 255]
-                    } else {
-                        [16, 32, 48, 255]
-                    };
+                // default focus ring is the platform's: a one-pixel border
+                // (zgx's), an outline 2 wide inset over it (GNOME's), or
+                // one outside it (Windows', past the window here).
+                let ring = if cfg!(windows) {
+                    0
+                } else if cfg!(target_os = "linux") {
+                    2
+                } else {
+                    1
+                };
+                let padding = if ui.input.focused() == Some(mounted.node())
+                    && (y < ring || y >= height - ring)
+                {
+                    [94, 165, 255, 255]
+                } else {
+                    [16, 32, 48, 255]
+                };
                 assert_eq!(
                     pixel(9, y),
                     &padding,
@@ -4240,6 +4538,13 @@ fn variable_virtual_rows_height_anchor_focus_and_resize_match_full_repaint() {
     );
 }
 
+/// Measured rows streaming and reflowing repaint as a full frame does, the
+/// focused row's anchor held. On WARP alone a one-pixel scroll's copied text
+/// differs from it drawn fresh one pixel higher by 1 in blue at two pixels:
+/// inside the copy, outside the repainted strip, so no damage is missing;
+/// WARP's linear sample lands a hair off a glyph's texel centre, by where it
+/// sits on screen. Metal and an RTX 4090 are exact. (CI's WARP run leaves
+/// `pixels` out for this; see ci.yml.)
 #[test]
 fn naturally_measured_streaming_rows_reflow_with_damage_and_stable_anchor() {
     let _gpu_fixture = gpu_fixture();
@@ -4433,6 +4738,7 @@ fn clean_blur_streaming_uses_one_pass_including_isolated_layer_accounting() {
             let damage = scene.flush().damage;
             let stats = gpu.render(&scene, &damage).unwrap();
             if isolated {
+<<<<<<< HEAD
                 // Repainted isolated layers currently redraw their whole target.
                 assert_eq!(stats.layer_repaints, 1);
                 assert_eq!(
@@ -4440,6 +4746,21 @@ fn clean_blur_streaming_uses_one_pass_including_isolated_layer_accounting() {
                     "nested passes reach caller statistics"
                 );
                 assert!(stats.render_passes > stats.blur_passes + 1);
+||||||| d919995ea
+                // Repainted isolated layers currently redraw their whole target.
+                assert_eq!(stats.layer_repaints, 1);
+                assert_eq!(
+                    stats.blur_passes, 3,
+                    "nested passes reach caller statistics"
+                );
+                assert!(stats.render_passes > stats.blur_passes + 1);
+=======
+                // The layer repaints where the text changed alone: the blur,
+                // away from it, draws nothing again (`layer_partial_repaints`).
+                assert_eq!((stats.layer_repaints, stats.layer_partial_repaints), (1, 1));
+                assert_eq!(stats.blur_passes, 0);
+                assert_eq!(stats.render_passes, 2, "the layer's and the window's");
+>>>>>>> v0.4.1
             } else {
                 assert_eq!(stats.blur_passes, 0);
                 assert_eq!(stats.render_passes, 1);
@@ -4727,6 +5048,208 @@ fn recycled_glyph_atlas_does_not_bleed_stale_texels_into_fractional_glyphs() {
     );
 }
 
+/// An atlas that fills gives back the cells of glyphs no text draws any
+/// more and leaves the rest where they lie: the text it still shows keeps
+/// its glyphs and its quads (none rasterized or placed again), and draws
+/// the pixels a fresh renderer draws.
+#[test]
+fn a_filling_atlas_keeps_the_glyphs_its_text_draws_in_place() {
+    let _gpu_fixture = gpu_fixture();
+    fn scene_with(block: f32) -> (Scene, NodeId) {
+        let mut scene = Scene::new(160., 160.);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Column));
+        scene.append(
+            scene.root(),
+            NodeKind::Text {
+                text: "Kept glyphs, 0123".into(),
+                font_size: 13.,
+                color: Color(255, 255, 255, 255),
+            },
+            fixed(160., 20.),
+        );
+        let probe = scene.append(
+            scene.root(),
+            NodeKind::Text {
+                text: "█".into(),
+                font_size: block,
+                color: Color(255, 255, 255, 255),
+            },
+            fixed(150., 140.),
+        );
+        (scene, probe)
+    }
+    let all = [Rect::new(0., 0., 160., 160.)];
+    let mut gpu = GpuRenderer::new(160, 160).unwrap();
+    let (mut scene, probe) = scene_with(60.);
+    scene.flush();
+    gpu.render(&scene, &all).unwrap();
+    // Blocks of distinct sizes until the atlas fills.
+    let mut previous = gpu.debug_cache_stats().atlas_entries;
+    let mut filled = None;
+    for size in 61..200 {
+        let block = NodeKind::Text {
+            text: "█".into(),
+            font_size: size as f32,
+            color: Color(255, 255, 255, 255),
+        };
+        scene.set_kind(probe, block);
+        scene.flush();
+        let stats = gpu.render(&scene, &all).unwrap();
+        let entries = gpu.debug_cache_stats().atlas_entries;
+        if entries < previous {
+            filled = Some((size, stats));
+            break;
+        }
+        previous = entries;
+    }
+    let (size, stats) = filled.expect("the atlas filled");
+    assert_eq!(gpu.debug_cache_stats().atlas_bytes, 512 * 512 * 4);
+    // Only the new block rasterized and placed: the line's glyphs and
+    // quads kept.
+    assert_eq!(stats.glyph_uploads, 1, "glyphs rasterized again");
+    assert_eq!(stats.geometry_rebuilds, 1, "texts placed again");
+    let kept = gpu.readback().unwrap();
+    let mut fresh_gpu = GpuRenderer::new(160, 160).unwrap();
+    let (mut fresh, _) = scene_with(size as f32);
+    fresh.flush();
+    fresh_gpu.render(&fresh, &all).unwrap();
+    assert_eq!(
+        kept,
+        fresh_gpu.readback().unwrap(),
+        "kept glyphs draw as fresh"
+    );
+}
+
+/// An atlas that grows keeps its glyphs where they lie, in the larger one's
+/// corner: the text it shows keeps its glyphs and quads (none rasterized or
+/// placed again), and draws the pixels a fresh renderer draws.
+#[test]
+fn a_growing_atlas_keeps_its_glyphs_and_quads() {
+    let _gpu_fixture = gpu_fixture();
+    // A line, and blocks of growing sizes stacked over it, every one still
+    // shown: what the atlas holds only grows.
+    fn scene_with(blocks: std::ops::Range<u32>) -> Scene {
+        let mut scene = Scene::new(160., 160.);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+        scene.append(
+            scene.root(),
+            NodeKind::Text {
+                text: "Kept glyphs, 0123".into(),
+                font_size: 13.,
+                color: Color(255, 255, 255, 255),
+            },
+            fixed(160., 20.),
+        );
+        for size in blocks {
+            add_block(&mut scene, size);
+        }
+        scene
+    }
+    fn add_block(scene: &mut Scene, size: u32) {
+        scene.append(
+            scene.root(),
+            NodeKind::Text {
+                text: "█".into(),
+                font_size: size as f32,
+                color: Color(255, 255, 255, 255),
+            },
+            fixed(150., 150.),
+        );
+    }
+    let all = [Rect::new(0., 0., 160., 160.)];
+    let mut gpu = GpuRenderer::new(160, 160).unwrap();
+    let mut scene = scene_with(60..61);
+    scene.flush();
+    gpu.render(&scene, &all).unwrap();
+    let first = gpu.debug_cache_stats().atlas_bytes;
+    let mut grown = None;
+    for size in 61..400 {
+        add_block(&mut scene, size);
+        scene.flush();
+        let stats = gpu.render(&scene, &all).unwrap();
+        if gpu.debug_cache_stats().atlas_bytes > first {
+            grown = Some((size, stats));
+            break;
+        }
+    }
+    let (size, stats) = grown.expect("the atlas grew");
+    // Only the new block rasterized and placed: the others' glyphs and
+    // quads kept through the growth.
+    assert_eq!(stats.glyph_uploads, 1, "glyphs rasterized again");
+    assert_eq!(stats.geometry_rebuilds, 1, "texts placed again");
+    let kept = gpu.readback().unwrap();
+    let mut fresh_gpu = GpuRenderer::new(160, 160).unwrap();
+    let mut fresh = scene_with(60..size + 1);
+    fresh.flush();
+    fresh_gpu.render(&fresh, &all).unwrap();
+    assert_eq!(
+        kept,
+        fresh_gpu.readback().unwrap(),
+        "kept glyphs draw as fresh"
+    );
+}
+
+/// An atlas that keeps filling with glyphs no text holds any more (a line
+/// stepping through sizes again and again, as a colour animating through
+/// font smoothing's levels steps through those) gives them back rather
+/// than growing: grown, it would stay grown, its memory with it.
+#[test]
+fn an_atlas_filling_with_glyphs_no_text_holds_does_not_grow() {
+    let _gpu_fixture = gpu_fixture();
+    let all = [Rect::new(0., 0., 1600., 100.)];
+    let mut gpu = GpuRenderer::new(1600, 100).unwrap();
+    let mut scene = Scene::new(1600., 100.);
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+    let line = |size: u32| NodeKind::Text {
+        text: "The quick brown fox jumps over the lazy dog 0123456789 ABCDEFG".into(),
+        font_size: size as f32,
+        color: Color(255, 255, 255, 255),
+    };
+    let text = scene.append(scene.root(), line(16), fixed(1600., 100.));
+    scene.flush();
+    gpu.render(&scene, &all).unwrap();
+    let first = gpu.debug_cache_stats().atlas_bytes;
+    let mut previous = gpu.debug_cache_stats().atlas_entries;
+    let mut fills = 0;
+    for size in (0..4).flat_map(|_| (16..42).step_by(2)) {
+        scene.set_kind(text, line(size));
+        scene.flush();
+        gpu.render(&scene, &all).unwrap();
+        let entries = gpu.debug_cache_stats().atlas_entries;
+        fills += usize::from(entries < previous);
+        previous = entries;
+    }
+    assert!(fills > 2, "the atlas filled again and again: {fills}");
+    assert_eq!(gpu.debug_cache_stats().atlas_bytes, first, "grew");
+}
+
+/// The other side of that: an atlas filling soon after the last time with
+/// what its text still holds (one text, ever larger, past 3/8 of it) grows,
+/// rather than giving back the little it doesn't hold each time.
+#[test]
+fn an_atlas_filling_with_glyphs_its_text_holds_grows() {
+    let _gpu_fixture = gpu_fixture();
+    let all = [Rect::new(0., 0., 160., 160.)];
+    let mut gpu = GpuRenderer::new(160, 160).unwrap();
+    let mut scene = Scene::new(160., 160.);
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+    let block = |size: u32| NodeKind::Text {
+        text: "█".into(),
+        font_size: size as f32,
+        color: Color(255, 255, 255, 255),
+    };
+    let probe = scene.append(scene.root(), block(60), fixed(150., 150.));
+    scene.flush();
+    gpu.render(&scene, &all).unwrap();
+    let first = gpu.debug_cache_stats().atlas_bytes;
+    for size in 61..440 {
+        scene.set_kind(probe, block(size));
+        scene.flush();
+        gpu.render(&scene, &all).unwrap();
+    }
+    assert!(gpu.debug_cache_stats().atlas_bytes > first, "grew");
+}
+
 #[test]
 fn damaged_blur_batches_surrounding_draws_instead_of_one_pass_each() {
     let _gpu_fixture = gpu_fixture();
@@ -5003,7 +5526,7 @@ fn colour_only_rich_text_changes_recolour_without_reshaping() {
     assert_eq!(gpu.render(&scene, &damage).unwrap().shaped_nodes, 1);
 }
 #[test]
-fn fade_edges_mask_descendants_with_a_quadratic_ramp() {
+fn fade_edges_mask_descendants_with_an_eased_ramp() {
     let _gpu_fixture = gpu_fixture();
     let mut scene = Scene::new(100., 100.);
     scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
@@ -5031,13 +5554,18 @@ fn fade_edges_mask_descendants_with_a_quadratic_ramp() {
     gpu.render(&scene, &damage).unwrap();
     let pixels = gpu.readback().unwrap();
     let at = |y: usize| pixels[(y * 100 + 50) * 4];
-    // Edges nearly vanish, the ramp is quadratic, the middle is untouched.
+    // Edges nearly vanish, the ramp eases (smoothstep: at y 10, its centre
+    // 10.5 px in, 0.54), the middle is untouched.
     assert!(at(0) < 5, "top edge {}", at(0));
     assert!(at(99) < 5, "bottom edge {}", at(99));
     let half = at(10) as f32 / 255.;
-    assert!((half - 0.27).abs() < 0.08, "halfway {half}");
+    assert!((half - 0.54).abs() < 0.03, "halfway {half}");
     assert_eq!(at(50), 255);
     assert_eq!(at(30), 255);
+    // Level where the band meets the content: no step there to show as a
+    // line (t², still rising at slope 2, left 242 then 255).
+    assert!(at(19) >= 252, "the band's inner end {}", at(19));
+    assert!(at(20) - at(19) <= 2, "{} then {}", at(19), at(20));
 }
 
 #[test]
@@ -5075,15 +5603,16 @@ fn fade_insets_end_the_bands_inside_the_clip() {
     assert_eq!(at(10), 255);
     assert_eq!(at(49), 255);
     let half = at(60) as f32 / 255.;
-    assert!((half - 0.27).abs() < 0.08, "halfway {half}");
+    assert!((half - 0.46).abs() < 0.04, "halfway {half}");
     assert!(at(69) < 5, "band's end {}", at(69));
     assert_eq!(at(85), 0);
 }
 
 /// Whole-pixel scrolls shift the retained pixels and draw only the exposed
-/// strip; the result matches a fresh renderer exactly. Content that fades at
-/// the edges, a sibling painting over the list, or a fractional shift make a
-/// copy inexact, so those repaint instead.
+/// strip; the result matches a fresh renderer exactly. A list fading at its
+/// edges copies its interior and repaints its bands. A sibling painting over
+/// the list repaints all its ink over the copy, so the list copies under it
+/// too. A fractional shift makes a copy inexact, so that repaints instead.
 #[test]
 fn scroll_copies_match_a_fresh_render_and_decline_when_inexact() {
     let _gpu_fixture = gpu_fixture();
@@ -5093,8 +5622,11 @@ fn scroll_copies_match_a_fresh_render_and_decline_when_inexact() {
         Plain,
         Faded,
         Covered,
+        // The list clips at rounded corners: its corners' edge and what lies
+        // outside them must not move with the rows.
+        Rounded,
     }
-    for case in [Case::Plain, Case::Faded, Case::Covered] {
+    for case in [Case::Plain, Case::Faded, Case::Covered, Case::Rounded] {
         let mut gpu = GpuRenderer::new(160, 120).unwrap();
         let mut ui = Ui::new(160., 120.);
         let offset = ui.signal(0_f32);
@@ -5123,10 +5655,10 @@ fn scroll_copies_match_a_fresh_render_and_decline_when_inexact() {
         .h(100.)
         .p(8.)
         .bg(rgb(0x101820));
-        let rows = if case == Case::Faded {
-            rows.fade_edges(12., 12.)
-        } else {
-            rows
+        let rows = match case {
+            Case::Faded => rows.fade_edges(12., 12.),
+            Case::Rounded => rows.rounded(14.),
+            _ => rows,
         };
         let mut root = overlay().w(160.).h(120.).bg(rgb(0x000000)).child(rows);
         if case == Case::Covered {
@@ -5141,7 +5673,8 @@ fn scroll_copies_match_a_fresh_render_and_decline_when_inexact() {
         }
         ui.mount(root);
         let mut copies = 0;
-        for scroll in [0., 14., 28., 100., 101.5, 150., 40.] {
+        // Down, then back up: what a move left behind shows on the way back.
+        for scroll in [0., 14., 28., 100., 101.5, 150., 40., 26., 12., 0.] {
             offset.set(scroll);
             ui.prepare_frame();
             let damage = ui.scene.borrow_mut().flush().damage;
@@ -5167,12 +5700,66 @@ fn scroll_copies_match_a_fresh_render_and_decline_when_inexact() {
         match case {
             // 0→14, 14→28 and 28→100 copy. 100→101.5 and 101.5→150 shift by
             // fractions of a pixel; 150→40 jumps past the viewport.
-            Case::Plain => assert_eq!(copies, 3),
-            Case::Faded => assert_eq!(copies, 0),
-            // Only 28→100 copies: its 72 px exposed strip repaints the whole
-            // overlay, which the smaller moves would have shifted.
-            Case::Covered => assert_eq!(copies, 1),
+            Case::Plain => assert!(copies >= 3, "{copies}"),
+            // Its interior copies, its bands repaint (bands.rs).
+            Case::Faded => assert!(copies >= 3, "{copies}"),
+            Case::Rounded => assert!(copies >= 3, "{copies}"),
+            // The overlay repaints its own ink over what the copy moved
+            // (copy_blocker_tests), so the list copies as the plain one does.
+            Case::Covered => assert!(copies >= 3, "{copies}"),
         }
+    }
+}
+
+/// A sticky header holds still over rows a copy moves: what the copy took
+/// of it repaints, and each frame matches a fresh renderer.
+#[test]
+fn scroll_copies_under_a_sticky_header_match_a_fresh_render() {
+    let _gpu_fixture = gpu_fixture();
+    use zgx::{compose::prelude::*, widgets::Ui};
+    let mut gpu = GpuRenderer::new(160, 120).unwrap();
+    let mut ui = Ui::new(160., 120.);
+    let offset = ui.signal(0_f32);
+    let section = |shade: u32| {
+        column()
+            .w(160.)
+            .h(200.)
+            .bg(rgb(shade))
+            .child(div().w(160.).h(20.).bg(rgb(0xff8800)).sticky_top(6.))
+            .child(div().w(100.).h(170.).bg(rgb(0x223344)))
+    };
+    ui.mount(
+        scroll(offset.clone())
+            .w(160.)
+            .h(120.)
+            .bg(rgb(0x000000))
+            .child(section(0x101820))
+            .child(section(0x182010)),
+    );
+    let mut copies = 0;
+    // On through the first header's hold and the hand-over to the second.
+    for at in [
+        0., 3., 6., 14., 28., 100., 160., 174., 188., 200., 214., 180., 90., 0.,
+    ] {
+        offset.set(at);
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        copies += gpu
+            .render(&ui.scene.borrow(), &damage)
+            .unwrap()
+            .scroll_copies;
+        let mut fresh = GpuRenderer::new(160, 120).unwrap();
+        fresh
+            .render(&ui.scene.borrow(), &[Rect::new(0., 0., 160., 120.)])
+            .unwrap();
+        assert_eq!(
+            gpu.readback().unwrap(),
+            fresh.readback().unwrap(),
+            "scroll {at}"
+        );
+    }
+    if !cfg!(target_os = "macos") {
+        assert!(copies >= 3, "{copies}");
     }
 }
 
@@ -5236,6 +5823,7 @@ fn fractional_scrolls_on_the_pixel_grid_copy_and_match_a_fresh_render() {
     assert_eq!(copies, expected);
 }
 
+<<<<<<< HEAD
 /// Content of a scroll view that moves on its own as the view scrolls: a
 /// header held still against the scroll (translated by the offset) over a
 /// backdrop held with it, a list of small marks rising at a different rate
@@ -5378,6 +5966,237 @@ fn scroll_content_moving_on_its_own_matches_a_full_repaint() {
         }
         // Plain moves: the scene still offers them as copies.
         assert!(moved > 0, "{marks} marks a row");
+||||||| d919995ea
+=======
+/// A list whose view sits between device pixels (a zoomed window lays one out
+/// there) copies the whole pixels inside it and repaints its part-pixel
+/// edges: each frame matches a fresh render.
+#[test]
+fn a_list_between_device_pixels_copies_its_interior_and_matches_a_fresh_render() {
+    let _gpu_fixture = gpu_fixture();
+    use zgx::{compose::prelude::*, widgets::Ui};
+    let mut gpu = GpuRenderer::new(160, 120).unwrap();
+    gpu.debug_allow_scroll_copies();
+    let mut ui = Ui::new(160., 120.);
+    ui.scene.borrow_mut().set_pixel_scale(1.);
+    let offset = ui.signal(0_f32);
+    ui.mount(
+        column()
+            .w(160.)
+            .h(120.)
+            .bg(rgb(0x000000))
+            .child(div().w(160.).h(9.4))
+            .child(
+                row().child(div().w(3.6).h(1.)).child(
+                    virtual_list(
+                        offset.clone(),
+                        24.,
+                        2,
+                        || 1000,
+                        |i| i,
+                        |_, key, _| {
+                            div()
+                                .size(150., 24.)
+                                .bg(if key % 2 == 0 {
+                                    rgb(0x223344)
+                                } else {
+                                    rgb(0x334455)
+                                })
+                                .child(div().size(150., 1.).bg(rgb(0xffffff)))
+                        },
+                    )
+                    .w(150.3)
+                    .h(97.7)
+                    .bg(rgb(0x101820)),
+                ),
+            ),
+    );
+    let mut copies = 0;
+    for scroll in [0., 14., 28., 31., 60., 59., 20.] {
+        offset.set(scroll);
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        copies += gpu
+            .render(&ui.scene.borrow(), &damage)
+            .unwrap()
+            .scroll_copies;
+        let mut fresh = GpuRenderer::new(160, 120).unwrap();
+        fresh
+            .render(&ui.scene.borrow(), &[Rect::new(0., 0., 160., 120.)])
+            .unwrap();
+        let (got, want) = (gpu.readback().unwrap(), fresh.readback().unwrap());
+        let wrong: Vec<(usize, usize)> = (0..got.len() / 4)
+            .filter(|p| got[p * 4..p * 4 + 4] != want[p * 4..p * 4 + 4])
+            .map(|p| (p % 160, p / 160))
+            .collect();
+        let mut rows: Vec<usize> = wrong.iter().map(|w| w.1).collect();
+        rows.dedup();
+        let mut cols: Vec<usize> = wrong.iter().map(|w| w.0).collect();
+        cols.sort();
+        cols.dedup();
+        let sample: Vec<String> = wrong
+            .iter()
+            .take(6)
+            .map(|&(x, y)| {
+                format!(
+                    "{x},{y} got {:?} want {:?}",
+                    &got[(y * 160 + x) * 4..(y * 160 + x) * 4 + 3],
+                    &want[(y * 160 + x) * 4..(y * 160 + x) * 4 + 3]
+                )
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "scroll {scroll}: {} differ, rows {:?}, cols {:?} {:?}",
+            wrong.len(),
+            rows,
+            cols,
+            sample
+        );
+    }
+    // 0→14→28→31→60→59→20 all copy; before, the part-pixel view repainted each
+    assert_eq!(copies, 6);
+}
+
+/// A clear box over a list (an overlay scrollbar's track away from the
+/// pointer is one) paints nothing: the list's scrolls still copy, and the
+/// frames match a fresh render.
+#[test]
+fn scrolls_under_a_clear_box_copy_and_match_a_fresh_render() {
+    let _gpu_fixture = gpu_fixture();
+    use zgx::{compose::prelude::*, widgets::Ui};
+    let mut gpu = GpuRenderer::new(160, 120).unwrap();
+    let mut ui = Ui::new(160., 120.);
+    ui.scene.borrow_mut().set_pixel_scale(1.);
+    let offset = ui.signal(0_f32);
+    ui.mount(
+        overlay()
+            .w(160.)
+            .h(120.)
+            .bg(rgb(0x000000))
+            .child(
+                virtual_list(
+                    offset.clone(),
+                    24.,
+                    2,
+                    || 1000,
+                    |i| i,
+                    |_, key, _| {
+                        div()
+                            .size(144., 24.)
+                            .bg(if key % 2 == 0 {
+                                rgb(0x223344)
+                            } else {
+                                rgb(0x334455)
+                            })
+                            .child(div().size(144., 1.).bg(rgb(0xffffff)))
+                    },
+                )
+                .w(160.)
+                .h(100.)
+                .p(8.)
+                .bg(rgb(0x101820)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(140.)
+                    .top(8.)
+                    .size(8., 84.)
+                    .bg(rgba(0xffffff00)),
+            ),
+    );
+    let mut copies = 0;
+    for scroll in [0., 14., 28., 31., 60.] {
+        offset.set(scroll);
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        copies += gpu
+            .render(&ui.scene.borrow(), &damage)
+            .unwrap()
+            .scroll_copies;
+        let mut fresh = GpuRenderer::new(160, 120).unwrap();
+        fresh
+            .render(&ui.scene.borrow(), &[Rect::new(0., 0., 160., 120.)])
+            .unwrap();
+        assert_eq!(
+            gpu.readback().unwrap(),
+            fresh.readback().unwrap(),
+            "scroll {scroll}"
+        );
+    }
+    // Texture blits cost Apple GPUs graphics memory; macOS repaints.
+    let expected = if cfg!(target_os = "macos") { 0 } else { 4 };
+    assert_eq!(copies, expected);
+}
+
+/// A rounded panel, overflow hidden, holding a scroll view beside a divider
+/// (an app's sidebar), scrolled down and back up in a wheel's uneven steps
+/// on a 2x pixel grid: a copy of the view's pixels must not carry the
+/// panel's corners, which stay where they are, down the view.
+#[test]
+fn rounded_panel_scrolled_down_and_up_matches_a_fresh_render() {
+    let _gpu_fixture = gpu_fixture();
+    use zgx::{compose::prelude::*, widgets::Ui};
+    let (w, h) = (160., 120.);
+    let renderer = || {
+        let mut gpu = GpuRenderer::new(320, 240).unwrap();
+        gpu.set_scale_factor(2.);
+        gpu
+    };
+    let mut gpu = renderer();
+    let mut ui = Ui::new(w, h);
+    ui.scene.borrow_mut().set_pixel_scale(2.);
+    let offset = ui.signal(0_f32);
+    let mut cards = column().gap(6.).p(6.);
+    for i in 0..30 {
+        cards = cards.child(div().w(96.).h(28.).bg(if i % 2 == 0 {
+            rgb(0x223344)
+        } else {
+            rgb(0x2a3a4a)
+        }));
+    }
+    ui.mount(
+        overlay().w(w).h(h).bg(rgb(0x2f6b3a)).child(
+            row()
+                .w(150.)
+                .h(110.)
+                .left(5.)
+                .top(5.)
+                .rounded(14.)
+                .bg(rgb(0x111111))
+                .overflow_hidden()
+                // Filled opaque and square: its moves copy where copying is
+                // allowed, and the panel's corners round it.
+                .child(
+                    scroll(offset.clone())
+                        .w(110.)
+                        .h(110.)
+                        .bg(rgb(0x111111))
+                        .child(cards),
+                )
+                .child(div().w(1.).h(110.).bg(rgb(0x333333)))
+                .child(div().w(38.).h(110.).bg(rgb(0x161616))),
+        ),
+    );
+    let steps = [
+        0., 3.5, 9.25, 17.0, 30.5, 48.0, 71.75, 90.0, 120.5, 150.0, 120.0, 95.5, 61.25, 40.0, 22.5,
+        8.75, 2.0, 0.,
+    ];
+    for scroll_to in steps {
+        offset.set(scroll_to);
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        gpu.render(&ui.scene.borrow(), &damage).unwrap();
+        let mut fresh = renderer();
+        fresh
+            .render(&ui.scene.borrow(), &[Rect::new(0., 0., w, h)])
+            .unwrap();
+        assert!(
+            gpu.readback().unwrap() == fresh.readback().unwrap(),
+            "scroll {scroll_to}: differs from a fresh render"
+        );
+>>>>>>> v0.4.1
     }
 }
 
@@ -5589,6 +6408,71 @@ fn sliding_stream_keeps_prepared_text_to_what_is_drawn() {
     assert!(peak < 1024 * 1024, "prepared text grew to {peak} bytes");
 }
 
+/// A text that changes every frame it is drawn (a counter, a header rolling
+/// its count) leaves the text it showed before, undrawn, each frame: the
+/// cache trims what it keeps of those once past their budget, down to half
+/// of it, so once in many frames, not in every one it shapes. After
+/// a burst of texts, what is held comes back down: to the budget as frames
+/// draw, and at rest (`trim`) to where it was before the burst.
+#[test]
+fn a_changing_text_trims_its_cache_once_in_many_frames() {
+    let _gpu_fixture = gpu_fixture();
+    use zgx::{compose::prelude::*, widgets::Ui};
+    let mut gpu = GpuRenderer::new(480, 200).unwrap();
+    let mut ui = Ui::new(480., 200.);
+    gpu.install_text(&mut ui.scene.borrow_mut());
+    let count = ui.signal(0_u64);
+    let read = count.clone();
+    ui.mount(
+        overlay().w(480.).h(200.).child(
+            text_signal(move || {
+                format!(
+                    "ran {} commands, read {} files and searched the code",
+                    read.get(),
+                    read.get() * 3
+                )
+            })
+            .w(460.)
+            .h(40.),
+        ),
+    );
+    let frame = |ui: &mut Ui, gpu: &mut GpuRenderer| {
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        gpu.render(&ui.scene.borrow(), &damage).unwrap();
+    };
+    frame(&mut ui, &mut gpu);
+    gpu.trim();
+    let resting = gpu.text_cache().borrow().bytes().0;
+    // Past the budget: every text shown so far but the one drawn is undrawn.
+    for n in 1..=2000 {
+        count.set(n);
+        frame(&mut ui, &mut gpu);
+    }
+    let held = gpu.text_cache().borrow().bytes().0;
+    let before = gpu.text_cache().borrow().trims();
+    for n in 2001..=2400 {
+        count.set(n);
+        frame(&mut ui, &mut gpu);
+    }
+    let trims = gpu.text_cache().borrow().trims() - before;
+    assert!(
+        trims * 5 <= 400,
+        "{trims} trims in 400 frames, each shaping one text"
+    );
+    // Held within the budget as frames draw, and back at rest.
+    assert!(
+        held < resting + 80 * 1024,
+        "{held} bytes held, {resting} at rest"
+    );
+    gpu.trim();
+    let after = gpu.text_cache().borrow().bytes().0;
+    assert!(
+        after <= resting + 64 * 1024,
+        "{after} bytes held at rest after the burst, {resting} before it"
+    );
+}
+
 /// Plain quads draw with a lighter shader, and opaque flat ones without
 /// blending (every run on a software rasterizer, large ones on a GPU; see
 /// `debug_split_shading`): every feature must look the same either way, to
@@ -5709,6 +6593,209 @@ fn split_shading_matches_the_full_shader() {
         .unwrap();
     // Premultiplied samples round once less: at most one step.
     assert_eq!(worst, 0, "split shading differs by up to {worst}");
+}
+
+/// A flat fill reaching past where its clip region changes nothing (a
+/// page's background into its rounded card's corners, a list's under its
+/// fade) draws its middle without the region, in the lighter shader, and
+/// the bands around it in it: the same bytes as one quad in the region, on
+/// any edges and at any scale.
+#[test]
+fn a_flat_fill_past_its_regions_interior_draws_its_middle_without_it() {
+    let _gpu_fixture = gpu_fixture();
+    let scene = |scale: f32| {
+        let mut scene = Scene::new(240., 180.);
+        scene.set_pixel_scale(scale);
+        let root = scene.root();
+        scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+        scene.append(
+            root,
+            NodeKind::Rect(Color(250, 250, 250, 255)),
+            fixed(240., 180.),
+        );
+        // A clear card clipping to its corners, on no whole pixel.
+        let card = scene.append(
+            root,
+            NodeKind::Panel {
+                layout: Layout::Overlay,
+                quad: QuadStyle {
+                    fill: Color(0, 0, 0, 0),
+                    radius: 13.3,
+                    ..Default::default()
+                },
+            },
+            Style {
+                clip: true,
+                ..fixed(150.3, 100.7)
+            },
+        );
+        scene.set_transform(card, Transform { x: 10.5, y: 10.25 });
+        // Into its corners: translucent, and opaque square panels, whose
+        // interior goes flat (`push_panel`).
+        scene.append(
+            card,
+            NodeKind::Rect(Color(40, 90, 200, 180)),
+            fixed(150.3, 60.),
+        );
+        let panel = scene.append(
+            card,
+            NodeKind::Panel {
+                layout: Layout::Overlay,
+                quad: QuadStyle {
+                    fill: Color(200, 80, 40, 255),
+                    ..Default::default()
+                },
+            },
+            fixed(150.3, 50.2),
+        );
+        scene.set_transform(panel, Transform { x: 0., y: 50.5 });
+        // Under a fade: its bands change pixels, its middle none.
+        let faded = scene.append(
+            root,
+            NodeKind::Container(Layout::Column),
+            Style {
+                clip: true,
+                fade_edges: [12., 12.],
+                ..fixed(60.6, 150.)
+            },
+        );
+        scene.set_transform(faded, Transform { x: 170.25, y: 15. });
+        scene.append(
+            faded,
+            NodeKind::Rect(Color(30, 160, 90, 255)),
+            fixed(60.6, 150.),
+        );
+        scene.flush();
+        scene
+    };
+    for scale in [1., 1.5, 2.] {
+        let render = |split: bool| {
+            let size = ((240. * scale) as u32, (180. * scale) as u32);
+            let mut gpu = GpuRenderer::new(size.0, size.1).unwrap();
+            gpu.set_scale_factor(scale);
+            gpu.debug_split_shading(split);
+            let scene = scene(scale);
+            let stats = gpu
+                .render(&scene, &[Rect::new(0., 0., 240., 180.)])
+                .unwrap();
+            (gpu.readback().unwrap(), stats.instances)
+        };
+        let ((full, whole), (split, pieces)) = (render(false), render(true));
+        assert_eq!(full, split, "a fill in pieces differs at scale {scale}");
+        // The translucent fill in five pieces, and the panel's interior
+        // after `push_panel`'s four bands (the fade draws as one through its
+        // bands' texture, bands.rs, its fill untouched).
+        assert!(
+            pieces >= whole + 3 * 4,
+            "{pieces} quads in pieces, {whole} whole, at scale {scale}"
+        );
+    }
+}
+
+/// The same for every corner a rounded clip takes: radii of their own at
+/// each corner (one square), a pill's (each half its height) and a
+/// feathered clip's (`clip_feather`, its interior inside the feather): the
+/// fill's pieces draw the same bytes as the fill whole in its region.
+#[test]
+fn a_flat_fill_in_pieces_matches_under_every_corner() {
+    let _gpu_fixture = gpu_fixture();
+    let card = |scene: &mut Scene,
+                root: NodeId,
+                decoration: zgx::decoration::Decoration,
+                radius: f32,
+                at: (f32, f32),
+                size: (f32, f32)| {
+        let card = scene.append(
+            root,
+            NodeKind::Panel {
+                layout: Layout::Overlay,
+                quad: QuadStyle {
+                    fill: Color(0, 0, 0, 0),
+                    radius,
+                    decoration: Some(std::sync::Arc::new(decoration)),
+                    ..Default::default()
+                },
+            },
+            Style {
+                clip: true,
+                ..fixed(size.0, size.1)
+            },
+        );
+        scene.set_transform(card, Transform { x: at.0, y: at.1 });
+        scene.append(
+            card,
+            NodeKind::Rect(Color(40, 90, 200, 210)),
+            fixed(size.0, size.1),
+        );
+    };
+    let scene = |scale: f32| {
+        let mut scene = Scene::new(240., 200.);
+        scene.set_pixel_scale(scale);
+        let root = scene.root();
+        scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+        scene.append(
+            root,
+            NodeKind::Rect(Color(250, 250, 250, 255)),
+            fixed(240., 200.),
+        );
+        let corners = zgx::decoration::Corners {
+            top_left: 24.,
+            top_right: 4.,
+            bottom_right: 13.3,
+            bottom_left: 0.,
+        };
+        card(
+            &mut scene,
+            root,
+            zgx::decoration::Decoration {
+                corners: Some(corners),
+                ..Default::default()
+            },
+            0.,
+            (8.5, 8.25),
+            (110.3, 90.7),
+        );
+        card(
+            &mut scene,
+            root,
+            Default::default(),
+            20.35,
+            (128.25, 10.5),
+            (100.6, 40.7),
+        );
+        card(
+            &mut scene,
+            root,
+            zgx::decoration::Decoration {
+                clip_feather: 3.,
+                ..Default::default()
+            },
+            12.,
+            (20.75, 110.5),
+            (200.3, 80.2),
+        );
+        scene.flush();
+        scene
+    };
+    for scale in [1., 1.5, 2.] {
+        let render = |split: bool| {
+            let size = ((240. * scale) as u32, (200. * scale) as u32);
+            let mut gpu = GpuRenderer::new(size.0, size.1).unwrap();
+            gpu.set_scale_factor(scale);
+            gpu.debug_split_shading(split);
+            let scene = scene(scale);
+            let stats = gpu
+                .render(&scene, &[Rect::new(0., 0., 240., 200.)])
+                .unwrap();
+            (gpu.readback().unwrap(), stats.instances)
+        };
+        let ((full, whole), (split, pieces)) = (render(false), render(true));
+        assert_eq!(full, split, "a fill in pieces differs at scale {scale}");
+        assert!(
+            pieces > whole,
+            "{pieces} quads in pieces, {whole} whole, at scale {scale}"
+        );
+    }
 }
 
 /// A square box on whole pixels draws the same bytes through either
@@ -5833,6 +6920,156 @@ fn small_quads_of_different_shading_share_a_draw() {
     );
     // The background, the rounded box, the plain one (6,400 pixels).
     assert_eq!(large, 3);
+}
+
+/// In a clipping box, what lies wholly inside it and what its edge cuts
+/// share draws: scissored to the window or to the box, the inside ones
+/// lose no pixel either way. Every pixel is as the box cut it.
+#[test]
+fn what_a_clip_cuts_and_what_lies_inside_it_share_a_draw() {
+    let _gpu_fixture = gpu_fixture();
+    use zgx::{compose::prelude::*, widgets::Ui};
+    let render = |wide: f32, clip: bool| {
+        let mut gpu = GpuRenderer::new(600, 400).unwrap();
+        gpu.set_scale_factor(2.);
+        let mut ui = Ui::new(300., 200.);
+        gpu.install_text(&mut ui.scene.borrow_mut());
+        // Rows of a short bar inside the box and a long one past its edge.
+        let rows = column().size(100., 100.).gap(2.).children((0..10).map(|_| {
+            row()
+                .gap(2.)
+                .child(div().size(10., 6.).shrink_0().bg(rgb(0x3366aa)))
+                .child(div().size(wide, 6.).shrink_0().bg(rgb(0x3366aa)))
+        }));
+        ui.mount(match clip {
+            true => rows.overflow_hidden(),
+            false => rows,
+        });
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        let draws = gpu.render(&ui.scene.borrow(), &damage).unwrap().draw_calls;
+        (draws, gpu.readback().unwrap())
+    };
+    let (draws, cut) = render(150., true);
+    // Twenty alternating clips, a draw each before.
+    assert!(draws <= 3, "{draws} draw calls");
+    // The long bars cut at the box's edge, as bars ending there draw.
+    let (_, ending) = render(88., false);
+    let differing = cut
+        .chunks(4)
+        .zip(ending.chunks(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(
+        differing, 0,
+        "{differing} pixels differ from bars ending at the edge"
+    );
+}
+
+/// Lines of text running past a clipping box's edge share draws: their
+/// glyphs lie within their own boxes, so the box's clip cuts them as their
+/// own (each a row of it) does, and an editor's lines draw as one, not a
+/// draw a line. Every pixel is as each line cut alone.
+#[test]
+fn lines_running_past_a_clip_share_a_draw() {
+    let _gpu_fixture = gpu_fixture();
+    use zgx::{compose::prelude::*, widgets::Ui};
+    let render = |own_boxes: bool| {
+        let mut gpu = GpuRenderer::new(600, 400).unwrap();
+        gpu.set_scale_factor(2.);
+        let mut ui = Ui::new(300., 200.);
+        gpu.install_text(&mut ui.scene.borrow_mut());
+        let line = |i: usize| {
+            let text = text(format!("{i} MWMWMWMWMWMWMWMWMWMWMWMWMWMW"))
+                .text_size(13.)
+                .text_wrap(false)
+                .text_color(rgb(0x202020));
+            // Each line in a clipping box of its own, the column's width:
+            // drawn apart, a clip a line.
+            match own_boxes {
+                true => row().w(100.3).h(16.).overflow_hidden().child(text),
+                false => row().h(16.).child(text),
+            }
+        };
+        let lines = column()
+            .w(100.3)
+            .h(160.)
+            .overflow_hidden()
+            .children((0..10).map(line));
+        ui.mount(div().size(300., 200.).bg(rgb(0xffffff)).child(lines));
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        let draws = gpu.render(&ui.scene.borrow(), &damage).unwrap().draw_calls;
+        (draws, gpu.readback().unwrap())
+    };
+    let (draws, shared) = render(false);
+    // Thirteen before: a draw a line whose glyphs the edge cut.
+    assert!(draws <= 4, "{draws} draw calls");
+    let (apart, own) = render(true);
+    assert!(apart >= 10, "{apart} draw calls, each line clipped alone");
+    let differing = shared
+        .chunks(4)
+        .zip(own.chunks(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(
+        differing, 0,
+        "{differing} pixels differ from lines cut alone"
+    );
+}
+
+/// Lines whose ink reaches past their box where the clip they share has its
+/// edge (Instrument Serif's "j", 1.6 device pixels left of its line; Segoe
+/// UI's "4" on Windows) share a draw too: the clip cuts that ink as each
+/// line's own would.
+#[test]
+fn lines_inked_past_their_box_at_the_clip_edge_share_a_draw() {
+    let _gpu_fixture = gpu_fixture();
+    use zgx::{compose::prelude::*, widgets::Ui};
+    const SERIF: &[u8] =
+        include_bytes!("../../zgx-desktop/examples/support/fonts/InstrumentSerif-Regular.ttf");
+    let render = |own_boxes: bool| {
+        let mut gpu = GpuRenderer::new(600, 400).unwrap();
+        gpu.set_scale_factor(2.);
+        zgx_gpu::text::FontData::new(SERIF)
+            .unwrap()
+            .install(&mut gpu.text_system().borrow_mut());
+        let mut ui = Ui::new(300., 200.);
+        gpu.install_text(&mut ui.scene.borrow_mut());
+        let line = |i: usize| {
+            let text = text(format!("j{i} MWMWMWMWMWMWMWMWMWMWMWMWMWMW"))
+                .font_family("Instrument Serif")
+                .text_size(13.)
+                .text_wrap(false)
+                .text_color(rgb(0x202020));
+            match own_boxes {
+                true => row().w(100.3).h(16.).overflow_hidden().child(text),
+                false => row().h(16.).child(text),
+            }
+        };
+        let lines = column()
+            .w(100.3)
+            .h(160.)
+            .overflow_hidden()
+            .children((0..10).map(line));
+        ui.mount(div().size(300., 200.).bg(rgb(0xffffff)).child(lines));
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        let draws = gpu.render(&ui.scene.borrow(), &damage).unwrap().draw_calls;
+        (draws, gpu.readback().unwrap())
+    };
+    let (draws, shared) = render(false);
+    assert!(draws <= 4, "{draws} draw calls");
+    let (_, own) = render(true);
+    let differing = shared
+        .chunks(4)
+        .zip(own.chunks(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(
+        differing, 0,
+        "{differing} pixels differ from lines cut alone"
+    );
 }
 
 /// Opaque rounded and bordered panels draw a flat interior with the basic
@@ -6048,14 +7285,34 @@ fn text_lands_on_whole_device_pixels() {
     };
     let on = draw(10., 10.);
     assert!(on.chunks(4).any(|p| p[3] == 255), "drawn");
-    assert!(on == draw(10.3, 10.3), "0.3 off draws as on the pixel");
-    assert!(draw(11., 11.) == draw(10.7, 10.7), "0.7 off as on the next");
+    // A text keeps its place along the line within the pixel, each glyph on
+    // the nearest quarter, as Chrome's does on macOS, Linux and Windows
+    // (where DirectWrite draws the quarters at its sixths): only its line
+    // snaps.
+    assert!(on == draw(10., 10.3), "0.3 down draws as on the pixel");
+    assert!(draw(10., 11.) == draw(10., 10.7), "0.7 down as on the next");
+    assert!(on != draw(10.25, 10.), "a quarter along is drawn so");
+    // Each glyph on the quarter nearest its own place: a pixel along,
+    // the same picture a column on.
+    let next = draw(11., 10.);
+    let row = 80 * 4;
+    for y in 0..40 {
+        let (on, next) = (&on[y * row..][..row], &next[y * row..][..row]);
+        assert!(on[..row - 4] == next[4..], "a pixel along, row {y}");
+    }
 }
 
 /// A long text scrolled in a clipping view makes quads for the lines that
 /// reach the clip alone: the same pixels as making every line's, with far
 /// fewer quads, and a document of 100,000 lines draws within the frame's
 /// geometry budget.
+///
+/// On WARP alone (Direct3D 12's software rasterizer) culled and whole differ
+/// by 1 in a channel at 45 glyph-edge pixels: culling shapes fewer lines, so
+/// the same glyph sits in another atlas cell, and WARP's linear sample lands
+/// a hair off its texel centre, by where. The cells' bytes are the same, and
+/// equal settings give equal pixels. Metal and an RTX 4090 are exact. (CI's
+/// WARP run leaves `pixels` out for this; see ci.yml.)
 #[test]
 fn a_long_text_draws_only_the_lines_in_its_clip() {
     let _gpu_fixture = gpu_fixture();
@@ -6136,4 +7393,1434 @@ fn find_marks_are_rounded_whichever_shader_draws_the_text() {
         .filter(|(a, b)| a != b)
         .count();
     assert_eq!(changed, 0, "find marks differ from the full shader's");
+}
+
+/// Five lines of large text, fourteen letters a line, none twice (a letter
+/// repeated on whole pixels is one image, below 2x): enough to grow the
+/// glyph atlas past its first size.
+fn large_letters(scene: &mut Scene) -> Vec<NodeId> {
+    (0..5)
+        .map(|line| {
+            let text: String = (0..14)
+                .map(|i| (b'A' + (line * 5 + i) % 26) as char)
+                .collect();
+            scene.append(
+                scene.root(),
+                NodeKind::Text {
+                    text: text.as_str().into(),
+                    font_size: 120. + f32::from(line) * 7.,
+                    color: Color(255, 255, 255, 255),
+                },
+                fixed(1200., 170.),
+            )
+        })
+        .collect()
+}
+
+/// A screen of large text fills a grown atlas. A long idle keeps it (none
+/// of it could go without being rasterized again as the user comes back),
+/// and the next frame draws the same picture from it, uploading nothing.
+#[test]
+fn a_grown_atlas_its_screen_fills_stays_at_idle() {
+    let _gpu = gpu_fixture();
+    let mut scene = Scene::new(1200., 900.);
+    large_letters(&mut scene);
+    let mut gpu = GpuRenderer::new(1200, 900).unwrap();
+    let damage = scene.flush().damage;
+    gpu.render(&scene, &damage).unwrap();
+    let first_size = 512 * 512 * 4;
+    let grown = gpu.debug_cache_stats().atlas_bytes;
+    assert!(grown > first_size);
+    let before = gpu.readback().unwrap();
+    gpu.trim();
+    gpu.trim_atlas();
+    assert_eq!(gpu.debug_cache_stats().atlas_bytes, grown);
+    let whole = [Rect::new(0., 0., 1200., 900.)];
+    let stats = gpu.render(&scene, &whole).unwrap();
+    assert_eq!(stats.glyph_uploads, 0);
+    assert!(gpu.readback().unwrap() == before, "the same picture");
+}
+
+/// Large text grows the atlas, then gives way to a line of small text. A
+/// pause keeps the grown atlas; a long idle shrinks it to what the screen
+/// draws, its glyphs copied across: the next frame draws the same picture
+/// without rasterizing any of them again.
+#[test]
+fn a_grown_atlas_shrinks_at_idle_to_what_its_screen_draws() {
+    let _gpu = gpu_fixture();
+    let mut scene = Scene::new(1200., 900.);
+    let large = large_letters(&mut scene);
+    let mut gpu = GpuRenderer::new(1200, 900).unwrap();
+    let damage = scene.flush().damage;
+    gpu.render(&scene, &damage).unwrap();
+    let first_size = 512 * 512 * 4;
+    let grown = gpu.debug_cache_stats().atlas_bytes;
+    assert!(grown > first_size);
+    for id in large {
+        scene.remove(id);
+    }
+    scene.append(
+        scene.root(),
+        NodeKind::Text {
+            text: "The quick brown fox jumps over the lazy dog".into(),
+            font_size: 16.,
+            color: Color(255, 255, 255, 255),
+        },
+        fixed(1200., 40.),
+    );
+    let damage = scene.flush().damage;
+    gpu.render(&scene, &damage).unwrap();
+    let before = gpu.readback().unwrap();
+    gpu.trim();
+    assert_eq!(gpu.debug_cache_stats().atlas_bytes, grown);
+    gpu.trim_atlas();
+    assert_eq!(gpu.debug_cache_stats().atlas_bytes, first_size);
+    let whole = [Rect::new(0., 0., 1200., 900.)];
+    let stats = gpu.render(&scene, &whole).unwrap();
+    assert_eq!(stats.glyph_uploads, 0, "drawn from the glyphs copied");
+    assert!(gpu.readback().unwrap() == before, "the same picture");
+}
+
+/// A rounded, bordered image keeps its corners and its frame however it is
+/// fitted, on both of the renderer's ways of drawing an image: a portrait
+/// picture cropped top and bottom by `cover` too.
+#[test]
+fn a_rounded_image_keeps_its_corners_and_frame_however_it_fits() {
+    let _gpu_fixture = gpu_fixture();
+    use std::sync::Arc;
+    use zgx::{compose::prelude::*, image::ImageData, widgets::Ui};
+    let pixels: Vec<u8> = [230u8, 40, 40, 255].repeat(60 * 200);
+    let source = Arc::new(ImageData::new(60, 200, pixels).unwrap());
+    let background = [16, 32, 48, 255];
+    for (fit, layered, name) in [
+        (ObjectFit::Cover, false, "cover"),
+        (ObjectFit::Cover, true, "cover, in a layer"),
+        (ObjectFit::Fill, false, "fill"),
+        (ObjectFit::Fill, true, "fill, in a layer"),
+        (ObjectFit::None, false, "none"),
+    ] {
+        let mut gpu = GpuRenderer::new(120, 120).unwrap();
+        let mut ui = Ui::new(120., 120.);
+        let bitmap = source.clone();
+        ui.mount(div().size(120., 120.).bg(rgb(0x102030)).child({
+            let view = image_signal("Portrait", move || bitmap.clone())
+                .size(100., 100.)
+                .m(10.)
+                .rounded(24.)
+                .border(2.)
+                .border_color(rgb(0xffffff))
+                .object_fit(fit);
+            // Drawn into a layer of its own, then composited.
+            if layered { view.opacity(0.999) } else { view }
+        }));
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        gpu.render(&ui.scene.borrow(), &damage).unwrap();
+        let pixels = gpu.readback().unwrap();
+        let at = |x: usize, y: usize| {
+            let i = (y * 120 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        // Outside the rounded corners: what is behind, at each corner.
+        for (x, y) in [(12, 12), (107, 12), (12, 107), (107, 107)] {
+            let near = at(x, y)
+                .iter()
+                .zip(background)
+                .all(|(a, b)| a.abs_diff(b) <= 1);
+            assert!(near, "{name}: corner at {x},{y}: {:?}", at(x, y));
+        }
+        // The frame, on every side, over the picture.
+        for (x, y) in [(60, 11), (60, 108), (11, 60), (108, 60)] {
+            assert!(
+                at(x, y)[1] > 200,
+                "{name}: frame at {x},{y}: {:?}",
+                at(x, y)
+            );
+        }
+        // And the picture within it.
+        assert!(
+            at(60, 60)[0] > 180 && at(60, 60)[1] < 110,
+            "{name}: {:?}",
+            at(60, 60)
+        );
+    }
+}
+
+/// An underline in each style, on a run of spaces so only the line shows: a
+/// double has two rows, dots and dashes have gaps along it (dashes longer),
+/// and a wave moves up and down, in the colour asked for, at both scales.
+#[test]
+fn underlines_draw_in_each_line_style() {
+    use std::sync::Arc;
+    use zgx::rich_text::{Decoration, LineStyle, RichText, TextRun};
+    let _gpu_fixture = gpu_fixture();
+    let red = Color(240, 20, 30, 255);
+    for scale in [1u32, 2] {
+        // The line's pixels in each column, top to bottom.
+        let columns = |style: LineStyle| {
+            let mut scene = Scene::new(200., 40.);
+            let text = " ".repeat(40);
+            let run = TextRun {
+                range: 0..text.len(),
+                underline: Some(Decoration::new(2.).color(red).line(style)),
+                ..Default::default()
+            };
+            scene.append(
+                scene.root(),
+                NodeKind::RichText {
+                    text: Arc::new(RichText::new(text, vec![run]).unwrap()),
+                },
+                fixed(200., 40.),
+            );
+            let mut gpu = GpuRenderer::new(200 * scale, 40 * scale).unwrap();
+            gpu.set_scale_factor(scale as f32);
+            let damage = scene.flush().damage;
+            gpu.render(&scene, &damage).unwrap();
+            let pixels = gpu.readback().unwrap();
+            let (width, height) = (200 * scale as usize, 40 * scale as usize);
+            (0..width)
+                .map(|x| {
+                    (0..height)
+                        .filter(|y| {
+                            let p = &pixels[(y * width + x) * 4..][..4];
+                            p[0] > 120 && p[1] < 110 && p[2] < 110
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let drawn = |columns: &[Vec<usize>]| columns.iter().filter(|c| !c.is_empty()).count();
+        // Runs of columns with ink.
+        let pieces = |columns: &[Vec<usize>]| {
+            columns
+                .windows(2)
+                .filter(|w| w[0].is_empty() && !w[1].is_empty())
+                .count()
+                + usize::from(!columns[0].is_empty())
+        };
+        let solid = columns(LineStyle::Solid);
+        assert!(
+            drawn(&solid) > 50,
+            "scale {scale}: no line: {}",
+            drawn(&solid)
+        );
+        assert_eq!(pieces(&solid), 1, "scale {scale}");
+        let thick = solid.iter().map(Vec::len).max().unwrap();
+        let double = columns(LineStyle::Double);
+        assert_eq!(pieces(&double), 1, "scale {scale}");
+        assert!(double.iter().map(Vec::len).max().unwrap() >= 2 * thick);
+        let (dotted, dashed) = (columns(LineStyle::Dotted), columns(LineStyle::Dashed));
+        assert!(
+            pieces(&dotted) > 6,
+            "scale {scale}: {} dots",
+            pieces(&dotted)
+        );
+        assert!(
+            pieces(&dashed) > 3,
+            "scale {scale}: {} dashes",
+            pieces(&dashed)
+        );
+        assert!(pieces(&dashed) < pieces(&dotted));
+        assert!(
+            drawn(&dashed) * 100 > drawn(&dotted) * 110,
+            "dashes cover more"
+        );
+        let wavy = columns(LineStyle::Wavy);
+        assert_eq!(pieces(&wavy), 1, "scale {scale}: a wave doesn't break");
+        let tops: Vec<usize> = wavy.iter().filter_map(|c| c.first().copied()).collect();
+        let (low, high) = (tops.iter().min().unwrap(), tops.iter().max().unwrap());
+        assert!(high - low >= 2, "scale {scale}: it moves: {low} to {high}");
+    }
+}
+
+/// `object_position` places what `cover` crops: a portrait's top, its middle
+/// (the default) or its bottom shows, and a `none` picture its corner.
+#[test]
+fn object_position_says_what_a_crop_keeps() {
+    use std::sync::Arc;
+    use zgx::{compose::prelude::*, image::ImageData, widgets::Ui};
+    let _gpu_fixture = gpu_fixture();
+    // A portrait in thirds: red, green, blue, top to bottom.
+    let (red, green, blue) = ([230, 30, 40, 255], [30, 210, 60, 255], [30, 70, 220, 255]);
+    let pixels: Vec<u8> = (0..60)
+        .flat_map(|y| {
+            let band = [red, green, blue][y / 20];
+            (0..20).flat_map(move |_| band)
+        })
+        .collect();
+    let source = Arc::new(ImageData::new(20, 60, pixels).unwrap());
+    let shown = |view: fn(View) -> View| {
+        let (mut gpu, mut ui) = (GpuRenderer::new(100, 100).unwrap(), Ui::new(100., 100.));
+        let bitmap = source.clone();
+        ui.mount(view(
+            image_signal("Portrait", move || bitmap.clone()).size(60., 60.),
+        ));
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        gpu.render(&ui.scene.borrow(), &damage).unwrap();
+        let pixels = gpu.readback().unwrap();
+        move |x: usize, y: usize| -> [u8; 4] {
+            pixels[(y * 100 + x) * 4..][..4].try_into().unwrap()
+        }
+    };
+    let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 12);
+    // Centred, as ever: the middle band fills the middle of the box.
+    let middle = shown(|v| v.object_fit(ObjectFit::Cover));
+    assert!(near(middle(30, 30), green), "{:?}", middle(30, 30));
+    let top = shown(|v| v.object_fit(ObjectFit::Cover).object_position(0.5, 0.));
+    assert!(near(top(30, 10), red), "{:?}", top(30, 10));
+    let bottom = shown(|v| v.object_fit(ObjectFit::Cover).object_position(0.5, 1.));
+    assert!(near(bottom(30, 50), blue), "{:?}", bottom(30, 50));
+    // Uncropped: a picture smaller than its box, at its end.
+    let end = shown(|v| v.object_fit(ObjectFit::None).object_position(1., 0.));
+    assert!(near(end(50, 5), red), "{:?}", end(50, 5));
+    assert!(!near(end(5, 5), red), "nothing at the other side");
+}
+
+/// The report's first frame: a 300 by 420 card in a zoomed box, its tilt 26.3°
+/// and perspective 53.6, so its edge is 93 points toward an eye 53.6 away.
+/// Its parent's layer holds what can show, and the frame draws.
+#[test]
+fn a_tilt_past_the_eye_inside_a_zoomed_layer_draws() {
+    let _gpu_fixture = gpu_fixture();
+    let (w, h) = (800., 900.);
+    let mut gpu = GpuRenderer::new(w as u32, h as u32).unwrap();
+    let mut scene = Scene::new(w, h);
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+    let zoomed = scene.append(
+        scene.root(),
+        NodeKind::Container(Layout::Overlay),
+        fixed(w, h),
+    );
+    scene.set_zoom(zoomed, 0.76);
+    scene.set_isolated(zoomed, true);
+    let card = scene.append(
+        zoomed,
+        NodeKind::Rect(Color(200, 40, 40, 255)),
+        fixed(300., 420.),
+    );
+    scene.set_transform(card, Transform { x: 240., y: 240. });
+    scene.set_isolated(card, true);
+    let tilt = |degrees: f32, perspective: f32| LocalTransform {
+        rotate_x: degrees.to_radians(),
+        perspective,
+        ..LocalTransform::IDENTITY
+    };
+    scene.set_local_transform(card, tilt(26.3, 53.6));
+    let bounds = scene.layer_bounds(zoomed);
+    assert!(
+        bounds.width <= w / 0.76 && bounds.height <= h / 0.76,
+        "what can show, not everything: {bounds:?}"
+    );
+    let report = scene.flush();
+    gpu.render(&scene, &report.damage).unwrap();
+    assert_eq!(gpu.take_issues(), Vec::<String>::new());
+    // At its distance, it fits where it always did.
+    scene.set_local_transform(card, tilt(0.5, 900.));
+    let bounds = scene.layer_bounds(zoomed);
+    assert!(bounds.width <= w && bounds.height <= h, "{bounds:?}");
+    let report = scene.flush();
+    gpu.render(&scene, &report.damage).unwrap();
+}
+
+/// Past the budget or the texture size, a layer rasterizes coarser and shows:
+/// no issue, the budget doing its job, and devtools can find it.
+#[test]
+fn a_layer_past_its_budget_draws_coarser_and_raises_no_issue() {
+    let _gpu_fixture = gpu_fixture();
+    for (width, height) in [(12_000., 12_000.), (60_000., 40.)] {
+        let mut gpu = GpuRenderer::new(100, 100).unwrap();
+        let mut scene = Scene::new(100., 100.);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+        let layer = scene.append(
+            scene.root(),
+            NodeKind::Rect(Color(220, 30, 30, 255)),
+            fixed(width, height),
+        );
+        scene.set_isolated(layer, true);
+        scene.set_effects(
+            layer,
+            Effects {
+                opacity: 0.999,
+                ..Default::default()
+            },
+        );
+        let report = scene.flush();
+        gpu.render(&scene, &report.damage).unwrap();
+        assert_eq!(gpu.take_issues(), Vec::<String>::new());
+        assert_eq!(gpu.debug_cache_stats().layers_coarser, 1);
+        let pixels = gpu.readback().unwrap();
+        assert!(pixels[(10 * 100 + 10) * 4] > 200, "it shows");
+    }
+}
+
+/// Past 1024 layers, or the budget of them all, frames go on.
+#[test]
+fn layers_past_their_count_and_budget_all_draw() {
+    let _gpu_fixture = gpu_fixture();
+    let mut gpu = GpuRenderer::new(600, 600).unwrap();
+    let mut scene = Scene::new(600., 600.);
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+    for index in 0..1100 {
+        let side = if index < 8 { 2000. } else { 8. };
+        let layer = scene.append(
+            scene.root(),
+            NodeKind::Rect(Color(30, 200, 60, 255)),
+            fixed(side, side),
+        );
+        scene.set_isolated(layer, true);
+        scene.set_effects(
+            layer,
+            Effects {
+                opacity: 0.999,
+                ..Default::default()
+            },
+        );
+    }
+    let report = scene.flush();
+    gpu.render(&scene, &report.damage).unwrap();
+    assert_eq!(gpu.take_issues(), Vec::<String>::new());
+    assert!(gpu.debug_cache_stats().layers_coarser > 0);
+    assert!(gpu.readback().unwrap()[(300 * 600 + 300) * 4 + 1] > 150);
+}
+
+/// An image past the texture size or the budget at full size is drawn at
+/// the size it shows: nothing is left out, and nothing is said.
+#[test]
+fn images_too_large_for_a_texture_draw_at_the_size_they_show() {
+    use std::sync::Arc;
+    use zgx::image::ImageData;
+    let _gpu_fixture = gpu_fixture();
+    for (width, height) in [(5000, 4000), (40_000, 1)] {
+        let mut gpu = GpuRenderer::new(100, 100).unwrap();
+        let mut scene = Scene::new(100., 100.);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+        let pixels = vec![255; width * height * 4];
+        let image = Arc::new(ImageData::new(width as u32, height as u32, pixels).unwrap());
+        scene.append(
+            scene.root(),
+            NodeKind::Rect(Color(30, 60, 220, 255)),
+            fixed(100., 100.),
+        );
+        scene.append(scene.root(), NodeKind::Image(image), fixed(50., 50.));
+        let report = scene.flush();
+        gpu.render(&scene, &report.damage).unwrap();
+        assert!(gpu.take_issues().is_empty());
+        let pixels = gpu.readback().unwrap();
+        assert!(pixels[(25 * 100 + 25) * 4] > 200, "the image shows");
+        assert!(pixels[(75 * 100 + 75) * 4 + 2] > 200);
+    }
+}
+
+/// The 33rd shadow on a panel is left off, once said, and the frame draws.
+#[test]
+fn a_panel_past_32_shadows_draws_the_first_32() {
+    use zgx::{compose::prelude::*, widgets::Ui};
+    let _gpu_fixture = gpu_fixture();
+    let mut gpu = GpuRenderer::new(100, 100).unwrap();
+    let mut ui = Ui::new(100., 100.);
+    let shadow = BoxShadow {
+        color: Color(0, 0, 0, 40),
+        offset: Transform { x: 0., y: 2. },
+        blur_radius: 2.,
+        spread: 0.,
+    };
+    ui.mount(
+        div()
+            .size(40., 40.)
+            .bg(Color(255, 255, 255, 255))
+            .shadows(vec![shadow; 33]),
+    );
+    ui.prepare_frame();
+    let damage = ui.scene.borrow_mut().flush().damage;
+    gpu.render(&ui.scene.borrow(), &damage).unwrap();
+    let issues = gpu.take_issues();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(issues[0].contains("32 shadows"), "{issues:?}");
+}
+
+/// Where a tilted card shows and where it is hit are the same place: every
+/// point of the window, drawn against hit, at zoom 1 and 0.76, a sibling
+/// column beside it, under a scroll or not.
+#[test]
+fn a_tilted_card_is_hit_where_it_shows() {
+    let _gpu_fixture = gpu_fixture();
+    let (w, h) = (800usize, 600usize);
+    let tilt = LocalTransform {
+        rotate_x: 12f32.to_radians(),
+        rotate_y: (-12f32).to_radians(),
+        perspective: 900.,
+        ..LocalTransform::IDENTITY
+    };
+    for (zoom, scrolled) in [(1., 0.), (0.76, 0.), (1., 40.), (0.76, 40.)] {
+        let mut gpu = GpuRenderer::new(w as u32, h as u32).unwrap();
+        let mut scene = Scene::new(w as f32, h as f32);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+        let page = scene.append(
+            scene.root(),
+            NodeKind::Container(Layout::Overlay),
+            fixed(w as f32, h as f32),
+        );
+        scene.set_transform(page, Transform { x: 30., y: 20. });
+        scene.set_zoom(page, zoom);
+        if zoom != 1. {
+            scene.set_isolated(page, true);
+        }
+        let list = scene.append(
+            page,
+            NodeKind::Container(Layout::Overlay),
+            fixed(w as f32, h as f32),
+        );
+        scene.set_transform(
+            list,
+            Transform {
+                x: 0.,
+                y: -scrolled,
+            },
+        );
+        let card = scene.append(
+            list,
+            NodeKind::Rect(Color(220, 30, 30, 255)),
+            fixed(200., 240.),
+        );
+        scene.set_transform(card, Transform { x: 80., y: 100. });
+        scene.set_isolated(card, true);
+        scene.set_local_transform(card, tilt);
+        let next = scene.append(
+            list,
+            NodeKind::Rect(Color(30, 30, 220, 255)),
+            fixed(200., 240.),
+        );
+        scene.set_transform(next, Transform { x: 400., y: 100. });
+        let report = scene.flush();
+        gpu.render(&scene, &report.damage).unwrap();
+        let pixels = gpu.readback().unwrap();
+        let mut wrong = Vec::new();
+        for (x, y) in (0..h)
+            .step_by(6)
+            .flat_map(|y| (0..w).step_by(6).map(move |x| (x, y)))
+        {
+            let at = (y * w + x) * 4;
+            let (red, blue) = (pixels[at], pixels[at + 2]);
+            let hit = scene.hit_test_all(x as f32 + 0.5, y as f32 + 0.5);
+            // The edges' antialiasing says nothing.
+            if (40..200).contains(&red.max(blue)) {
+                continue;
+            }
+            if (red > 200) != hit.contains(&card) || (blue > 200) != hit.contains(&next) {
+                wrong.push((x, y, red, blue));
+            }
+        }
+        assert!(
+            wrong.len() <= 8,
+            "zoom {zoom}, scrolled {scrolled}: {} points differ: {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(8)]
+        );
+    }
+}
+
+/// A text's shadow paints its glyphs again, moved and in its colour, under
+/// them; without one, nothing does. Moved, it leaves no trail: its old place
+/// is damage.
+#[test]
+fn a_text_shadow_paints_under_its_glyphs_and_moves_without_a_trail() {
+    use zgx::{compose::prelude::*, widgets::Ui};
+    let _gpu_fixture = gpu_fixture();
+    let red = |p: &[u8]| p[0] > 180 && p[1] < 80 && p[2] < 80;
+    let draw = |shadow: bool| {
+        let (mut gpu, mut ui) = (GpuRenderer::new(200, 100).unwrap(), Ui::new(200., 100.));
+        let label = text("HHHH").text_size(40.).text_color(Color(0, 0, 0, 255));
+        let label = match shadow {
+            true => label.text_shadow(0., 30., 0., Color(230, 20, 20, 255)),
+            false => label,
+        };
+        ui.mount(
+            div()
+                .size(200., 100.)
+                .bg(Color(255, 255, 255, 255))
+                .child(label),
+        );
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        gpu.render(&ui.scene.borrow(), &damage).unwrap();
+        let pixels = gpu.readback().unwrap();
+        (pixels.chunks(4).filter(|p| red(p)).count(), ui)
+    };
+    assert_eq!(draw(false).0, 0, "no shadow, no red");
+    let (count, ui) = draw(true);
+    assert!(count > 200, "the shadow shows: {count} red pixels");
+    // Its glyphs reach at most 50 down; its shadow 30 below that.
+    let mut scene = ui.scene.borrow_mut();
+    let node = scene
+        .children(scene.root())
+        .first()
+        .and_then(|div| scene.children(*div).first().copied())
+        .unwrap();
+    scene.set_transform(node, Transform { x: 100., y: 0. });
+    let damage = scene.flush().damage;
+    assert!(
+        damage.iter().any(|d| d.x <= 10. && d.y + d.height >= 75.),
+        "its old shadow is damage: {damage:?}"
+    );
+}
+
+/// A blurred text shadow spreads past its glyphs, lighter, where a sharp
+/// one stops; drawn again it rasterizes nothing (its blurred glyphs and
+/// quads are kept), and a sharp shadow beside it still draws sharp. Both
+/// paint below and beside the text's box (40 points down from a box 48
+/// high), as CSS's do: a text is clipped to its box, its shadows aren't.
+#[test]
+fn a_blurred_text_shadow_spreads_softly_and_is_kept() {
+    use zgx::{compose::prelude::*, widgets::Ui};
+    let _gpu_fixture = gpu_fixture();
+    // Reddened, then fully red.
+    let tinted = |p: &[u8]| i32::from(p[0]) - i32::from(p[1]) > 24;
+    let red = |p: &[u8]| p[0] > 180 && p[1] < 80 && p[2] < 80;
+    let draw = |blur: f32, sharp_too: bool| {
+        let (mut gpu, mut ui) = (GpuRenderer::new(200, 120).unwrap(), Ui::new(200., 120.));
+        let red_shadow = zgx::scene::TextShadow {
+            offset: Transform { x: 0., y: 40. },
+            blur,
+            color: Color(230, 20, 20, 255),
+        };
+        let blue_sharp = zgx::scene::TextShadow {
+            offset: Transform { x: 100., y: 0. },
+            blur: 0.,
+            color: Color(20, 20, 230, 255),
+        };
+        let shadows: Vec<_> = if sharp_too {
+            vec![red_shadow, blue_sharp]
+        } else {
+            vec![red_shadow]
+        };
+        ui.mount(
+            div().size(200., 120.).bg(Color(255, 255, 255, 255)).child(
+                text("HH")
+                    .size(200., 48.)
+                    .text_size(40.)
+                    .text_color(Color(0, 0, 0, 255))
+                    .text_shadows(shadows),
+            ),
+        );
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        gpu.render(&ui.scene.borrow(), &damage).unwrap();
+        let pixels = gpu.readback().unwrap();
+        let counts = (
+            pixels.chunks(4).filter(|p| tinted(p)).count(),
+            pixels.chunks(4).filter(|p| red(p)).count(),
+            pixels.chunks(4).filter(|p| p[2] > 180 && p[0] < 80).count(),
+        );
+        // Again, whole: nothing rasterized, the same pixels.
+        let again = gpu
+            .render(&ui.scene.borrow(), &[Rect::new(0., 0., 200., 120.)])
+            .unwrap();
+        assert_eq!(again.glyph_uploads, 0, "kept");
+        assert_eq!(gpu.readback().unwrap(), pixels, "drawn the same");
+        counts
+    };
+    let (sharp_tint, sharp_red, _) = draw(0., false);
+    let (soft_tint, soft_red, _) = draw(3., false);
+    assert!(sharp_red > 200, "sharp: {sharp_red} red pixels");
+    assert!(
+        soft_tint > sharp_tint + 200,
+        "blurred, it reaches further: {soft_tint} tinted pixels, {sharp_tint} sharp"
+    );
+    assert!(
+        soft_red < sharp_red / 2,
+        "and is lighter: {soft_red} fully red, {sharp_red} sharp"
+    );
+    let (_, _, blue) = draw(3., true);
+    assert!(
+        blue > 200,
+        "a sharp shadow beside it draws: {blue} blue pixels"
+    );
+}
+
+/// A shadow reaches past its text's box; its glyphs don't. Under a parent
+/// that clips, truncated, clamped to a line, or cut at its box's width,
+/// a shadowed text draws its glyphs where it did without one, sharp shadow
+/// or blurred, and its shadow shows below its box (not past a parent's
+/// clip).
+#[test]
+fn a_shadowed_text_keeps_its_glyphs_clipped_where_they_were() {
+    use zgx::{compose::prelude::*, widgets::Ui};
+    let _gpu_fixture = gpu_fixture();
+    let dark = |p: &[u8]| p[0] < 100 && p[1] < 100 && p[2] < 100;
+    let tinted = |p: &[u8]| i32::from(p[0]) - i32::from(p[1]) > 24;
+    let long = "HHHH HHHH HHHH HHHH";
+    // Each case: its text, and whether a parent clips it (and its shadow)
+    // to 50 points high.
+    #[allow(clippy::type_complexity)]
+    let cases: [(&str, fn(View) -> View, bool); 4] = [
+        ("parent clip", |t| t, true),
+        ("truncate", |t| t.truncate(), false),
+        ("lines = 1", |t| t.line_clamp(1), false),
+        ("a word wider than its box", |t| t, false),
+    ];
+    for (case, style, parent_clips) in cases {
+        for blur in [0., 3.] {
+            let draw = |shadow: bool| {
+                let (mut gpu, mut ui) = (GpuRenderer::new(240, 160).unwrap(), Ui::new(240., 160.));
+                let word = case == "a word wider than its box";
+                let mut label = text(if word { "HHHHHHHHHH" } else { long })
+                    .size(if word { 100. } else { 120. }, 48.)
+                    .text_size(30.)
+                    .text_color(Color(0, 0, 0, 255));
+                if shadow {
+                    label = label.text_shadow(0., 60., blur, Color(230, 20, 20, 255));
+                }
+                let label = style(label);
+                let parent = div().size(240., if parent_clips { 50. } else { 160. });
+                let parent = if parent_clips {
+                    parent.overflow_hidden()
+                } else {
+                    parent
+                };
+                ui.mount(
+                    div()
+                        .size(240., 160.)
+                        .bg(Color(255, 255, 255, 255))
+                        .child(parent.child(label)),
+                );
+                ui.prepare_frame();
+                let damage = ui.scene.borrow_mut().flush().damage;
+                gpu.render(&ui.scene.borrow(), &damage).unwrap();
+                gpu.readback().unwrap()
+            };
+            let (plain, shadowed) = (draw(false), draw(true));
+            let glyphs = |pixels: &[u8]| pixels.chunks(4).map(dark).collect::<Vec<_>>();
+            assert_eq!(
+                glyphs(&shadowed),
+                glyphs(&plain),
+                "{case}, blur {blur}: its glyphs as they were"
+            );
+            assert!(glyphs(&plain).iter().any(|&d| d), "{case}: its glyphs show");
+            // Rows below its box (48 points) and below a clipping parent's (50).
+            let below = shadowed
+                .chunks(240 * 4)
+                .skip(52)
+                .flat_map(|row| row.chunks(4));
+            let reddened = below.filter(|p| tinted(p)).count();
+            match parent_clips {
+                true => assert_eq!(reddened, 0, "{case}, blur {blur}: not past its clip"),
+                false => assert!(
+                    reddened > 100,
+                    "{case}, blur {blur}: {reddened} shadow pixels below"
+                ),
+            }
+        }
+    }
+}
+
+/// The user's case: two large photos (4000 by 3000) shown as 300 by 420
+/// cards at 2x. Each texture holds its card's pixels, not its file's (48 MB
+/// each would pass the budget between them), both draw, and a card drawn
+/// larger (zoomed) is uploaded again, sharper; smaller, it keeps its own.
+#[test]
+fn large_photos_in_small_cards_hold_their_cards_pixels() {
+    use std::sync::Arc;
+    use zgx::image::ImageData;
+    let _gpu_fixture = gpu_fixture();
+    let (w, h) = (4000usize, 3000usize);
+    // Red `shade`, green across, blue down (each row of a blue made once:
+    // 12 million pixels one at a time took a second unoptimized).
+    let photo = |shade: u8| {
+        let mut rows: Vec<Option<Vec<u8>>> = vec![None; 256];
+        let mut pixels = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let blue = y * 255 / h;
+            let row = rows[blue].get_or_insert_with(|| {
+                (0..w)
+                    .flat_map(|x| [shade, (x * 255 / w) as u8, blue as u8, 255])
+                    .collect()
+            });
+            pixels.extend_from_slice(row);
+        }
+        Arc::new(ImageData::new(w as u32, h as u32, pixels).unwrap())
+    };
+    let mut gpu = GpuRenderer::new(1400, 1000).unwrap();
+    gpu.set_scale_factor(2.);
+    let mut scene = Scene::new(700., 500.);
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Row));
+    let card = |scene: &mut Scene, image| {
+        scene.append(scene.root(), NodeKind::Image(image), fixed(300., 420.))
+    };
+    let first = card(&mut scene, photo(200));
+    card(&mut scene, photo(40));
+    let report = scene.flush();
+    let stats = gpu.render(&scene, &report.damage).unwrap();
+    assert!(gpu.take_issues().is_empty(), "both drawn");
+    assert_eq!(stats.image_uploads, 2);
+    // Stretched into 600 by 840 device pixels: held at 1120 by 840, its
+    // shape kept (3.8 MB each, not 48: two at 48 pass the budget).
+    let held = gpu.debug_cache_stats().image_bytes;
+    assert_eq!(held, 2 * 1120 * 840 * 4, "{held}");
+    // Its card's red, top left: the photo, not a gap.
+    let pixels = gpu.readback().unwrap();
+    assert!(pixels[(20 * 1400 + 20) * 4..][..3].iter().any(|&c| c > 150));
+    // Drawn three times as large: uploaded again, larger (its layer
+    // rasterizes at the nearest √2 step, 2.83).
+    scene.set_local_transform(
+        first,
+        LocalTransform {
+            scale: (3., 3.),
+            ..LocalTransform::IDENTITY
+        },
+    );
+    scene.set_isolated(first, true);
+    let report = scene.flush();
+    let stats = gpu.render(&scene, &report.damage).unwrap();
+    assert_eq!(stats.image_uploads, 1, "the larger one alone");
+    let zoomed = gpu.debug_cache_stats().image_bytes - 1120 * 840 * 4;
+    assert!(
+        zoomed > 3 * 1120 * 840 * 4 && zoomed < 4000 * 3000 * 4,
+        "{zoomed}"
+    );
+    // Back down: kept as it is (no churn): one node alone draws it, so no
+    // mip levels either, nor an upload on a frame after.
+    scene.set_local_transform(first, LocalTransform::IDENTITY);
+    let report = scene.flush();
+    assert_eq!(gpu.render(&scene, &report.damage).unwrap().image_uploads, 0);
+    let whole = [Rect::new(0., 0., 700., 500.)];
+    assert_eq!(gpu.render(&scene, &whole).unwrap().image_uploads, 0);
+}
+
+/// One layer as large as a 2x window (2880 by 1800, 20.7 MB) is drawn at
+/// its scale, not coarser: a layer has no room of its own past what the
+/// budget leaves (it had 16 MiB, and warned of the 64 MiB budget alone).
+#[test]
+fn a_window_sized_layer_draws_at_its_scale() {
+    let _gpu_fixture = gpu_fixture();
+    let mut gpu = GpuRenderer::new(2880, 1800).unwrap();
+    gpu.set_scale_factor(2.);
+    let mut scene = Scene::new(1440., 900.);
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+    let layer = scene.append(
+        scene.root(),
+        NodeKind::Rect(Color(200, 30, 30, 255)),
+        fixed(1440., 900.),
+    );
+    scene.set_isolated(layer, true);
+    scene.set_effects(
+        layer,
+        Effects {
+            opacity: 0.999,
+            ..Default::default()
+        },
+    );
+    let report = scene.flush();
+    gpu.render(&scene, &report.damage).unwrap();
+    assert_eq!(gpu.take_issues(), Vec::<String>::new());
+    // Its texture: 2882 by 1802 with its border, rounded up to 64s.
+    assert_eq!(gpu.debug_cache_stats().layer_bytes, 2944 * 1856 * 4);
+    // Each layer is listed: its node, its pixels, its scale.
+    let mut report = zgx::memory::Report::default();
+    gpu.memory(&mut report);
+    let line = report
+        .lines
+        .iter()
+        .find(|line| line.area == "gpu layer")
+        .expect("listed");
+    assert!(
+        line.name
+            .starts_with(&format!("@{} 2882x1802 px at 2.00x", layer.number())),
+        "{}",
+        line.name
+    );
+    assert_eq!(line.bytes, Some(2944 * 1856 * 4));
+}
+
+#[test]
+fn reading_into_a_kept_buffer_reads_what_a_fresh_read_does() {
+    let _gpu = gpu_fixture();
+    let mut scene = Scene::new(64., 48.);
+    let root = scene.root();
+    scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+    // Red, green and blue a third each, and a translucent band over them:
+    // channels out of order, or alpha lost, would show.
+    for (i, fill) in [
+        Color(255, 0, 0, 255),
+        Color(0, 255, 0, 255),
+        Color(0, 0, 255, 255),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = scene.append(
+            root,
+            NodeKind::Panel {
+                layout: Layout::Overlay,
+                quad: QuadStyle {
+                    fill,
+                    ..Default::default()
+                },
+            },
+            fixed(21., 48.),
+        );
+        scene.set_transform(
+            id,
+            Transform {
+                x: i as f32 * 21.,
+                y: 0.,
+            },
+        );
+    }
+    let band = scene.append(
+        root,
+        NodeKind::Panel {
+            layout: Layout::Overlay,
+            quad: QuadStyle {
+                fill: Color(255, 255, 255, 128),
+                ..Default::default()
+            },
+        },
+        fixed(64., 8.),
+    );
+    scene.set_transform(band, Transform { x: 0., y: 20. });
+    scene.flush();
+    let mut gpu = GpuRenderer::new(64, 48).unwrap();
+    gpu.render(&scene, &[Rect::new(0., 0., 64., 48.)]).unwrap();
+    let fresh = gpu.readback().unwrap();
+    assert_eq!(&fresh[..4], &[255, 0, 0, 255], "RGBA, red first");
+    let green = (5 * 64 + 30) * 4;
+    assert_eq!(&fresh[green..green + 4], &[0, 255, 0, 255]);
+
+    // A kept read swaps red and blue on the GPU (a pass into an RGBA
+    // texture), a fresh one on the CPU: the same bytes either way.
+    let mut staging = zgx_gpu::Readback::default();
+    // Stale bytes of the right length, then of the wrong one: each read
+    // replaces them whole.
+    let mut kept = vec![0xAB; fresh.len()];
+    for _ in 0..2 {
+        gpu.readback_into(&mut kept, &mut staging).unwrap();
+        assert_eq!(kept, fresh);
+    }
+    let mut short = vec![7; 10];
+    gpu.readback_into(&mut short, &mut staging).unwrap();
+    assert_eq!(short, fresh);
+
+    // Another size: the kept pass and texture are made again for the new
+    // target, and read what a fresh read does.
+    gpu.resize(32, 24);
+    let mut small = Scene::new(32., 24.);
+    let small_root = small.root();
+    small.set_kind(small_root, NodeKind::Container(Layout::Overlay));
+    let dot = small.append(
+        small_root,
+        NodeKind::Panel {
+            layout: Layout::Overlay,
+            quad: QuadStyle {
+                fill: Color(10, 200, 90, 255),
+                ..Default::default()
+            },
+        },
+        fixed(8., 8.),
+    );
+    small.set_transform(dot, Transform { x: 4., y: 4. });
+    small.flush();
+    gpu.render(&small, &[Rect::new(0., 0., 32., 24.)]).unwrap();
+    let fresh = gpu.readback().unwrap();
+    assert_eq!(fresh.len(), 32 * 24 * 4);
+    gpu.readback_into(&mut kept, &mut staging).unwrap();
+    assert_eq!(kept, fresh);
+}
+
+/// A frame copied into a pixel buffer on the GPU holds the target's pixels
+/// (as readback reads them), and the pool lends no more than it may hold.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_frame_copied_into_a_pixel_buffer_holds_the_targets_pixels() {
+    let _gpu = gpu_fixture();
+    let mut scene = Scene::new(32., 16.);
+    let root = scene.root();
+    scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+    let half = scene.append(
+        root,
+        NodeKind::Panel {
+            layout: Layout::Overlay,
+            quad: QuadStyle {
+                fill: Color(20, 200, 60, 255),
+                ..Default::default()
+            },
+        },
+        fixed(16., 16.),
+    );
+    scene.set_transform(half, Transform { x: 16., y: 0. });
+    scene.flush();
+    let mut gpu = GpuRenderer::new(32, 16).unwrap();
+    gpu.render(&scene, &[Rect::new(0., 0., 32., 16.)]).unwrap();
+    let rgba = gpu.readback().unwrap();
+    let mut staging = zgx_gpu::SurfaceReadback::default();
+    let buffer = gpu.readback_surface(&mut staging).unwrap();
+    // The buffer's BGRA, row by row, as RGBA.
+    let read = buffer.to_rgba();
+    assert!(read == rgba, "the buffer differs from the target");
+    // At most four lent at once: a fifth is a buffer of its own, with the
+    // same pixels, and once one is let go the pool lends again.
+    let mut held = vec![buffer];
+    while held.len() < 4 {
+        held.push(gpu.readback_surface(&mut staging).unwrap());
+    }
+    assert_eq!(staging.unpooled(), 0, "the pool lent fewer than four");
+    let fifth = gpu.readback_surface(&mut staging).unwrap();
+    assert_eq!(staging.unpooled(), 1, "the pool lent a fifth");
+    assert!(fifth.to_rgba() == rgba, "a fifth buffer differs");
+    drop(fifth);
+    held.pop();
+    gpu.readback_surface(&mut staging).unwrap();
+    assert_eq!(staging.unpooled(), 1, "the pool didn't lend again");
+    // Bytes drawn on the CPU (a blurred frame) uploaded hold the same.
+    let uploaded = staging.upload(32, 16, &rgba).unwrap();
+    assert!(uploaded.to_rgba() == rgba, "uploaded bytes differ");
+}
+
+/// Stripes a pixel wide, white and black, under a frosted panel: a blur wide
+/// enough to average down by 8 (in two halves of four taps, blur.wgsl's
+/// `fs_reduce4`) draws their mean, as a narrower one averaging by 4 does,
+/// through Metal directly and through wgpu alike.
+#[test]
+fn a_wide_backdrop_blur_averages_down_by_eight_in_two_halves() {
+    let _gpu_fixture = gpu_fixture();
+    let frame = |radius: f32, direct: bool| {
+        let mut gpu = GpuRenderer::new(256, 128).unwrap();
+        gpu.set_direct_metal(direct);
+        gpu.set_scale_factor(2.);
+        let mut s = Scene::new(128., 64.);
+        s.set_kind(s.root(), NodeKind::Container(Layout::Overlay));
+        let row = s.append(s.root(), NodeKind::Container(Layout::Row), fixed(128., 64.));
+        for x in 0..256 {
+            let shade = if x % 2 == 0 { 255 } else { 0 };
+            s.append(
+                row,
+                NodeKind::Rect(Color(shade, shade, shade, 255)),
+                fixed(0.5, 64.),
+            );
+        }
+        let glass = s.append(
+            s.root(),
+            NodeKind::Rect(Color(0, 0, 0, 0)),
+            fixed(128., 64.),
+        );
+        s.set_effects(
+            glass,
+            Effects {
+                blur_radius: radius,
+                ..Default::default()
+            },
+        );
+        let d = s.flush().damage;
+        let stats = gpu.render(&s, &d).unwrap();
+        (stats, gpu.readback().unwrap())
+    };
+    let (narrow, _) = frame(2., true);
+    let (wide, pixels) = frame(12., true);
+    assert_eq!(wide.blur_passes, 3);
+    // The reduce by 8 in two halves: one render pass more than by 4.
+    assert_eq!(wide.render_passes, narrow.render_passes + 1);
+    // Away from the edges, every pixel the stripes' mean.
+    for y in 32..96 {
+        for x in 64..192 {
+            let at = (y * 256 + x) * 4;
+            for c in 0..3 {
+                let v = pixels[at + c];
+                assert!((127..=128).contains(&v), "({x}, {y}): {v}");
+            }
+        }
+    }
+    let (_, through_wgpu) = frame(12., false);
+    assert!(through_wgpu == pixels, "wgpu draws what Metal does");
+}
+
+/// A line of normal height at a device scale is as tall as Chrome lays it
+/// out there: its font's ascent, descent and gap each rounded to a whole
+/// device pixel. 12 px of Geist is 31 device pixels at 2x (Chrome's), not
+/// twice 1x's 16; what follows it starts there. At 1x nothing moves, and a
+/// scene given its scale after its text lays it out again.
+#[test]
+fn a_normal_line_at_a_device_scale_rounds_its_metrics_there() {
+    let _gpu_fixture = gpu_fixture();
+    use zgx::{compose::prelude::*, widgets::Ui};
+    const GEIST: &[u8] =
+        include_bytes!("../../zgx-desktop/examples/support/fonts/GeistVariable.ttf");
+    // The first device row of the blue box under a line of `size`, drawn
+    // at `scale`; the scale given before the text mounts, or after its
+    // first frame; the line a text's, or a rich paragraph's (whose runs
+    // hold fonts of their own).
+    let first_blue = |size: f32, scale: f32, before: bool, rich: bool| -> usize {
+        let (w, h) = ((80. * scale) as u32, (60. * scale) as u32);
+        let mut gpu = GpuRenderer::new(w, h).unwrap();
+        gpu.set_scale_factor(scale);
+        zgx_gpu::text::FontData::new(GEIST)
+            .unwrap()
+            .install(&mut gpu.text_system().borrow_mut());
+        let mut ui = Ui::new(80., 60.);
+        if before {
+            ui.scene.borrow_mut().set_pixel_scale(scale);
+        }
+        gpu.install_text(&mut ui.scene.borrow_mut());
+        ui.mount(
+            column()
+                .size(80., 60.)
+                .bg(rgb(0xffffff))
+                .child(if rich {
+                    rich_text()
+                        .child(text_span("Ag"))
+                        .font_family("Geist")
+                        .text_size(size)
+                        .text_color(rgb(0xffffff))
+                        .into()
+                } else {
+                    text("Ag")
+                        .font_family("Geist")
+                        .text_size(size)
+                        .text_color(rgb(0xffffff))
+                })
+                .child(div().w(10.).h(10.).bg(rgb(0x2563eb))),
+        );
+        let draw = |ui: &mut Ui, gpu: &mut GpuRenderer| {
+            ui.prepare_frame();
+            let damage = ui.scene.borrow_mut().flush().damage;
+            gpu.render(&ui.scene.borrow(), &damage).unwrap();
+        };
+        draw(&mut ui, &mut gpu);
+        if !before {
+            ui.scene.borrow_mut().set_pixel_scale(scale);
+            draw(&mut ui, &mut gpu);
+        }
+        let pixels = gpu.readback().unwrap();
+        let x = (5. * scale) as usize;
+        (0..h as usize)
+            .find(|y| {
+                let at = (y * w as usize + x) * 4;
+                pixels[at..at + 3] == [0x25, 0x63, 0xeb]
+            })
+            .expect("the blue box drawn")
+    };
+    for rich in [false, true] {
+        for before in [true, false] {
+            let at = |size, scale| first_blue(size, scale, before, rich);
+            let case = format!("rich {rich}, scale before mount {before}");
+            // Chrome's line boxes: 16 and 23 at 1x; 31, 47, 67 and 73 at
+            // 2x (26 px of Geist was 68, its text a device pixel low).
+            assert_eq!(at(12., 1.), 16, "12 at 1x, {case}");
+            assert_eq!(at(18., 1.), 23, "18 at 1x, {case}");
+            assert_eq!(at(12., 2.), 31, "12 at 2x, {case}");
+            assert_eq!(at(18., 2.), 47, "18 at 2x, {case}");
+            assert_eq!(at(26., 2.), 67, "26 at 2x, {case}");
+            assert_eq!(at(28., 2.), 73, "28 at 2x, {case}");
+            // 13 px rounds the same either way: 34.
+            assert_eq!(at(13., 2.), 34, "13 at 2x, {case}");
+        }
+    }
+}
+
+/// Opacity groups, as CSS's does: two overlapping opaque squares under
+/// opacity 0.5 show the top one alone where they overlap, at half, not the
+/// bottom one through it; two that touch only at a corner take their
+/// opacity each, with no layer. Through wgpu and through Metal directly.
+#[test]
+fn translucent_overlap_composites_as_a_group_and_apart_takes_no_layer() {
+    let _gpu_fixture = gpu_fixture();
+    let square = |left: f32, top: f32| Style {
+        absolute: true,
+        margin: Insets {
+            left,
+            top,
+            ..Insets::default()
+        },
+        ..fixed(30., 30.)
+    };
+    for direct in [true, false] {
+        let mut gpu = GpuRenderer::new(120, 60).unwrap();
+        gpu.set_direct_metal(direct);
+        let mut scene = Scene::new(120., 60.);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+        let mut groups = Vec::new();
+        for (left, second) in [(0., 15.), (60., 30.)] {
+            let group = scene.append(
+                scene.root(),
+                NodeKind::Container(Layout::Overlay),
+                square(left, 0.),
+            );
+            scene.append(group, NodeKind::Rect(Color(255, 0, 0, 255)), square(0., 0.));
+            scene.append(
+                group,
+                NodeKind::Rect(Color(0, 0, 255, 255)),
+                square(second, second),
+            );
+            scene.set_effects(
+                group,
+                Effects {
+                    opacity: 0.5,
+                    ..Default::default()
+                },
+            );
+            groups.push(group);
+        }
+        let d = scene.flush().damage;
+        let stats = gpu.render(&scene, &d).unwrap();
+        assert_eq!(stats.layer_repaints, 1, "the overlapping pair alone");
+        #[cfg(target_os = "macos")]
+        assert_eq!(gpu.debug_metal_frames() > 0, direct, "direct {direct}");
+        let p = gpu.readback().unwrap();
+        let at = |x, y| at_of(&p, x, y);
+        // Overlapping: blue at half alone, where each at half would leave
+        // red under it, [64, 0, 128, 191].
+        assert!(near(at(20, 20), &[0, 0, 128, 128]), "{:?}", at(20, 20));
+        assert!(near(at(5, 5), &[128, 0, 0, 128]), "{:?}", at(5, 5));
+        assert!(near(at(40, 40), &[0, 0, 128, 128]), "{:?}", at(40, 40));
+        // Apart: each at half, as before.
+        assert!(near(at(65, 5), &[128, 0, 0, 128]), "{:?}", at(65, 5));
+        assert!(near(at(95, 35), &[0, 0, 128, 128]), "{:?}", at(95, 35));
+        assert_eq!(at(95, 5), &[0, 0, 0, 0]);
+        // The same pixels as the group isolated by hand, and apart, as
+        // without a group.
+        let grouped = p.clone();
+        scene.set_isolated(groups[0], true);
+        let d = scene.flush().damage;
+        gpu.render(&scene, &d).unwrap();
+        assert_eq!(gpu.readback().unwrap(), grouped, "direct {direct}");
+        // Opaque again, the layer goes.
+        for group in &groups {
+            scene.set_isolated(*group, false);
+            scene.set_effects(*group, Effects::default());
+        }
+        let d = scene.flush().damage;
+        gpu.render(&scene, &d).unwrap();
+        assert_eq!(gpu.debug_cache_stats().layer_textures, 0);
+        assert!(near(
+            at_of(&gpu.readback().unwrap(), 20, 20),
+            &[0, 0, 255, 255]
+        ));
+    }
+}
+/// The pixel at (`x`, `y`) of a 120-wide readback.
+fn at_of(p: &[u8], x: usize, y: usize) -> &[u8] {
+    &p[(y * 120 + x) * 4..(y * 120 + x) * 4 + 4]
+}
+/// A field's line is its text's at the device scale (Chrome's rounding of a
+/// normal line there): its caret as tall, and the line centred from it.
+/// Given after the field draws, a new scale places it again.
+#[test]
+fn a_fields_line_is_its_texts_at_a_device_scale() {
+    let _gpu_fixture = gpu_fixture();
+    use zgx::{compose::prelude::*, widgets::Ui};
+    const GEIST: &[u8] =
+        include_bytes!("../../zgx-desktop/examples/support/fonts/GeistVariable.ttf");
+    // The caret's top and height, in device pixels, and the text's height.
+    let caret = |scale: f32, before: bool| -> (f32, f32, f32) {
+        let mut gpu = GpuRenderer::new((240. * scale) as u32, (56. * scale) as u32).unwrap();
+        gpu.set_scale_factor(scale);
+        zgx_gpu::text::FontData::new(GEIST)
+            .unwrap()
+            .install(&mut gpu.text_system().borrow_mut());
+        let mut ui = Ui::new(240., 56.);
+        if before {
+            ui.scene.borrow_mut().set_pixel_scale(scale);
+        }
+        gpu.install_text(&mut ui.scene.borrow_mut());
+        let handle = ui.mount(
+            column().size(240., 56.).child(
+                component(|cx| text_input("Name", cx.state("Retained views".to_string())))
+                    .absolute()
+                    .left(10.)
+                    .top(10.)
+                    .w(220.)
+                    .h(36.)
+                    .px(8.)
+                    .border(1.)
+                    .font_family("Geist")
+                    .text_size(16.)
+                    .id("field"),
+            ),
+        );
+        ui.prepare_frame();
+        let field = handle.find("field").expect("the field");
+        ui.input.focus(&ui.scene, Some(field));
+        if let Some(editor) = ui.focused_editor() {
+            editor.editor.borrow_mut().set_selection(14, 14);
+            editor.refresh();
+        }
+        ui.prepare_frame();
+        if !before {
+            ui.scene.borrow_mut().set_pixel_scale(scale);
+            ui.prepare_frame();
+        }
+        let editor = ui.focused_editor().expect("the field focused");
+        let s = ui.scene.borrow();
+        // Its text: the one text node in the field.
+        fn text_in(s: &Scene, id: NodeId) -> Option<NodeId> {
+            if matches!(s.kind(id), NodeKind::Text { .. }) {
+                return Some(id);
+            }
+            s.children(id).iter().find_map(|&child| text_in(s, child))
+        }
+        let text = text_in(&s, editor.node).expect("the field's text");
+        let (caret, text) = (s.bounds(editor.caret), s.bounds(text));
+        (caret.y * scale, caret.height * scale, text.height * scale)
+    };
+    // Chrome's lines of 16 px Geist: 21 device pixels at 1x, 26 at 1.25x,
+    // 31 at 1.5x, 36 at 1.75x and 41 at 2x (the field's was 21 points at
+    // each), centred in the field's 34 points from 11 down.
+    for before in [true, false] {
+        for (scale, height) in [(1., 21.), (1.25, 26.), (1.5, 31.), (1.75, 36.), (2., 41.)] {
+            let (_, tall, text) = caret(scale, before);
+            let case = format!("{scale}x, scale before mount {before}");
+            // Where the caret is drawn, its rect on device pixels as Blink
+            // snaps it, is `caret_place.rs`'s, against Chrome's rows.
+            assert!((tall - height).abs() < 1e-3, "caret height {tall}, {case}");
+            assert!((text - height).abs() < 1e-3, "text height {text}, {case}");
+        }
+    }
+}
+
+/// A line set as tall as its font's ascent and descent at 1x takes the
+/// leading Chrome gives it at a device scale: 22 px of Geist in a 28 px
+/// line is 44 and 13 device pixels in 56 at 2x, its baseline a pixel
+/// higher than a normal line's (which has no leading there).
+#[test]
+fn a_set_line_as_tall_as_its_font_at_1x_takes_its_leading_at_2x() {
+    let _gpu_fixture = gpu_fixture();
+    use zgx::{compose::prelude::*, widgets::Ui};
+    const GEIST: &[u8] =
+        include_bytes!("../../zgx-desktop/examples/support/fonts/GeistVariable.ttf");
+    let scale = 2.;
+    let (w, h) = (120 * 2, 40 * 2);
+    let mut gpu = GpuRenderer::new(w as u32, h as u32).unwrap();
+    gpu.set_scale_factor(scale);
+    zgx_gpu::text::FontData::new(GEIST)
+        .unwrap()
+        .install(&mut gpu.text_system().borrow_mut());
+    let mut ui = Ui::new(120., 40.);
+    ui.scene.borrow_mut().set_pixel_scale(scale);
+    gpu.install_text(&mut ui.scene.borrow_mut());
+    let figure = |set: bool| {
+        let line = text("H")
+            .font_family("Geist")
+            .text_size(22.)
+            .text_color(rgb(0x000000));
+        if set { line.line_height(28.) } else { line }
+    };
+    ui.mount(
+        row()
+            .size(120., 40.)
+            .bg(rgb(0xffffff))
+            .items_start()
+            .child(figure(true))
+            .child(div().w(20.).h(1.))
+            .child(figure(false)),
+    );
+    ui.prepare_frame();
+    let damage = ui.scene.borrow_mut().flush().damage;
+    gpu.render(&ui.scene.borrow(), &damage).unwrap();
+    let pixels = gpu.readback().unwrap();
+    // The last dark row of each "H": its baseline's.
+    let foot = |from: usize, to: usize| {
+        (0..h)
+            .filter(|y| {
+                (from..to).any(|x| {
+                    let at = (y * w + x) * 4;
+                    u32::from(pixels[at]) < 128
+                })
+            })
+            .max()
+            .expect("an H drawn")
+    };
+    let (set, normal) = (foot(0, 40), foot(80, 160));
+    assert_eq!(set + 1, normal, "the set line's H a device pixel higher");
+}
+/// A text whose place layout's float sums leave a hair short of a half
+/// device pixel (394.49997 for 394.5 at 1.75x, a table's row in a
+/// dashboard) is drawn where it is at the half: Chrome's LayoutUnit holds
+/// the half exactly and rounds it up, so its rows went a pixel higher.
+#[test]
+fn a_text_a_floats_error_short_of_a_half_pixel_rounds_as_the_half() {
+    let _gpu_fixture = gpu_fixture();
+    let scale = 1.75;
+    // 6 is 10.5 device pixels at 1.75x; the float before it 10.499999.
+    let render = |y: f32| {
+        let mut gpu = GpuRenderer::new(175, 70).unwrap();
+        gpu.set_scale_factor(scale);
+        let mut scene = Scene::new(100., 40.);
+        scene.set_pixel_scale(scale);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+        scene.append(
+            scene.root(),
+            NodeKind::Rect(Color(255, 255, 255, 255)),
+            fixed(100., 40.),
+        );
+        let text = scene.append(
+            scene.root(),
+            NodeKind::Text {
+                text: "Hxg".into(),
+                color: Color(0, 0, 0, 255),
+                font_size: 14.,
+            },
+            fixed(100., 24.),
+        );
+        scene.set_transform(text, Transform { x: 4., y });
+        scene.flush();
+        gpu.render(&scene, &[Rect::new(0., 0., 100., 40.)]).unwrap();
+        gpu.readback().unwrap()
+    };
+    let half = render(6.);
+    assert!(half.as_chunks::<4>().0.iter().any(|p| p[0] < 100));
+    let short = render(f32::from_bits(6f32.to_bits() - 1));
+    assert!(short == half, "a hair short of the half draws elsewhere");
+}
+
+/// A text's lines are rounded to device pixels once, with its box's place,
+/// as Chrome rounds a line's place on the page: 18 px lines at 1.25x are
+/// 22.5 device pixels apart, so a paragraph moved half a device pixel down
+/// draws its first line a pixel lower and its second where it was (zgx
+/// rounded the box and each line apart, and moved both).
+#[test]
+fn a_texts_lines_round_once_with_its_place() {
+    let _gpu_fixture = gpu_fixture();
+    use zgx::{compose::prelude::*, widgets::Ui};
+    const GEIST: &[u8] =
+        include_bytes!("../../zgx-desktop/examples/support/fonts/GeistVariable.ttf");
+    let scale = 1.25;
+    let (w, h) = (100, 75);
+    let tops = |down: f32| {
+        let mut gpu = GpuRenderer::new(w as u32, h as u32).unwrap();
+        gpu.set_scale_factor(scale);
+        zgx_gpu::text::FontData::new(GEIST)
+            .unwrap()
+            .install(&mut gpu.text_system().borrow_mut());
+        let mut ui = Ui::new(80., 60.);
+        ui.scene.borrow_mut().set_pixel_scale(scale);
+        gpu.install_text(&mut ui.scene.borrow_mut());
+        ui.mount(
+            column()
+                .size(80., 60.)
+                .bg(rgb(0xffffff))
+                .child(div().w(1.).h(4. + down))
+                .child(
+                    text("H\nH")
+                        .font_family("Geist")
+                        .text_size(14.)
+                        .line_height(18.)
+                        .text_color(rgb(0x000000)),
+                ),
+        );
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        gpu.render(&ui.scene.borrow(), &damage).unwrap();
+        let pixels = gpu.readback().unwrap();
+        let dark = |y: usize| (0..w).any(|x| pixels[(y * w + x) * 4] < 128);
+        // The top row of each line's "H".
+        let rows: Vec<usize> = (0..h)
+            .filter(|&y| dark(y) && (y == 0 || !dark(y - 1)))
+            .collect();
+        assert_eq!(rows.len(), 2, "two lines drawn at {down}: {rows:?}");
+        (rows[0], rows[1])
+    };
+    // 4 is 5 device pixels; 4.4, 5.5.
+    let (first, second) = tops(0.);
+    let (first_down, second_down) = tops(0.4);
+    assert_eq!(first_down, first + 1, "the first line a pixel lower");
+    assert_eq!(second_down, second, "the second line where it was");
 }

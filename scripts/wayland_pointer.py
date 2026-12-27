@@ -19,9 +19,9 @@ import time
 DISPLAY_SYNC, DISPLAY_GET_REGISTRY = 0, 1
 REGISTRY_BIND = 0
 MANAGER_CREATE = 0
-MOTION_ABSOLUTE, BUTTON, AXIS, FRAME, AXIS_SOURCE, AXIS_STOP = 1, 2, 3, 4, 5, 6
+MOTION_ABSOLUTE, BUTTON, AXIS, FRAME, AXIS_SOURCE, AXIS_STOP, AXIS_DISCRETE = 1, 2, 3, 4, 5, 6, 7
 BTN_LEFT = 0x110
-FINGER = 1
+WHEEL, FINGER = 0, 1
 VERTICAL, HORIZONTAL = 0, 1
 
 
@@ -103,23 +103,39 @@ class VirtualPointer:
         time.sleep(.05)
         self.button(False, button)
 
-    def swipe(self, dy=0., dx=0., frames=12, hz=120.):
+    def swipe(self, dy=0., dx=0., frames=12, hz=120., rest=0.):
         """Two fingers scrolling `dx`, `dy` (Wayland's sense: positive
-        scrolls down) each of `frames` frames, then lifting: axis stop."""
-        for _ in range(frames):
+        scrolls down) each of `frames` frames, then lifting: axis stop.
+        `rest` seconds still before the lift: lifted at rest, it doesn't
+        coast (a fling needs speed at the lift), so where it stops doesn't
+        depend on timing. Each event is stamped when it was due, as a
+        touchpad stamps its own: a loaded machine sends them late, not slower."""
+        start = time.monotonic()
+        due = lambda seconds: int((start + seconds) * 1000) & 0xFFFFFFFF
+        for frame in range(frames):
             self._send(self.pointer, AXIS_SOURCE, struct.pack("<I", FINGER))
             if dy:
-                self._send(self.pointer, AXIS, struct.pack("<II", self._now(), VERTICAL) + _fixed(dy))
+                self._send(self.pointer, AXIS, struct.pack("<II", due(frame / hz), VERTICAL) + _fixed(dy))
             if dx:
-                self._send(self.pointer, AXIS, struct.pack("<II", self._now(), HORIZONTAL) + _fixed(dx))
+                self._send(self.pointer, AXIS, struct.pack("<II", due(frame / hz), HORIZONTAL) + _fixed(dx))
             self._send(self.pointer, FRAME)
             time.sleep(1. / hz)
+        time.sleep(rest)
+        lifted = due(frames / hz + rest)
         # The lift: a stop on each axis that scrolled (wlroots holds every
         # axis event of a frame to one source).
         self._send(self.pointer, AXIS_SOURCE, struct.pack("<I", FINGER))
         for axis, moved in ((VERTICAL, dy), (HORIZONTAL, dx)):
             if moved:
-                self._send(self.pointer, AXIS_STOP, struct.pack("<II", self._now(), axis))
+                self._send(self.pointer, AXIS_STOP, struct.pack("<II", lifted, axis))
+        self._send(self.pointer, FRAME)
+
+    def wheel(self, axis=VERTICAL, notches=1):
+        """A mouse wheel turned `notches` (positive: down or right), as
+        libinput reports a notch: 15 degrees, one discrete step each."""
+        self._send(self.pointer, AXIS_SOURCE, struct.pack("<I", WHEEL))
+        self._send(self.pointer, AXIS_DISCRETE, struct.pack("<II", self._now(), axis) + _fixed(15. * notches)
+                   + struct.pack("<i", notches))
         self._send(self.pointer, FRAME)
 
     def close(self):

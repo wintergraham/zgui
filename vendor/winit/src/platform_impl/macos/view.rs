@@ -7,8 +7,8 @@ use objc2::rc::{Retained, WeakId};
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
-    NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
+    NSApplication, NSCursor, NSEvent, NSEventGestureAxis, NSEventPhase, NSEventType, NSResponder,
+    NSTextInputClient, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSCopying,
@@ -153,6 +153,24 @@ pub struct ViewState {
 
     /// The state of the `Option` as `Alt`.
     option_as_alt: Cell<OptionAsAlt>,
+
+    /// zgx patch: a swipe between pages, asked for or tracked.
+    swipe: Cell<Swipe>,
+}
+
+/// zgx patch: whether `firstRectForCharacterRange:` writes each place it is
+/// asked for to stderr (`ZGX_PRESENT_LOG`, zgx's presentation log).
+fn asked_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZGX_PRESENT_LOG").is_some_and(|v| v != "0"))
+}
+
+/// zgx patch: what an input method asks the view (`CLIENT` lines, as the IME
+/// survey's AppKit reference writes NSTextView's), under `ZGX_PRESENT_LOG`.
+fn client_log(line: impl FnOnce() -> String) {
+    if asked_log() {
+        eprintln!("CLIENT {}", line());
+    }
 }
 
 // zgx patch: the app's answers to the Services menu
@@ -170,6 +188,7 @@ fn selection_services() -> Option<std::rc::Rc<dyn crate::platform::macos::Select
     SELECTION_SERVICES.with(|cell| cell.borrow().clone())
 }
 
+<<<<<<< HEAD
 // zgx patch: the focused field's text for input methods
 // (`platform::macos::set_text_input_services`).
 thread_local! {
@@ -244,6 +263,36 @@ macro_rules! ime_trace {
             eprintln!("[ime] {}", format_args!($($arg)*));
         }
     };
+||||||| d919995ea
+=======
+// zgx patch: the app's answer to swipes between pages
+// (`platform::macos::set_navigation_swipes`).
+thread_local! {
+    static NAVIGATION_SWIPES: RefCell<Option<std::rc::Rc<dyn crate::platform::macos::NavigationSwipes>>> =
+        const { RefCell::new(None) };
+}
+pub(crate) fn set_navigation_swipes(
+    swipes: Option<std::rc::Rc<dyn crate::platform::macos::NavigationSwipes>>,
+) {
+    NAVIGATION_SWIPES.with(|cell| *cell.borrow_mut() = swipes);
+}
+fn navigation_swipes() -> Option<std::rc::Rc<dyn crate::platform::macos::NavigationSwipes>> {
+    NAVIGATION_SWIPES.try_with(|cell| cell.borrow().clone()).ok().flatten()
+}
+
+/// zgx patch: a two-finger swipe between pages over the view
+/// (`platform::macos::begin_navigation_swipe`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Swipe {
+    #[default]
+    None,
+    /// The app asked for one: the gesture's next scroll starts AppKit's
+    /// tracking of it.
+    Asked,
+    /// AppKit tracks it: the rest of the gesture (its momentum too) is the
+    /// swipe's, not scrolls.
+    Tracking,
+>>>>>>> v0.4.1
 }
 
 declare_class!(
@@ -356,6 +405,7 @@ declare_class!(
         fn marked_range(&self) -> NSRange {
             trace_scope!("markedRange");
             let length = self.ivars().marked_text.borrow().length();
+<<<<<<< HEAD
             // zgx patch: where the composition is in the field's text.
             if let Some(state) = (length > 0).then(|| self.text_input_state()).flatten() {
                 let start = utf16_len(&state.text, state.marked.map_or(state.selection.start, |m| m.start));
@@ -363,23 +413,47 @@ declare_class!(
             }
             if length > 0 {
                 NSRange::new(0, length)
+||||||| d919995ea
+            if length > 0 {
+                NSRange::new(0, length)
+=======
+            let range = if length > 0 {
+                // zgx patch: where the composition is in the field's text, as
+                // NSTextView answers (`SelectionServices::input_ranges`).
+                self.input_ranges()
+                    .and_then(|(_, marked)| marked)
+                    .map_or(NSRange::new(0, length), |r| NSRange::new(r.start, r.len()))
+>>>>>>> v0.4.1
             } else {
                 // Documented to return `{NSNotFound, 0}` if there is no marked range.
                 NSRange::new(NSNotFound as NSUInteger, 0)
-            }
+            };
+            client_log(|| format!("markedRange -> {} {}", range.location, range.length));
+            range
         }
 
         #[method(selectedRange)]
         fn selected_range(&self) -> NSRange {
             trace_scope!("selectedRange");
+<<<<<<< HEAD
             // zgx patch: the field's selection, so an input method knows the
             // text it edits (Korean composes into the syllable before it).
             if let Some(state) = self.text_input_state() {
                 ime_trace!("selectedRange {:?}", ns_range(&state.text, &state.selection));
                 return ns_range(&state.text, &state.selection);
             }
+||||||| d919995ea
+=======
+            // zgx patch: the field's selection, the caret in its composition
+            // while there is one, as NSTextView answers: an input method
+            // reads the text around it, and asks where its characters are.
+>>>>>>> v0.4.1
             // Documented to return `{NSNotFound, 0}` if there is no selection.
-            NSRange::new(NSNotFound as NSUInteger, 0)
+            let range = self.input_ranges().map_or(NSRange::new(NSNotFound as NSUInteger, 0), |(r, _)| {
+                NSRange::new(r.start, r.len())
+            });
+            client_log(|| format!("selectedRange -> {} {}", range.location, range.length));
+            range
         }
 
         #[method(setMarkedText:selectedRange:replacementRange:)]
@@ -389,8 +463,18 @@ declare_class!(
             selected_range: NSRange,
             _replacement_range: NSRange,
         ) {
-            // TODO: Use _replacement_range, requires changing the event to report surrounding text.
             trace_scope!("setMarkedText:selectedRange:replacementRange:");
+            // zgx patch: a composition over committed text (reconversion)
+            // stands in place of it: selected first, as the app's
+            // composition replaces its selection.
+            if self.ivars().marked_text.borrow().length() == 0
+                && _replacement_range.location != NSNotFound as NSUInteger
+            {
+                if let Some(services) = selection_services() {
+                    let range = _replacement_range.location.._replacement_range.end();
+                    services.select_input_range(self.input_window(), range);
+                }
+            }
 
             // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
             let (marked_text, string) = if string.is_kind_of::<NSAttributedString>() {
@@ -455,7 +539,21 @@ declare_class!(
                 Some((lowerbound_utf8, upperbound_utf8))
             };
 
+<<<<<<< HEAD
             ime_trace!("setMarkedText {:?} sel={:?} repl={:?}", string.to_string(), selected_range, _replacement_range);
+||||||| d919995ea
+=======
+            if asked_log() {
+                eprintln!(
+                    "IMECALL marked {:?} selected {} {} replacing {} {}",
+                    string.to_string(),
+                    selected_range.location,
+                    selected_range.length,
+                    _replacement_range.location,
+                    _replacement_range.length
+                );
+            }
+>>>>>>> v0.4.1
             // Send WindowEvent for updating marked text
             self.queue_event(WindowEvent::Ime(Ime::Preedit(string.to_string(), cursor_range)));
         }
@@ -463,6 +561,7 @@ declare_class!(
         #[method(unmarkText)]
         fn unmark_text(&self) {
             trace_scope!("unmarkText");
+<<<<<<< HEAD
             ime_trace!("unmarkText");
             // zgx patch: unmarking keeps the marked text, committed, as
             // AppKit's text views do (it was dropped).
@@ -472,6 +571,14 @@ declare_class!(
             )
             .string()
             .to_string();
+||||||| d919995ea
+            *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+=======
+            if asked_log() {
+                eprintln!("IMECALL unmark");
+            }
+            *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+>>>>>>> v0.4.1
 
             let input_context = self.inputContext().expect("input context");
             input_context.discardMarkedText();
@@ -491,6 +598,7 @@ declare_class!(
         #[method_id(validAttributesForMarkedText)]
         fn valid_attributes_for_marked_text(&self) -> Retained<NSArray<NSAttributedStringKey>> {
             trace_scope!("validAttributesForMarkedText");
+            client_log(|| "validAttributesForMarkedText".into());
             NSArray::new()
         }
 
@@ -501,6 +609,7 @@ declare_class!(
             _actual_range: *mut NSRange,
         ) -> Option<Retained<NSAttributedString>> {
             trace_scope!("attributedSubstringForProposedRange:actualRange:");
+<<<<<<< HEAD
             ime_trace!("attributedSubstring {_range:?}");
             // zgx patch: the field's text, as an input method reads it to
             // compose with what is before the caret.
@@ -511,14 +620,40 @@ declare_class!(
                     unsafe { *_actual_range = ns_range(&state.text, &range) };
                 }
                 NSAttributedString::from_nsstring(&NSString::from_str(&state.text[range]))
+||||||| d919995ea
+            None
+=======
+            // zgx patch: the field's text there, as NSTextView answers. Nil
+            // (winit's answer) and Pinyin asked where its characters were
+            // at a composition's first key only.
+            let text = (_range.location != NSNotFound as NSUInteger)
+                .then(|| selection_services())
+                .flatten()
+                .and_then(|s| {
+                    s.input_text(self.input_window(), _range.location.._range.location.saturating_add(_range.length))
+                });
+            client_log(|| format!("attributedSubstring {} {} -> {:?}", _range.location, _range.length, text.as_ref().map(|(t, _)| t)));
+            text.map(|(text, actual)| {
+                if !_actual_range.is_null() {
+                    unsafe { *_actual_range = NSRange::new(actual.start, actual.len()) };
+                }
+                NSAttributedString::from_nsstring(&NSString::from_str(&text))
+>>>>>>> v0.4.1
             })
         }
 
         #[method(characterIndexForPoint:)]
         fn character_index_for_point(&self, _point: NSPoint) -> NSUInteger {
             trace_scope!("characterIndexForPoint:");
+<<<<<<< HEAD
             // zgx patch: not known here; AppKit's answer for that.
             NSNotFound as NSUInteger
+||||||| d919995ea
+            0
+=======
+            client_log(|| "characterIndex -> 0".into());
+            0
+>>>>>>> v0.4.1
         }
 
         #[method(firstRectForCharacterRange:actualRange:)]
@@ -528,6 +663,7 @@ declare_class!(
             _actual_range: *mut NSRange,
         ) -> NSRect {
             trace_scope!("firstRectForCharacterRange:actualRange:");
+<<<<<<< HEAD
             // zgx patch: the area is the composition's (or the caret's) whole.
             if !_actual_range.is_null() {
                 // SAFETY: AppKit passes a valid pointer or null.
@@ -537,14 +673,57 @@ declare_class!(
                 self.ivars().ime_position.get(),
                 self.ivars().ime_size.get()
             );
+||||||| d919995ea
+            let rect = NSRect::new(
+                self.ivars().ime_position.get(),
+                self.ivars().ime_size.get()
+            );
+=======
+            // zgx patch: the range asked, where the field shows it (a range
+            // of its text, `selectedRange`'s and `markedRange`'s), as
+            // NSTextView answers; the IME cursor area otherwise.
+            let window = self.input_window();
+            let asked = (_range.location != NSNotFound as NSUInteger)
+                .then(|| _range.location.._range.location.saturating_add(_range.length));
+            let area = asked.clone().and_then(|range| {
+                selection_services().and_then(|s| s.input_area(window, range))
+            });
+            let rect = match area {
+                Some((x, y, width, height)) => {
+                    if !_actual_range.is_null() {
+                        unsafe { *_actual_range = _range };
+                    }
+                    NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+                }
+                None => NSRect::new(
+                    self.ivars().ime_position.get(),
+                    self.ivars().ime_size.get()
+                ),
+            };
+>>>>>>> v0.4.1
             // Return value is expected to be in screen coordinates, so we need a conversion here
-            self.window()
-                .convertRectToScreen(self.convertRect_toView(rect, None))
+            let rect = self.window()
+                .convertRectToScreen(self.convertRect_toView(rect, None));
+            // zgx patch: each place an input method asks for, as the IME
+            // survey's AppKit reference writes NSTextView's
+            // (`scripts/macos_ime_survey.py`), under `ZGX_PRESENT_LOG`.
+            if asked_log() {
+                eprintln!(
+                    "FIRSTRECT asked {} {} actual {} rect {} {} {} {}",
+                    _range.location,
+                    _range.length,
+                    if area.is_some() { format!("{} {}", _range.location, _range.length) } else { "- -".into() },
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height
+                );
+            }
+            rect
         }
 
         #[method(insertText:replacementRange:)]
         fn insert_text(&self, string: &NSObject, _replacement_range: NSRange) {
-            // TODO: Use _replacement_range, requires changing the event to report surrounding text.
             trace_scope!("insertText:replacementRange:");
 
             // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
@@ -561,6 +740,7 @@ declare_class!(
             let is_control = string.chars().next().is_some_and(|c| c.is_control());
             ime_trace!("insertText {string:?} repl={_replacement_range:?} marked={} state={:?}", unsafe { self.hasMarkedText() }, self.ivars().ime_state.get());
 
+<<<<<<< HEAD
             let marked = unsafe { self.hasMarkedText() };
             if is_control {
                 return;
@@ -575,6 +755,32 @@ declare_class!(
                 self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
                 self.queue_event(WindowEvent::Ime(Ime::Replace(range, string)));
                 self.ivars().ime_took_key.set(self.ivars().key_text.borrow().is_some());
+||||||| d919995ea
+=======
+            if asked_log() {
+                eprintln!(
+                    "IMECALL insert {:?} marked {} enabled {} replacing {} {}",
+                    string,
+                    unsafe { self.hasMarkedText() },
+                    self.is_ime_enabled(),
+                    _replacement_range.location,
+                    _replacement_range.length
+                );
+            }
+            // zgx patch: with nothing composed, text in place of committed
+            // text (Pinyin's punctuation correcting the character before
+            // the caret) goes there, through the app; as a commit, the key
+            // types nothing of its own.
+            if !unsafe { self.hasMarkedText() }
+                && _replacement_range.location != NSNotFound as NSUInteger
+                && !is_control
+                && selection_services().is_some_and(|s| {
+                    let range = _replacement_range.location.._replacement_range.end();
+                    s.replace_input_range(self.input_window(), range, &string)
+                })
+            {
+                self.ivars().ime_state.set(ImeState::Committed);
+>>>>>>> v0.4.1
                 return;
             }
             // Commit only if we have marked text.
@@ -613,9 +819,21 @@ declare_class!(
         // Basically, we're sent this message whenever a keyboard event that doesn't generate a "human
         // readable" character happens, i.e. newlines, tabs, and Ctrl+C.
         #[method(doCommandBySelector:)]
-        fn do_command_by_selector(&self, _command: Sel) {
+        fn do_command_by_selector(&self, command: Sel) {
             trace_scope!("doCommandBySelector:");
+<<<<<<< HEAD
             ime_trace!("doCommandBySelector {_command:?} state={:?}", self.ivars().ime_state.get());
+||||||| d919995ea
+=======
+            // zgx patch: a command a view inside this one did not perform (a
+            // web page's key that its page did not use) goes on up the
+            // responder chain, as NSResponder's does: WebKit finds the key
+            // unhandled where the chain ends, and hands it to the menus.
+            if !self.is_first_responder() {
+                let _: () = unsafe { objc2::msg_send![super(self), doCommandBySelector: command] };
+                return;
+            }
+>>>>>>> v0.4.1
             // We shouldn't forward any character from just committed text, since we'll end up sending
             // it twice with some IMEs like Korean one. We'll also always send `Enter` in that case,
             // which is not desired given it was used to confirm IME input.
@@ -715,6 +933,22 @@ declare_class!(
         #[method(keyDown:)]
         fn key_down(&self, event: &NSEvent) {
             trace_scope!("keyDown:");
+            // zgx patch: a key a view inside this one passed up the responder
+            // chain unhandled (a page's, as WebKit re-sends it) is the app's
+            // to use as a shortcut: no input method, no text.
+            if !self.is_first_responder() {
+                let event = replace_event(event, self.option_as_alt());
+                self.update_modifiers(&event, false);
+                let mut key_event = create_key_event(&event, true, unsafe { event.isARepeat() });
+                key_event.text = None;
+                key_event.platform_specific.text_with_all_modifiers = None;
+                self.queue_event(WindowEvent::KeyboardInput {
+                    device_id: DEVICE_ID,
+                    event: key_event,
+                    is_synthetic: false,
+                });
+                return;
+            }
             {
                 let mut prev_input_source = self.ivars().input_source.borrow_mut();
                 let current_input_source = self.current_input_source();
@@ -844,9 +1078,17 @@ declare_class!(
             let mtm = MainThreadMarker::from(self);
             trace_scope!("cancelOperation:");
 
-            let event = NSApplication::sharedApplication(mtm)
-                .currentEvent()
-                .expect("could not find current event");
+            // zgx patch: `cancelOperation:` can arrive without a current event
+            // or with a non-key current event (e.g. WebKit asynchronously
+            // replaying a saved command via `_web_superDoCommandBySelector:` ->
+            // `doCommandBySelector:`), where calling `isARepeat` / `keyCode` /
+            // `characters` throws `NSInternalInconsistencyException` and aborts.
+            let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else {
+                return;
+            };
+            if unsafe { event.r#type() } != NSEventType::KeyDown {
+                return;
+            }
 
             self.update_modifiers(&event, false);
             let event = create_key_event(&event, true, unsafe { event.isARepeat() });
@@ -954,6 +1196,11 @@ declare_class!(
         fn scroll_wheel(&self, event: &NSEvent) {
             trace_scope!("scrollWheel:");
 
+            // zgx patch: a swipe between pages takes its gesture's scrolls.
+            if self.navigation_swipe(event) {
+                return;
+            }
+
             self.mouse_motion(event);
 
             let delta = {
@@ -989,6 +1236,31 @@ declare_class!(
                 delta,
                 phase,
             });
+        }
+
+        // zgx patch: a three-finger swipe (the system set to swipe between
+        // pages so) goes back or forward at once; with no app answer, or
+        // vertically, up the responder chain as before.
+        #[method(swipeWithEvent:)]
+        fn swipe_with_event(&self, event: &NSEvent) {
+            trace_scope!("swipeWithEvent:");
+
+            let delta = unsafe { event.deltaX() };
+            match navigation_swipes() {
+                Some(swipes) if delta != 0.0 => {
+                    let (x, y) = self.event_point(event);
+                    // Positive is to the right: back, as Safari goes.
+                    swipes.swiped(self.public_window_id(), x, y, delta > 0.0);
+                }
+                _ => unsafe { objc2::msg_send![super(self), swipeWithEvent: event] },
+            }
+        }
+
+        // zgx patch: horizontal scrolls are a swipe's to track while the app
+        // takes swipes between pages.
+        #[method(wantsScrollEventsForSwipeTrackingOnAxis:)]
+        fn wants_scroll_events_for_swipe_tracking(&self, axis: NSEventGestureAxis) -> bool {
+            axis == NSEventGestureAxis::Horizontal && navigation_swipes().is_some()
         }
 
         #[method(magnifyWithEvent:)]
@@ -1102,6 +1374,7 @@ impl WinitView {
             accepts_first_mouse,
             _ns_window: WeakId::new(&window.retain()),
             option_as_alt: Cell::new(option_as_alt),
+            swipe: Cell::new(Swipe::None),
         });
         let this: Retained<Self> = unsafe { msg_send_id![super(this), init] };
 
@@ -1130,8 +1403,25 @@ impl WinitView {
         self.ivars()._ns_window.load().expect("view to have a window")
     }
 
+    /// zgx patch: the window, for the app's answers to an input method.
+    fn input_window(&self) -> crate::window::WindowId {
+        crate::window::WindowId(self.window().id())
+    }
+
+    /// zgx patch: the focused field's selection and composition in its text
+    /// (`SelectionServices::input_ranges`).
+    fn input_ranges(&self) -> Option<(std::ops::Range<usize>, Option<std::ops::Range<usize>>)> {
+        selection_services().and_then(|s| s.input_ranges(self.input_window()))
+    }
+
     fn queue_event(&self, event: WindowEvent) {
         self.ivars().app_delegate.maybe_queue_window_event(self.window().id(), event);
+    }
+
+    /// zgx patch: whether this view, rather than a view inside it, has the
+    /// window's keyboard focus.
+    fn is_first_responder(&self) -> bool {
+        self.window().firstResponder().is_some_and(|responder| *responder == ***self)
     }
 
     fn scale_factor(&self) -> f64 {
@@ -1235,6 +1525,7 @@ impl WinitView {
         self.ivars().ime_position.set(position);
         self.ivars().ime_size.set(size);
         let input_context = self.inputContext().expect("input context");
+        client_log(|| "invalidate from set_ime_cursor_area".into());
         input_context.invalidateCharacterCoordinates();
     }
 
@@ -1252,6 +1543,102 @@ impl WinitView {
 
     pub(super) fn option_as_alt(&self) -> OptionAsAlt {
         self.ivars().option_as_alt.get()
+    }
+
+    /// zgx patch: the window's id as the app knows it.
+    fn public_window_id(&self) -> crate::window::WindowId {
+        crate::window::WindowId(self.window().id())
+    }
+
+    /// zgx patch: where `event` is, in physical pixels in the view (as
+    /// `CursorMoved`'s positions are).
+    fn event_point(&self, event: &NSEvent) -> (f64, f64) {
+        let view_point = self.convertPoint_fromView(unsafe { event.locationInWindow() }, None);
+        let point = LogicalPosition::new(view_point.x, view_point.y)
+            .to_physical::<f64>(self.scale_factor());
+        (point.x, point.y)
+    }
+
+    /// zgx patch: the gesture scrolling over the view swipes between pages
+    /// from its next scroll (`platform::macos::begin_navigation_swipe`).
+    pub(super) fn begin_navigation_swipe(&self) {
+        if self.ivars().swipe.get() == Swipe::None && navigation_swipes().is_some() {
+            self.ivars().swipe.set(Swipe::Asked);
+        }
+    }
+
+    /// zgx patch: whether `event` is a swipe between pages', not a scroll:
+    /// the one AppKit's tracking starts from, or one after it in the
+    /// gesture. A request no gesture took is forgotten as its gesture ends.
+    fn navigation_swipe(&self, event: &NSEvent) -> bool {
+        let (phase, momentum) = unsafe { (event.phase(), event.momentumPhase()) };
+        match self.ivars().swipe.get() {
+            Swipe::None => false,
+            Swipe::Asked => {
+                self.ivars().swipe.set(Swipe::None);
+                // The fingers still down on the gesture asked for, and the
+                // system set to swipe between pages with them.
+                if phase != NSEventPhase::Changed
+                    || momentum != NSEventPhase::None
+                    || !unsafe { NSEvent::isSwipeTrackingFromScrollEventsEnabled() }
+                {
+                    return false;
+                }
+                self.track_navigation_swipe(event);
+                self.ivars().swipe.set(Swipe::Tracking);
+                // The app's scroll gesture ends here.
+                self.queue_event(WindowEvent::MouseWheel {
+                    device_id: DEVICE_ID,
+                    delta: MouseScrollDelta::PixelDelta(Default::default()),
+                    phase: TouchPhase::Ended,
+                });
+                true
+            }
+            Swipe::Tracking => {
+                // A new touch, or a mouse's wheel (no phases), is the
+                // swipe's no more.
+                let ended = phase.intersects(NSEventPhase::Began | NSEventPhase::MayBegin)
+                    || (phase == NSEventPhase::None && momentum == NSEventPhase::None);
+                if ended {
+                    self.ivars().swipe.set(Swipe::None);
+                }
+                !ended
+            }
+        }
+    }
+
+    /// zgx patch: AppKit tracks the swipe from `event`, the gesture's: as
+    /// elastic as Safari's, locked to the way it started, given up if the
+    /// fingers bring it back. One the fingers carry through goes back
+    /// (to the right) or forward.
+    fn track_navigation_swipe(&self, event: &NSEvent) {
+        use objc2::runtime::Bool;
+        use objc2_app_kit::NSEventSwipeTrackingOptions as Options;
+        use objc2_foundation::CGFloat;
+        let window = self.public_window_id();
+        let (x, y) = self.event_point(event);
+        // The way it went: it is locked to that, and ends where the
+        // fingers lift.
+        let way = Cell::new(0.0);
+        let handler = block2::RcBlock::new(
+            move |amount: CGFloat, phase: NSEventPhase, _complete: Bool, _stop: ptr::NonNull<Bool>| {
+                if amount != 0.0 {
+                    way.set(amount);
+                }
+                if phase == NSEventPhase::Ended && way.get() != 0.0 {
+                    if let Some(swipes) = navigation_swipes() {
+                        swipes.swiped(window, x, y, way.get() > 0.0);
+                    }
+                }
+            },
+        );
+        let options = Options::NSEventSwipeTrackingLockDirection
+            | Options::NSEventSwipeTrackingClampGestureAmount;
+        unsafe {
+            event.trackSwipeEventWithOptions_dampenAmountThresholdMin_max_usingHandler(
+                options, -1.0, 1.0, &handler,
+            )
+        };
     }
 
     /// Update modifiers if `event` has something different
@@ -1453,26 +1840,27 @@ fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEven
         && !ev_mods.super_key();
 
     if ignore_alt_characters {
-        let ns_chars = unsafe {
-            event.charactersIgnoringModifiers().expect("expected characters to be non-null")
-        };
-
-        unsafe {
-            NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                event.r#type(),
-                event.locationInWindow(),
-                event.modifierFlags(),
-                event.timestamp(),
-                event.windowNumber(),
-                None,
-                &ns_chars,
-                &ns_chars,
-                event.isARepeat(),
-                event.keyCode(),
-            )
-            .unwrap()
+        if let Some(ns_chars) = unsafe { event.charactersIgnoringModifiers() } {
+            let event_type = unsafe { event.r#type() };
+            let is_repeat =
+                if event_type == NSEventType::KeyDown { unsafe { event.isARepeat() } } else { false };
+            if let Some(replaced) = unsafe {
+                NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    event_type,
+                    event.locationInWindow(),
+                    event.modifierFlags(),
+                    event.timestamp(),
+                    event.windowNumber(),
+                    None,
+                    &ns_chars,
+                    &ns_chars,
+                    is_repeat,
+                    event.keyCode(),
+                )
+            } {
+                return replaced;
+            }
         }
-    } else {
-        event.copy()
     }
+    event.copy()
 }

@@ -18,6 +18,7 @@ use std::sync::Arc;
 /// A style property a token can set. Padding and margin carry the sides
 /// (top 1, right 2, bottom 4, left 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Field {
     /// The background colour, `Styled::bg`.
     Background,
@@ -52,6 +53,8 @@ pub enum Field {
     InsetShadow,
     /// `Styled::outline_color`.
     OutlineColor,
+    /// `Styled::outline_inner`'s colour.
+    OutlineInnerColor,
     /// The opacity, `Styled::opacity`; 1 when the value is not a number.
     Opacity,
     /// Backdrop blur (frosted glass).
@@ -60,6 +63,24 @@ pub enum Field {
     Width,
     /// The height, `Styled::h`.
     Height,
+    /// The room between columns, `Styled::gap_x`.
+    #[doc(hidden)]
+    GapX,
+    /// The room between rows, `Styled::gap_y`.
+    #[doc(hidden)]
+    GapY,
+    /// The least width, `Styled::min_w`.
+    #[doc(hidden)]
+    MinWidth,
+    /// The most width, `Styled::max_w`.
+    #[doc(hidden)]
+    MaxWidth,
+    /// The least height, `Styled::min_h`.
+    #[doc(hidden)]
+    MinHeight,
+    /// The most height, `Styled::max_h`.
+    #[doc(hidden)]
+    MaxHeight,
     /// One of a shader fill's four parameters (a colour, as 0 to 1).
     ShaderParam(u8),
 }
@@ -130,10 +151,20 @@ themed!(FontFamily:
     tokens FontToken, TokenId);
 themed!(BoxShadow: BoxShadow => |s| s; tokens ShadowToken, TokenId);
 
-/// The token bindings of one `Styles`: each field's token, and for a colour
-/// mid-way to another (an animation between theme colours), the blend.
+/// The token bindings of one `Styles`: each field's token, for a colour
+/// mid-way to another (an animation between theme colours) the blend, and
+/// for the radius the corners literals keep (`Corner` bits; 0: none, the
+/// token rounds every corner). The last fits the tuple's padding.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Bindings(pub(crate) Vec<(Field, TokenId, Option<Mix>)>);
+pub(crate) struct Bindings(pub(crate) Vec<(Field, TokenId, Option<Mix>, u8)>);
+
+/// A corner's bit in a radius binding's kept corners (`bind_corners`).
+pub(crate) mod corner {
+    pub(crate) const TOP_LEFT: u8 = 1;
+    pub(crate) const TOP_RIGHT: u8 = 2;
+    pub(crate) const BOTTOM_RIGHT: u8 = 4;
+    pub(crate) const BOTTOM_LEFT: u8 = 8;
+}
 
 /// A token's colour `t` of the way to `to` (a colour or another token).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -149,7 +180,7 @@ pub(crate) fn unbind(styles: &mut Styles, field: Field) {
     };
     let sides = field.sides();
     let bindings = Arc::make_mut(bindings);
-    bindings.0.retain_mut(|(bound, _, _)| {
+    bindings.0.retain_mut(|(bound, _, _, _)| {
         if !bound.same(field) {
             return true;
         }
@@ -176,7 +207,7 @@ pub(crate) fn bind_mix(
     t: f32,
 ) {
     bind_in(styles, field, from);
-    if let Some((_, _, mix)) = styles
+    if let Some((_, _, mix, _)) = styles
         .fields_mut(crate::style::bit::TOKENS)
         .tokens
         .as_mut()
@@ -246,8 +277,62 @@ pub(crate) fn rebind(styles: &mut Styles, field: Field, token: Option<TokenId>) 
                 .get_or_insert_with(Default::default),
         )
         .0
-        .push((field, token, None));
+        .push((field, token, None, 0));
     }
+}
+/// Round the corners `kept` leaves out by `token`, and the kept ones as
+/// `corners` has them (`Styled::rounded_token_except`): a token radius that
+/// single corners refine. The token's corners hold 0 until it resolves.
+pub(crate) fn bind_corners(
+    styles: &mut Styles,
+    token: TokenId,
+    corners: crate::decoration::Corners,
+    kept: u8,
+) {
+    let placed = with_corners(corners, kept, 0.);
+    styles.fields_mut(crate::style::bit::CORNERS).corners = Some(Some(placed));
+    rebind(styles, Field::Radius, Some(token));
+    if let Some(binding) = styles
+        .fields_mut(crate::style::bit::TOKENS)
+        .tokens
+        .as_mut()
+        .and_then(|b| Arc::make_mut(b).0.last_mut())
+    {
+        binding.3 = kept;
+    }
+}
+/// `corners` with every corner but the `kept` ones `radius`.
+fn with_corners(
+    mut corners: crate::decoration::Corners,
+    kept: u8,
+    radius: f32,
+) -> crate::decoration::Corners {
+    use corner::*;
+    for (bit, at) in [
+        (TOP_LEFT, &mut corners.top_left),
+        (TOP_RIGHT, &mut corners.top_right),
+        (BOTTOM_RIGHT, &mut corners.bottom_right),
+        (BOTTOM_LEFT, &mut corners.bottom_left),
+    ] {
+        if kept & bit == 0 {
+            *at = radius;
+        }
+    }
+    corners
+}
+/// A binding's value written into `field`: the radius's to the corners
+/// literals don't keep, any other through its setter (`apply`).
+fn resolve_one(styles: &mut Styles, field: Field, value: &TokenValue, kept: u8) {
+    if field == Field::Radius
+        && kept != 0
+        && let Some(Some(corners)) = styles.corners
+    {
+        let radius = value.number().unwrap_or(0.);
+        styles.fields_mut(crate::style::bit::CORNERS).corners =
+            Some(Some(with_corners(corners, kept, radius)));
+        return;
+    }
+    apply(styles, field, value);
 }
 /// Write `value` into `field` through its setter (which drops any binding
 /// for it; resolution takes the bindings out first).
@@ -295,8 +380,28 @@ pub(crate) fn apply(styles: &mut Styles, field: Field, value: &TokenValue) {
                 s.ml(v);
             }
         }
+        // The gap alone: `gap_x` and `gap_y` given beside it refine it, as
+        // CSS's `column-gap` and `row-gap` do `gap`, whenever it resolves.
         Field::Gap => {
-            s.gap(number());
+            s.fields_mut(crate::style::bit::GAP).gap = Some(number()).into();
+        }
+        Field::GapX => {
+            s.gap_x(number());
+        }
+        Field::GapY => {
+            s.gap_y(number());
+        }
+        Field::MinWidth => {
+            s.min_w(number());
+        }
+        Field::MaxWidth => {
+            s.max_w(number());
+        }
+        Field::MinHeight => {
+            s.min_h(number());
+        }
+        Field::MaxHeight => {
+            s.max_h(number());
         }
         Field::TextSize => {
             s.text_size(number());
@@ -328,6 +433,9 @@ pub(crate) fn apply(styles: &mut Styles, field: Field, value: &TokenValue) {
         Field::OutlineColor => {
             s.outline_color(color());
         }
+        Field::OutlineInnerColor => {
+            s.outline_inner_color(color());
+        }
         Field::Opacity => {
             s.opacity(value.number().unwrap_or(1.));
         }
@@ -343,7 +451,8 @@ pub(crate) fn apply(styles: &mut Styles, field: Field, value: &TokenValue) {
         Field::ShaderParam(slot) => {
             if let Some(c) = value.color() {
                 let rare = s.rare_mut();
-                let uniforms = rare.shader_uniforms.get_or_insert_with(Default::default);
+                let uniforms = (rare.cold.get_or_insert_default().shader_uniforms)
+                    .get_or_insert_with(Default::default);
                 uniforms.params[(slot & 3) as usize] = [
                     c.0 as f32 / 255.,
                     c.1 as f32 / 255.,
@@ -376,10 +485,14 @@ pub(crate) fn resolve(styles: &mut Styles, scope: &ThemeScope) {
     let Some(bindings) = styles.fields_mut(crate::style::bit::TOKENS).tokens.take() else {
         return;
     };
-    for (field, token, mix) in &bindings.0 {
-        apply(styles, *field, &value(scope, *token, *mix));
+    for (field, token, mix, kept) in &bindings.0 {
+        resolve_one(styles, *field, &value(scope, *token, *mix), *kept);
     }
     styles.fields_mut(crate::style::bit::TOKENS).tokens = Some(bindings);
+}
+/// `styles`' layout options, if it has any.
+fn options(styles: &Styles) -> Option<&crate::layout::LayoutOptions> {
+    styles.layout_options.as_deref()
 }
 /// Which sides of padding or margin (or, for other fields, whether) `styles`
 /// sets `field`.
@@ -406,11 +519,30 @@ fn sets(styles: &Styles, field: Field) -> u8 {
         Field::FontFamily => all(styles.font_family.is_some()),
         Field::Shadow => all(styles.rare().shadow.is_some() || styles.rare().shadows.is_some()),
         Field::InsetShadow => all(styles.rare().inset_shadows.is_some()),
-        Field::OutlineColor => all(styles.rare().outline.is_some()),
+        Field::OutlineColor => all(match styles.rare().outline {
+            Some(Some((_, color))) => color != crate::style::OUTLINE_COLOR_UNSET,
+            Some(None) => true,
+            None => false,
+        }),
+        Field::OutlineInnerColor => all(styles
+            .rare()
+            .cold
+            .as_ref()
+            .is_some_and(|cold| cold.outline_inner.is_some())),
         Field::Opacity => all(styles.opacity.is_some()),
         Field::Blur => all(styles.overflow().blur.is_some()),
         Field::Width => all(styles.width.is_some() || styles.width_percent.is_some()),
         Field::Height => all(styles.height.is_some() || styles.height_percent.is_some()),
+        Field::GapX => all(options(styles).is_some_and(|o| o.gap_x.is_some())),
+        Field::GapY => all(options(styles).is_some_and(|o| o.gap_y.is_some())),
+        Field::MinWidth => all(styles.rare().min_width.is_some()
+            || options(styles).is_some_and(|o| o.min_width.is_some())),
+        Field::MaxWidth => all(styles.rare().max_width.is_some()
+            || options(styles).is_some_and(|o| o.max_width.is_some())),
+        Field::MinHeight => all(styles.rare().min_height.is_some()
+            || options(styles).is_some_and(|o| o.min_height.is_some())),
+        Field::MaxHeight => all(styles.rare().max_height.is_some()
+            || options(styles).is_some_and(|o| o.max_height.is_some())),
         // Set alongside the uniforms it lands in; nothing replaces it.
         Field::ShaderParam(_) => 0,
     }
@@ -421,7 +553,7 @@ pub(crate) fn merge(target: &mut Styles, other: &Styles) {
     if target.tokens.is_some() {
         let mut replaced = Vec::new();
         if let Some(bindings) = &target.tokens {
-            for (field, _, _) in &bindings.0 {
+            for (field, _, _, _) in &bindings.0 {
                 let mask = sets(other, *field) & field.sides();
                 if mask != 0 {
                     replaced.push(field.with_sides(mask));
@@ -483,7 +615,7 @@ impl StyleTheme {
         if !self.themed {
             return false;
         }
-        let epoch = self.scope.epoch() as u32;
+        let epoch = self.scope.revision() as u32;
         if epoch != self.epoch {
             self.epoch = epoch;
             self.fresh = 0;
@@ -503,9 +635,9 @@ impl StyleTheme {
             return false;
         };
         let stale = self.fresh & (1 << slot) == 0;
-        for (field, token, mix) in &bindings.0 {
+        for (field, token, mix, kept) in &bindings.0 {
             if stale {
-                apply(patch, *field, &value(&self.scope, *token, *mix));
+                resolve_one(patch, *field, &value(&self.scope, *token, *mix), *kept);
             } else {
                 self.scope.track(*token);
                 if let Some(Mix {
@@ -552,7 +684,7 @@ mod tests {
         let s = Styles::new().p(tok::SPACE_3).px(4.);
         assert_eq!(
             s.tokens.as_ref().unwrap().0,
-            vec![(Field::Padding(5), tok::SPACE_3.0, None)]
+            vec![(Field::Padding(5), tok::SPACE_3.0, None, 0)]
         );
         let s = Styles::new().bg(tok::ACCENT).bg(Color(1, 2, 3, 255));
         assert!(s.tokens.is_none());
@@ -561,14 +693,51 @@ mod tests {
         base.merge(&Styles::new().bg(Color(9, 9, 9, 255)));
         assert_eq!(
             base.tokens.as_ref().unwrap().0,
-            vec![(Field::Radius, tok::RADIUS_MD.0, None)]
+            vec![(Field::Radius, tok::RADIUS_MD.0, None, 0)]
         );
         let mut base = Styles::new().bg(Color(9, 9, 9, 255));
         base.merge(&Styles::new().bg(tok::ACCENT));
         assert_eq!(
             base.tokens.as_ref().unwrap().0,
-            vec![(Field::Background, tok::ACCENT.0, None)]
+            vec![(Field::Background, tok::ACCENT.0, None, 0)]
         );
+    }
+    #[test]
+    fn a_bindings_kept_corners_take_no_room() {
+        assert_eq!(
+            std::mem::size_of::<(Field, TokenId, Option<Mix>, u8)>(),
+            std::mem::size_of::<(Field, TokenId, Option<Mix>)>()
+        );
+    }
+    #[test]
+    fn a_token_radius_rounds_the_corners_literals_leave_each_time_it_resolves() {
+        use crate::decoration::Corners;
+        let runtime = crate::reactive::Runtime::new();
+        let themes = Themes::of(&runtime);
+        let radius = themes
+            .root()
+            .get(TokenId::from(tok::RADIUS_MD))
+            .number()
+            .unwrap();
+        let top = Corners {
+            top_left: 1.,
+            top_right: 2.,
+            ..Corners::all(0.)
+        };
+        let mut s = Styles::new()
+            .rounded(4.)
+            .rounded_token_except(tok::RADIUS_MD, top, 3);
+        for _ in 0..2 {
+            resolve(&mut s, themes.root());
+            let c = s.corners.unwrap().unwrap();
+            assert_eq!(
+                [c.top_left, c.top_right, c.bottom_right, c.bottom_left],
+                [1., 2., radius, radius]
+            );
+        }
+        // Corners written whole replace the token radius.
+        let s = s.rounded_corners(Corners::all(7.));
+        assert!(s.tokens.is_none());
     }
     #[test]
     fn bindings_resolve_from_the_scope() {

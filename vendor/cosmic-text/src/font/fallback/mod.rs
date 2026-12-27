@@ -74,6 +74,14 @@ pub trait Fallback: Send + Sync {
 
     /// Fallbacks to use per script
     fn script_fallback(&self, script: Script, locale: &str) -> &[&'static str];
+
+    /// zgx patch: whether a common fallback family is taken at its nearest
+    /// weight when it lacks the weight asked for, before the next family is
+    /// looked at: family before weight, as fontconfig sorts faces (and CSS
+    /// matches them). By default only a face of the weight asked for is.
+    fn common_at_any_weight(&self) -> bool {
+        false
+    }
 }
 
 /// zgx patch: which Han forms a locale reads ("ja", "ko", "zh-HK", "zh-TW", else "zh-CN"), from a whole tag: the
@@ -230,7 +238,12 @@ pub struct Fallbacks {
     forbidden_fallback_range: Range<usize>,
     // PERF: Consider using NoHashHasher since Script is just an integer
     script_fallback_ranges: HashMap<Script, Range<usize>>,
+    /// zgx: Han's fallbacks in simplified, traditional and Hong Kong
+    /// Chinese (`FontFeatures::HAN` 4 to 6), whatever the locale.
+    chinese: [Range<usize>; 3],
     locale: String,
+    /// zgx: `Fallback::common_at_any_weight`.
+    common_at_any_weight: bool,
 }
 
 impl Fallbacks {
@@ -255,6 +268,11 @@ impl Fallbacks {
         lists.extend_from_slice(forbidden_fallback);
         let forbidden_fallback_range = new_range(&lists);
 
+        let chinese = ["zh-CN", "zh-TW", "zh-HK"].map(|chinese| {
+            lists.extend_from_slice(fallbacks.script_fallback(Script::Han, chinese));
+            new_range(&lists)
+        });
+
         let mut script_fallback_ranges =
             HashMap::with_capacity_and_hasher(scripts.len(), BuildHasher::default());
         for &script in scripts {
@@ -270,7 +288,9 @@ impl Fallbacks {
             common_fallback_range,
             forbidden_fallback_range,
             script_fallback_ranges,
+            chinese,
             locale,
+            common_at_any_weight: fallbacks.common_at_any_weight(),
         }
     }
 
@@ -308,6 +328,13 @@ impl Fallbacks {
             .get(&script)
             .map_or(&[], |range| &self.lists[range.clone()])
     }
+
+    /// zgx: the fallbacks for Han characters said to be in Chinese
+    /// (`FontFeatures::HAN` 4 to 6, `han`): that Chinese's.
+    fn chinese_fallback(&self, han: u32) -> Option<&[&'static str]> {
+        let range = self.chinese.get(han.checked_sub(4)? as usize)?;
+        Some(&self.lists[range.clone()])
+    }
 }
 
 pub use platform::PlatformFallback;
@@ -326,6 +353,14 @@ pub struct MonospaceFallbackInfo {
     codepoint_non_matches: Option<usize>,
     font_weight: u16,
     id: fontdb::ID,
+}
+
+/// zgx patch: where a fallback search stopped (`FontFallbackIter::place`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SearchPlace {
+    script_i: (usize, usize),
+    common_i: usize,
+    other_i: usize,
 }
 
 #[derive(Debug)]
@@ -351,6 +386,20 @@ pub struct FontFallbackIter<'a> {
     ideal_weight: fontdb::Weight,
     /// zgx: the optical size fonts are instanced at (0: their default).
     optical: u16,
+    /// zgx: the size the platform's fallback is asked for faces at
+    /// (`Attrs::platform_size`; `optical` unless set).
+    #[cfg(target_os = "macos")]
+    platform_size: u16,
+    /// zgx: where the last stage stands for this word: 0 not looked at,
+    /// 1 looking at every face, 2 or more giving the faces it found before
+    /// for the word's characters (`FontSystem::scanned`), the next being
+    /// the `last - 2`th. One word, not a list: every word's search is made
+    /// and moved, and few reach the last stage.
+    last: u32,
+    /// zgx: whether the search has a first font for the word, given or
+    /// known (`pass_default`, `pass_to`): only then does a word of Latin and
+    /// common characters ask the platform (`platform_waits`).
+    given: bool,
 }
 
 impl<'a> FontFallbackIter<'a> {
@@ -370,10 +419,21 @@ impl<'a> FontFallbackIter<'a> {
         // zgx patch: the family index every `face_contains_family` reads.
         font_system.ensure_family_index();
         font_system.monospace_fallbacks_buffer.clear();
+<<<<<<< HEAD
         let family_fallbacks = default_families
             .first()
             .map(|family| crate::font::family_fallbacks(font_system.db().family_name(*family)))
             .unwrap_or_default();
+||||||| d919995ea
+=======
+        // zgx: the platform's stage starts again (`next_platform`); its
+        // place is kept with it, so a search without one (every platform
+        // but macOS) is the iterator it was.
+        #[cfg(feature = "std")]
+        if let Some(platform) = &mut font_system.platform {
+            platform.next = 0;
+        }
+>>>>>>> v0.4.1
         Self {
             font_system,
             font_match_keys,
@@ -391,13 +451,27 @@ impl<'a> FontFallbackIter<'a> {
             end: false,
             ideal_weight,
             optical,
+            #[cfg(target_os = "macos")]
+            platform_size: optical,
+            last: 0,
+            given: false,
         }
     }
+
+    /// zgx: the platform's fallback asked for faces at `size` (pixels; 0:
+    /// the default), the text's size on the device (`Attrs::platform_size`).
+    #[cfg(target_os = "macos")]
+    pub fn platform_size(mut self, size: u16) -> Self {
+        self.platform_size = size;
+        self
+    }
+
 
     /// zgx patch: whether the font `next` gave first was its default
     /// family's face (no monospace, script or other fallback looked at).
     pub(crate) fn gave_default(&self) -> bool {
         self.default_i == 1
+            && self.platform_next() == 0
             && self.script_i == (0, 0)
             && self.common_i == 0
             && self.other_i == 0
@@ -406,6 +480,7 @@ impl<'a> FontFallbackIter<'a> {
             && !self.end
     }
 
+<<<<<<< HEAD
     /// zgx patch: CJK text falls back to `region`'s faces (`cjk_region`),
     /// before any script's: one family for all of a run's Han, kana,
     /// Hangul and CJK symbols, in the face of each family nearest the
@@ -434,12 +509,194 @@ impl<'a> FontFallbackIter<'a> {
         faces.sort_by_key(|(rank, _)| *rank);
         self.cjk_faces = faces.into_iter().map(|(_, id)| id).collect();
         self.cjk_i = 0;
+||||||| d919995ea
+=======
+    /// zgx patch: whether `font`, which `next` gave first, is its default
+    /// family's face. Monospace without a face of its own gives the
+    /// fixed-width face with most of the word's characters instead, which
+    /// depends on the word.
+    pub(crate) fn is_default_face(&self, font: &Font) -> bool {
+        self.default_i == 1
+            && self
+                .default_font_match_key()
+                .is_some_and(|key| key.id == font.id())
+>>>>>>> v0.4.1
     }
 
     /// zgx patch: as `next` leaves it after giving its default family's
     /// face (`gave_default`), that face known already.
     pub(crate) fn pass_default(&mut self) {
         self.default_i = 1;
+        self.given = true;
+    }
+
+    /// zgx patch: where the search stands, its default family passed, for
+    /// `pass_to`. It looks at a word's characters only for monospace: a
+    /// family with no face of its own finds the same fallback for every run
+    /// of the same scripts, and walked every installed face to do so per word.
+    pub(crate) fn place(&self) -> SearchPlace {
+        SearchPlace {
+            script_i: self.script_i,
+            common_i: self.common_i,
+            other_i: self.other_i,
+        }
+    }
+
+    /// zgx patch: as `next` leaves it after giving the font found at `place`.
+    pub(crate) fn pass_to(&mut self, place: SearchPlace) {
+        // Every default family passed: the search went on from there.
+        self.default_i = self.default_families.len();
+        self.given = true;
+        self.script_i = place.script_i;
+        self.common_i = place.common_i;
+        self.other_i = place.other_i;
+    }
+
+    /// zgx patch: whether the search gave its font with its default
+    /// families passed (a named family and, on Windows, Arial after it:
+    /// `shape_run`) and none left to look at: one `pass_to` can come back to.
+    pub(crate) fn past_default(&self) -> bool {
+        self.default_i == self.default_families.len() && !self.end
+    }
+
+    /// zgx patch: `FontSystem::first_fallback` for the run's scripts, which
+    /// stands for this word unless the platform's fallback has faces for its
+    /// characters (those go by the characters, not the scripts).
+    pub(crate) fn first_fallback(
+        &mut self,
+        attrs: &crate::Attrs<'_>,
+        scripts: &[Script],
+    ) -> Option<(Arc<Font>, SearchPlace)> {
+        if !self.platform_waits() && self.has_platform() && self.platform_has_faces() {
+            return None;
+        }
+        self.font_system.first_fallback(attrs, scripts)
+    }
+
+    /// zgx patch: `FontSystem::keep_first_fallback`, unless the platform's
+    /// fallback has faces for this word's characters (`first_fallback`).
+    pub(crate) fn keep_first_fallback(
+        &mut self,
+        attrs: &crate::Attrs<'_>,
+        scripts: &[Script],
+        font: &Arc<Font>,
+        place: SearchPlace,
+    ) {
+        if !self.platform_waits() && self.has_platform() && self.platform_has_faces() {
+            return;
+        }
+        self.font_system.keep_first_fallback(attrs, scripts, font, place);
+    }
+
+    /// zgx: whether the platform's stage waits for the word's first font: in
+    /// a word of Latin and common characters alone (no `scripts`), whose
+    /// family has no face of its own, the platform's face for one of them
+    /// (Core Text's for `…`) took the whole word, which drew apart from the
+    /// words beside it. That first font is the search's, as theirs; the
+    /// platform's are for what it lacks, character by character.
+    #[inline]
+    fn platform_waits(&self) -> bool {
+        self.scripts.is_empty()
+    }
+
+    /// zgx: whether a platform fallback is installed: only then its stage
+    /// runs (`next_platform`).
+    #[inline]
+    fn has_platform(&self) -> bool {
+        #[cfg(feature = "std")]
+        return self.font_system.platform.is_some();
+        #[cfg(not(feature = "std"))]
+        return false;
+    }
+
+    /// zgx: how many of the platform's faces for this word's characters
+    /// the search has given (`Platform::next`).
+    #[inline]
+    fn platform_next(&self) -> usize {
+        #[cfg(feature = "std")]
+        return self.font_system.platform.as_ref().map_or(0, |platform| platform.next);
+        #[cfg(not(feature = "std"))]
+        return 0;
+    }
+
+    /// zgx: whether the platform's fallback has a face for any of this
+    /// word's characters. Out of line: only with a platform fallback.
+    #[cold]
+    #[inline(never)]
+    fn platform_has_faces(&mut self) -> bool {
+        self.platform_face(0).is_some()
+    }
+
+    /// zgx: the platform's next face for this word's characters, past the
+    /// ones given. Out of line: only with a platform fallback (`platform`).
+    #[cold]
+    #[inline(never)]
+    fn next_platform(&mut self) -> Option<Arc<Font>> {
+        while let Some((id, wght)) = self.platform_face(self.platform_next()) {
+            #[cfg(feature = "std")]
+            if let Some(platform) = &mut self.font_system.platform {
+                platform.next += 1;
+            }
+            let weight = fontdb::Weight(wght);
+            if let Some(font) = self.font_system.get_font_at(id, weight, self.optical) {
+                return Some(font);
+            }
+        }
+        None
+    }
+
+    /// zgx: the `n`th distinct face the platform's fallback gives this
+    /// word's characters, in their order, and the weight to instance it at
+    /// (`FontSystem::platform_face`).
+    #[cfg(feature = "std")]
+    fn platform_face(&mut self, n: usize) -> Option<(fontdb::ID, u16)> {
+        self.font_system.platform.as_ref()?;
+        #[cfg(not(target_os = "macos"))]
+        let (weight, size) = (self.ideal_weight.0, self.optical);
+        #[cfg(target_os = "macos")]
+        let (weight, size) = (self.ideal_weight.0, self.platform_size);
+        // The run's own face, which the platform's search starts from
+        // (`PlatformFallbackFn`): the one its family's query picked, first;
+        // none for a family not installed (whose first key is any face).
+        let base = (self.font_match_keys.first())
+            .filter(|key| key.query)
+            .map(|key| key.id);
+        let mut seen: Vec<fontdb::ID> = Vec::new();
+        // (ASCII the run's face holds: it is asked only for what the faces
+        // before it lack, as Chrome asks it.)
+        for c in self.word.chars().filter(|c| !c.is_whitespace() && !c.is_ascii()) {
+            let said = self.font_system.shape_buffer.said;
+            let Some((id, wght)) = self.font_system.platform_face(c, weight, size, base, said) else {
+                continue;
+            };
+            if seen.contains(&id) {
+                continue;
+            }
+            if seen.len() == n {
+                return Some((id, wght));
+            }
+            seen.push(id);
+        }
+        None
+    }
+    #[cfg(not(feature = "std"))]
+    fn platform_face(&mut self, _n: usize) -> Option<(fontdb::ID, u16)> {
+        None
+    }
+
+    /// zgx: the `n`th distinct face the last stage found for this word's
+    /// characters, in their order (`FontSystem::scanned`).
+    fn known_face(&self, n: usize) -> Option<fontdb::ID> {
+        let found = |c: char| self.font_system.scanned.get(&c).copied().flatten();
+        let chars = || self.word.chars().filter(|c| !c.is_whitespace());
+        chars()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let id = found(c)?;
+                // Its first character holding it: each face once.
+                chars().take(i).all(|earlier| found(earlier) != Some(id)).then_some(id)
+            })
+            .nth(n)
     }
 
     pub fn check_missing(&self, word: &str) {
@@ -509,12 +766,36 @@ impl<'a> FontFallbackIter<'a> {
     fn default_font_match_key(&self) -> Option<&FontMatchKey> {
         let default_family = self.default_families[self.default_i - 1];
         let default_family_name = self.font_system.db().family_name(default_family);
+<<<<<<< HEAD
         let faces = self.family_faces(default_family_name);
+||||||| d919995ea
+=======
+        let in_family = |m_key: &&FontMatchKey| self.face_contains_family(m_key.id, default_family_name);
+>>>>>>> v0.4.1
 
         self.font_match_keys
             .iter()
             .filter(|m_key| m_key.font_weight_diff == 0 || m_key.variable_weight_match)
+<<<<<<< HEAD
             .find(|m_key| faces.contains(&m_key.id))
+||||||| d919995ea
+            .find(|m_key| self.face_contains_family(m_key.id, default_family_name))
+=======
+            .find(in_family)
+            // zgx patch: a family without the weight asked for (a Medium of
+            // a family that has Regular and Bold alone) draws in the face
+            // fontdb's query picks for it, as CSS's font matching does,
+            // rather than in another family that has that weight. The keys
+            // hold the query's face first (`get_font_matches`, marked
+            // `query`): where fontdb found none (the family isn't installed),
+            // nothing more is looked at.
+            .or_else(|| {
+                self.font_match_keys
+                    .first()
+                    .filter(|m_key| m_key.query)
+                    .filter(in_family)
+            })
+>>>>>>> v0.4.1
     }
 
     fn next_item(&mut self, fallbacks: &Fallbacks) -> Option<<Self as Iterator>::Item> {
@@ -542,7 +823,7 @@ impl<'a> FontFallbackIter<'a> {
             macro_rules! mk_mono_fallback_info {
                 ($m_key:expr) => {{
                     let supported_cp_count_opt =
-                        self.font_system.get_font_supported_codepoints_in_word(
+                        self.font_system.family_face_covers_in_word(
                             $m_key.id,
                             self.ideal_weight,
                             self.word,
@@ -562,19 +843,21 @@ impl<'a> FontFallbackIter<'a> {
             }
 
             match (is_mono, default_font_match_key.as_ref()) {
+                // zgx: the next family of the list, if any (Windows' CSS
+                // sans-serif after a named family: `shape_run`).
                 (false, None) => {
                     missing_warn!(
                         "No default font match for {:?} at weight {}",
                         self.default_families[self.default_i - 1],
                         self.ideal_weight.0,
                     );
-                    break 'DEF_FAM;
+                    continue 'DEF_FAM;
                 }
                 (false, Some(m_key)) => {
                     if let Some(font) = self.font_system.get_font_at(m_key.id, self.ideal_weight, self.optical) {
                         return Some(font);
                     }
-                    break 'DEF_FAM;
+                    continue 'DEF_FAM;
                 }
                 (true, None) => (),
                 (true, Some(m_key)) => {
@@ -654,6 +937,7 @@ impl<'a> FontFallbackIter<'a> {
             }
         }
 
+<<<<<<< HEAD
         // zgx patch: the default family's own fallbacks, at the nearest
         // weight they have, before the script's and the system's faces.
         while self.family_i < self.family_fallbacks.len() {
@@ -676,6 +960,14 @@ impl<'a> FontFallbackIter<'a> {
             let id = self.cjk_faces[self.cjk_i];
             self.cjk_i += 1;
             if let Some(font) = self.font_system.get_font_at(id, self.ideal_weight, self.optical) {
+||||||| d919995ea
+=======
+        // zgx: the platform's own choice for the characters the faces
+        // above lack (macOS: Core Text's, as Chrome asks it), before the
+        // lists, which can't name the faces it takes.
+        if self.has_platform() && (self.given || !self.platform_waits()) {
+            if let Some(font) = self.next_platform() {
+>>>>>>> v0.4.1
                 return Some(font);
             }
         }
@@ -683,10 +975,32 @@ impl<'a> FontFallbackIter<'a> {
         while self.script_i.0 < self.scripts.len() {
             let script = self.scripts[self.script_i.0];
 
-            let script_families = fallbacks.script_fallback(script);
+            let script_families = match script {
+                // Its run's language (`ShapeBuffer::han`): a Chinese
+                // one's fonts, not the locale's.
+                Script::Han => fallbacks.chinese_fallback(self.font_system.shape_buffer.han),
+                _ => None,
+            }
+            .unwrap_or_else(|| fallbacks.script_fallback(script));
+            // zgx: a Japanese or Korean run's Han that its faces lack
+            // (simplified forms after kana: 车, 见) goes to the Chinese
+            // faces next, as Core Text's cascade does, not to every face
+            // in turn, which drew it in the first that had it (Arial
+            // Unicode MS on macOS) and loaded some 400 faces on iOS.
+            let chinese = match script {
+                Script::Hiragana | Script::Katakana | Script::Hangul => {
+                    let han = self.font_system.shape_buffer.han;
+                    fallbacks.chinese_fallback(if (4..=6).contains(&han) { han } else { 4 })
+                }
+                _ => None,
+            }
+            .unwrap_or(&[]);
 
-            while self.script_i.1 < script_families.len() {
-                let script_family = script_families[self.script_i.1];
+            while self.script_i.1 < script_families.len() + chinese.len() {
+                let script_family = match script_families.get(self.script_i.1) {
+                    Some(family) => *family,
+                    None => chinese[self.script_i.1 - script_families.len()],
+                };
                 self.script_i.1 += 1;
                 let faces = self.family_faces(script_family);
                 for m_key in font_match_keys_iter(false) {
@@ -727,15 +1041,49 @@ impl<'a> FontFallbackIter<'a> {
         }
 
         let common_families = fallbacks.common_fallback();
+        // zgx: or, where the fallback says so, the family's nearest weight
+        // (the keys are sorted by how far their weight is).
+        let any_weight = fallbacks.common_at_any_weight;
         while self.common_i < common_families.len() {
             let common_family = common_families[self.common_i];
             self.common_i += 1;
+<<<<<<< HEAD
             let faces = self.family_faces(common_family);
             for m_key in font_match_keys_iter(false) {
                 if faces.contains(&m_key.id) {
                     if let Some(font) = self.font_system.get_font_at(m_key.id, self.ideal_weight, self.optical) {
                         return Some(font);
                     }
+||||||| d919995ea
+            for m_key in font_match_keys_iter(false) {
+                if self.face_contains_family(m_key.id, common_family) {
+                    if let Some(font) = self.font_system.get_font_at(m_key.id, self.ideal_weight, self.optical) {
+                        return Some(font);
+                    }
+=======
+            // zgx: the family's faces, found once (`FontSystem::common_faces`):
+            // each key's face looked for among them, not its names compared.
+            let keys = self.font_match_keys;
+            let mut from = 0;
+            loop {
+                let faces = self.font_system.common_faces(self.common_i - 1, common_family);
+                let found = match faces.is_empty() {
+                    true => None,
+                    false => keys[from..]
+                        .iter()
+                        .position(|m_key| {
+                            (m_key.font_weight_diff == 0 || m_key.variable_weight_match || any_weight)
+                                && faces.contains(&m_key.id)
+                        })
+                        .map(|at| from + at),
+                };
+                let Some(at) = found else {
+                    break;
+                };
+                from = at + 1;
+                if let Some(font) = self.font_system.get_font_at(keys[at].id, self.ideal_weight, self.optical) {
+                    return Some(font);
+>>>>>>> v0.4.1
                 }
             }
             log::debug!("failed to find family '{common_family}'");
@@ -744,6 +1092,28 @@ impl<'a> FontFallbackIter<'a> {
         //TODO: do we need to do this?
         //TODO: do not evaluate fonts more than once!
         let forbidden_families = fallbacks.forbidden_fallback();
+        // zgx: the last stage looks at every face, loading each, so it runs
+        // once a character: a word whose characters it has looked for
+        // before takes the faces it found then (`FontSystem::scanned`).
+        if self.last == 0 {
+            let mut chars = self.word.chars().filter(|c| !c.is_whitespace()).peekable();
+            let all_known =
+                chars.peek().is_some() && chars.all(|c| self.font_system.scanned.contains_key(&c));
+            self.last = if all_known { 2 } else { 1 };
+            if !all_known {
+                self.font_system.full_scans += 1;
+            }
+        }
+        if self.last >= 2 {
+            while let Some(id) = self.known_face((self.last - 2) as usize) {
+                self.last += 1;
+                if let Some(font) = self.font_system.get_font_at(id, self.ideal_weight, self.optical) {
+                    return Some(font);
+                }
+            }
+            self.end = true;
+            return None;
+        }
         while self.other_i < self.font_match_keys.len() {
             let id = self.font_match_keys[self.other_i].id;
             self.other_i += 1;
@@ -752,11 +1122,28 @@ impl<'a> FontFallbackIter<'a> {
                 .all(|family_name| !self.face_contains_family(id, family_name))
             {
                 if let Some(font) = self.font_system.get_font_at(id, self.ideal_weight, self.optical) {
+                    // zgx: the characters it holds are found, for next time.
+                    for c in self.word.chars().filter(|c| !c.is_whitespace()) {
+                        let mut one = [0; 4];
+                        if !self.font_system.scanned.contains_key(&c)
+                            && self.font_system.get_font_supported_codepoints_in_word(
+                                id,
+                                self.ideal_weight,
+                                c.encode_utf8(&mut one),
+                            ) == Some(1)
+                        {
+                            self.font_system.scanned.insert(c, Some(id));
+                        }
+                    }
                     return Some(font);
                 }
             }
         }
 
+        // zgx: and what no face holds, so no search looks for it again.
+        for c in self.word.chars().filter(|c| !c.is_whitespace()) {
+            self.font_system.scanned.entry(c).or_insert(None);
+        }
         self.end = true;
         None
     }
@@ -768,6 +1155,7 @@ impl Iterator for FontFallbackIter<'_> {
         let mut fallbacks = mem::take(&mut self.font_system.fallbacks);
         let item = self.next_item(&fallbacks);
         mem::swap(&mut fallbacks, &mut self.font_system.fallbacks);
+        self.given |= item.is_some();
         item
     }
 }

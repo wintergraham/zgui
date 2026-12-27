@@ -4,7 +4,7 @@
 mod common;
 use common::Harness;
 use std::time::{Duration, Instant};
-use zgx_script::{ScriptHost, Value};
+use zgx_script::{Script, ScriptHost, Value};
 
 const APP: &str = r#"
 local result = ui.state("result", "")
@@ -73,8 +73,15 @@ fn wait_for(h: &mut Harness, id: &str, text: &str) {
 
 #[test]
 fn an_interface_follows_a_promise_it_reads() {
+    // The call's 5 ms pass on the test's clock: however long a loaded
+    // machine takes to make the app and settle it (the stall), the call
+    // hasn't answered until the clock moves.
+    let clock = zgx::clock::VirtualClock::new();
     let mut h = app();
+    std::thread::sleep(Duration::from_millis(20));
+    h.settle();
     assert_eq!(h.text("loading"), "loading");
+    clock.advance(Duration::from_millis(5), || h.settle());
     wait_for(&mut h, "loading", "first 10");
 }
 
@@ -441,52 +448,156 @@ fn without_a_fetcher_fetch_says_so() {
     assert!(error.contains("the host has no fetcher"), "{error}");
 }
 
-const PLUGIN_APP: &str =
+const BESIDE_APP: &str =
     r#"return ui.column { ui.text { "app", id = "app" }, ui.slot("bar", { id = "bar" }) }"#;
-const FETCHING_PLUGIN: &str = r#"
+const FETCHING_SCRIPT: &str = r#"
 local seen = ui.state("seen", "")
 ui.fetch("https://api.test/user"):after(function(r) seen:set(r.json.name) end)
-ui.contribute("bar", ui.text { id = "plugin", function() return seen:get() end })
+ui.contribute("bar", ui.text { id = "beside", function() return seen:get() end })
 "#;
 
 #[test]
-fn a_plugin_fetches_only_if_granted() {
+fn a_script_beside_the_root_fetches() {
     let mut h = Harness::new(|runtime| {
-        let host = ScriptHost::inline(runtime, "app", PLUGIN_APP)
-            .plugin("fetcher.luau", FETCHING_PLUGIN)
-            .grant("fetcher.luau", zgx_script::Capability::Fetch);
+        let host = ScriptHost::inline(runtime, "app", BESIDE_APP);
+        host.set_scripts(vec![Script::code("fetcher.luau", FETCHING_SCRIPT)]);
         fetching(&host);
         host
     });
-    wait_for(&mut h, "plugin", "Ada");
+    wait_for(&mut h, "beside", "Ada");
+    assert_eq!(h.host.error().get(), None);
+}
 
-    let mut h = Harness::new(|runtime| {
-        let host =
-            ScriptHost::inline(runtime, "app", PLUGIN_APP).plugin("fetcher.luau", FETCHING_PLUGIN);
-        fetching(&host);
+/// `Body::script` names the script that made a request, a `ui.fetch` or a
+/// remote picture, the root script's included.
+#[test]
+fn a_transport_hears_which_script_asked() {
+    type Asked = (String, Option<String>);
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Asked>::new()));
+    let log = asked.clone();
+    let h = Harness::new(move |runtime| {
+        let host = ScriptHost::inline(
+            runtime,
+            "app",
+            r#"
+            ui.fetch("https://api.test/app")
+            return ui.column {
+                ui.image { src = "https://img.test/app.png", w = 20, h = 20 },
+                ui.slot("bar"),
+            }
+            "#,
+        );
+        host.set_scripts(vec![Script::code(
+            "fetcher.luau",
+            r#"
+            ui.fetch("https://api.test/beside")
+            ui.contribute("bar", ui.image { src = "https://img.test/beside.png", w = 20, h = 20 })
+            "#,
+        )]);
+        let log = log.clone();
+        host.streaming_fetcher(move |request, body| {
+            log.borrow_mut()
+                .push((request.url, body.script().map(str::to_owned)));
+            async { Err("nothing here".to_string()) }
+        });
         host
     });
-    let error = h.host.error().get().unwrap_or_default();
-    assert!(error.contains("only if the host grants it"), "{error}");
-    // Left out, not the app.
-    assert_eq!(h.text("app"), "app");
-    assert!(h.find("plugin").is_none());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while asked.borrow().len() < 4 && Instant::now() < deadline {
+        h.settle();
+        h.ui.prepare_frame();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut asked = asked.borrow().clone();
+    asked.sort();
+    let (app, beside) = (Some("app".to_string()), Some("fetcher.luau".to_string()));
+    assert_eq!(
+        asked,
+        [
+            ("https://api.test/app".to_string(), app.clone()),
+            ("https://api.test/beside".to_string(), beside.clone()),
+            ("https://img.test/app.png".to_string(), app),
+            ("https://img.test/beside.png".to_string(), beside),
+        ]
+    );
 }
 
 #[test]
-fn a_broken_plugin_is_left_out_and_the_rest_loads() {
+fn a_broken_script_is_left_out_and_the_rest_loads() {
     let mut h = Harness::new(|runtime| {
-        ScriptHost::inline(runtime, "app", PLUGIN_APP)
-            .plugin("broken.luau", "error('plugin bug')")
-            .plugin(
+        let host = ScriptHost::inline(runtime, "app", BESIDE_APP);
+        host.set_scripts(vec![
+            Script::code("broken.luau", "error('script bug')"),
+            Script::code(
                 "fine.luau",
                 r#"ui.contribute("bar", ui.text { "fine", id = "fine" })"#,
-            )
+            ),
+        ]);
+        host
     });
     assert_eq!(h.text("app"), "app");
     assert_eq!(h.text("fine"), "fine");
     let error = h.host.error().get().unwrap_or_default();
-    assert!(error.contains("plugin bug"), "{error}");
+    assert!(error.contains("script bug"), "{error}");
+}
+
+/// A host function (`ui.call_sync`) and an async action as it starts
+/// (`ui.call`) read which script calls them, each call its own.
+#[test]
+fn a_host_function_and_async_action_read_the_calling_script() {
+    let heard: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+    let mut h = Harness::new({
+        let heard = heard.clone();
+        move |runtime| {
+            let host = ScriptHost::inline(
+                runtime,
+                "app",
+                r#"local said = ui.state("said", "")
+                return ui.column {
+                    ui.button { id = "root", w = 40, h = 20, "r", on_click = function()
+                        said:set(ui.call_sync("who"))
+                    end },
+                    ui.text { id = "said", function() return said:get() end },
+                    ui.slot("bar", { id = "bar" }),
+                }"#,
+            );
+            let asking = host.clone();
+            host.function("who", move |_| {
+                Value::from(asking.calling_script().as_deref().unwrap_or("none"))
+            });
+            let asking = host.clone();
+            let log = heard.clone();
+            host.async_action("log", move |_| {
+                log.borrow_mut().push(
+                    asking
+                        .calling_script()
+                        .map_or("none".into(), |name| name.to_string()),
+                );
+                async { Ok(Value::Nil) }
+            });
+            host.set_scripts(vec![Script::code(
+                "other",
+                r#"local said = ui.state("other_said", "")
+                ui.contribute("bar", ui.column {
+                    ui.button { id = "other", w = 40, h = 20, "o", on_click = function()
+                        said:set(ui.call_sync("who"))
+                        ui.call("log")
+                    end },
+                    ui.text { id = "other-said", function() return said:get() end },
+                })"#,
+            )]);
+            host
+        }
+    });
+    h.click("other");
+    h.settle();
+    h.click("root");
+    h.settle();
+    assert_eq!(h.text("other-said"), "other");
+    assert_eq!(h.text("said"), "app");
+    assert_eq!(*heard.borrow(), ["other"]);
+    assert_eq!(h.host.calling_script(), None, "no call under way");
+    assert_eq!(h.host.error().get(), None);
 }
 
 /// A 2×2 PNG.
@@ -614,6 +725,250 @@ fn remote_images_show_their_fallback_until_they_come_and_if_they_fail() {
     );
 }
 
+/// A remote picture that failed is asked for again by itself once the
+/// backoff passes, while a node shows it: nothing else need ask.
+#[test]
+fn a_failed_remote_image_is_asked_for_again_while_it_is_shown() {
+    let fetched = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = fetched.clone();
+    let mut h = Harness::new(move |runtime| {
+        let host = ScriptHost::inline(
+            runtime,
+            "app",
+            r#"return ui.column {
+                ui.image { src = "https://img.test/busy.png", w = 20, h = 20,
+                    fallback = ui.text { "WL", id = "initials" } },
+            }"#,
+        );
+        host.fetcher(move |_| {
+            count.set(count.get() + 1);
+            let first = count.get() == 1;
+            async move {
+                zgx::timer::sleep(Duration::from_millis(2)).await;
+                Ok(zgx_script::Response {
+                    status: if first { 503 } else { 200 },
+                    headers: vec![],
+                    body: PNG.to_vec(),
+                })
+            }
+        });
+        host
+    });
+    for _ in 0..30 {
+        h.settle();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(fetched.get(), 1);
+    assert!(h.find("initials").is_some(), "the fallback when it failed");
+    // Past the first backoff (5 s), with nothing shown again or changed.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while h.find("initials").is_some() && Instant::now() < deadline {
+        h.settle();
+        h.ui.prepare_frame();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(h.find("initials").is_none(), "the picture, asked for again");
+    assert_eq!(fetched.get(), 2);
+    assert_eq!(h.host.error().get(), None);
+}
+
+/// The picture an image shows (its first image node's), if any.
+fn shown(h: &mut Harness, id: &str) -> Option<std::sync::Arc<zgx::image::ImageData>> {
+    use zgx::scene::NodeKind;
+    let node = h.find(id)?;
+    let scene = h.ui.scene.borrow();
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        match scene.kind(n) {
+            NodeKind::Image(image) => return Some(image.clone()),
+            _ => stack.extend(scene.children(n).iter().copied()),
+        }
+    }
+    None
+}
+
+/// Settles until `done`, at most five seconds.
+fn settle_until(h: &mut Harness, mut done: impl FnMut(&mut Harness) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done(h) && Instant::now() < deadline {
+        h.settle();
+        h.ui.prepare_frame();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// An image whose remote `src` changes (a tile a program redraws, fetched
+/// under a new URL each time) shows the picture it had until the next one
+/// arrives: never the empty placeholder between them.
+#[test]
+fn a_remote_image_keeps_its_picture_while_its_next_src_loads() {
+    let mut h = Harness::new(|runtime| {
+        let host = ScriptHost::inline(
+            runtime,
+            "app",
+            r#"local src = ui.shared("src", "https://img.test/tile.png?v=1")
+            return ui.column {
+                ui.image { src = function() return src:get() end, id = "tile", w = 20, h = 20 },
+            }"#,
+        );
+        host.fetcher(move |request: zgx_script::Request| async move {
+            // The second version comes late, so the switch is seen first.
+            let late = request.url.ends_with("v=2");
+            zgx::timer::sleep(Duration::from_millis(if late { 200 } else { 2 })).await;
+            Ok(zgx_script::Response {
+                status: 200,
+                headers: vec![],
+                body: PNG.to_vec(),
+            })
+        });
+        host
+    });
+    settle_until(&mut h, |h| shown(h, "tile").is_some_and(|i| i.width() == 2));
+    let first = shown(&mut h, "tile").expect("the first version");
+    assert_eq!(first.width(), 2);
+    h.host
+        .shared("src", Value::Nil)
+        .set(Value::from("https://img.test/tile.png?v=2"));
+    for _ in 0..5 {
+        h.settle();
+        h.ui.prepare_frame();
+    }
+    let between = shown(&mut h, "tile").expect("a picture while v=2 loads");
+    assert_eq!(
+        between.id(),
+        first.id(),
+        "v=1's picture, not the placeholder"
+    );
+    settle_until(&mut h, |h| {
+        shown(h, "tile").is_some_and(|i| i.id() != first.id())
+    });
+    let second = shown(&mut h, "tile").expect("the second version");
+    assert_ne!(second.id(), first.id());
+    assert_eq!(second.width(), 2);
+    assert_eq!(h.host.error().get(), None);
+}
+
+/// A remote picture up to a megapixel arrives decoded (decoded off the
+/// main thread as it came), so its first frame draws it at any size: it
+/// keeps no file to decode as it is drawn, a frame late.
+#[test]
+fn a_remote_image_arrives_decoded() {
+    let mut h = Harness::new(|runtime| {
+        let host = ScriptHost::inline(
+            runtime,
+            "app",
+            r#"return ui.column {
+                ui.image { src = "https://img.test/tile.png", id = "tile", w = 20, h = 20 },
+            }"#,
+        );
+        host.fetcher(move |_| async move {
+            Ok(zgx_script::Response {
+                status: 200,
+                headers: vec![],
+                body: PNG.to_vec(),
+            })
+        });
+        host
+    });
+    settle_until(&mut h, |h| shown(h, "tile").is_some_and(|i| i.width() == 2));
+    let image = shown(&mut h, "tile").expect("the picture");
+    assert!(!image.keeps_file(), "decoded as it arrived");
+    assert_eq!(image.pixels().len(), 2 * 2 * 4);
+}
+
+/// Remote pictures replaced under new URLs, by an image that stays mounted,
+/// don't pile up until the window idles: past twice the cache's budget,
+/// those no node shows go.
+#[test]
+fn replaced_remote_pictures_go_once_the_cache_is_past_twice_its_budget() {
+    let mut h = Harness::new(|runtime| {
+        let host = ScriptHost::inline(
+            runtime,
+            "app",
+            r#"local src = ui.shared("src", "https://img.test/tile.png?v=0")
+            return ui.column {
+                ui.image { src = function() return src:get() end, id = "tile", w = 20, h = 20 },
+            }"#,
+        )
+        // Room for two of these pictures (16 bytes each, decoded).
+        .image_cache(32);
+        host.fetcher(move |_| async move {
+            Ok(zgx_script::Response {
+                status: 200,
+                headers: vec![],
+                body: PNG.to_vec(),
+            })
+        });
+        host
+    });
+    let src = h.host.shared("src", Value::Nil);
+    for v in 0..40 {
+        src.set(Value::from(
+            format!("https://img.test/tile.png?v={v}").as_str(),
+        ));
+        // Each arrives (one more decoded) before the next is asked for.
+        settle_until(&mut h, |h| h.host.image_cache_stats().2 > v);
+    }
+    let (pictures, bytes, decoded) = h.host.image_cache_stats();
+    assert!(decoded >= 40, "each version fetched and decoded: {decoded}");
+    assert!(pictures <= 5, "{pictures} pictures kept of 40");
+    assert!(bytes <= 2 * 32 + 16, "{bytes} bytes kept");
+    // One that went, shown again, is fetched again: not a blank.
+    src.set(Value::from("https://img.test/tile.png?v=0"));
+    settle_until(&mut h, |h| h.host.image_cache_stats().2 > decoded);
+    assert!(h.host.image_cache_stats().2 > decoded, "v=0 decoded again");
+    settle_until(&mut h, |h| shown(h, "tile").is_some_and(|i| i.width() == 2));
+    assert_eq!(shown(&mut h, "tile").map(|i| i.width()), Some(2));
+    assert_eq!(h.host.error().get(), None);
+}
+
+/// A remote picture tells `on_load` its size once it has arrived, or
+/// `on_error` why it didn't.
+#[test]
+fn remote_images_tell_whether_they_came() {
+    let mut h = Harness::new(|runtime| {
+        let host = ScriptHost::inline(
+            runtime,
+            "app",
+            r#"local heard = ui.state("heard", "")
+            return ui.column {
+                ui.image { src = "https://img.test/ok.png", w = 20, h = 20,
+                    on_load = function(size) heard:append(`load {size.w}x{size.h};`) end },
+                ui.image { src = "https://img.test/gone.png", w = 20, h = 20,
+                    on_error = function(why: string) heard:append(`error {why};`) end,
+                    fallback = ui.text { "WL" } },
+                ui.text { heard, id = "heard" },
+            }"#,
+        );
+        host.fetcher(move |request: zgx_script::Request| async move {
+            zgx::timer::sleep(Duration::from_millis(2)).await;
+            Ok(zgx_script::Response {
+                status: if request.url.ends_with("gone.png") {
+                    503
+                } else {
+                    200
+                },
+                headers: vec![],
+                body: PNG.to_vec(),
+            })
+        });
+        host
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.text("heard").matches(';').count() < 2 && Instant::now() < deadline {
+        h.settle();
+        h.ui.prepare_frame();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let heard = h.text("heard");
+    assert!(heard.contains("load 2x2;"), "{heard}");
+    assert!(
+        heard.contains("error https://img.test/gone.png didn't load: HTTP 503;"),
+        "{heard}"
+    );
+    assert_eq!(h.host.error().get(), None);
+}
+
 #[test]
 fn a_failed_remote_image_is_fetched_again_when_shown_after_a_backoff() {
     let fetched = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -702,46 +1057,86 @@ return ui.column {
 }
 "#;
 
-fn resources() -> Harness {
-    Harness::new(|runtime| {
-        let host = ScriptHost::inline(runtime, "app", RESOURCE_APP);
-        // The second user is slow to answer, the fourth is gone.
-        host.async_action("user", |arg| async move {
-            let n = arg.as_f64().unwrap_or(0.);
-            let wait = if n == 2. { 40 } else { 2 };
-            zgx::timer::sleep(Duration::from_millis(wait)).await;
-            if n == 4. {
-                return Err("gone".into());
-            }
-            Ok(Value::Str(format!("user {n}").into()))
-        });
-        host
-    })
+/// Answers held while a test reads what shows as a call is out: held, a
+/// call answers once it is opened, never in the time between the call and
+/// the read (a timer of a few ms answers first on a loaded machine).
+#[derive(Clone, Default)]
+struct Gate(std::rc::Rc<std::cell::Cell<bool>>);
+impl Gate {
+    fn held() -> Self {
+        let gate = Self::default();
+        gate.hold();
+        gate
+    }
+    fn hold(&self) {
+        self.0.set(true);
+    }
+    fn open(&self) {
+        self.0.set(false);
+    }
+    async fn pass(self) {
+        while self.0.get() {
+            zgx::timer::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+/// The resource app, its first loads held at `gate` (`Gate::held`).
+fn resources() -> (Harness, Gate) {
+    let gate = Gate::held();
+    let h = Harness::new({
+        let gate = gate.clone();
+        move |runtime| {
+            let host = ScriptHost::inline(runtime, "app", RESOURCE_APP);
+            // The second user is slow to answer, the fourth is gone.
+            host.async_action("user", move |arg| {
+                let gate = gate.clone();
+                async move {
+                    gate.pass().await;
+                    let n = arg.as_f64().unwrap_or(0.);
+                    let wait = if n == 2. { 40 } else { 2 };
+                    zgx::timer::sleep(Duration::from_millis(wait)).await;
+                    if n == 4. {
+                        return Err("gone".into());
+                    }
+                    Ok(Value::Str(format!("user {n}").into()))
+                }
+            });
+            host
+        }
+    });
+    (h, gate)
 }
 
 #[test]
 fn a_resource_loads_fails_and_loads_again() {
-    let mut h = resources();
+    let (mut h, gate) = resources();
     assert_eq!(h.text("shown"), "loading true none -");
+    gate.open();
     wait_for(&mut h, "shown", "ready false user 1 -");
     // Reloading keeps what it has, loading.
+    gate.hold();
     h.click("reload");
     assert_eq!(h.text("shown"), "ready true user 1 -");
+    gate.open();
     wait_for(&mut h, "shown", "ready false user 1 -");
     h.click("next");
     h.click("next");
     h.click("next");
     wait_for(&mut h, "shown", "failed false user 1 gone");
     // Trying again shows it loading, then what it answered.
+    gate.hold();
     h.click("reload");
     assert_eq!(h.text("shown"), "loading true user 1 gone");
+    gate.open();
     wait_for(&mut h, "shown", "failed false user 1 gone");
     assert_eq!(h.error(), None);
 }
 
 #[test]
 fn a_resource_keyed_by_state_hears_only_its_last_load() {
-    let mut h = resources();
+    let (mut h, gate) = resources();
+    gate.open();
     wait_for(&mut h, "shown", "ready false user 1 -");
     // The slow second user is asked for, then the third: the second's
     // answer, arriving last, is dropped.
@@ -756,10 +1151,12 @@ fn a_resource_keyed_by_state_hears_only_its_last_load() {
 
 #[test]
 fn a_resource_whose_owner_has_gone_hears_nothing() {
-    let mut h = resources();
+    let (mut h, gate) = resources();
     assert_eq!(h.text("card"), "loading");
     h.click("close");
     assert!(h.find("card").is_none());
+    // Its answer comes after it has gone.
+    gate.open();
     std::thread::sleep(Duration::from_millis(60));
     h.frames(3);
     let calls = h.calls();
@@ -801,25 +1198,33 @@ return ui.column {
 }
 "#;
 
-fn form_app() -> Harness {
-    Harness::new(|runtime| {
-        let host = ScriptHost::inline(runtime, "app", FORM_APP);
-        // Saved the first time, refused after.
-        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-        host.async_action("save", move |arg| {
-            let n = calls.get();
-            calls.set(n + 1);
-            async move {
-                zgx::timer::sleep(Duration::from_millis(2)).await;
-                if n == 0 {
-                    Ok(Value::Str(format!("saved {arg}").into()))
-                } else {
-                    Err("refused".into())
+/// The form app, its saves held while `gate` is (open to begin with).
+fn form_app() -> (Harness, Gate) {
+    let gate = Gate::default();
+    let h = Harness::new({
+        let gate = gate.clone();
+        move |runtime| {
+            let host = ScriptHost::inline(runtime, "app", FORM_APP);
+            // Saved the first time, refused after.
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+            host.async_action("save", move |arg| {
+                let n = calls.get();
+                calls.set(n + 1);
+                let gate = gate.clone();
+                async move {
+                    gate.pass().await;
+                    zgx::timer::sleep(Duration::from_millis(2)).await;
+                    if n == 0 {
+                        Ok(Value::Str(format!("saved {arg}").into()))
+                    } else {
+                        Err("refused".into())
+                    }
                 }
-            }
-        });
-        host
-    })
+            });
+            host
+        }
+    });
+    (h, gate)
 }
 /// Whether keyboard focus is in node `id`.
 fn focused_in(h: &mut Harness, id: &str) -> bool {
@@ -845,7 +1250,7 @@ fn error_of(h: &mut Harness, id: &str) -> Option<String> {
 
 #[test]
 fn a_form_checks_as_typed_and_shows_what_is_wrong_once_left() {
-    let mut h = form_app();
+    let (mut h, _) = form_app();
     h.ui.set_assistive_technology(true);
     assert!(h.find("email-error").is_none());
     h.type_text("email", "ada");
@@ -877,7 +1282,7 @@ fn a_form_checks_as_typed_and_shows_what_is_wrong_once_left() {
 
 #[test]
 fn enter_submits_a_form_focusing_what_is_wrong_and_saving_in_a_task() {
-    let mut h = form_app();
+    let (mut h, gate) = form_app();
     h.type_text("email", "grace@x.org");
     // Enter in the email: the name is wrong, shows so and takes focus.
     h.key(zgx::input::Key::Enter);
@@ -889,10 +1294,12 @@ fn enter_submits_a_form_focusing_what_is_wrong_and_saving_in_a_task() {
     );
     assert_eq!(h.text("state"), "false - ", "nothing sent");
     h.type_text("name", "Grace Hopper");
+    gate.hold();
     h.key(zgx::input::Key::Enter);
     h.frames(1);
     assert!(h.find("name-error").is_none());
     assert_eq!(h.text("state"), "true - ", "pending");
+    gate.open();
     wait_for(&mut h, "state", "false - saved grace@x.org");
     // The server refuses the next: its message is the form's failure.
     h.click("send");
@@ -936,6 +1343,42 @@ return ui.column {
     ui.button { id = "stop", w = 40, h = 20, "x", on_click = form.cancel },
 }
 "#;
+
+#[test]
+fn an_action_runs_to_its_end_when_its_task_is_cancelled() {
+    // What an action changes elsewhere isn't left half done: its future
+    // isn't dropped, only its answer goes unheard.
+    let finished = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut h = Harness::new({
+        let finished = finished.clone();
+        move |runtime| {
+            let host = ScriptHost::inline(runtime, "app", CANCEL_APP);
+            host.async_action("slow", move |arg| {
+                let finished = finished.clone();
+                async move {
+                    zgx::timer::sleep(Duration::from_millis(20)).await;
+                    if arg == Value::Num(1.) {
+                        finished.set(true);
+                    }
+                    Ok(Value::Str(format!("answer {arg}").into()))
+                }
+            });
+            host
+        }
+    });
+    wait_for(&mut h, "shown", "0 1 answer 1 false ");
+    finished.set(false);
+    h.click("start");
+    h.click("cancel");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !finished.get() && Instant::now() < deadline {
+        h.settle();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(finished.get(), "the cancelled task's action ran to its end");
+    h.frames(3);
+    assert_eq!(h.text("shown"), "0 1 answer 1 false ", "its answer unheard");
+}
 
 #[test]
 fn a_cancelled_task_stops_at_its_await() {

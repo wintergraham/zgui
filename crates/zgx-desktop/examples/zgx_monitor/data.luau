@@ -3,7 +3,22 @@
 local state = require("./state")
 local theme = require("./theme")
 
+<<<<<<< HEAD
 export type Proc = { pid: number, ppid: number?, name: string, label: string?, cpu: number, gpu: number, mem: number, smooth: number }
+||||||| d919995ea
+export type Proc = { pid: number, name: string, cpu: number, gpu: number, mem: number, smooth: number }
+=======
+export type Proc = {
+	pid: number,
+	ppid: number?,
+	name: string,
+	label: string?,
+	cpu: number,
+	gpu: number,
+	mem: number,
+	smooth: number,
+}
+>>>>>>> v0.4.1
 -- A process with others under it, as the Attach menu offers it.
 export type App = { name: string, count: number, mem: number }
 -- The attached tree's totals.
@@ -19,9 +34,13 @@ local procs = ui.shared("procs", {} :: { Proc })
 local watch = ui.shared("watch", {} :: { number })
 -- What apps count of their own, each sample (the host writes it).
 local counts = ui.shared("counts", {} :: { { owner: number, label: string, count: number } })
+<<<<<<< HEAD
 -- What each process that draws several tabs draws, each sample, in order
 -- (the host writes it).
 local tabs = ui.shared("tabs", {} :: { { pid: number, title: string } })
+||||||| d919995ea
+=======
+>>>>>>> v0.4.1
 
 local M = {}
 
@@ -34,11 +53,17 @@ M.summary = ui.shared("summary", {} :: Summary)
 M.rows = {} :: { Proc }
 M.by_pid = {} :: { [number]: Proc }
 M.version = ui.state("version", 0)
+<<<<<<< HEAD
 -- The tabs each row lists under its process, by pid: every tab it draws when
 -- it draws several, or those the filter finds.
 M.tabs = {} :: { [number]: { string } }
 -- Each row's height, in order.
 M.heights = ui.state("heights", {} :: { number })
+||||||| d919995ea
+M.count = ui.state("count", 0)
+=======
+M.count = ui.state("count", 0)
+>>>>>>> v0.4.1
 M.scope = ui.state("scope", { count = 0, cpu = 0, gpu = 0, mem = 0 } :: Scope)
 -- What the apps in view count of their own, as the footer shows it: "Tabs 12 · Agent tabs 1".
 M.counted = ui.state("counted", "")
@@ -84,6 +109,7 @@ local function order(sort: state.Sort): (Proc, Proc) -> boolean
 	end
 end
 
+<<<<<<< HEAD
 -- The processes named `name` and everything under them. Attached to by pid
 -- (`--attach-pid`), only that process's tree: another copy of the app (an
 -- installed Ask beside a development one) shares its name, and its processes
@@ -149,6 +175,64 @@ function M.apps(): { App }
 		end
 	end
 	table.sort(apps, function(a, b)
+||||||| d919995ea
+=======
+-- The processes named `name` and everything under them.
+local function tree_of(list: { Proc }, by_pid: { [number]: Proc }, name: string): { [number]: boolean }
+	local inside: { [number]: boolean } = {}
+	local function walk(p: Proc): boolean
+		local known = inside[p.pid]
+		if known ~= nil then
+			return known
+		end
+		inside[p.pid] = false
+		local parent = by_pid[p.ppid or 0]
+		local within = p.name == name or (parent ~= nil and walk(parent))
+		inside[p.pid] = within
+		return within
+	end
+	for _, p in list do
+		walk(p)
+	end
+	return inside
+end
+
+-- What the Attach menu offers: names with processes under them, the largest
+-- twelve by the memory of their trees.
+function M.apps(): { App }
+	local list = procs:peek()
+	local by_pid: { [number]: Proc } = {}
+	for _, p in list do
+		by_pid[p.pid] = p
+	end
+	local trees: { [number]: App } = {}
+	for _, p in list do
+		local parent = by_pid[p.ppid or 0]
+		while parent and parent.pid > 1 do
+			local tree = trees[parent.pid]
+			if not tree then
+				tree = { name = parent.name, count = 1, mem = parent.mem }
+				trees[parent.pid] = tree
+			end
+			tree.count += 1
+			tree.mem += p.mem
+			parent = by_pid[parent.ppid or 0]
+		end
+	end
+	local by_name: { [string]: App } = {}
+	local apps: { App } = {}
+	for _, tree in trees do
+		local app = by_name[tree.name]
+		if app then
+			app.count += tree.count
+			app.mem += tree.mem
+		else
+			by_name[tree.name] = tree
+			table.insert(apps, tree)
+		end
+	end
+	table.sort(apps, function(a: App, b: App)
+>>>>>>> v0.4.1
 		if a.mem ~= b.mem then
 			return a.mem > b.mem
 		end

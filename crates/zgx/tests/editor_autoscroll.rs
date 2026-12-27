@@ -12,7 +12,8 @@ fn fixture(single: bool, wrap: bool) -> (Ui, EditorHandle, Rc<Cell<usize>>) {
     let count = calls.clone();
     ui.scene.borrow_mut().set_font_text_shaper(
         move |text: &str, size, width, font: &FontStyle| -> Box<dyn TextLayout> {
-            count.set(count.get() + 1);
+            // A selection's own empty text, measured once, is not the editor's.
+            count.set(count.get() + usize::from(!text.is_empty()));
             Box::new(FallbackTextLayout::with_line_height(
                 text,
                 size,
@@ -347,7 +348,7 @@ fn held_boundary_rearms_after_resize_without_another_pointer_move() {
 
 #[test]
 fn idle_advance_does_not_prepare_unrelated_dirty_layout() {
-    let (mut ui, editor, calls) = fixture(false, false);
+    let (ui, editor, calls) = fixture(false, false);
     assert!(ui.next_interaction_deadline().is_none());
     let mut style = ui.scene.borrow().style(editor.node);
     style.width = Some(70.);
