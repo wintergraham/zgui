@@ -824,34 +824,14 @@ impl Kept {
     // Kept out of the view's effect: inlined there it changes how the
     // whole sort (the same effect's other path) is compiled.
     #[inline(never)]
-<<<<<<< HEAD
     fn update(
         &mut self,
         vm: &Vm,
         spec: &Spec,
-        items: &Rc<[Value]>,
+        items: &List,
         changed: &[u32],
         keys_are_ordered: bool,
     ) -> mlua::Result<bool> {
-||||||| d919995ea
-    fn update(
-        &mut self,
-        vm: &Vm,
-        spec: &Spec,
-        items: &Rc<[Value]>,
-        changed: &[u32],
-    ) -> mlua::Result<()> {
-        let mut moved = vec![false; items.len()];
-        for &i in changed {
-            moved[i as usize] = true;
-        }
-=======
-    fn update(&mut self, vm: &Vm, spec: &Spec, items: &List, changed: &[u32]) -> mlua::Result<()> {
-        let mut moved = vec![false; items.len()];
-        for &i in changed {
-            moved[i as usize] = true;
-        }
->>>>>>> v0.4.1
         // Appended items are judged as changed ones.
         self.keys.resize(items.len(), Key::Nil);
         self.kept.resize(items.len(), false);
