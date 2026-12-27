@@ -33,16 +33,8 @@ use super::placement;
 use super::monitor::{self, flip_window_screen_coordinates, get_display_id};
 use super::observer::RunLoop;
 use super::view::WinitView;
-<<<<<<< HEAD
 use super::window::{WinitPanel, WinitWindow};
-use super::{ffi, Fullscreen, MonitorHandle, OsError, WindowId};
-||||||| d919995ea
-use super::window::WinitWindow;
-use super::{ffi, Fullscreen, MonitorHandle, OsError, WindowId};
-=======
-use super::window::WinitWindow;
 use super::{ffi, Fullscreen, MonitorHandle, OsError, WindowId, DEVICE_ID};
->>>>>>> v0.4.1
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
 use crate::event::{InnerSizeWriter, WindowEvent};
@@ -693,18 +685,30 @@ fn new_window(
             masks |= NSWindowStyleMask::FullSizeContentView;
         }
 
-<<<<<<< HEAD
         // zgx patch: the panel's style has to be there as it's made; set later, the window server never hears of it and
         // a click on the panel activates the app.
         let window: Option<Retained<WinitWindow>> = if attrs.platform_specific.panel {
-            let panel: Option<Retained<WinitPanel>> = unsafe {
-                msg_send_id![
-                    super(mtm.alloc().set_ivars(())),
-                    initWithContentRect: frame,
-                    styleMask: masks | NSWindowStyleMask::NonactivatingPanel,
-                    backing: NSBackingStoreType::NSBackingStoreBuffered,
-                    defer: false,
-                ]
+            let style = masks | NSWindowStyleMask::NonactivatingPanel;
+            let panel: Option<Retained<WinitPanel>> = match &placed {
+                Some((placed_on, _)) => unsafe {
+                    msg_send_id![
+                        super(mtm.alloc().set_ivars(())),
+                        initWithContentRect: frame,
+                        styleMask: style,
+                        backing: NSBackingStoreType::NSBackingStoreBuffered,
+                        defer: false,
+                        screen: &**placed_on,
+                    ]
+                },
+                None => unsafe {
+                    msg_send_id![
+                        super(mtm.alloc().set_ivars(())),
+                        initWithContentRect: frame,
+                        styleMask: style,
+                        backing: NSBackingStoreType::NSBackingStoreBuffered,
+                        defer: false,
+                    ]
+                },
             };
             // SAFETY: neither class has instance variables, and a `WinitWindow` is only ever used as an `NSWindow`
             // (messages, and its address as the window's id), which a `WinitPanel` is.
@@ -716,28 +720,8 @@ fn new_window(
                 }
             })
         } else {
-            unsafe {
-                msg_send_id![
-                    super(mtm.alloc().set_ivars(())),
-                    initWithContentRect: frame,
-                    styleMask: masks,
-                    backing: NSBackingStoreType::NSBackingStoreBuffered,
-                    defer: false,
-                ]
-            }
-||||||| d919995ea
-        let window: Option<Retained<WinitWindow>> = unsafe {
-            msg_send_id![
-                super(mtm.alloc().set_ivars(())),
-                initWithContentRect: frame,
-                styleMask: masks,
-                backing: NSBackingStoreType::NSBackingStoreBuffered,
-                defer: false,
-            ]
-=======
-        let window: Option<Retained<WinitWindow>> = match &placed {
-            Some((placed_on, _)) => {
-                unsafe {
+            match &placed {
+                Some((placed_on, _)) => unsafe {
                     msg_send_id![
                         super(mtm.alloc().set_ivars(())),
                         initWithContentRect: frame,
@@ -746,18 +730,17 @@ fn new_window(
                         defer: false,
                         screen: &**placed_on,
                     ]
-                }
-            },
-            None => unsafe {
-                msg_send_id![
-                    super(mtm.alloc().set_ivars(())),
-                    initWithContentRect: frame,
-                    styleMask: masks,
-                    backing: NSBackingStoreType::NSBackingStoreBuffered,
-                    defer: false,
-                ]
-            },
->>>>>>> v0.4.1
+                },
+                None => unsafe {
+                    msg_send_id![
+                        super(mtm.alloc().set_ivars(())),
+                        initWithContentRect: frame,
+                        styleMask: masks,
+                        backing: NSBackingStoreType::NSBackingStoreBuffered,
+                        defer: false,
+                    ]
+                },
+            }
         };
         let window = window?;
 

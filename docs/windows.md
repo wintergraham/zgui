@@ -338,7 +338,6 @@ screen that every buffer is brought up to date; with
 `ZGX_DXGI_PRESENT_WHOLE=1` each present covers its whole buffer, which the
 compositor otherwise takes only within the dirty rectangles.
 
-<<<<<<< HEAD
 While NVIDIA's Game Filter is on, its driver loads `NvCamera64.dll` into the
 process and draws the filter into each buffer as it is presented. A buffer
 that is also the retained frame would be filtered again at every present
@@ -346,8 +345,7 @@ where nothing repainted it, so a window then presents through wgpu's swap
 chain: whole copies of a target the filter never sees, each filtered once.
 A window already open changes over within a second
 (`GpuRenderer::presents_filtered`).
-||||||| d919995ea
-=======
+
 Frames of an app's own timing (a 60 Hz stream, a timer) are drawn as their
 timer fires, at whatever phase it has against the display's refresh. DWM
 latches a frame for a refresh shortly before its vblank. Measured as each
@@ -381,7 +379,6 @@ rest does no work. Keeping the compositor's clock running for such frames
 instead fixed the misses too but cost 6 to 8% more cycles on the lab stream (a
 second wake a frame). `zgx inspect switch refresh_grid off` presents at once,
 as before.
->>>>>>> v0.4.1
 
 `ZGX_PRESENT_LOG=1` logs each shown present as DXGI reports it. The probes
 measure the same things on any machine:
@@ -424,30 +421,6 @@ python scripts/windows_resize_probe.py target/release/examples/resize_probe.exe 
 python scripts/windows_resize_probe.py --reference --drag
 ```
 
-<<<<<<< HEAD
-## Which GPU, and how frames reach it
-
-The interface draws on DXGI's first GPU for low power, which keeps a
-laptop's discrete GPU asleep, unless no display hangs off that GPU and one
-does off the high-performance one: a desktop whose processor's graphics are
-on beside the card its monitors are plugged into, where drawing on the
-processor's two compute units and copying every frame across to the card
-showed wrong and mirrored glyphs, stray blocks and a driver timeout (an
-RX 9070 XT machine, most likely). Vertices are written in place in
-upload-heap buffers (the vertex ring) on NVIDIA alone, where it was
-measured; other GPUs, integrated ones included, take wgpu's copies, as
-every Direct3D 12 GPU does for glyph and image writes.
-`zgx_gpu::system::in_use()` reports the adapter, both choices and any of
-these switches set, which decide instead, for a tester to rule a path in or
-out without a new build:
-
-| Switch | Values |
-| --- | --- |
-| `ZGX_GPU_POWER` | `low` or `high`: the GPU DXGI ranks first for that |
-| `ZGX_VERTEX_RING` | `0` or `1` (`ZGX_DX12_VERTEX_RING`, its older name) |
-| `ZGX_MAPPED_UPLOADS` | `0` or `1`: glyph, image and uniform writes drawn from mapped buffers rather than copied |
-||||||| d919995ea
-=======
 ### Covered windows
 
 Windows doesn't say when a window is covered, so `WindowEvent::Occluded` comes
@@ -485,7 +458,28 @@ Two cases it can't see: a window made translucent through the undocumented
 accent API counts as opaque, and a covered window being captured (Teams, OBS)
 stops like any other. `ZGX_RENDER_WHEN_COVERED=1` keeps a covered window
 drawing.
->>>>>>> v0.4.1
+
+## Which GPU, and how frames reach it
+
+The interface draws on DXGI's first GPU for low power, which keeps a
+laptop's discrete GPU asleep, unless no display hangs off that GPU and one
+does off the high-performance one: a desktop whose processor's graphics are
+on beside the card its monitors are plugged into, where drawing on the
+processor's two compute units and copying every frame across to the card
+showed wrong and mirrored glyphs, stray blocks and a driver timeout (an
+RX 9070 XT machine, most likely). Vertices are written in place in
+upload-heap buffers (the vertex ring) on NVIDIA alone, where it was
+measured; other GPUs, integrated ones included, take wgpu's copies, as
+every Direct3D 12 GPU does for glyph and image writes.
+`zgx_gpu::system::in_use()` reports the adapter, both choices and any of
+these switches set, which decide instead, for a tester to rule a path in or
+out without a new build:
+
+| Switch | Values |
+| --- | --- |
+| `ZGX_GPU_POWER` | `low` or `high`: the GPU DXGI ranks first for that |
+| `ZGX_VERTEX_RING` | `0` or `1` (`ZGX_DX12_VERTEX_RING`, its older name) |
+| `ZGX_MAPPED_UPLOADS` | `0` or `1`: glyph, image and uniform writes drawn from mapped buffers rather than copied |
 
 ## Title bars
 

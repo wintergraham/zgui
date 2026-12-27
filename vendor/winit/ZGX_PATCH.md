@@ -234,75 +234,6 @@ shows no copy badge and every release would look taken.
       `DragEnter`, `DragOver` and `Drop` get is a `POINTL` by value, as COM
       passes it (`definitions.rs` declared a pointer, never read before).
     Wayland's drags reach zgx's own data device, not winit.
-<<<<<<< HEAD
-
-## macOS: input methods read and edit the focused field
-
-winit's view told input methods it had no text: `selectedRange` and
-`attributedSubstringForProposedRange:` answered nothing, `insertText:`
-with no marked text was dropped (the Character Viewer's and Emoji
-picker's insertions), its replacement range ignored, and `unmarkText`
-threw the marked text away.
-
-8. `platform::macos::set_text_input_services` gives views the focused
-   field's text, selection and composition (`TextInputState`); the view
-   answers `selectedRange`, `markedRange` and
-   `attributedSubstringForProposedRange:` from it, as AppKit's text views
-   do, while the app's handler is free (`ApplicationDelegate::handler_in_use`).
-9. `insertText:` and `setMarkedText:` over a replacement range send
-   `Ime::Replace(range, text)` (`event.rs`), the range in the field's
-   committed text: Korean composing into the syllable before the caret,
-   Vietnamese tone marks, press-and-hold accents.
-10. `insertText:` of text no key typed as itself is an `Ime::Commit`; a
-    key's own text still goes with its `KeyboardInput`. Such a key's command
-    after it (Korean's Return, `insertNewline:`) still reaches the app.
-11. `unmarkText` commits the marked text.
-13. `attributedString` (the whole text) and `windowLevel` answer, as
-    Vietnamese input methods read the word they edit through the first.
-14. A key whose own text the input method inserts is delivered
-    (`KeyboardInput`) at that `insertText:`, not after
-    `interpretKeyEvents:` returns, so the field holds it when the input
-    method reads the field again within the same key.
-12. `ZGX_TRACE_IME=1` logs what input methods ask and how each key went.
-
-## macOS: files another app writes once they are dropped
-
-winit takes a drag only with its files' paths on the pasteboard
-(`NSFilenamesPboardType`). An attachment dragged out of Mail, or a picture out
-of Photos, is a file promise: the dragging app writes the file once it is
-dropped, where the drop says. Windows refused those drags.
-
-15. Windows register for `NSFilePromiseReceiver`'s types. Another app's
-    promises hover as a file does, and a drop has them written to a folder of
-    its own in the temporary folder, each file a `WindowEvent::DroppedFile` as
-    it arrives. One that couldn't be written still comes, naming no file, for
-    the app to say so.
-
-## macOS: a panel that doesn't activate its app
-
-A bar summoned over another app (Spotlight's kind) takes the keyboard while
-that app stays in front, and gives it back on hiding. Only an `NSPanel` with
-`NSWindowStyleMaskNonactivatingPanel` does, and only when made with it: set
-later, the window server isn't told and a click activates the app.
-
-16. `WindowAttributesExtMacOS::with_panel` makes the window a `WinitPanel`
-    (`window.rs`, `window_delegate.rs`), never the main window, whose
-    Command keys go to its view rather than the menu bar.
-17. `focus_window` on a panel makes it key without activating the app.
-
-## X11: the keyboard is the window's own, wherever the pointer is
-
-X11 sends a key to the window the pointer is in, if that is inside the one
-with the focus. With the focus on the window itself, and the pointer resting
-on a window embedded in it (a web page of another toolkit's), what was typed
-into zgx's field went to the page.
-
-18. Each window has a child of no size, off its edge, that takes the focus it
-    is given (`keyboard_window`, `window.rs`). Its keys and its focus are the
-    window's (`event_processor.rs`): `Focused(false)` when the focus goes to
-    an embedded window, as on Windows.
-||||||| d919995ea
-=======
 12. `TextDrops::dropped_with_html`: the same drop with the text as HTML too,
     where the source offers it (a browser's selection), for a rich
     destination; by default `dropped` with the text alone.
@@ -710,4 +641,80 @@ A change of XSETTINGS rescales windows as a change of `Xft/DPI` did.
 
 zgx-desktop's `tests/desktop_scale.rs` includes `desktop_scale.rs`;
 `scripts/fractional_scale_smoke.py` checks it against Chrome.
->>>>>>> v0.4.1
+## macOS: an input method edits the field as AppKit's text views let it
+
+Beside the answers above (`SelectionServices`), where winit's view still
+differed from NSTextView (all in `view.rs`):
+
+17. The app is asked only where it can answer. A read (`read_services`) has
+    no answer while a key is being handled by the app's own handler
+    (`ApplicationDelegate::handler_in_use`), and an edit (`edit_services`)
+    none unless the window takes text (`set_ime_allowed`) and the handler is
+    free.
+18. `insertText:` of text no key typed as itself is an `Ime::Commit`, with
+    nothing composed too: the Character Viewer's and the Emoji picker's
+    insertions were dropped. A key's own text still goes with its
+    `KeyboardInput`.
+19. A replacement (`insertText:replacementRange:`) takes the key it came from
+    (`ime_took_key`), and only its text: a command the input method sends
+    after it (Korean's Return, `insertNewline:`) still reaches the app, and an
+    accent picked with the mouse swallows no later key. A replacement range
+    reaching past the composition ends the composition first
+    (`beyond_marked`).
+20. `unmarkText` commits the marked text, as AppKit's does, where winit threw
+    it away.
+21. A key whose own text the input method inserts is delivered
+    (`KeyboardInput`) at that `insertText:`, not after `interpretKeyEvents:`
+    returns, so the field holds it when the input method reads the field
+    again within the same key.
+22. `attributedString` (the whole text) and `windowLevel` answer, as
+    Vietnamese input methods read the word they edit through the first.
+    `characterIndexForPoint:` answers `NSNotFound`, not 0.
+23. `ZGX_TRACE_IME=1` logs what input methods ask and how each key went.
+
+## macOS: files another app writes once they are dropped
+
+winit takes a drag only with its files' paths on the pasteboard
+(`NSFilenamesPboardType`). An attachment dragged out of Mail, or a picture out
+of Photos, is a file promise: the dragging app writes the file once it is
+dropped, where the drop says. Windows refused those drags.
+
+24. Windows register for `NSFilePromiseReceiver`'s types. Another app's
+    promises hover as a file does, and a drop has them written to a folder of
+    its own in the temporary folder, each file a `WindowEvent::DroppedFile` as
+    it arrives. One that couldn't be written still comes, naming no file, for
+    the app to say so.
+
+## macOS: a panel that doesn't activate its app
+
+A bar summoned over another app (Spotlight's kind) takes the keyboard while
+that app stays in front, and gives it back on hiding. Only an `NSPanel` with
+`NSWindowStyleMaskNonactivatingPanel` does, and only when made with it: set
+later, the window server isn't told and a click activates the app.
+
+25. `WindowAttributesExtMacOS::with_panel` makes the window a `WinitPanel`
+    (`window.rs`, `window_delegate.rs`), never the main window, whose
+    Command keys go to its view rather than the menu bar. Asked for at a
+    position, it is made on that screen, as a plain window is (above).
+26. `focus_window` on a panel makes it key without activating the app.
+
+## macOS: how far a window blurs what is behind it
+
+27. `WindowExtMacOS::set_blur_radius` sets the radius `set_blur(true)` uses,
+    which winit fixed (`platform/macos.rs`, `window_delegate.rs`).
+
+## X11: the keyboard is the window's own, wherever the pointer is
+
+X11 sends a key to the window the pointer is in, if that is inside the one
+with the focus. With the focus on the window itself, and the pointer resting
+on a window embedded in it (a web page of another toolkit's), what was typed
+into zgx's field went to the page.
+
+28. Each window has a child of no size, off its edge, that takes the focus it
+    is given (`keyboard_window`, `window.rs`). Its keys and its focus are the
+    window's (`event_processor.rs`): `Focused(false)` when the focus goes to
+    an embedded window, as on Windows. A hidden or closing window still asks
+    nothing of the input method (above). The process keeps which child is
+    whose (`KEYBOARD_WINDOWS`), and `platform::x11::keyboard_window` tells an
+    embedded view's host, which hands the focus back to it directly
+    (`src/platform/x11.rs`).

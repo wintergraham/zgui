@@ -310,12 +310,8 @@ return ui.div {
 | `blur` | `number` | `0` | blurs the node's content (CSS `filter: blur()`) |
 | `drop_shadow` | `Shadow` | none | a shadow of what the node and its subtree paint, by their alpha rather than the box (CSS `filter: drop-shadow`), written as `shadow` is, its `blur` CSS's (twice the Gaussian's sigma). The node paints as a cached layer: moving or fading the shadow composites again without repainting |
 | `backdrop_blur` | `number` | `0` | blurs what is behind it: frosted glass |
-<<<<<<< HEAD
 | `backdrop_fade` | `BlurFade` | `0` | progressive backdrop blur ramp: a `number` fades in from all edges (and fades the node's own paint) over that many points; `"top"`, `"right"`, `"bottom"`, `"left"` or `{ from, start?, to? }` puts full blur at that edge clearing quadratically to sharp at `to` (default `"100%"`, holding full blur up to `start`, sharp past `to`); `{ top, right, bottom, left }` (list or keyed) fades inward per edge (`0` keeps an edge full) |
-||||||| d919995ea
-=======
 | `filter` | `string` | none | CSS's `filter`, its functions in order, as Chrome draws them: `brightness`, `contrast`, `grayscale`, `saturate`, `hue-rotate`, `invert`, `sepia`, `opacity`, `blur` and `drop-shadow` (`"sepia(1) hue-rotate(90deg)"`, `"blur(2px) drop-shadow(0 4px 8px #0006)"`). Each colour step clamps to 0 to 1 before the next, as CSS's do. Brightness, contrast and saturate alone, in that order, cost no layer (as the props of those names); any other colour step, `opacity()` or a `drop-shadow()` paints the node as a layer composited through a shader (in place of a `layer_shader`), up to eight colour steps. One `drop-shadow()` is drawn, its blur the deviation (as Chrome's; `drop_shadow`'s is half its blur), coloured by the steps after it. A filter zgx can't read (`url()`) is none. A state or function too |
->>>>>>> v0.4.1
 | `fade` | `Pair` | | a clipping view's top and bottom edges fade over those widths |
 | `fade_x` | `Pair` | | its left and right edges |
 | `fade_insets`, `fade_insets_x` | `Pair` | | where `fade`'s and `fade_x`'s bands end, that far in from the clip's edges, hiding what runs past them: a scroll view running on under a bar fades out by the bar's edge |
@@ -503,14 +499,8 @@ What assistive technology (VoiceOver, Narrator, Orca) reads for a node beyond wh
 | `live` | `"polite" \| "assertive" \| "off"` | `"off"` (`role = "status"`: `"polite"`) | announce changes to the text in it (`aria-live`): a count, a "Sent" note, a message arriving; `"assertive"` interrupts |
 | `description` | `string` | | read after the name, as a hint (`aria-description`) |
 | `error` | `string \| state \| function` | | what is wrong with its value, followed; nil while fine: assistive technology hears it invalid (`aria-invalid`), and the message after its description. `field` gives a form's |
-<<<<<<< HEAD
 | `aria_hidden` | `boolean`, state or function | `false` | leaves it and what it holds out of the accessibility tree (`aria-hidden`): decoration such as an unread dot, or what is said elsewhere; a state or function is followed, for what may only be read at some times |
-||||||| d919995ea
-| `aria_hidden` | `boolean` | `false` | leaves it and what it holds out of the accessibility tree (`aria-hidden`): decoration such as an unread dot, or what is said elsewhere |
-=======
-| `aria_hidden` | `boolean` | `false` | leaves it and what it holds out of the accessibility tree (`aria-hidden`): decoration such as an unread dot, or what is said elsewhere |
 | `aria_modal` | `boolean` | `false` | while it shows, assistive technology reads it alone, not what lies behind it (`aria-modal`): a sheet or dialog the app builds itself (`ui.modal` is modal already) |
->>>>>>> v0.4.1
 | `focus_group` | `"vertical" \| "horizontal" \| "both"` | `role = "listbox"`: `"vertical"`; `"toolbar"`, `"tablist"`: `"horizontal"` | one Tab stop for the focusable things inside, as ARIA's composite widgets are: Tab lands on the one last focused there (else the `selected` one, else the first), and the arrows along the axis, Home and End move among them. A field inside keeps its own arrows |
 
 ```lua

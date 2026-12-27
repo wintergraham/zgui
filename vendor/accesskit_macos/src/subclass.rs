@@ -10,7 +10,7 @@ use objc2::{
     declare_class,
     ffi::{
         OBJC_ASSOCIATION_RETAIN_NONATOMIC, objc_getAssociatedObject, objc_setAssociatedObject,
-        object_getClass, object_setClass,
+        object_setClass,
     },
     msg_send, msg_send_id,
     mutability::InteriorMutable,
@@ -19,20 +19,12 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{NSView, NSWindow};
-<<<<<<< HEAD
 use objc2_foundation::{MainThreadMarker, NSArray, NSObject, NSPoint};
-use std::{cell::RefCell, ffi::c_void, sync::Mutex};
-||||||| d919995ea
-use objc2_foundation::{NSArray, NSObject, NSPoint};
-use std::{cell::RefCell, ffi::c_void, sync::Mutex};
-=======
-use objc2_foundation::{NSArray, NSObject, NSPoint};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
     sync::Mutex,
 };
->>>>>>> v0.4.1
 
 use crate::{Adapter, event::QueuedEvents};
 
@@ -57,18 +49,8 @@ struct AssociatedObjectState {
 }
 
 struct AssociatedObjectIvars {
-<<<<<<< HEAD
-    // zgx patch: `None` once the adapter is dropped with the view left in
-    // the subclass (see `Drop`): its methods are then the view's own.
-    state: RefCell<Option<AssociatedObjectState>>,
-    prev_class: &'static AnyClass,
-||||||| d919995ea
-    state: RefCell<AssociatedObjectState>,
-    prev_class: &'static AnyClass,
-=======
     state: RefCell<AssociatedObjectState>,
     prev_class: Cell<&'static AnyClass>,
->>>>>>> v0.4.1
 }
 
 declare_class!(
@@ -91,22 +73,14 @@ impl AssociatedObject {
         activation_handler: impl 'static + ActivationHandler,
         prev_class: &'static AnyClass,
     ) -> Id<Self> {
-        let state = RefCell::new(Some(AssociatedObjectState {
+        let state = RefCell::new(AssociatedObjectState {
             adapter,
             activation_handler: Box::new(activation_handler),
-<<<<<<< HEAD
-        }));
-        let this = Self::alloc().set_ivars(AssociatedObjectIvars { state, prev_class });
-||||||| d919995ea
-        });
-        let this = Self::alloc().set_ivars(AssociatedObjectIvars { state, prev_class });
-=======
         });
         let this = Self::alloc().set_ivars(AssociatedObjectIvars {
             state,
             prev_class: Cell::new(prev_class),
         });
->>>>>>> v0.4.1
 
         unsafe { msg_send_id![super(this), init] }
     }
@@ -197,42 +171,48 @@ fn base_super_class(view: &NSView) -> &'static AnyClass {
     unreachable!("base accessibility hook called on unregistered class")
 }
 
+/// zgx patch: runs `f` on the adapter's state when this call may use it: on the main thread, with an adapter on the
+/// view and its state free. An Accessibility query can arrive on another thread (one this process sends itself, such as
+/// an app's own agent asking for the focused element while it is in front) or while the main thread already holds the
+/// state; the RefCell would panic there, and a panic can't unwind out of these `extern "C"` overrides, so it aborted the
+/// process. Such a call falls back to the superclass instead.
+fn with_state<R>(view: &NSView, f: impl FnOnce(&mut AssociatedObjectState) -> R) -> Option<R> {
+    MainThreadMarker::new()?;
+    let associated = associated_object(view)?;
+    let mut state = associated.ivars().state.try_borrow_mut().ok()?;
+    Some(f(&mut state))
+}
+
 unsafe extern "C" fn base_children(this: &NSView, _cmd: Sel) -> *mut NSArray<NSObject> {
-    let Some(associated) = associated_object(this) else {
-        return unsafe { msg_send![super(this, base_super_class(this)), accessibilityChildren] };
-    };
-    let mut state = associated.ivars().state.borrow_mut();
-    let state_mut = &mut *state;
-    state_mut
-        .adapter
-        .view_children(&mut *state_mut.activation_handler)
+    with_state(this, |state| {
+        state.adapter.view_children(&mut *state.activation_handler)
+    })
+    .unwrap_or_else(|| unsafe {
+        msg_send![super(this, base_super_class(this)), accessibilityChildren]
+    })
 }
 
 unsafe extern "C" fn base_focus(this: &NSView, _cmd: Sel) -> *mut NSObject {
-    let Some(associated) = associated_object(this) else {
-        return unsafe {
-            msg_send![
-                super(this, base_super_class(this)),
-                accessibilityFocusedUIElement
-            ]
-        };
-    };
-    let mut state = associated.ivars().state.borrow_mut();
-    let state_mut = &mut *state;
-    state_mut.adapter.focus(&mut *state_mut.activation_handler)
+    with_state(this, |state| {
+        state.adapter.focus(&mut *state.activation_handler)
+    })
+    .unwrap_or_else(|| unsafe {
+        msg_send![
+            super(this, base_super_class(this)),
+            accessibilityFocusedUIElement
+        ]
+    })
 }
 
 unsafe extern "C" fn base_hit_test(this: &NSView, _cmd: Sel, point: NSPoint) -> *mut NSObject {
-    let Some(associated) = associated_object(this) else {
-        return unsafe {
-            msg_send![super(this, base_super_class(this)), accessibilityHitTest: point]
-        };
-    };
-    let mut state = associated.ivars().state.borrow_mut();
-    let state_mut = &mut *state;
-    state_mut
-        .adapter
-        .hit_test(point, &mut *state_mut.activation_handler)
+    with_state(this, |state| {
+        state
+            .adapter
+            .hit_test(point, &mut *state.activation_handler)
+    })
+    .unwrap_or_else(|| unsafe {
+        msg_send![super(this, base_super_class(this)), accessibilityHitTest: point]
+    })
 }
 
 fn is_ancestor_of(ancestor: &AnyClass, mut descendant: Option<&AnyClass>) -> bool {
@@ -331,113 +311,31 @@ unsafe extern "C" fn superclass(this: &NSView, _cmd: Sel) -> Option<&AnyClass> {
     prev_class.superclass()
 }
 
-/// Runs `f` on the adapter's state when this call may use it: on the main thread, with the state free. An
-/// Accessibility query can arrive on another thread (one this process sends itself, such as an app's own agent asking
-/// for the focused element while it is in front) or while the main thread already holds the state; the RefCell would
-/// panic there, and a panic can't unwind out of these `extern "C"` overrides, so it aborted the process. Such a call
-/// falls back to the superclass instead.
-fn with_state<R>(
-    associated: &AssociatedObject,
-    f: impl FnOnce(&mut AssociatedObjectState) -> R,
-) -> Option<R> {
-    MainThreadMarker::new()?;
-    let mut state = associated.ivars().state.try_borrow_mut().ok()?;
-    state.as_mut().map(f)
-}
-
 unsafe extern "C" fn children(this: &NSView, _cmd: Sel) -> *mut NSArray<NSObject> {
-<<<<<<< HEAD
-    let associated = associated_object(this);
-    if let Some(children) = with_state(associated, |state| {
+    with_state(this, |state| {
         state.adapter.view_children(&mut *state.activation_handler)
-    }) {
-        return children;
-    }
-    unsafe {
-        msg_send![
-            super(this, associated.ivars().prev_class),
-            accessibilityChildren
-        ]
-    }
-||||||| d919995ea
-    let associated = associated_object(this);
-    let mut state = associated.ivars().state.borrow_mut();
-    let state_mut = &mut *state;
-    state_mut
-        .adapter
-        .view_children(&mut *state_mut.activation_handler)
-=======
-    let Some(associated) = associated_object(this) else {
-        return unsafe { msg_send![super(this, prev_class(this)), accessibilityChildren] };
-    };
-    let mut state = associated.ivars().state.borrow_mut();
-    let state_mut = &mut *state;
-    state_mut
-        .adapter
-        .view_children(&mut *state_mut.activation_handler)
->>>>>>> v0.4.1
+    })
+    .unwrap_or_else(|| unsafe { msg_send![super(this, prev_class(this)), accessibilityChildren] })
 }
 
 unsafe extern "C" fn focus(this: &NSView, _cmd: Sel) -> *mut NSObject {
-<<<<<<< HEAD
-    let associated = associated_object(this);
-    if let Some(focus) = with_state(associated, |state| {
+    with_state(this, |state| {
         state.adapter.focus(&mut *state.activation_handler)
-    }) {
-        return focus;
-    }
-    unsafe {
-        msg_send![
-            super(this, associated.ivars().prev_class),
-            accessibilityFocusedUIElement
-        ]
-    }
-||||||| d919995ea
-    let associated = associated_object(this);
-    let mut state = associated.ivars().state.borrow_mut();
-    let state_mut = &mut *state;
-    state_mut.adapter.focus(&mut *state_mut.activation_handler)
-=======
-    let Some(associated) = associated_object(this) else {
-        return unsafe { msg_send![super(this, prev_class(this)), accessibilityFocusedUIElement] };
-    };
-    let mut state = associated.ivars().state.borrow_mut();
-    let state_mut = &mut *state;
-    state_mut.adapter.focus(&mut *state_mut.activation_handler)
->>>>>>> v0.4.1
+    })
+    .unwrap_or_else(|| unsafe {
+        msg_send![super(this, prev_class(this)), accessibilityFocusedUIElement]
+    })
 }
 
 unsafe extern "C" fn hit_test(this: &NSView, _cmd: Sel, point: NSPoint) -> *mut NSObject {
-<<<<<<< HEAD
-    let associated = associated_object(this);
-    if let Some(hit) = with_state(associated, |state| {
-        state.adapter.hit_test(point, &mut *state.activation_handler)
-    }) {
-        return hit;
-    }
-    unsafe {
-        msg_send![
-            super(this, associated.ivars().prev_class),
-            accessibilityHitTest: point
-        ]
-    }
-||||||| d919995ea
-    let associated = associated_object(this);
-    let mut state = associated.ivars().state.borrow_mut();
-    let state_mut = &mut *state;
-    state_mut
-        .adapter
-        .hit_test(point, &mut *state_mut.activation_handler)
-=======
-    let Some(associated) = associated_object(this) else {
-        return unsafe { msg_send![super(this, prev_class(this)), accessibilityHitTest: point] };
-    };
-    let mut state = associated.ivars().state.borrow_mut();
-    let state_mut = &mut *state;
-    state_mut
-        .adapter
-        .hit_test(point, &mut *state_mut.activation_handler)
->>>>>>> v0.4.1
+    with_state(this, |state| {
+        state
+            .adapter
+            .hit_test(point, &mut *state.activation_handler)
+    })
+    .unwrap_or_else(|| unsafe {
+        msg_send![super(this, prev_class(this)), accessibilityHitTest: point]
+    })
 }
 
 fn subclass_of(prev_class: &'static AnyClass) -> &'static AnyClass {
@@ -480,12 +378,7 @@ fn subclass_of(prev_class: &'static AnyClass) -> &'static AnyClass {
 pub struct SubclassingAdapter {
     view: Id<NSView>,
     associated: Id<AssociatedObject>,
-<<<<<<< HEAD
-    subclass: &'static AnyClass,
-||||||| d919995ea
-=======
     subclass_installed: bool,
->>>>>>> v0.4.1
 }
 
 impl SubclassingAdapter {
@@ -585,21 +478,8 @@ impl SubclassingAdapter {
         // SAFETY: Changing the view's class is only safe because
         // the subclass doesn't add any instance variables;
         // it uses an associated object instead.
-<<<<<<< HEAD
-        unsafe { object_setClass(view as *mut _, (subclass as *const AnyClass).cast()) };
-        Self {
-            view: retained_view,
-            associated,
-            subclass,
-||||||| d919995ea
-        unsafe { object_setClass(view as *mut _, (subclass as *const AnyClass).cast()) };
-        Self {
-            view: retained_view,
-            associated,
-=======
         if installed.is_none() {
             unsafe { object_setClass(view as *mut _, (subclass as *const AnyClass).cast()) };
->>>>>>> v0.4.1
         }
         self.subclass_installed = true;
     }
@@ -641,7 +521,6 @@ impl SubclassingAdapter {
     ) -> Option<QueuedEvents> {
         self.try_attach();
         let mut state = self.associated.ivars().state.borrow_mut();
-        let state = state.as_mut().unwrap();
         state.adapter.update_if_active(update_factory)
     }
 
@@ -652,7 +531,6 @@ impl SubclassingAdapter {
     pub fn update_view_focus_state(&mut self, is_focused: bool) -> Option<QueuedEvents> {
         self.try_attach();
         let mut state = self.associated.ivars().state.borrow_mut();
-        let state = state.as_mut().unwrap();
         state.adapter.update_view_focus_state(is_focused)
     }
 }
@@ -660,27 +538,8 @@ impl SubclassingAdapter {
 impl Drop for SubclassingAdapter {
     fn drop(&mut self) {
         let view = Id::as_ptr(&self.view) as *mut NSView;
-<<<<<<< HEAD
-        // zgx patch: Key-value observing swaps an observed object's class
-        // for one of its own (`NSKVONotifying_…`), and the Touch Bar observes
-        // the key window's responder chain. Setting the class back under
-        // that observation loses it: AppKit's next attempt to remove it
-        // raises NSRangeException ("Cannot remove an observer … because it
-        // is not registered") and ends the app. So the class is restored
-        // only while it is still the subclass; otherwise the view keeps it,
-        // with the adapter gone and the view's own methods behind it.
-        let current = unsafe { object_getClass(view as *const _) };
-        if !std::ptr::eq(current.cast::<AnyClass>(), self.subclass) {
-            self.associated.ivars().state.borrow_mut().take();
-            return;
-        }
-        unsafe { object_setClass(view as *mut _, (prev_class as *const AnyClass).cast()) };
-||||||| d919995ea
-        unsafe { object_setClass(view as *mut _, (prev_class as *const AnyClass).cast()) };
-=======
         // Always release our associated-object reservation, even if dynamic
         // subclassing remained deferred while KVO was active.
->>>>>>> v0.4.1
         unsafe {
             objc_setAssociatedObject(
                 view as *mut _,
