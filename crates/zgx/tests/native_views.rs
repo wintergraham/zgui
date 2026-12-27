@@ -1434,6 +1434,7 @@ fn a_page_registered_twice_is_shown_by_the_node_that_shows() {
         let (split, _) =
             PlaneSplit::compute(&scene, &natives.shown_nodes(&scene), &PlaneSplit::default());
         assert!(split.is_native(shows) && !split.is_native(hidden) && !split.is_native(gone));
+        assert_eq!(split.mounts(), [shows], "one mount a page");
         let bounds = scene.bounds(shows);
         let (x, y) = (bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.);
         assert_eq!(
@@ -1454,4 +1455,79 @@ fn a_page_registered_twice_is_shown_by_the_node_that_shows() {
     );
     let _solo = natives.register(solo, NativeContent::Web(other));
     assert_eq!(natives.shown_nodes(&ui.scene.borrow()), vec![b, solo]);
+}
+
+/// What paints nothing keeps its mount, so its host leaves the view in the
+/// window, hidden: a view that has never painted joins it too. Only a node
+/// gone from the scene, or a page's other nodes, have none.
+#[test]
+fn a_view_that_does_not_paint_keeps_its_mount() {
+    let ways: [(&str, fn(Styles) -> Styles, fn(Styles) -> Styles); 6] = [
+        ("hidden", |outer| outer, |own| own.hidden()),
+        ("invisible", |outer| outer, |own| own.invisible()),
+        ("transparent", |outer| outer, |own| own.opacity(0.)),
+        ("in transparent", |outer| outer.opacity(0.), |own| own),
+        ("empty", |outer| outer, |own| own.w(0.).h(0.)),
+        ("clipped", |outer| outer, |own| own.absolute().top(500.)),
+    ];
+    for (way, outer, own) in ways {
+        let mut ui = Ui::new(800., 600.);
+        let natives = supported();
+        let web = WebView::new(&ui.runtime, WebViewOptions::default());
+        let (away, mounted) = (ui.signal(true), ui.signal(true));
+        let (outer_away, own_away) = (away.clone(), away.clone());
+        let shown = mounted.clone();
+        ui.mount(provide(
+            natives.clone(),
+            div()
+                .w(400.)
+                .h(300.)
+                .overflow_hidden()
+                .reactive_style(move || match outer_away.get() {
+                    true => outer(Styles::new()),
+                    false => Styles::new(),
+                })
+                .child(switch(
+                    move || shown.get(),
+                    move |on, _| {
+                        let own_away = own_away.clone();
+                        match on {
+                            true => web_view(&web).reactive_style(move || {
+                                let laid = Styles::new().w(400.).h(300.);
+                                match own_away.get() {
+                                    true => own(laid),
+                                    false => laid,
+                                }
+                            }),
+                            false => div(),
+                        }
+                    },
+                )),
+        ));
+        let mut previous = PlaneSplit::default();
+        let mut node = None;
+        // Away from the start, then shown, then away once painted.
+        for hidden in [true, false, true] {
+            away.set(hidden);
+            ui.prepare_frame();
+            let scene = ui.scene.borrow();
+            let nodes = natives.shown_nodes(&scene);
+            let page = *node.get_or_insert(nodes[0]);
+            let (split, _) = PlaneSplit::compute(&scene, &nodes, &previous);
+            assert_eq!(split.mounts(), [page], "{way}, away: {hidden}");
+            let visible = split
+                .native(page)
+                .filter(|placement| placement.seen())
+                .and_then(|placement| placement.visible());
+            assert_eq!(visible.is_none(), hidden, "{way}, away: {hidden}");
+            // Zoomed for the platform, the mounts are the same.
+            assert_eq!(split.zoomed(2.).mounts(), [page]);
+            previous = split;
+        }
+        mounted.set(false);
+        ui.prepare_frame();
+        let scene = ui.scene.borrow();
+        let (split, _) = PlaneSplit::compute(&scene, &natives.shown_nodes(&scene), &previous);
+        assert!(split.mounts().is_empty(), "{way}, unmounted");
+    }
 }

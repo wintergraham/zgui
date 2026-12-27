@@ -683,13 +683,14 @@ impl Surfaces {
         // Pages zoom with the window, as a browser's do (placements come in
         // the zoomed window's points already).
         let zoom = self.pointer.router.zoom.get();
-        // The split's native nodes alone: one node a page, the one that
-        // shows (`NativeViews::shown_nodes`); a page's other nodes get no clip
-        // to take its view into.
+        // The split's mounts alone: one node a page, the one that shows
+        // (`NativeViews::shown_nodes`); a page's other nodes get no clip to
+        // take its view into. One that paints nothing now, or never has,
+        // keeps its page, hidden.
         let views: Vec<_> = natives
             .views()
             .into_iter()
-            .filter(|(node, _)| split.is_native(*node))
+            .filter(|(node, _)| split.mounts().contains(node))
             .collect();
         // Unmounted: their cuts go (pages stay with their controllers).
         self.clips.retain(|(node, clip)| {
@@ -728,6 +729,14 @@ impl Surfaces {
                     (webview2::backend(web, self.hwnd, scale), Some(web.clone()))
                 }
                 _ => (None, None),
+            };
+            // Shown by another window while it paints nothing here: left
+            // there, as that window has it.
+            let (page, web) = match page {
+                Some(page) if !split.is_native(*node) && page.shown_beside(&clip.inner) => {
+                    (None, None)
+                }
+                page => (page, web),
             };
             let same = match (&clip.page, &page) {
                 (Some(a), Some(b)) => Rc::ptr_eq(a, b),

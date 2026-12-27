@@ -202,6 +202,11 @@ harness = false
 name = "window_position"
 harness = false
 
+# On the main thread: real AppKit views in the windows it opens.
+[[test]]
+name = "native_mounts"
+harness = false
+
 # On the main thread, where AppKit's loop runs: one turn per deadline.
 [[test]]
 name = "wake_once"

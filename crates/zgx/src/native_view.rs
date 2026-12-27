@@ -559,6 +559,8 @@ impl NativePointer {
 pub struct PlaneSplit {
     natives: Vec<NativePlacement>,
     native_nodes: HashSet<NodeId>,
+    /// The nodes whose views the window holds, painted or not (`mounts`).
+    mounts: Vec<NodeId>,
     /// Nodes whose own paint is on the overlay, with where it lands.
     overlay: HashMap<NodeId, Rect>,
     /// Those nodes' own boxes (no shadow or blur spread) with their corners, and their clips.
@@ -951,11 +953,12 @@ impl PlaneSplit {
     /// and the damage its changes add: where paint moved between planes, both
     /// planes repaint. Call after the scene's layout is up to date.
     pub fn compute(scene: &Scene, natives: &[NodeId], previous: &PlaneSplit) -> (Self, Vec<Rect>) {
-        let natives: HashSet<NodeId> = natives
+        let mounts: Vec<NodeId> = natives
             .iter()
             .copied()
             .filter(|node| scene.contains(*node))
             .collect();
+        let natives: HashSet<NodeId> = mounts.iter().copied().collect();
         if natives.is_empty() {
             let damage = previous.overlay.values().copied().collect();
             let split = Self {
@@ -1077,6 +1080,7 @@ impl PlaneSplit {
         // Layers that no longer exist need nothing; those still split
         // differently were collected.
         split.changed_layers = std::mem::take(&mut walk.changed).into_iter().collect();
+        split.mounts = mounts;
         (split, damage)
     }
     /// Whether there are native views at all this frame.
@@ -1135,7 +1139,17 @@ impl PlaneSplit {
             .find(|(other, _)| *other == node)
             .map_or(1., |(_, zoom)| *zoom)
     }
-    /// Whether `node` is a native view this frame.
+    /// The nodes whose views the window holds, in the order given to
+    /// `compute`: the native nodes in the scene, those that paint nothing
+    /// this frame (hidden, transparent, scrolled away) among them. A host
+    /// keeps a view attached while its node is here, hidden without a
+    /// placement: taken out of its window, a page loses its keyboard focus
+    /// and may drop its frame, and one waiting to join it never starts.
+    pub fn mounts(&self) -> &[NodeId] {
+        &self.mounts
+    }
+    /// Whether `node` is a native view that paints this frame (see `mounts`
+    /// for those the window holds).
     pub fn is_native(&self, node: NodeId) -> bool {
         self.native_nodes.contains(&node)
     }

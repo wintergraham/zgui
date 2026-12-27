@@ -2182,6 +2182,13 @@ impl Page {
         }
         self.apply_target();
     }
+    /// Whether the page is mounted in another visual than `visual`.
+    pub fn shown_beside(&self, visual: &IDCompositionVisual) -> bool {
+        self.target
+            .borrow()
+            .as_ref()
+            .is_some_and(|target| target != visual)
+    }
     /// Take the page out of `visual`, if it shows there.
     pub fn unmount(&self, visual: &IDCompositionVisual) {
         let mut target = self.target.borrow_mut();
