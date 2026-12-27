@@ -5050,7 +5050,18 @@ fn styled(
         || node.a11y.is_some()
     {
         moved_through(view, |view| {
-            styled_rest(view, snap, dynamic, bg_image, node, vm, low, cx, element)
+            styled_rest(
+                view,
+                snap,
+                dynamic,
+                bg_image,
+                loop_target,
+                node,
+                vm,
+                low,
+                cx,
+                element,
+            )
         });
     }
 }
@@ -5065,6 +5076,7 @@ fn styled_rest(
     snap: bool,
     dynamic: Vec<(Prop, Owned, Option<Signal<f32>>)>,
     bg_image: Option<BgImage>,
+    loop_target: Option<Rc<OnceCell<NodeHandle>>>,
     node: &Rc<Node>,
     vm: &Rc<Vm>,
     low: &Rc<Lowering>,

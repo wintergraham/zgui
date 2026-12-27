@@ -6444,9 +6444,18 @@ fn span_fade_in(lua: &Lua, given: mlua::Value, span: &mut Span) -> mlua::Result<
     });
     Ok(())
 }
+
 fn span(lua: &Lua, arg: mlua::Value, literal: bool) -> mlua::Result<Span> {
+    let (content, table) = match arg {
+        mlua::Value::Table(t) => (t.get::<mlua::Value>(1)?, Some(t)),
+        other => (other, None),
+    };
+    let literal = match &table {
+        Some(t) => t.get::<Option<bool>>("literal")?.unwrap_or(literal),
+        None => literal,
+    };
     let mut span = Span {
-        text: Text::Literal(String::new()),
+        text: text_of(lua, content, "ui.span", literal)?,
         color: None,
         background: None,
         size: None,
