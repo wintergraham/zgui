@@ -43,25 +43,17 @@ pub(crate) trait SurfaceSource {
 }
 
 pub(crate) fn acquire<S: SurfaceSource>(source: &mut S) -> Result<Acquired<S::Frame>, GpuError> {
-<<<<<<< HEAD
-    for attempt in 0..2 {
+    let mut recreated = false;
+    let mut reconfigured_in_place = false;
+    loop {
         let acquired = source.acquire()?;
         match acquired {
             Acquisition::Timeout => crate::diagnostics::acquire_timeout(),
             Acquisition::Lost => crate::diagnostics::surface_lost(),
             Acquisition::Outdated => crate::diagnostics::surface_outdated(),
-            Acquisition::Frame(_) | Acquisition::Occluded => {}
+            Acquisition::Frame(_) | Acquisition::Occluded | Acquisition::Unconfigured => {}
         }
         match acquired {
-||||||| d919995ea
-    for attempt in 0..2 {
-        match source.acquire()? {
-=======
-    let mut recreated = false;
-    let mut reconfigured_in_place = false;
-    loop {
-        match source.acquire()? {
->>>>>>> v0.4.1
             Acquisition::Frame(frame) => return Ok(Acquired::Frame(frame)),
             Acquisition::Timeout => return Ok(Acquired::Skipped(PresentationStatus::Timeout)),
             Acquisition::Occluded => return Ok(Acquired::Skipped(PresentationStatus::Occluded)),

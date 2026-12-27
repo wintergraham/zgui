@@ -39,9 +39,6 @@ struct Slot {
     /// macOS: the buffer itself, for frames encoded with Metal directly.
     #[cfg(target_os = "macos")]
     metal: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>,
-    /// macOS: the direct Metal command buffer currently reading this slot, if any.
-    #[cfg(target_os = "macos")]
-    inflight: Option<crate::metal_frame::CommandBuffer>,
     /// Windows: the buffer's upload-heap memory, mapped for good and written
     /// in place; None off Direct3D 12, mapped through wgpu each frame.
     #[cfg(windows)]
@@ -274,34 +271,15 @@ impl MappedRing {
     /// allocation.
     pub(crate) fn write_parts(&mut self, parts: &[&[u8]]) -> (wgpu::Buffer, bool) {
         let len = parts.iter().map(|part| part.len() as u64).sum::<u64>();
-        #[cfg(target_os = "macos")]
-        self.poll_metal();
         let mut index = self.ready(len);
         if index.is_none() {
             // Deliver callbacks for frames the GPU has already finished.
             let _ = self.device.poll(wgpu::PollType::Poll);
-            #[cfg(target_os = "macos")]
-            self.poll_metal();
             index = self.ready(len);
-        }
-        #[cfg(target_os = "macos")]
-        if index.is_none() && self.slots.len() >= RING {
-            use objc2_metal::MTLCommandBuffer;
-            if let Some(cmd) = self
-                .slots
-                .iter()
-                .find_map(|slot| slot.inflight.as_ref().cloned())
-            {
-                cmd.waitUntilCompleted();
-                self.poll_metal();
-                index = self.ready(len);
-            }
         }
         if index.is_none() && self.slots.len() >= RING {
             // Every buffer is in flight: wait for the GPU rather than grow.
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-            #[cfg(target_os = "macos")]
-            self.poll_metal();
             index = self.ready(len);
         }
         let allocated = index.is_none();
@@ -369,8 +347,6 @@ impl MappedRing {
         kept_bytes: usize,
         unit: usize,
     ) -> (wgpu::Buffer, bool) {
-        #[cfg(target_os = "macos")]
-        self.poll_metal();
         let len = parts.iter().map(|part| part.len() as u64).sum::<u64>();
         let holding = self
             .slots
@@ -435,34 +411,6 @@ impl MappedRing {
     pub(crate) fn last_metal(&self) -> &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer> {
         &self.slots[self.last].metal
     }
-<<<<<<< HEAD
-    /// Track the direct Metal command buffer reading every written slot so it
-    /// becomes writable again once the GPU finishes that command buffer,
-    /// without stalling the main thread at present.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn submitted_metal(&mut self, cmd: &crate::metal_frame::CommandBuffer) {
-        for slot in self.slots.iter_mut().filter(|slot| slot.remap) {
-            slot.remap = false;
-            slot.inflight = Some(cmd.clone());
-        }
-    }
-    /// Release any slots whose direct Metal command buffers have completed.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn poll_metal(&mut self) {
-        use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
-        for slot in &mut self.slots {
-            if let Some(cmd) = &slot.inflight
-                && matches!(
-                    cmd.status(),
-                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-                )
-            {
-                slot.inflight = None;
-                slot.mapped.store(true, Ordering::Release);
-            }
-        }
-||||||| d919995ea
-=======
     /// Whether writing `len` bytes can proceed without waiting for an in-flight
     /// direct-Metal submission (either a ready slot fits or the ring can grow).
     #[cfg(target_os = "macos")]
@@ -480,13 +428,11 @@ impl MappedRing {
             written.push(slot.mapped.clone());
         }
         written
->>>>>>> v0.4.1
     }
     /// The GPU has finished every frame written so far (one encoded with
     /// Metal directly, waited for): their buffers are writable again.
     #[cfg(target_os = "macos")]
     pub(crate) fn completed(&mut self) {
-        self.poll_metal();
         for slot in self.slots.iter_mut().filter(|slot| slot.remap) {
             slot.remap = false;
             slot.mapped.store(true, Ordering::Release);
@@ -532,7 +478,6 @@ impl MappedRing {
             holds: None,
             contents,
             metal,
-            inflight: None,
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -592,8 +537,6 @@ impl MappedRing {
     }
     /// Drop buffers not in flight; in-flight ones are reused as usual.
     pub(crate) fn trim(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.poll_metal();
         self.slots
             .retain(|slot| !slot.mapped.load(Ordering::Acquire));
     }
@@ -685,12 +628,7 @@ pub(crate) fn shared_texture(
     device: &wgpu::Device,
     width: u32,
     height: u32,
-<<<<<<< HEAD
-    mip_levels: u32,
-||||||| d919995ea
-=======
     levels: u32,
->>>>>>> v0.4.1
     label: &str,
 ) -> wgpu::Texture {
     use objc2_metal::{
@@ -706,7 +644,7 @@ pub(crate) fn shared_texture(
             MTLPixelFormat::BGRA8Unorm,
             width as usize,
             height as usize,
-            mip_levels > 1,
+            false,
         )
     };
     descriptor.setUsage(MTLTextureUsage::ShaderRead);
@@ -719,32 +657,16 @@ pub(crate) fn shared_texture(
         .expect("a shared texture");
     drop(hal);
     // SAFETY: Metal made this texture on this device, in `FORMAT`, this size,
-<<<<<<< HEAD
-    // `mip_levels` levels and one layer, readable by shaders as the descriptor
-    // says; wgpu takes ownership of it. It takes it as initialized too: texels
-    // not yet written are only ever read as pixels.
-||||||| d919995ea
-    // one mip level and layer, readable by shaders as the descriptor says;
-    // wgpu takes ownership of it. It takes it as initialized too: texels not
-    // yet written are only ever read as pixels.
-=======
     // `levels` mip levels and one layer, readable by shaders as the
     // descriptor says; wgpu takes ownership of it. It takes it as initialized too: texels not
     // yet written are only ever read as pixels.
->>>>>>> v0.4.1
     unsafe {
         let raw = wgpu::hal::metal::Device::texture_from_raw(
             metal,
             crate::FORMAT,
             MTLTextureType::Type2D,
             1,
-<<<<<<< HEAD
-            mip_levels,
-||||||| d919995ea
-            1,
-=======
             levels,
->>>>>>> v0.4.1
             wgpu::hal::CopyExtent {
                 width,
                 height,
@@ -760,13 +682,7 @@ pub(crate) fn shared_texture(
                     height,
                     depth_or_array_layers: 1,
                 },
-<<<<<<< HEAD
-                mip_level_count: mip_levels,
-||||||| d919995ea
-                mip_level_count: 1,
-=======
                 mip_level_count: levels,
->>>>>>> v0.4.1
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: crate::FORMAT,
@@ -873,27 +789,16 @@ pub(crate) fn write_texels(
     texture: &wgpu::Texture,
     level: u32,
     (x, y, width, height): (u32, u32, u32, u32),
-    level: u32,
     rgba: &mut [u8],
 ) {
     use objc2_metal::{MTLOrigin, MTLRegion, MTLSize, MTLTexture};
     // Metal copies on the CPU, unchecked: these keep it in both buffers.
     assert_eq!(rgba.len() as u64, u64::from(width) * u64::from(height) * 4);
     assert!(
-<<<<<<< HEAD
-        u64::from(x) + u64::from(width) <= u64::from((texture.width() >> level).max(1))
-            && u64::from(y) + u64::from(height) <= u64::from((texture.height() >> level).max(1)),
-        "texels within the mip level"
-||||||| d919995ea
-        u64::from(x) + u64::from(width) <= u64::from(texture.width())
-            && u64::from(y) + u64::from(height) <= u64::from(texture.height()),
-        "texels within the texture"
-=======
         level < texture.mip_level_count()
             && u64::from(x) + u64::from(width) <= u64::from((texture.width() >> level).max(1))
             && u64::from(y) + u64::from(height) <= u64::from((texture.height() >> level).max(1)),
         "texels within the texture"
->>>>>>> v0.4.1
     );
     // RGBA to the texture's BGRA: red and blue swapped a pixel a word.
     for pixel in rgba.as_chunks_mut::<4>().0 {
@@ -1101,9 +1006,9 @@ impl TextureUploads {
                     },
                 ],
             });
-            // Level 0 only: an image's texture has a mip chain (written by
-            // copies), and a render pass can't target a view of several levels.
-            // wgpu rejects the whole encoder then, the glyph atlas's writes too.
+            // Level 0 only: a render pass can't target a view of several
+            // levels, and wgpu would reject the whole encoder, the glyph
+            // atlas's writes too.
             let view = texture.create_view(&wgpu::TextureViewDescriptor {
                 mip_level_count: Some(1),
                 ..Default::default()

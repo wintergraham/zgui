@@ -31,7 +31,6 @@ pub(crate) struct PlaneState {
     rect: Option<Rect>,
 }
 
-<<<<<<< HEAD
 impl PartialEq for PlaneState {
     fn eq(&self, other: &Self) -> bool {
         self.plane == other.plane
@@ -39,8 +38,7 @@ impl PartialEq for PlaneState {
             && self.popup == other.popup
             && (Rc::ptr_eq(&self.split, &other.split) || self.split == other.split)
     }
-||||||| d919995ea
-=======
+}
 /// `rect`'s edges (left, top, right, bottom) on the whole device pixels round
 /// it, at `scale` pixels a point: what a plane in `rect` draws into.
 fn plane_pixels(rect: Rect, scale: f32) -> (f32, f32, f32, f32) {
@@ -56,7 +54,6 @@ fn plane_pixels(rect: Rect, scale: f32) -> (f32, f32, f32, f32) {
 pub fn plane_size(rect: Rect, scale: f32) -> (u32, u32) {
     let (left, top, right, bottom) = plane_pixels(rect, scale);
     ((right - left) as u32, (bottom - top) as u32)
->>>>>>> v0.4.1
 }
 
 impl GpuRenderer {
@@ -81,7 +78,7 @@ impl GpuRenderer {
             ..Default::default()
         });
         // A surface of the layer's is the target (`begin_layer_frame`).
-        renderer.target = crate::texture(&renderer.device, 1, 1, 1, "retained output placeholder");
+        renderer.target = crate::texture(&renderer.device, 1, 1, "retained output placeholder");
         renderer.view = renderer.target.create_view(&Default::default());
         renderer.blit = None;
         renderer.blit_bind = None;
@@ -517,7 +514,19 @@ impl GpuRenderer {
     }
 }
 
-<<<<<<< HEAD
+/// Along one axis, a popup from `start` (the window's pixels) and `size` long
+/// over a window `whole` long: the part of the popup that lies over it
+/// (`.0` to `.1`, the popup's pixels), and where that starts in the window. A
+/// popup wholly past the window takes the window's nearest pixel, so the part
+/// is never empty.
+fn window_span(start: i64, size: u32, whole: u32) -> (u32, u32, u32) {
+    let (size, whole) = (i64::from(size), i64::from(whole));
+    let from = (-start).clamp(0, size - 1);
+    let to = (whole - start).clamp(from + 1, size);
+    let at = (start + from).clamp(0, whole - 1);
+    (from as u32, (to.min(from + whole - at)) as u32, at as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,24 +643,7 @@ mod tests {
         let (moved, _) = PlaneSplit::compute(&scene, &[native], &split);
         gpu.set_plane(Rc::new(moved), Plane::Overlay);
         assert_eq!(gpu.render(&scene, &full).unwrap().patched_items, 0);
-||||||| d919995ea
-=======
-/// Along one axis, a popup from `start` (the window's pixels) and `size` long
-/// over a window `whole` long: the part of the popup that lies over it
-/// (`.0` to `.1`, the popup's pixels), and where that starts in the window. A
-/// popup wholly past the window takes the window's nearest pixel, so the part
-/// is never empty.
-fn window_span(start: i64, size: u32, whole: u32) -> (u32, u32, u32) {
-    let (size, whole) = (i64::from(size), i64::from(whole));
-    let from = (-start).clamp(0, size - 1);
-    let to = (whole - start).clamp(from + 1, size);
-    let at = (start + from).clamp(0, whole - 1);
-    (from as u32, (to.min(from + whole - at)) as u32, at as u32)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
+    }
 
     #[test]
     fn set_plane_rect_resizes_after_scale_factor_change() {
@@ -669,6 +661,5 @@ mod tests {
         renderer.set_scale_factor(2.);
         renderer.set_popup(root, rect);
         assert_eq!((renderer.width, renderer.height), (240, 160));
->>>>>>> v0.4.1
     }
 }
