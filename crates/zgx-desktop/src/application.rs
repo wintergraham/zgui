@@ -502,6 +502,20 @@ impl WindowState {
         }
     }
 }
+/// Whether a window on the raster (`raster_window`) could draw on a GPU:
+/// neither the app nor the environment asked for software, and the system
+/// lists a GPU now (it may not have when the window opened, while a driver
+/// was resetting). Opens no device.
+#[cfg(windows)]
+fn raster_could_use_gpu(choice: Option<crate::raster_window::RendererChoice>) -> bool {
+    use crate::raster_window::RendererChoice;
+    choice.unwrap_or_else(RendererChoice::from_env) != RendererChoice::Raster
+        && zgx::env::var_os("ZGX_GPU_SOFTWARE").is_none_or(|value| value == "0")
+        && std::env::var_os("WGPU_FORCE_FALLBACK_ADAPTER").is_none_or(|value| value != "1")
+        && zgx_gpu::system::adapters().iter().any(|adapter| {
+            adapter.kind != "software" && !adapter.name.contains("Basic Render Driver")
+        })
+}
 /// An opaque window's clear colour: the theme's background at full alpha
 /// (a translucent one would leave its presented layers non-opaque).
 fn opaque_background(color: zgx::scene::Color) -> zgx::scene::Color {
@@ -5861,10 +5875,17 @@ impl Host {
         /// A GPU that is listed and still doesn't open (too old for Direct3D
         /// 12) isn't tried for good: each try makes the renderer again.
         const TRIES: u32 = 6;
-        let Some(context) = self.renderer.as_ref().map(GpuRenderer::context) else {
+        let context = self.renderer.as_ref().map(GpuRenderer::context);
+        // A window opened while only a software adapter was listed is on the
+        // raster (`make_window_renderer`), with no renderer to ask.
+        let raster = context.is_none() && self.raster.is_some();
+        if context.is_none() && !raster {
             return;
-        };
-        if !context.is_software() {
+        }
+        if context
+            .as_ref()
+            .is_some_and(|context| !context.is_software())
+        {
             self.gpu_return = None;
             return;
         }
@@ -5873,12 +5894,35 @@ impl Host {
         if now < at || tries >= TRIES {
             return;
         }
-        if !context.could_use_gpu() {
+        let usable = match &context {
+            Some(context) => context.could_use_gpu(),
+            None => raster_could_use_gpu(self.options.renderer),
+        };
+        if !usable {
             self.gpu_return = Some((now + LOOK, tries));
             return;
         }
         self.gpu_return = Some((now + LOOK * 2u32.pow(tries), tries + 1));
         eprintln!("zgx: drawing on the processor though there is a GPU; trying it");
+        if raster {
+            // Opened first, so one that is software after all (a GPU too old
+            // for Direct3D 12) leaves the window on the raster, which draws
+            // for less than WARP does.
+            if let Ok(context) = zgx_gpu::GpuContext::new()
+                && !context.is_software()
+            {
+                for font in self.context.windows.fonts.borrow().iter() {
+                    font.install(&mut context.text_system().borrow_mut());
+                }
+                if let Some(language) = &*self.context.windows.text_language.borrow() {
+                    context.set_text_language(Some(language));
+                }
+                self.context.windows.gpu_contexts.borrow_mut().push(context);
+                self.gpu_refused = false;
+                self.raster_to_gpu();
+            }
+            return;
+        }
         self.context
             .windows
             .gpu_contexts
