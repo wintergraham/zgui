@@ -40,6 +40,8 @@ mod dxgi;
 #[cfg(windows)]
 mod dxgi_present;
 mod effects;
+#[cfg(test)]
+mod emoji_tests;
 #[cfg(windows)]
 mod fxc_child;
 #[cfg(target_os = "macos")]
