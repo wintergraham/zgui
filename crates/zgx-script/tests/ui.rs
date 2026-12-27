@@ -6189,6 +6189,75 @@ fn a_hidden_rails_rows_change_without_a_box_or_a_frame() {
     }
 }
 
+/// Rows of a list built and changed while an ancestor isn't displayed draw
+/// once it is, and go on drawing as the list scrolls. A row moved out of a
+/// box laid out where nothing is would carry its ink along from there
+/// (`Scene::shift`), and every repaint cut to its damage would miss it: the
+/// icons of Ask's settings rail went at the first scroll.
+#[test]
+fn rows_changed_while_hidden_draw_once_shown_and_scrolled() {
+    let mut h = Harness::inline(
+        r##"local open = ui.state("open", false)
+        local more = ui.state("more", true)
+        local function row(id)
+            return ui.div { id = id, w = 36, h = 32, shrink = 0, justify = "center", items = "center",
+                opacity = function() return if more:get() then 0.9 else 1 end,
+                ui.div { shrink = 0, opacity = 0.6,
+                    ui.div { id = id .. "_icon", w = 16, h = 16, bg = "#00ff00" } } }
+        end
+        return ui.overlay { w = 800, h = 600,
+            ui.div { absolute = true, left = 0, top = 0, right = 0, bottom = 0,
+                hidden = function() return not open:get() end,
+                ui.row { w = 700, h = 100,
+                    ui.overlay { w = 52, h_full = true, shrink = 0, overflow = "hidden",
+                        ui.div { absolute = true, left = 0, top = 0, bottom = 0,
+                            ui.column { w = 52, h_full = true, px = 8, items = "center",
+                                ui.scroll { id = "list", w_full = true, grow = 1, basis = 0, min_h = 0,
+                                    items = "center", offset = ui.state("offset", 0),
+                                    ui.column { id = "box", w_full = true, shrink = 0, items = "center",
+                                        row("a"), row("b"), row("c"),
+                                        ui.show(function() return more:get() end, row("more")),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        }"##,
+    );
+    assert_eq!(h.error(), None);
+    let set = |h: &mut Harness, name: &str, value| {
+        h.host.set_state(name, value).unwrap();
+        h.settle();
+        // Flushed each frame, as a window's scene is: a flush works out the
+        // inks a later move carries along.
+        for _ in 0..30 {
+            h.frame();
+            h.ui.scene.borrow_mut().flush();
+        }
+    };
+    for more in [false, true] {
+        set(&mut h, "more", zgx_script::Value::Bool(more));
+    }
+    set(&mut h, "open", zgx_script::Value::Bool(true));
+    for offset in [0., 4., 0.] {
+        set(&mut h, "offset", zgx_script::Value::Num(offset));
+        for id in ["a_icon", "b_icon", "c_icon"] {
+            let icon = h.find(id).unwrap();
+            let place = h.bounds(id);
+            let scene = h.ui.scene.borrow();
+            assert!(scene.ink_may_show(icon), "{id} at {offset}, {place:?}");
+            let damage = [place];
+            let items = scene.layer_items_within(None, Some(&damage));
+            assert!(
+                items.iter().any(|item| item.id == icon),
+                "{id} isn't repainted at {offset}, {place:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_textarea_styles_its_highlight_spans_and_takes_its_own_caret() {
     use zgx::scene::Color;
