@@ -16205,6 +16205,7 @@ mod tests {
             active: false,
             device_events: false,
             error: None,
+            layout_feedback_logged: None,
             timers: zgx::timer::host(|| {}),
         };
         let mut probe = Probe {
