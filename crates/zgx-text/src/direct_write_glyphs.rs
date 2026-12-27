@@ -1,6 +1,7 @@
 //! Glyphs drawn by DirectWrite (Windows), as Chrome draws them there, for
-//! every face but a colour one's (`Font::is_color`), a pixel font's and one
-//! DirectWrite can't read, whose glyphs are swash's (`text::glyph_image`).
+//! every face but a colour one's (`Font::is_color`), a pixel font's, one with
+//! no hinting of its own (`SwashCache::light_hinted`) and one DirectWrite
+//! can't read, whose glyphs are swash's (`text::glyph_image`).
 //! Asked as Skia's DirectWrite scaler asks (`SkScalerContext_DW`) for
 //! greyscale text where Chrome turns LCD text off (`--disable-lcd-text`, a
 //! layer that can't take it): ClearType coverage (`DWRITE_TEXTURE_CLEARTYPE_3x1`)

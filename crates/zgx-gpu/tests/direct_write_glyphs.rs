@@ -4,7 +4,8 @@
 //! an eighth of a pixel past where DirectWrite's ClearType puts an offset:
 //! down to a sixth of a pixel, so a quarter is drawn a sixth along, as
 //! Chrome's is), and text's glyphs (`text::glyph_image`) are
-//! DirectWrite's, given Chrome's contrast for their colour.
+//! DirectWrite's, or light-hinted ones for a font with no hinting of its
+//! own, given Chrome's contrast for their colour.
 use cosmic_text::{CacheKey, CacheKeyFlags, FontSystem, SwashCache, SwashImage, fontdb};
 use zgx_gpu::text::ChromeText;
 
@@ -93,14 +94,33 @@ fn direct_writes_glyphs_match_swashs_unhinted() {
 }
 
 /// Text's glyphs are DirectWrite's, hinted as Chrome asks (its grid fitting
-/// on), given Chrome's contrast for their colour, black's and white's; a
-/// glyph a quarter pixel along has its ink a quarter pixel along.
+/// on), given Chrome's contrast for their colour, black's and white's.
 #[test]
 fn texts_glyphs_are_direct_writes() {
+    texts_glyphs(DEJAVU, |_, fonts, key| {
+        zgx_gpu::direct_write_glyph(fonts, key).expect("DirectWrite draws it")
+    });
+}
+
+/// Geist has no hinting of its own, so DirectWrite would smear its
+/// horizontal strokes over two rows: text's glyphs are light-hinted ones,
+/// with the same contrast. DirectWrite's own of it, a quarter pixel along,
+/// have their ink a quarter pixel along.
+#[test]
+fn an_unhinted_fonts_glyphs_are_light_hinted() {
+    texts_glyphs(GEIST, |swash, fonts, key| {
+        swash.light_hinted(fonts, key).expect("light-hinted")
+    });
+}
+
+fn texts_glyphs(
+    bytes: &[u8],
+    drawn: impl Fn(&mut SwashCache, &mut FontSystem, CacheKey) -> SwashImage,
+) {
     let mut db = fontdb::Database::new();
-    db.load_font_data(GEIST.to_vec());
+    db.load_font_data(bytes.to_vec());
     let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
-    let id = fonts.db().faces().next().expect("Geist").id;
+    let id = fonts.db().faces().next().expect("the font").id;
     let font = fonts.get_font(id, fontdb::Weight::NORMAL).expect("a font");
     let charmap = font.as_swash().charmap();
     let mut swash = SwashCache::new();
@@ -121,8 +141,7 @@ fn texts_glyphs_are_direct_writes() {
                 .0
             };
             let what = format!("{c:?} at {size} px");
-            let theirs =
-                zgx_gpu::direct_write_glyph(&mut fonts, key(0.)).expect("DirectWrite draws it");
+            let theirs = drawn(&mut swash, &mut fonts, key(0.));
             let at = |p: cosmic_text::Placement| (p.left, p.top, p.width, p.height);
             for level in [black, white] {
                 let ours = zgx_gpu::text::smoothed(key(0.), level);
@@ -136,8 +155,10 @@ fn texts_glyphs_are_direct_writes() {
                     "{what} at level {level}"
                 );
             }
-            let along = zgx_gpu::direct_write_glyph(&mut fonts, key(0.25)).expect("drawn");
-            let (_, _, shift) = compare(&theirs, &along);
+            let mut direct_write =
+                |x| zgx_gpu::direct_write_glyph(&mut fonts, key(x)).expect("DirectWrite draws it");
+            let (still, along) = (direct_write(0.), direct_write(0.25));
+            let (_, _, shift) = compare(&still, &along);
             assert!(
                 (shift - 0.25).abs() < 0.1,
                 "{what}: a quarter pixel along moved its ink {shift:.2} px"

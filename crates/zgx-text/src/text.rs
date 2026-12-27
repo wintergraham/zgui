@@ -103,13 +103,21 @@ pub fn glyph_coverage<'a, S: std::hash::BuildHasher>(
 /// a few hundred kilobytes of small masks.
 const KEPT_COVERAGE: usize = 1024;
 /// `key`'s glyph as its rasterizer draws it: on Windows DirectWrite's, as
-/// Chrome draws it there (`direct_write_glyphs`), on macOS Core Text's for
+/// Chrome draws it there (`direct_write_glyphs`), or a light-hinted one for a
+/// font with no hinting of its own (`SwashCache::light_hinted`), on macOS Core Text's for
 /// an emoji (`core_text_glyphs::emoji_image`), else swash's.
 fn drawn(
     swash: &mut cosmic_text::SwashCache,
     fonts: &mut FontSystem,
     key: cosmic_text::CacheKey,
 ) -> Option<cosmic_text::SwashImage> {
+    // A font with no hinting of its own (Geist) is light-hinted first:
+    // DirectWrite's grid fitting does nothing for it, which leaves its
+    // horizontal strokes smeared over two gray rows at 100% to 150%.
+    #[cfg(target_os = "windows")]
+    if let Some(image) = swash.light_hinted(fonts, key) {
+        return Some(image);
+    }
     #[cfg(target_os = "windows")]
     if let Some(image) = crate::direct_write_glyphs::glyph_image(fonts, key) {
         return Some(image);
