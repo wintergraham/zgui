@@ -651,13 +651,14 @@ fn an_app_language_decides_which_font_its_han_characters_take() {
         std::slice::from_ref(&japanese_font),
         "ja"
     );
-    // Simplified Chinese: a Japanese line's kanji take the Chinese font,
-    // its kana what they take.
+    // Simplified Chinese: a Japanese line's kanji take the Chinese font, not
+    // the Japanese one. (Its kana may take it too: a line's CJK text falls
+    // back to one face, `cjk_fallback.rs`.)
     fonts.set_language(Some("zh-CN"));
     let found = families(&mut fonts, japanese);
     assert!(
-        han(&found).iter().all(|f| *f != kana_font(&found)),
-        "zh-CN: kanji in Chinese, kana apart: {found:?}"
+        han(&found).iter().all(|f| *f != japanese_font),
+        "zh-CN: kanji in Chinese: {found:?}"
     );
     // None set: a line's own kana decide again.
     fonts.set_language(None);

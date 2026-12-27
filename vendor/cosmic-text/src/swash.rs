@@ -15,9 +15,8 @@ use crate::{CacheKey, CacheKeyFlags, Color, FontSystem, HashMap, SubpixelBin};
 pub use swash::scale::image::{Content as SwashContent, Image as SwashImage};
 pub use swash::zeno::{Angle, Command, Placement, Transform};
 
-<<<<<<< HEAD
 /// zgx: light automatic hinting for outline fonts that carry none of their
-/// own, off Apple platforms.
+/// own, on Windows.
 ///
 /// swash hints through skrifa, which runs a font's TrueType instructions
 /// whenever it has a `prep` or `fpgm` table, and its automatic hinter only
@@ -31,7 +30,8 @@ pub use swash::zeno::{Angle, Command, Placement, Transform};
 /// positions, but their horizontal edges meet whole pixels.
 ///
 /// macOS draws its own text unhinted and its displays are 2x, so there
-/// glyphs are drawn as they were.
+/// glyphs are drawn as they were; elsewhere swash's own cache hints such a
+/// font as FreeType does (vendor/swash, `hinting_cache.rs`).
 #[derive(Default)]
 pub(crate) struct LightHinter {
     /// Each font's glyph styles, when it is one to hint (`needs_hinting`).
@@ -46,7 +46,7 @@ impl fmt::Debug for LightHinter {
     }
 }
 
-const LIGHT_HINTING: bool = cfg!(not(target_vendor = "apple"));
+const LIGHT_HINTING: bool = cfg!(target_os = "windows");
 
 /// Whether a font is TrueType outlines with no hinting of its own (no glyph
 /// instructions, no font program, no control values) and no colour glyphs.
@@ -109,7 +109,10 @@ fn light_hinted_image(
     use swash::zeno::{Mask, Origin};
     if !LIGHT_HINTING
         || cache_key.flags.intersects(
-            CacheKeyFlags::DISABLE_HINTING | CacheKeyFlags::FAKE_ITALIC | CacheKeyFlags::PIXEL_FONT,
+            CacheKeyFlags::DISABLE_HINTING
+                | CacheKeyFlags::FAKE_ITALIC
+                | CacheKeyFlags::FAKE_BOLD
+                | CacheKeyFlags::PIXEL_FONT,
         )
     {
         return None;
@@ -181,8 +184,8 @@ fn light_hinted_image(
         placement,
         data,
     })
-||||||| d919995ea
-=======
+}
+
 /// zgx: a glyph's hinted outline at a size, its points and verbs, kept for
 /// every subpixel place it is drawn at (`Hinted`); `None` for a glyph drawn
 /// otherwise (one without an outline).
@@ -271,25 +274,18 @@ impl Hinted {
                 })
                 .sum::<usize>()
     }
->>>>>>> v0.4.1
 }
 
 fn swash_image(
     font_system: &mut FontSystem,
     context: &mut ScaleContext,
-<<<<<<< HEAD
     hinter: &mut LightHinter,
-||||||| d919995ea
-=======
     hinted: Option<&mut Option<Box<Hinted>>>,
->>>>>>> v0.4.1
     cache_key: CacheKey,
 ) -> Option<SwashImage> {
-<<<<<<< HEAD
     if let Some(image) = light_hinted_image(font_system, hinter, cache_key) {
         return Some(image);
-||||||| d919995ea
-=======
+    }
     let offset = Vector::new(cache_key.x_bin.as_float(), cache_key.y_bin.as_float());
     // The map, made by the first glyph kept, and the key it's kept by.
     let mut kept = (hinted.zip(Hinted::key(cache_key)))
@@ -302,7 +298,6 @@ fn swash_image(
             Some(None) => return None,
             None => {}
         }
->>>>>>> v0.4.1
     }
     let Some(font) = font_system.get_font(cache_key.font_id, cache_key.font_weight) else {
         log::warn!("did not find font {:?}", cache_key.font_id);
@@ -714,6 +709,7 @@ impl SwashCache {
     /// renderer at rest).
     pub fn release_hinted(&mut self) {
         self.hinted = None;
+        self.hinter = LightHinter::default();
     }
 
     /// zgx: whether it keeps hinted outlines at all: off, every glyph is
@@ -730,14 +726,10 @@ impl SwashCache {
         font_system: &mut FontSystem,
         cache_key: CacheKey,
     ) -> Option<SwashImage> {
-<<<<<<< HEAD
-        swash_image(font_system, &mut self.context, &mut self.hinter, cache_key)
-||||||| d919995ea
-        swash_image(font_system, &mut self.context, cache_key)
-=======
         swash_image(
             font_system,
             &mut self.context,
+            &mut self.hinter,
             self.keeps_hinted.then_some(&mut self.hinted),
             cache_key,
         )
@@ -753,7 +745,17 @@ impl SwashCache {
         offset: (f32, f32),
     ) -> Option<SwashImage> {
         swash_image_transformed(font_system, &mut self.context, cache_key, matrix, offset)
->>>>>>> v0.4.1
+    }
+
+    /// zgx: `cache_key`'s glyph light-hinted (`LightHinter`), or `None` where
+    /// it isn't one hinted so: for a caller that draws glyphs with the
+    /// platform's rasterizer (DirectWrite) and asks this first.
+    pub fn light_hinted(
+        &mut self,
+        font_system: &mut FontSystem,
+        cache_key: CacheKey,
+    ) -> Option<SwashImage> {
+        light_hinted_image(font_system, &mut self.hinter, cache_key)
     }
 
     /// Create a swash Image from a cache key, caching results
@@ -765,18 +767,13 @@ impl SwashCache {
         self.image_cache
             .entry(cache_key)
             .or_insert_with(|| {
-<<<<<<< HEAD
-                swash_image(font_system, &mut self.context, &mut self.hinter, cache_key)
-||||||| d919995ea
-            .or_insert_with(|| swash_image(font_system, &mut self.context, cache_key))
-=======
                 swash_image(
             font_system,
             &mut self.context,
+            &mut self.hinter,
             self.keeps_hinted.then_some(&mut self.hinted),
             cache_key,
         )
->>>>>>> v0.4.1
             })
     }
 
