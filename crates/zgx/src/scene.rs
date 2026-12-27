@@ -3243,7 +3243,8 @@ const UNMATCHED: Constraints = Constraints {
 impl Constraints {
     /// What a node under one not displayed is measured under
     /// (`measure_hidden`): a width no laid out box is forced to, and equal to
-    /// itself. A mark, not a room: nothing is laid out in it.
+    /// itself. A mark, not a room: nothing is laid out in it
+    /// (`measure_uncached`).
     const HIDDEN: Constraints = Constraints {
         width: None,
         height: None,
@@ -11883,11 +11884,7 @@ impl Scene {
                 && node.parent.is_some()
                 && node.dirty & LAYOUT == 0
                 && node.reads.get() & READS_KNOWN != 0
-                // (Hidden, it was given no box to lay out in: `stops_alone`.)
-                && node
-                    .measurement
-                    .as_ref()
-                    .is_some_and(|m| !m.constraints.hidden())
+                && node.measurement.is_some()
         };
         if !definite {
             return self.set_style(id, style);
@@ -13320,13 +13317,9 @@ impl Scene {
         // One result, the one its parent asked for: a child its parent
         // asked more of (its natural width, to stretch it to the widest)
         // changes what it answers there often, and its parent lays it out.
-        // None measured hidden: there is no room to lay it out in again.
         if !node.alternates.is_empty()
             || !node.sizes.is_empty()
-            || node
-                .measurement
-                .as_ref()
-                .is_none_or(|m| m.constraints.hidden())
+            || node.measurement.is_none()
             || node.special.any_but_fits()
         {
             return false;
@@ -13347,6 +13340,16 @@ impl Scene {
         // kept by a walk that stopped here this pass (as above).
         if node.style.absolute {
             return self.absolute_stops(id, parent);
+        }
+        // In its parent's flow, not while hidden: it answers no size then
+        // whatever changed in it, which says nothing of what the boxes above
+        // it, kept from when they showed, answered with.
+        if node
+            .measurement
+            .as_ref()
+            .is_some_and(|m| m.constraints.hidden())
+        {
+            return false;
         }
         let parent = self.tree_node(parent);
         matches!(
@@ -13453,7 +13456,10 @@ impl Scene {
         // parent shrinks it now (as for a boundary, `floor_dropped`), though
         // its own size answers as it did. Asked only under a row or column
         // that shrank (`shrank`).
-        let floor = flexed.is_none() && !self.shrank.is_empty() && self.shrank_bit(parent);
+        let floor = flexed.is_none()
+            && !asked.hidden()
+            && !self.shrank.is_empty()
+            && self.shrank_bit(parent);
         // Or grown to its maximum, its line's one flexible child: what it
         // holds decides nothing of its size (`sole_flexed`).
         let stands = (held || flexed.is_none_or(|size| self.held_at_maximum(id, parent, size)))
@@ -13640,10 +13646,6 @@ impl Scene {
         matches!(node.kind, NodeKind::Container(_) | NodeKind::Panel { .. })
             && node.parent.is_some()
             && node.style.layout_options.is_none()
-            // (Under a node not displayed it has no box: laid out on its own
-            // it would get one, of the width it was marked hidden with. The
-            // walk goes on up to that node, and it waits to be shown.)
-            && !measured.constraints.hidden()
             // (Placed again from its parent: its edges come from where it was
             // given, not where they fell.)
             && !node.style.snap
@@ -13730,7 +13732,7 @@ impl Scene {
     #[inline(never)]
     fn floor_dropped(&mut self, id: NodeId, constraints: Constraints, size: (f32, f32)) -> bool {
         let node = self.node(id);
-        if node.style.flex_shrink <= 0. || node.style.absolute {
+        if node.style.flex_shrink <= 0. || node.style.absolute || constraints.hidden() {
             return false;
         }
         let Some(parent) = node.parent else {
@@ -16889,6 +16891,11 @@ impl Scene {
     ) -> (f32, f32) {
         // Timed for devtools' layout attribution while they trace.
         let _traced = crate::profile::layout_span(id);
+        // A stop under a node not displayed, laid out again as it was: it has
+        // no box, nor has anything in it.
+        if constraints.hidden() {
+            return self.measure_hidden(id, constraints);
+        }
         // Checked by `measured`, its one caller.
         let node = self.tree_node(id);
         // Not `laid_out` here: joined to this test it's a mask on every

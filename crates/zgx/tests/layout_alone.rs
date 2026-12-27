@@ -502,13 +502,13 @@ fn change(scene: &mut Scene, card: &Card, step: usize) {
     }
 }
 
-/// Under a node not displayed there is no room to lay anything out in: a
-/// change there waits, whatever it is inside (a box of a fixed size, one
-/// laid out alone, one with an absolute child), and nothing there is given a
-/// box of an unlimited width, as one laid out by itself in the constraints
-/// it was measured hidden under was.
+/// Under a node not displayed nothing has a box, whatever changes there and
+/// whatever it is inside (a box of a fixed size, one laid out alone, one with
+/// an absolute child): one laid out by itself, under what it was measured
+/// hidden with, was given an unlimited width. Shown, all of it is where the
+/// changes put it.
 #[test]
-fn a_change_under_a_box_not_displayed_waits_for_it_to_be() {
+fn a_change_under_a_box_not_displayed_is_given_no_box() {
     // Measured shown first, and hidden after; or never shown.
     for shown_first in [false, true] {
         let mut live = Scene::new(640., 480.);
