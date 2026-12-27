@@ -4,7 +4,7 @@ The joined tree: making it compile, then making zgx's own tests pass.
 
 **State: the workspace compiles on macOS with all its targets, and zgx's own tests pass there** (aarch64, Rust 1.99.0, a VM with a GPU and a 1x screen). Windows and Linux type-check, with their C and C++ stood in for; nothing has run on either. Counts and what couldn't run: section 6. All eight areas are in (gpu-rest merged at 839593f05).
 
-**That is true of ac36e0044. The merge of 53700b4ec on top of it (section 2c) has NOT been compiled, on any system, and none of its tests have run.** It was joined and checked by reading; its Rust parses.
+That holds with 53700b4ec (section 2c) and the native view fix (2d) merged. 2c's Direct3D 12 work is checked by reading and by its types only.
 
 ## 1. Fixes
 
@@ -74,7 +74,7 @@ Canary's pin moved one commit after the port began; it's merged here. One confli
 
 ## 2c. Ask's newer pin, 53700b4ec
 
-**Not compiled and not run anywhere yet.** Four commits after 04ffeee24. Conflicts in `zgx-gpu/{Cargo.toml,src/lib.rs,src/dxgi_present.rs}`, `zgx/src/input.rs` and `docs/windows.md`.
+Four commits after 04ffeee24. Compiles on macOS, and type-checks for Windows (with and without `d3d11`) and Linux; its Windows parts have run nowhere. Conflicts in `zgx-gpu/{Cargo.toml,src/lib.rs,src/dxgi_present.rs}`, `zgx/src/input.rs` and `docs/windows.md`.
 
 | Commit | Where it is |
 | --- | --- |
@@ -94,6 +94,25 @@ How the filter's check meets upstream's presenting, by reading:
 - `view_host.rs` has a device before its raw fence as well, but keeps its `Instance` last, which holds the library. Not changed.
 
 **Not covered: Direct3D 11** (`d3d11` feature, off by default). Its frames are submitted as they're recorded, so `given` never runs and no filter is noticed by its pixels. The unload can't happen there: `d3d11.dll` is linked, not loaded.
+
+## 2d. A native view that doesn't paint stays in its window
+
+`port/compare`, fde5bf52e: one commit on ac36e0044, merged here. Found by the first run of the ported Ask: signed out, it hides its page view and waits for it to join the window before it starts the browser, so nobody could sign in.
+
+**Cause.** Upstream's 4e7db4034 made the hosts mount only the views a frame paints. Its case: one page registered at two live nodes went to whichever clip was placed last, so clicks fell through it.
+
+**Fix.** `PlaneSplit::mounts` lists the nodes to mount: one for each view (`shown_nodes`, which takes the node that shows), painted or not. The macOS and DirectComposition hosts mount those, and hide the ones that don't paint. Upstream's case is as it was. A change in the mounted nodes is presented with the frame, a first one with only a hidden view too, and the host stays active until the last hidden view is out. A node that doesn't paint leaves a view alone that another window holds.
+
+| | 9b86e943 (by reading) | ac36e0044 | Now |
+| --- | --- | --- | --- |
+| `hidden` in a script (display none), Rust's `invisible()` | In the window, hidden | Taken out; never joined if it started so | In the window, hidden |
+| Opacity 0, its own or an ancestor's | In the window, hidden | The same | In the window, hidden |
+| No size; clipped away or off the screen | In the window, hidden | Taken out when the walk leaves it out, which no test pins | In the window, hidden |
+| `ui.show` false | Unmounts the node, so the view is taken out | The same | The same |
+
+Popup windows host no native views of their own. Windows' child windows (`child.rs`, what Ask uses) and X11 mount every registered view, as they did: not changed.
+
+Seen while there, **not changed, by reading**: on X11, one window at two nodes stays unmapped when the node registered first shows again (both parents). With one page at two nodes that are both hidden, the one registered last has it, so it may change clips within its window.
 
 ## 3. Tests changed
 
@@ -117,11 +136,12 @@ How the filter's check meets upstream's presenting, by reading:
 - zgx-desktop, both failing on 9b86e943 by reading as well: `native_ime`'s two tests of late events expect the composed text kept on blur (2f4e667c0); `presentation_retry::tests::occlusion_preserves_..` expects the time an occluded window is asked about again.
 - zgx-desktop `titlebar_resize` asks for whole points: a 1x screen, as the VM's, has no half ones.
 - One duplicate removed (section 1).
-- From 53700b4ec, as they were, **not run**: zgx `tests/drag_drop.rs` `a_drag_outlives_the_keyboard_moving_within_its_window`, and zgx-gpu `tests/present_altered.rs`, which needs Windows with a desktop.
+- From 53700b4ec, as they were: zgx `tests/drag_drop.rs` `a_drag_outlives_the_keyboard_moving_within_its_window`, and zgx-gpu `tests/present_altered.rs`, **not run**: it needs Windows with a desktop.
+- New for 2d: zgx `tests/native_views.rs` `a_view_that_does_not_paint_keeps_its_mount`, and zgx-desktop `tests/native_mounts.rs` (macOS), with AppKit's own views: six ways of not painting, from the start and later, keep one superview and join the window once; a view at two nodes shows at the one that shows; a window whose only view is hidden mounts it, and lets go of it. With ac36e0044's filter put back in the macOS host, it fails at its first step. `a_page_registered_twice_is_shown_by_the_node_that_shows` also checks there is one mount.
 
 ## 4. Open
 
-- **Section 2c's merge is to be compiled**: `cargo check` on macOS and for Windows, with and without `d3d11`; then on macOS the tests of zgx, zgx-text, zgx-gpu, zgx-desktop, zgx-script and zgx-run. `present_altered`, `present_filter` and closing the last window need a real Windows, the last with a GPU rather than WARP.
+- `present_altered`, `present_filter` and closing the last window (2c) need a real Windows, the last with a GPU rather than WARP.
 - Direct3D 11 with a driver's filter that has no DLL to know it by (2c). That path has no wgpu swap chain to fall back to: with `NvCamera64.dll` loaded, `presents_filtered` stays true for its new renderer as well. As upstream.
 - Light-hinted against DirectWrite's Geist should be looked at on a Windows screen at 100 to 150%, as gpu-rest suggests.
 - Windows with Direct3D 11: GPU views look for the low power adapter, while the Direct3D 12 path may choose the high performance one (`power_preference`). As upstream; not changed.
@@ -153,20 +173,20 @@ It can't see types: a method called on the wrong type when another type has one 
 
 ## 6. What ran
 
-Each number is the crate's latest run, all of ac36e0044's code but for that commit's few lines off macOS. Nothing here has run with section 2c's merge.
+The six crates marked * ran at 01177ec06, with sections 2c and 2d in. The others ran at ac36e0044, whose code they still are.
 
 | Crate, on macOS | Passed | Failed | Ignored |
 | --- | --- | --- | --- |
-| zgx | 2,232 | 0 | 2 |
-| zgx-script, all features | 1,921 | 0 | 11 |
+| zgx * | 2,234 | 0 | 2 |
+| zgx-script, all features * | 1,921 | 0 | 11 |
 | zgx-script's native and module tests | 57 | 0 | 0 |
-| zgx-gpu, default features, on the GPU | 914 | 0 | 3 |
+| zgx-gpu, default features, on the GPU * | 914 | 0 | 3 |
 | zgx-gpu, no features | 863 | 13 | 3 |
-| zgx-text | 132 | 0 | 0 |
+| zgx-text * | 132 | 0 | 0 |
 | zgx-components | 44 | 0 | 0 |
-| zgx-desktop, with its examples | 494 | 0 | 3 |
+| zgx-desktop, with all its examples * | 537 | 0 | 3 |
 | zgx-desktop `audio` | 3 | 0 | 0 |
-| zgx-run, `audio-all` | 57 | 0 | 1 |
+| zgx-run, `audio-all` * | 57 | 0 | 1 |
 | zgx-c | 55 | 0 | 0 |
 | zgx-3d `gltf` | 118 | 0 | 0 |
 | zgx-audio | 183 | 0 | 2 |
@@ -180,7 +200,7 @@ Each number is the crate's latest run, all of ac36e0044's code but for that comm
 
 The 13 draw PNG and SVG pictures, which zgx-gpu without features doesn't read. They don't ask for the features, in v0.4.1 either.
 
-Checked, not run (`cargo check`, all without errors):
+Checked, not run (`cargo check`, all without errors; Windows' and Linux's workspace and `d3d11` again at 01177ec06, the rest at ac36e0044):
 
 | | macOS | Windows (x86_64, MSVC) | Linux (x86_64, GNU) |
 | --- | --- | --- | --- |
