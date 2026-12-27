@@ -3791,6 +3791,7 @@ impl Ui {
                     )
                 });
                 let lines = match draw_line_count.get() {
+                    // (Unwrapped, no line is in pieces: these are the text's.)
                     _ if unwrapped_long.is_some() => unwrapped_long.as_ref().unwrap().line_count(),
                     // Counted for this text (a scroll, a caret move).
                     Some((revision, count))
@@ -3906,6 +3907,9 @@ impl Ui {
                         affinity: TextAffinity::After,
                     }
                 };
+            if let Some(lines) = &long_lines {
+                lines.settle_above(caret_position, inner_height);
+            }
             let caret_rect = layout.caret_position(caret_position);
             let cx = caret_rect.x;
             let cy = caret_rect.y;
@@ -4276,11 +4280,13 @@ impl Ui {
                     if y >= inner_height {
                         break;
                     }
-                    if y + lines.height(i) > 0. {
-                        shown.push((i + 1, y));
+                    // A long line in pieces is numbered where it starts.
+                    let (line, piece) = lines.hard_line(i);
+                    if piece == 0 && y + lines.height(i) > 0. {
+                        shown.push((line + 1, y));
                     }
                 }
-                current = lines.line_of(display_cursor) + 1;
+                current = lines.hard_line(lines.line_of(display_cursor)).0 + 1;
             } else if numbered {
                 let starts: Vec<usize> = std::iter::once(0)
                     .chain(display.match_indices('\n').map(|(at, _)| at + 1))
@@ -4443,8 +4449,8 @@ impl Ui {
                 let focus = selection.focus.min(e.len());
                 let (line, start) = match &long_lines {
                     Some(lines) if e.preedit().is_none() => {
-                        let line = lines.line_of(focus);
-                        (line, lines.line_range(line).start)
+                        let line = lines.hard_line(lines.line_of(focus)).0;
+                        (line, e.line_around(focus).start)
                     }
                     _ => {
                         let start = e.line_around(focus).start;
@@ -4490,10 +4496,13 @@ impl Ui {
             // view and a page each side, or a page around the caret when it
             // is scrolled out of view (`SemanticNode::long_lines`).
             if let (Some(text), Some(lines)) = (e.long_text(), &long_lines) {
-                let caret = lines.line_of(selection.focus.min(e.len()));
+                let caret = text.line_of(selection.focus.min(e.len()));
+                // The text's lines, whatever pieces of them show.
+                let shown_lines = lines.hard_line(shown_lines.start).0
+                    ..lines.hard_line(shown_lines.end - 1).0 + 1;
                 let page = shown_lines.len().max(20);
                 let around = if shown_lines.contains(&caret) {
-                    shown_lines.clone()
+                    shown_lines
                 } else {
                     caret..caret + 1
                 };
