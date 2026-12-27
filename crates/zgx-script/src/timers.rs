@@ -75,6 +75,10 @@ impl Timers {
     pub fn use_test_clock(&self) {
         self.clocks.test.borrow_mut().get_or_insert_default();
     }
+    /// The test's time, for what else sleeps on it (`anime`'s engine).
+    pub(crate) fn test_clock(&self) -> Option<Rc<TestClock>> {
+        self.clocks.test.borrow().clone()
+    }
     /// The test's time: how far its frames and waits have moved it.
     pub fn test_now(&self) -> Duration {
         let test = self.clocks.test.borrow();
@@ -217,6 +221,9 @@ pub(crate) struct TestClock {
     next: Cell<u64>,
 }
 impl TestClock {
+    pub(crate) fn now(&self) -> Duration {
+        self.now.get()
+    }
     #[cold]
     #[inline(never)]
     fn run(&self, to: Duration, mut settle: impl FnMut()) {
@@ -248,7 +255,7 @@ impl TestClock {
         }
         due.into_iter().for_each(Waker::wake);
     }
-    fn sleep(&self, period: Duration) -> impl Future<Output = ()> + '_ {
+    pub(crate) fn sleep(&self, period: Duration) -> impl Future<Output = ()> + '_ {
         let due = self.now.get() + period;
         let key = (due, self.next.get());
         self.next.set(key.1 + 1);

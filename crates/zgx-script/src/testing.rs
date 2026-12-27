@@ -486,6 +486,7 @@ impl TestApp {
         });
         // Timers keep the test's time: its frames advance it.
         host.0.timers.use_test_clock();
+        host.0.engine.use_test_clock(host.0.timers.test_clock());
         host.expose_classes();
         // A lint finding never lies over what a test clicks.
         host.lint_strip(false);
