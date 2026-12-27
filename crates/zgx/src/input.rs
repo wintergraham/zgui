@@ -1208,6 +1208,11 @@ impl InputDispatcher {
         let state = self.state.try_borrow().ok()?;
         Some(state.options.get(&node).copied())
     }
+    /// Counts changes to what `try_options`, `try_has_listeners` and the
+    /// modal scopes answer; `None` while dispatch holds the input state.
+    pub(crate) fn try_options_revision(&self) -> Option<u64> {
+        Some(self.state.try_borrow().ok()?.options_revision)
+    }
     /// `is_enabled`, or `None` while dispatch holds the input state.
     pub fn try_is_enabled(&self, scene: &Scene, node: NodeId) -> Option<bool> {
         drop(self.state.try_borrow().ok()?);

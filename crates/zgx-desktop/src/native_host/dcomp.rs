@@ -150,7 +150,7 @@ impl Router {
             return PointerRoute::Ui;
         };
         match scene.try_borrow() {
-            Ok(scene) => split.route(&scene, &self.input, x, y),
+            Ok(scene) => self.natives.route(&scene, &self.input, x, y),
             // Mid-frame: the front-most page whose visible box holds the point.
             Err(_) => split
                 .natives()

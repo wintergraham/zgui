@@ -87,7 +87,13 @@ struct Inner {
     revision: Cell<u64>,
     supported: Cell<bool>,
     split: RefCell<Rc<PlaneSplit>>,
+    /// Counts `set_split`.
+    splits: Cell<u64>,
+    /// `route`'s last answer, and all it depends on.
+    routed: Cell<Option<(RouteKey, PointerRoute)>>,
 }
+/// The point's bits, and the scene's, the input's and the split's revisions.
+type RouteKey = (u32, u32, u64, u64, u64);
 /// A window's mounted native views: provided to components by the desktop
 /// host (`WindowContext::render`), read by it every frame.
 #[derive(Clone, Default)]
@@ -195,6 +201,31 @@ impl NativeViews {
     /// Record the split of the frame just presented (the desktop host calls this).
     pub fn set_split(&self, split: Rc<PlaneSplit>) {
         *self.0.split.borrow_mut() = split;
+        self.0.splits.set(self.0.splits.get().wrapping_add(1));
+    }
+    /// [`PlaneSplit::route`] on the frame last presented, kept for the point
+    /// it was last asked about: the platform asks several times for each move
+    /// of the pointer (the move itself, then AppKit's own hit tests).
+    pub fn route(&self, scene: &Scene, input: &InputDispatcher, x: f32, y: f32) -> PointerRoute {
+        // Dispatch holds the input: the answer is for this moment only.
+        let Some(options) = input.try_options_revision() else {
+            return self.split().route(scene, input, x, y);
+        };
+        let key = (
+            x.to_bits(),
+            y.to_bits(),
+            scene.interaction_revision(),
+            options,
+            self.0.splits.get(),
+        );
+        if let Some((last, route)) = self.0.routed.get()
+            && last == key
+        {
+            return route;
+        }
+        let route = self.split().route(scene, input, x, y);
+        self.0.routed.set(Some((key, route)));
+        route
     }
 }
 
@@ -1076,45 +1107,62 @@ impl PlaneSplit {
             return PointerRoute::Ui;
         }
         let root = scene.root();
-        for hit in scene.hit_test_all(x, y) {
-            match input.try_receives_pointer(scene, hit) {
-                None => return PointerRoute::Ui,
-                Some(false) => continue,
-                Some(true) => {}
+        let mut route = PointerRoute::Ui;
+        // Topmost first, no further than what takes it.
+        scene.hit_test_until(x, y, |hit| match self.taken(scene, input, root, hit) {
+            Some(taken) => {
+                route = taken;
+                true
             }
-            match self.passes_pointer(scene, input, hit) {
-                None => return PointerRoute::Ui,
-                Some(true) => continue,
-                Some(false) => {}
-            }
-            if self.overlay.contains_key(&hit) {
-                return PointerRoute::Ui;
-            }
-            let mut node = Some(hit);
-            while let Some(id) = node {
-                if self.native_nodes.contains(&id) {
-                    return match input.try_is_enabled(scene, id) {
-                        Some(true) => PointerRoute::Native(id),
-                        _ => PointerRoute::Ui,
-                    };
-                }
-                match input.try_options(id) {
-                    None => return PointerRoute::Ui,
-                    Some(Some(options)) if options.disabled => return PointerRoute::Ui,
-                    _ => {}
-                }
-                if id != root {
-                    match input.try_has_listeners(id) {
-                        Some(false) => {}
-                        _ => return PointerRoute::Ui,
-                    }
-                } else {
-                    break;
-                }
-                node = scene.parent(id);
-            }
+            None => false,
+        });
+        route
+    }
+    /// Where the pointer over `hit` goes; `None` when it passes to what lies
+    /// under it.
+    fn taken(
+        &self,
+        scene: &Scene,
+        input: &InputDispatcher,
+        root: NodeId,
+        hit: NodeId,
+    ) -> Option<PointerRoute> {
+        match input.try_receives_pointer(scene, hit) {
+            None => return Some(PointerRoute::Ui),
+            Some(false) => return None,
+            Some(true) => {}
         }
-        PointerRoute::Ui
+        match self.passes_pointer(scene, input, hit) {
+            None => return Some(PointerRoute::Ui),
+            Some(true) => return None,
+            Some(false) => {}
+        }
+        if self.overlay.contains_key(&hit) {
+            return Some(PointerRoute::Ui);
+        }
+        let mut node = Some(hit);
+        while let Some(id) = node {
+            if self.native_nodes.contains(&id) {
+                return Some(match input.try_is_enabled(scene, id) {
+                    Some(true) => PointerRoute::Native(id),
+                    _ => PointerRoute::Ui,
+                });
+            }
+            match input.try_options(id) {
+                None => return Some(PointerRoute::Ui),
+                Some(Some(options)) if options.disabled => return Some(PointerRoute::Ui),
+                _ => {}
+            }
+            if id == root {
+                break;
+            }
+            match input.try_has_listeners(id) {
+                Some(false) => {}
+                _ => return Some(PointerRoute::Ui),
+            }
+            node = scene.parent(id);
+        }
+        None
     }
     /// Whether the pointer passes through `node`: content set to let it by
     /// (`pointer_events = "none"`), up to the first node with listeners, is

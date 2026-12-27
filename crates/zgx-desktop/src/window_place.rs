@@ -90,6 +90,9 @@ pub(crate) fn place(
     let Some(window) = view.window() else {
         return Placed::default();
     };
+    // AppKit pictures a restorable window as it changes, to show at the next
+    // launch: work for nothing here, where no window is restored that way.
+    window.setRestorable(false);
     window.setTabbingMode(match options.tabbing {
         Tabbing::Automatic => NSWindowTabbingMode::Automatic,
         Tabbing::Preferred => NSWindowTabbingMode::Preferred,
