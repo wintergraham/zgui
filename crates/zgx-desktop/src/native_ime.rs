@@ -318,22 +318,6 @@ pub(crate) fn dispatch_marked(
             text,
         },
         Ime::Commit(text) => InputEvent::ImeCommit(text),
-        // Text the input method put in place of some before the caret: that
-        // selected, then committed over it.
-        #[cfg(zgx_winit_patched)]
-        Ime::Replace(range, text) => {
-            let (start, end) = {
-                let editor = editable_editor(ui, true).expect("checked above");
-                let model = editor.editor.borrow();
-                let len = model.len();
-                (range.start.min(len), range.end.min(len))
-            };
-            ui.try_dispatch(InputEvent::SetTextSelection {
-                anchor: start,
-                focus: end,
-            })?;
-            InputEvent::ImeCommit(text)
-        }
     };
     let result = ui.try_dispatch(event)?;
     // The composition the editor took, marked as the input method marks it.
