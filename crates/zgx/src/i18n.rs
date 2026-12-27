@@ -18,5 +18,8 @@ pub fn set_localizer(localize: impl Fn(&str) -> Option<String> + 'static) {
 
 /// `english` in the app's language, or as it is.
 pub fn tr(english: &str) -> String {
-    LOCALIZER.with_borrow(|l| l.clone()).and_then(|l| l(english)).unwrap_or_else(|| english.to_owned())
+    LOCALIZER
+        .with_borrow(|l| l.clone())
+        .and_then(|l| l(english))
+        .unwrap_or_else(|| english.to_owned())
 }

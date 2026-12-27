@@ -200,7 +200,7 @@ fn a_gated_drag_waits_for_its_gate_and_its_moves_reach_the_source() {
         button()
             .size(100., 40.)
             // Slides along its row; lifts into a drag 40 points off it.
-            .on_drag_when(|_, dy| dy.abs() > 40., || Card(2))
+            .on_drag_gated(|_, dy| dy.abs() > 40., || Some(Card(2)))
             .on_event(move |cx| {
                 if let InputEvent::PointerMove { x, .. } = cx.event {
                     if cx.phase != zgx::input::EventPhase::Capture {

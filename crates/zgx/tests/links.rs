@@ -280,9 +280,11 @@ fn an_active_link_keeps_its_fill_and_a_click_says_where_its_words_are() {
     ui.mount(
         rich_text()
             .text_size(16.)
-            .child(text_span("chosen").active(true).on_click_at(move |_, rect| {
-                *seen.borrow_mut() = Some(rect)
-            }))
+            .child(
+                text_span("chosen")
+                    .active(true)
+                    .on_click_at(move |_, rect| *seen.borrow_mut() = Some(rect)),
+            )
             .into(),
     );
     ui.prepare_frame();

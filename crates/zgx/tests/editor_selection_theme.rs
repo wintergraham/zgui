@@ -21,25 +21,16 @@ fn rects(ui: &Ui, node: NodeId) -> Vec<Color> {
     colors
 }
 
-/// The corner radii of the marks drawn inside `node` in `color`: 0 for a
-/// square rect.
-fn radii(ui: &Ui, node: NodeId, color: Color) -> Vec<f32> {
-    let scene = ui.scene.borrow();
-    let mut stack = vec![node];
-    let mut radii = Vec::new();
-    while let Some(id) = stack.pop() {
-        match scene.kind(id) {
-            NodeKind::Rect(c) if *c == color => radii.push(0.),
-            NodeKind::Quad(q) if q.fill == color => radii.push(q.radius),
-            _ => {}
-        }
-        stack.extend(scene.children(id).iter().copied());
-    }
-    radii
+/// How many lines each selection drawn inside `node` in `color` covers, and
+/// its corner radius.
+fn radii(ui: &Ui, node: NodeId, color: Color) -> Vec<(usize, f32)> {
+    let shown = highlights(ui, node);
+    let shown = shown.iter().filter(|highlight| highlight.color == color);
+    shown.map(|h| (h.rects.len(), h.radius)).collect()
 }
 
 #[test]
-fn a_selection_rounds_each_line_by_the_theme_radius() {
+fn a_showing_selection_takes_a_new_theme_radius_alone() {
     let mut ui = Ui::new(400., 200.);
     let value = ui.signal("first\nsecond".to_string());
     let view = ui.mount(column().child(text_area("Notes", value).id("notes").w(300.).h(80.)));
@@ -50,16 +41,18 @@ fn a_selection_rounds_each_line_by_the_theme_radius() {
     ui.input.focus(&ui.scene, Some(field));
     ui.prepare_frame();
     let color = ui.theme().root().color_untracked(tok::SELECTION);
-    assert_eq!(radii(&ui, field, color), [0.], "square by default");
-    // A showing selection takes a new radius, and lines drawn after it too,
-    // each rounded apart.
+    let radius = ui.theme().root().number_untracked(tok::SELECTION_RADIUS);
+    assert_ne!(radius, 5.);
+    assert_eq!(radii(&ui, field, color), [(1, radius)]);
+    // A showing selection takes a new radius though its colour stays, and
+    // one drawn after it too.
     ui.theme()
-        .set_system_tokens([(tok::SELECTION_RADIUS.0, 3f32.into())]);
+        .set_system_tokens([(tok::SELECTION_RADIUS.0, 5f32.into())]);
     ui.prepare_frame();
-    assert_eq!(radii(&ui, field, color), [3.]);
+    assert_eq!(radii(&ui, field, color), [(1, 5.)]);
     editor.set_selection(0, 12);
     ui.prepare_frame();
-    assert_eq!(radii(&ui, field, color), [3., 3.]);
+    assert_eq!(radii(&ui, field, color), [(2, 5.)]);
 }
 
 #[test]
