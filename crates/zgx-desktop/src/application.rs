@@ -2872,7 +2872,6 @@ struct Host {
     /// While dispatching an event from a `wheel_tape` replay, when the tape
     /// has it (`Tape::played_at`): its time, as macOS stamps a real one's
     /// (`coast::event_time`), not an unrelated hardware `NSEvent`'s.
-    #[cfg(target_os = "macos")]
     replaying_tape: Option<std::time::Instant>,
     /// The frame being drawn is the one a display refresh asked for (not
     /// input's, drawn at once): it may wait to be handed over (`align_wait`).
@@ -3445,7 +3444,6 @@ impl Host {
             frame_input_at: None,
             frame_arrived: false,
             current_frame: None,
-            #[cfg(target_os = "macos")]
             replaying_tape: None,
             #[cfg(target_os = "macos")]
             refresh_frame: false,
@@ -7775,7 +7773,7 @@ impl Host {
                 #[cfg(target_os = "macos")]
                 let event_at = self.replaying_tape.unwrap_or_else(crate::coast::event_time);
                 #[cfg(not(target_os = "macos"))]
-                let event_at = std::time::Instant::now();
+                let event_at = self.replaying_tape.unwrap_or_else(std::time::Instant::now);
                 #[cfg(target_os = "macos")]
                 if self.trackpad == Trackpad::Fingers {
                     self.coast.scrolled((dx, dy), event_at);
@@ -8992,24 +8990,16 @@ impl Host {
             let Some((due, at, played)) = due else {
                 break;
             };
-            #[cfg(not(target_os = "macos"))]
-            let _ = played;
             match due {
                 crate::wheel_tape::Due::Wheel(delta, phase) => {
                     self.cursor = at;
-                    #[cfg(target_os = "macos")]
-                    {
-                        self.replaying_tape = Some(played.unwrap_or_else(std::time::Instant::now));
-                    }
+                    self.replaying_tape = Some(played.unwrap_or_else(std::time::Instant::now));
                     let res = self.window_event(WindowEvent::MouseWheel {
                         device_id: winit::event::DeviceId::dummy(),
                         delta,
                         phase,
                     });
-                    #[cfg(target_os = "macos")]
-                    {
-                        self.replaying_tape = None;
-                    }
+                    self.replaying_tape = None;
                     res?;
                 }
                 // A scripted pointer: moved there, then pressed or released,

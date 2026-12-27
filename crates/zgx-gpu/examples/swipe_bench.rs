@@ -14,6 +14,16 @@ fn ms(d: std::time::Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
+/// The GPU time of the frame just drawn, which only macOS tells.
+#[cfg(target_os = "macos")]
+fn gpu_time(gpu: &mut GpuRenderer) -> Option<std::time::Duration> {
+    gpu.take_gpu_time()
+}
+#[cfg(not(target_os = "macos"))]
+fn gpu_time(_: &mut GpuRenderer) -> Option<std::time::Duration> {
+    None
+}
+
 fn eased(curve: [f32; 4], x: f32) -> f32 {
     if x <= 0. {
         return 0.;
@@ -229,7 +239,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = scene.flush();
             gpu.render(&scene, &full)?;
             gpu.readback()?;
-            let g = gpu.take_gpu_time().map_or(f64::NAN, ms);
+            let g = gpu_time(&mut gpu).map_or(f64::NAN, ms);
             best[i] = best[i].min(g);
         }
     }
@@ -279,7 +289,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for _ in 0..20 {
         gpu.render(&scene, &full)?;
         gpu.readback()?;
-        base = base.min(gpu.take_gpu_time().map_or(f64::NAN, ms));
+        base = base.min(gpu_time(&mut gpu).map_or(f64::NAN, ms));
     }
     println!("baseline (same sheets, trivial shader): {:.2} ms", base);
     Ok(())

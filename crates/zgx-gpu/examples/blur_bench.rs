@@ -650,7 +650,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Wait for GPU completion and harvest Metal GPU time.
                 gpu.debug_finish();
                 #[cfg(target_os = "macos")]
-                if let Some(g) = gpu.take_gpu_time() {
+                let time = gpu.take_gpu_time();
+                #[cfg(not(target_os = "macos"))]
+                let time: Option<Duration> = None;
+                if let Some(g) = time {
                     gpu_total += ms(g);
                     gpu_count += 1;
                 }

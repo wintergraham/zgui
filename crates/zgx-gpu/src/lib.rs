@@ -209,7 +209,6 @@ fn edge_slivers(clip: Rect, scale: f32) -> Vec<Rect> {
     out
 }
 /// Pauses the shaders compiling ahead while it's held (`warm::Hold`).
-#[cfg(target_os = "macos")]
 pub use warm::{Hold as CompilesAheadHeld, hold as hold_compiles_ahead};
 #[doc(hidden)]
 pub use zgx_text::{set_family_fallbacks, set_text_locale};
