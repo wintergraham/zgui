@@ -9,6 +9,11 @@
 //! Each hard line is laid out on its own, as a shaper lays out each of a
 //! text's paragraphs, so carets, hits and selections are those of the
 //! whole text's layout.
+//!
+//! Wrapped, a hard line of many kilobytes (a document pasted as one
+//! paragraph) is laid out in pieces of a few, so it too shapes only what
+//! shows: each piece starts a row, as a soft wrap does. A layout's "line" is
+//! a piece then; `LinesLayout::hard_line` says which of the text's it is of.
 use crate::{
     scene::Rect,
     text::Text,
@@ -21,6 +26,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A map of lines by their text (or their number), hashed by zgx's seeded
 /// hasher (`key_hasher`): with std's SipHash, finding the lines a scroll
@@ -1161,6 +1167,51 @@ pub(crate) fn is_long(text: &str) -> bool {
             && text.bytes().filter(|byte| *byte == b'\n').count() > LONG_TEXT_LINES)
 }
 
+/// The most of a wrapped line shaped at once, in bytes: a longer one is laid
+/// out in pieces of up to this.
+const PIECE: usize = 4 * 1024;
+
+/// A hard line laid out in pieces.
+#[derive(Clone)]
+struct LongLine {
+    /// Its number in the text.
+    line: usize,
+    /// How many pieces the long lines above it add to the lines.
+    extra: usize,
+    /// Where each piece after its first starts, from the line's start.
+    cuts: Vec<usize>,
+}
+/// Where the pieces of the line at `range` of `text` start, after the first:
+/// after a space where one is near, else between two characters.
+fn cuts(text: &Text, range: Range<usize>) -> Vec<usize> {
+    let mut cuts = Vec::new();
+    let mut at = range.start;
+    // The last piece may be half as long again, rather than a few words.
+    while range.end - at > PIECE + PIECE / 2 {
+        let mut end = at + PIECE;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let piece = text.slice(at..end);
+        let space = piece
+            .char_indices()
+            .rev()
+            .take_while(|(i, _)| *i >= PIECE / 2)
+            .find(|(_, c)| c.is_whitespace())
+            .map(|(i, c)| i + c.len_utf8());
+        // The last character may go on past the piece.
+        let cut = space
+            .or_else(|| {
+                let (last, _) = piece.grapheme_indices(true).next_back()?;
+                (last > 0).then_some(last)
+            })
+            .unwrap_or(piece.len());
+        at += cut;
+        cuts.push(at - range.start);
+    }
+    cuts
+}
+
 /// Lines kept shaped: about a few screens' worth.
 const SHAPED_LINES: usize = 1_024;
 
@@ -1228,7 +1279,11 @@ pub(crate) struct LineCache {
     tail: RefCell<Option<Tail>>,
     /// Highlighted lines, by their text and what the line before left.
     colored: RefCell<ByLine<(Box<str>, u32), Colored>>,
+    /// The line in pieces last highlighted, whole: its text and number, what
+    /// the line before left, its spans and what it leaves.
+    colored_long: RefCell<Option<LongColored>>,
 }
+type LongColored = (Text, usize, u32, Rc<LineSpans>, u32);
 /// What few editors' lines have (`LineCache::rare`): their atoms' spans
 /// and their spans' looks.
 #[derive(Default)]
@@ -1459,7 +1514,7 @@ impl LineCache {
         };
         let first = new.line_of(prefix);
         let (old_last, new_last) = (
-            old.line_of(old.text.len() - suffix),
+            old.text.line_of(old.text.len() - suffix),
             new.line_of(new.len() - suffix),
         );
         // The lines below the edit, as far as their states were known, with
@@ -1538,13 +1593,35 @@ impl LineCache {
         self.rare_set.get()
             && (self.rare.borrow().as_ref()).is_some_and(|rare| rare.insets.is_some())
     }
-    /// Give each line the marks `marks` gives it (none: none).
-    pub(crate) fn set_marks(&self, marks: Option<MarksGiver>) {
+    /// Give each line the marks `marks` gives it (none: none). Whether its
+    /// long lines are laid out anew for them.
+    pub(crate) fn set_marks(&self, marks: Option<MarksGiver>) -> bool {
+        let had = self.has_marks();
+        let has = marks.is_some();
         let mut rare = self.rare.borrow_mut();
         if marks.is_some() || rare.is_some() {
             rare.get_or_insert_default().marks = marks;
             self.rare_set.set(true);
         }
+        drop(rare);
+        // Its long lines are whole with marks, in pieces without
+        // (`cuts_lines`).
+        let long = |last: &Rc<LinesLayout>| last.longest > PIECE;
+        let anew = had != has && self.last.borrow().as_ref().is_some_and(long);
+        if anew {
+            self.forget_last();
+        }
+        anew
+    }
+    /// Whether a wrapped text's long lines are laid out in pieces: not where
+    /// lines have room or marks of their own, which are given and drawn by
+    /// the text's own lines.
+    fn cuts_lines(&self) -> bool {
+        !self.has_insets() && !self.has_marks()
+    }
+    /// Its lines' marks (`set_marks`).
+    pub(crate) fn marks_giver(&self) -> Option<MarksGiver> {
+        (self.rare.borrow().as_ref()).and_then(|rare| rare.marks.clone())
     }
     /// Whether its lines have marks (`set_marks`).
     pub(crate) fn has_marks(&self) -> bool {
@@ -1718,8 +1795,13 @@ impl LineCache {
         let Some(highlight) = self.highlighter.borrow().clone() else {
             return 0;
         };
-        self.states_through(&highlight, layout, i);
-        self.states.borrow()[i - 1]
+        // Its line's, if it is in pieces.
+        let (line, _) = layout.hard_line(i);
+        let Some(above) = line.checked_sub(1) else {
+            return 0;
+        };
+        self.states_through(&highlight, layout, line);
+        self.states.borrow()[above]
     }
     /// The line after the last whose highlighter state before it the edit
     /// `layout` was just made by changed, of those from line `from` on (the
@@ -1741,12 +1823,13 @@ impl LineCache {
         }
         layout.line_count()
     }
-    /// What each line above line `i` leaves the next, found as far as it.
+    /// What each line above the text's line `line` leaves the next, found as
+    /// far as it.
     #[inline]
-    fn states_through(&self, highlight: &SpanHighlighter, layout: &LinesLayout, i: usize) {
+    fn states_through(&self, highlight: &SpanHighlighter, layout: &LinesLayout, line: usize) {
         loop {
             let known = self.states.borrow().len();
-            if known >= i {
+            if known >= line {
                 break;
             }
             let before = if known == 0 {
@@ -1754,7 +1837,7 @@ impl LineCache {
             } else {
                 self.states.borrow()[known - 1]
             };
-            let (_, leaves) = self.highlight(highlight, &layout.line_text(known), before);
+            let (_, leaves) = self.highlight_line(highlight, layout, known, before);
             self.push_state(&mut self.states.borrow_mut(), leaves);
         }
     }
@@ -1773,6 +1856,7 @@ impl LineCache {
         self.states.borrow_mut().clear();
         *self.tail.borrow_mut() = None;
         self.colored.borrow_mut().clear();
+        *self.colored_long.borrow_mut() = None;
     }
     /// Ask the highlighter for the colours of lines shown anew (a theme's):
     /// what lines leave the next, and so the room of those with some, holds.
@@ -1786,6 +1870,7 @@ impl LineCache {
             *self.tail.borrow_mut() = None;
         }
         self.colored.borrow_mut().clear();
+        *self.colored_long.borrow_mut() = None;
     }
     /// Ask the highlighter for every line anew.
     pub(crate) fn rehighlight(&self) {
@@ -1929,7 +2014,9 @@ impl LineCache {
         self.restyled.replace(false)
     }
     /// Line `i`'s spans, if it has a highlighter: what the lines above
-    /// it leave found first (each once, until one changes).
+    /// it leave found first (each once, until one changes). The
+    /// highlighter is given the text's own lines: a piece has its part of
+    /// its line's.
     pub(crate) fn spans(&self, layout: &LinesLayout, i: usize) -> Option<Rc<LineSpans>> {
         if self.rare_set.get() {
             return self.spans_with_atoms(layout, i);
@@ -1954,34 +2041,75 @@ impl LineCache {
     #[inline(always)]
     fn highlighted_spans(&self, layout: &LinesLayout, i: usize) -> Option<Rc<LineSpans>> {
         let highlight = self.highlighter.borrow().clone()?;
-        self.states_through(&highlight, layout, i);
-        let before = if i == 0 {
+        let (line, _) = layout.hard_line(i);
+        self.states_through(&highlight, layout, line);
+        let before = if line == 0 {
             0
         } else {
-            self.states.borrow()[i - 1]
+            self.states.borrow()[line - 1]
         };
-        let (colors, leaves) = self.highlight(&highlight, &layout.line_text(i), before);
+        let (colors, leaves) = self.highlight_line(&highlight, layout, line, before);
         let mut states = self.states.borrow_mut();
-        if states.len() == i {
+        if states.len() == line {
             self.push_state(&mut states, leaves);
         }
-        Some(colors)
+        drop(states);
+        if !layout.in_pieces(line) {
+            return Some(colors);
+        }
+        let start = layout.text.line_start(line);
+        let piece = layout.line_range(i);
+        let piece = piece.start - start..piece.end - start;
+        Some(Rc::new(
+            colors
+                .iter()
+                .filter(|(range, _)| range.start < piece.end && range.end > piece.start)
+                .map(|(range, color)| {
+                    let (from, to) = (range.start.max(piece.start), range.end.min(piece.end));
+                    (from - piece.start..to - piece.start, *color)
+                })
+                .collect(),
+        ))
     }
-    /// `text` highlighted after a line that left `before` (from the cache
-    /// if it is there; no borrow is held while the highlighter runs).
-    fn highlight(
+    /// The text's line `line` highlighted after one that left `before`. One
+    /// in pieces is kept apart, the last of them only: they are large.
+    #[inline]
+    fn highlight_line(
         &self,
         highlight: &SpanHighlighter,
-        text: &str,
+        layout: &LinesLayout,
+        line: usize,
         before: u32,
     ) -> (Rc<LineSpans>, u32) {
-        let tick = self.clock.get() + 1;
-        self.clock.set(tick);
-        let key = (Box::<str>::from(text), before);
-        if let Some(hit) = self.colored.borrow_mut().get_mut(&key) {
-            hit.used = tick;
-            return (hit.colors.clone(), hit.leaves);
+        if !layout.in_pieces(line) {
+            let text = layout.line_text(layout.first_piece(line));
+            return self.highlight(highlight, &text, before);
         }
+        self.highlight_long(highlight, layout, line, before)
+    }
+    #[cold]
+    #[inline(never)]
+    fn highlight_long(
+        &self,
+        highlight: &SpanHighlighter,
+        layout: &LinesLayout,
+        line: usize,
+        before: u32,
+    ) -> (Rc<LineSpans>, u32) {
+        if let Some((text, at, entering, colors, leaves)) = &*self.colored_long.borrow()
+            && (*at, *entering) == (line, before)
+            && text.ptr_eq(&layout.text)
+        {
+            return (colors.clone(), *leaves);
+        }
+        let (colors, leaves) = self.ask(highlight, &layout.text.line(line), before);
+        *self.colored_long.borrow_mut() =
+            Some((layout.text.clone(), line, before, colors.clone(), leaves));
+        (colors, leaves)
+    }
+    /// What the highlighter says of `text`: its spans within the line, in
+    /// order, on character boundaries, and what it leaves the next.
+    fn ask(&self, highlight: &SpanHighlighter, text: &str, before: u32) -> (Rc<LineSpans>, u32) {
         let (mut colors, leaves) = highlight(text, before);
         // Within the line, in order, on character boundaries.
         colors.retain_mut(|(range, _)| match clamp_span_range(text, range.clone()) {
@@ -2008,7 +2136,24 @@ impl LineCache {
         {
             self.chips.set(true);
         }
-        let colors = Rc::new(colors);
+        (Rc::new(colors), leaves)
+    }
+    /// `text` highlighted after a line that left `before` (from the cache
+    /// if it is there; no borrow is held while the highlighter runs).
+    fn highlight(
+        &self,
+        highlight: &SpanHighlighter,
+        text: &str,
+        before: u32,
+    ) -> (Rc<LineSpans>, u32) {
+        let tick = self.clock.get() + 1;
+        self.clock.set(tick);
+        let key = (Box::<str>::from(text), before);
+        if let Some(hit) = self.colored.borrow_mut().get_mut(&key) {
+            hit.used = tick;
+            return (hit.colors.clone(), hit.leaves);
+        }
+        let (colors, leaves) = self.ask(highlight, text, before);
         let mut colored = self.colored.borrow_mut();
         if colored.len() >= SHAPED_LINES * 4 {
             let mut uses: Vec<u64> = colored.values().map(|c| c.used).collect();
@@ -2231,10 +2376,16 @@ pub(crate) struct LinesLayout {
     /// The text, shared with its editor (its lines, and where each starts).
     text: Text,
     wrap: Option<f32>,
+    /// The lines laid out in pieces, in order (only a wrapped text has any).
+    long: Vec<LongLine>,
     /// A row's height, and an estimate of a byte's advance (for unwrapped
     /// width and wrapped heights before a line is shaped).
     row: f32,
     advance: f32,
+    /// A byte's advance in the pieces of long lines, as the first of them
+    /// shaped: a digit's (`advance`) is wider than most text, which over a
+    /// piece's hundred rows would put what's below it many rows off.
+    piece_advance: Option<f32>,
     /// The longest line's bytes, for the unwrapped width.
     longest: usize,
     widest: Cell<f32>,
@@ -2415,13 +2566,19 @@ impl LinesLayout {
         let id = cache.next_layout();
         let sample = shape("0", None);
         let (advance, row) = sample.size();
+        let mut long = Vec::new();
+        if wrap.is_some() && longest > PIECE && cache.cuts_lines() {
+            Self::cut_lines(&text, 0..text.line_count(), &mut long);
+        }
         let mut layout = Self {
             text,
             wrap,
+            long,
             // Any height a line can have (a fraction of a point too), but
             // none: a line is found by dividing by it.
             row: if row > 0. { row } else { 1. },
             advance: advance.max(0.),
+            piece_advance: None,
             longest,
             widest: Cell::new(0.),
             heights: None,
@@ -2434,6 +2591,7 @@ impl LinesLayout {
             joined: RefCell::default(),
             id,
         };
+        layout.measure_pieces();
         // Each line's height is kept where lines differ: wrapped, or with
         // room of their own. Otherwise every line is a row high.
         if wrap.is_some() || layout.cache.keeps_heights() {
@@ -2555,11 +2713,24 @@ impl LinesLayout {
         let kept = old.text.line_of(prefix) + 1;
         let moved = old.text.line_of(old_len - suffix) + 1;
         let first_moved = text.line_of(new_len - suffix) + 1;
+        // Those in pieces: the edited cut again, the rest as they were.
+        let mut long = Vec::new();
+        if old.wrap.is_some() && old.cache.cuts_lines() {
+            let above = old.long.partition_point(|long| long.line < kept - 1);
+            long.extend_from_slice(&old.long[..above]);
+            Self::cut_lines(&text, kept - 1..first_moved, &mut long);
+            let below = old.long.partition_point(|long| long.line < moved);
+            for old in &old.long[below..] {
+                Self::push_long(&mut long, old.line - moved + first_moved, old.cuts.clone());
+            }
+        }
         let mut layout = Self {
             text,
             wrap: old.wrap,
+            long,
             row: old.row,
             advance: old.advance,
+            piece_advance: old.piece_advance,
             longest: old.longest,
             widest: Cell::new(old.widest.get()),
             heights: None,
@@ -2572,9 +2743,10 @@ impl LinesLayout {
             joined: RefCell::default(),
             id: old.cache.next_layout(),
         };
+        layout.measure_pieces();
         // The edited lines' lengths count for the longest.
-        for i in kept - 1..first_moved.min(layout.line_count()) {
-            layout.longest = layout.longest.max(layout.line_range(i).len());
+        for i in kept - 1..first_moved.min(layout.text.line_count()) {
+            layout.longest = layout.longest.max(layout.text.line_range(i).len());
         }
         if layout.room {
             // Those below whose state before them the edit changed too, whose
@@ -2587,37 +2759,104 @@ impl LinesLayout {
             let old_each = &heights.borrow().each;
             let known = layout.cache.heights.borrow();
             let mut each = Vec::with_capacity(layout.line_count());
-            each.extend_from_slice(&old_each[..kept - 1]);
-            for i in kept - 1..first_moved {
+            each.extend_from_slice(&old_each[..old.first_piece(kept - 1)]);
+            for i in layout.first_piece(kept - 1)..layout.first_piece(first_moved) {
                 each.push(layout.bare_height(&layout.line_text(i), &known, width));
             }
-            each.extend_from_slice(&old_each[moved..]);
+            each.extend_from_slice(&old_each[old.first_piece(moved)..]);
             drop(known);
             layout.heights = Some(RefCell::new(Heights::new(each)));
         }
         layout
     }
+    /// Shape a piece, for the rest's estimated heights, if there are any and
+    /// none was.
+    fn measure_pieces(&mut self) {
+        let (Some(width), Some(long), None) = (self.wrap, self.long.first(), self.piece_advance)
+        else {
+            return;
+        };
+        let start = self.text.line_start(long.line);
+        let piece = self.text.slice(start..start + long.cuts[0]);
+        let rows = self.cache.line(&piece, &self.shape, self.wrap).size().1 / self.row;
+        self.piece_advance = Some(rows * width.max(1.) / piece.len() as f32);
+    }
     /// A wrapped line's height before it is shaped: its rows at the
     /// estimated advance.
     fn estimate(&self, line: &str, width: f32) -> f32 {
-        let rows = ((line.len() as f32 * self.advance) / width.max(1.))
+        let advance = self
+            .piece_advance
+            .filter(|_| line.len() >= PIECE / 2)
+            .unwrap_or(self.advance);
+        let rows = ((line.len() as f32 * advance) / width.max(1.))
             .ceil()
             .max(1.);
         rows * self.row
     }
-    /// How many lines it has.
+    /// Add those of `text`'s `lines` too long to shape whole to `long`.
+    fn cut_lines(text: &Text, lines: Range<usize>, long: &mut Vec<LongLine>) {
+        for line in lines {
+            let range = text.line_range(line);
+            if range.len() > PIECE {
+                Self::push_long(long, line, cuts(text, range));
+            }
+        }
+    }
+    fn push_long(long: &mut Vec<LongLine>, line: usize, cuts: Vec<usize>) {
+        if !cuts.is_empty() {
+            let extra = long.last().map_or(0, |last| last.extra + last.cuts.len());
+            long.push(LongLine { line, extra, cuts });
+        }
+    }
+    /// The first piece of the text's line `line`: its number here.
+    fn first_piece(&self, line: usize) -> usize {
+        let above = self.long.partition_point(|long| long.line < line);
+        line + above
+            .checked_sub(1)
+            .map_or(0, |i| self.long[i].extra + self.long[i].cuts.len())
+    }
+    /// The text's line that line `i` is of, and which of its pieces (`0`:
+    /// where it starts, as every line not in pieces does).
+    pub(crate) fn hard_line(&self, i: usize) -> (usize, usize) {
+        let to = self.long.partition_point(|l| l.line + l.extra <= i);
+        let Some(long) = to.checked_sub(1).map(|to| &self.long[to]) else {
+            return (i, 0);
+        };
+        let piece = i - (long.line + long.extra);
+        if piece <= long.cuts.len() {
+            (long.line, piece)
+        } else {
+            (i - long.extra - long.cuts.len(), 0)
+        }
+    }
+    /// The pieces of the text's line `line` after its first, where each
+    /// starts from the line's start.
+    fn cuts_of(&self, line: usize) -> &[usize] {
+        self.long
+            .binary_search_by_key(&line, |long| long.line)
+            .map_or(&[], |at| &self.long[at].cuts)
+    }
+    fn in_pieces(&self, line: usize) -> bool {
+        !self.cuts_of(line).is_empty()
+    }
+    /// How many lines it has (a long one's pieces each counted).
     pub(crate) fn line_count(&self) -> usize {
-        self.text.line_count()
+        self.first_piece(self.text.line_count())
     }
     /// Line `i`'s bytes in the text, its line break excluded.
     pub(crate) fn line_range(&self, i: usize) -> Range<usize> {
-        self.text.line_range(i)
+        let (line, piece) = self.hard_line(i);
+        let range = self.text.line_range(line);
+        let cuts = self.cuts_of(line);
+        let start = piece.checked_sub(1).map_or(0, |before| cuts[before]);
+        let end = cuts.get(piece).copied().unwrap_or(range.len());
+        range.start + start..range.start + end
     }
     pub(crate) fn line_text(&self, i: usize) -> LineText<'_> {
         if let Some(text) = self.joined.borrow().get(&i) {
             return LineText::Joined(text.clone());
         }
-        match self.text.line(i) {
+        match self.text.slice(self.line_range(i)) {
             std::borrow::Cow::Borrowed(text) => LineText::In(text),
             std::borrow::Cow::Owned(text) => {
                 let text: Arc<str> = text.into();
@@ -2631,9 +2870,27 @@ impl LinesLayout {
         }
     }
     /// The line holding byte `offset` (a line's end, before its break, is
-    /// its own; the offset after the break, the next line's).
+    /// its own; the offset after the break, the next line's, and so is where
+    /// a long line's next piece starts).
     pub(crate) fn line_of(&self, offset: usize) -> usize {
-        self.text.line_of(offset)
+        let line = self.text.line_of(offset);
+        let first = self.first_piece(line);
+        let cuts = self.cuts_of(line);
+        if cuts.is_empty() {
+            return first;
+        }
+        let within = offset.min(self.text.len()) - self.text.line_start(line);
+        first + cuts.partition_point(|cut| *cut <= within)
+    }
+    /// The line a caret at `position` is on: before where a piece starts, it
+    /// is at the end of the one above, as before a soft wrap.
+    fn line_at_position(&self, position: TextPosition) -> usize {
+        let offset = position.byte_offset.min(self.text.len());
+        let i = self.line_of(offset);
+        let wraps = position.affinity == TextAffinity::Before
+            && self.hard_line(i).1 > 0
+            && self.line_range(i).start == offset;
+        if wraps { i - 1 } else { i }
     }
     /// Where line `i` starts down the layout.
     pub(crate) fn top(&self, i: usize) -> f32 {
@@ -2660,7 +2917,18 @@ impl LinesLayout {
     /// The lines that show between `top` and `bottom`, shaped: their
     /// numbers, the first and the last but one.
     pub(crate) fn lines_between(&self, top: f32, bottom: f32) -> Range<usize> {
-        let first = self.line_at(top);
+        let mut first = self.line_at(top);
+        // Shaped, it may end above `top`: the one there then is the first.
+        if self.heights.is_some() {
+            loop {
+                self.line(first);
+                let now = self.line_at(top);
+                if now <= first {
+                    break;
+                }
+                first = now;
+            }
+        }
         let mut end = first;
         // Shaping a wrapped line corrects its height, which moves those
         // below: each is placed after the one above it is shaped.
@@ -2669,6 +2937,22 @@ impl LinesLayout {
             end += 1;
         }
         first..end.max(first + 1).min(self.line_count())
+    }
+    /// Shape a wrapped text's lines up to `height` above the caret at
+    /// `position`, so scrolling to it shows them where they are: shaped only
+    /// once shown, their corrected heights would move the caret out of view.
+    /// Not lines with room of their own, which would each be asked for it.
+    pub(crate) fn settle_above(&self, position: TextPosition, height: f32) {
+        if self.heights.is_none() || self.room {
+            return;
+        }
+        let mut i = self.line_at_position(position);
+        let mut above = 0.;
+        while i > 0 && above < height {
+            i -= 1;
+            self.line(i);
+            above += self.height(i);
+        }
     }
     /// The width line `i` is drawn in when the text wraps at `wrap`: what
     /// its indent leaves, as it was wrapped.
@@ -2961,9 +3245,14 @@ impl TextLayout for LinesLayout {
         let range = self.line_range(i);
         TextPosition {
             byte_offset: range.start + local.byte_offset.min(range.len()),
-            // Its line's end is before its break, which a caret sits after.
+            // Its line's end is before its break, which a caret sits after; a
+            // piece's has none, and is where the next starts.
             affinity: if local.byte_offset >= range.len() && i + 1 < self.line_count() {
-                TextAffinity::After
+                if self.hard_line(i + 1).1 > 0 {
+                    TextAffinity::Before
+                } else {
+                    TextAffinity::After
+                }
             } else {
                 local.affinity
             },
@@ -2976,7 +3265,7 @@ impl TextLayout for LinesLayout {
         })
     }
     fn caret_position(&self, position: TextPosition) -> Rect {
-        let i = self.line_of(position.byte_offset.min(self.text.len()));
+        let i = self.line_at_position(position);
         let layout = self.line(i);
         self.shift(i, layout.caret_position(self.local(i, position)))
     }
@@ -3512,6 +3801,212 @@ mod tests {
             }
             text = current;
         }
+    }
+
+    /// A document pasted as one paragraph shapes the pieces shown, its
+    /// carets and hits those of its text, and an edit of it lays out as the
+    /// text it makes does.
+    #[test]
+    fn a_long_paragraph_shapes_only_the_pieces_it_shows() {
+        let paragraph = "words that wrap, é and all, ".repeat(20_000);
+        for paragraph in [paragraph.clone(), paragraph.replace(' ', "")] {
+            let text = format!("first\n{paragraph}\nlast");
+            let shaped = Rc::new(Cell::new(0));
+            let count = shaped.clone();
+            let shape: LineShaper = Rc::new(move |text, width| {
+                count.set(count.get() + text.len());
+                Box::new(FallbackTextLayout::new(text, 14., width))
+            });
+            let cache = Rc::new(LineCache::default());
+            let lay = |text: &Text| {
+                let (text, shape) = (text.clone(), shape.clone());
+                cache.layout(
+                    || text,
+                    None,
+                    14.,
+                    Some(300.),
+                    &FontStyle::default(),
+                    0,
+                    || (shape, rich()),
+                )
+            };
+            let mut whole = Text::new(&text);
+            let mut layout = lay(&whole);
+            // Every byte in one piece, in order; the text's lines found again.
+            let pieces: Vec<_> = (0..layout.line_count())
+                .map(|i| layout.line_range(i))
+                .collect();
+            assert!(pieces.len() > 50);
+            assert!(pieces.iter().all(|p| p.len() <= PIECE + PIECE / 2));
+            for (i, pair) in pieces.windows(2).enumerate() {
+                let hard = layout.hard_line(i + 1).1 == 0;
+                assert_eq!(pair[1].start, pair[0].end + usize::from(hard));
+                assert_eq!(layout.line_of(pair[1].start), i + 1);
+            }
+            assert_eq!(pieces.last().unwrap().end, text.len());
+            assert_eq!(layout.hard_line(pieces.len() - 1), (2, 0));
+            // A screen of it, the caret at its end and a selection of it all.
+            layout.lines_between(5_000., 5_200.);
+            layout.caret(text.len() - 5);
+            layout.selection_between(0..text.len(), 5_000., 5_200.);
+            assert!(shaped.get() < 12 * PIECE, "{}", shaped.get());
+            // Scrolled to its end, the caret is where the last lines say.
+            let end = TextPosition {
+                byte_offset: text.len(),
+                affinity: TextAffinity::After,
+            };
+            layout.settle_above(end, 200.);
+            let caret = layout.caret_position(end);
+            layout.lines_between(caret.y + caret.height - 200., caret.y + caret.height);
+            assert_eq!(layout.caret_position(end), caret);
+            assert!(shaped.get() < 20 * PIECE, "{}", shaped.get());
+            // Where a piece starts: after it on its row, before it at the end
+            // of the row above.
+            let at = pieces[3].start;
+            let caret = |affinity| {
+                layout.caret_position(TextPosition {
+                    byte_offset: at,
+                    affinity,
+                })
+            };
+            let (before, after) = (caret(TextAffinity::Before), caret(TextAffinity::After));
+            assert!(before.y < after.y && before.x > after.x);
+            let hit = layout.hit_position(f32::MAX, before.y + 1.);
+            assert_eq!((hit.byte_offset, hit.affinity), (at, TextAffinity::Before));
+            // Edits in it, above it, splitting it, joining it and undoing it.
+            for (range, with) in [
+                (300_000..300_000, "typed "),
+                (0..2, "a\nb"),
+                (200_000..200_003, "\n"),
+                (100_000..400_000, ""),
+                (0..whole.len(), &text[..]),
+                (5..6, " "),
+            ] {
+                let mut range = range.start..range.end.min(whole.len());
+                while !whole.is_char_boundary(range.start) {
+                    range.start -= 1;
+                }
+                while !whole.is_char_boundary(range.end) {
+                    range.end += 1;
+                }
+                whole.replace_range(range, with);
+                layout = lay(&whole);
+                let new = Text::new(&whole.to_cow());
+                let fresh =
+                    LinesLayout::new(new, Some(300.), (shape.clone(), rich()), Default::default());
+                assert_eq!(layout.line_count(), fresh.line_count());
+                for i in 0..fresh.line_count() {
+                    assert_eq!(layout.line_range(i), fresh.line_range(i));
+                }
+                let heights = layout.heights.as_ref().unwrap().borrow().each.len();
+                assert_eq!(heights, fresh.line_count());
+            }
+        }
+    }
+
+    /// The highlighter is given a long line whole, and each piece its part.
+    #[test]
+    fn a_long_lines_pieces_have_their_part_of_its_colours() {
+        let text = format!("first\n{}\nlast", "word ".repeat(4_000));
+        let shape: LineShaper =
+            Rc::new(|text, width| Box::new(FallbackTextLayout::new(text, 14., width)));
+        let cache = Rc::new(LineCache::default());
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        let red = crate::scene::Color(255, 0, 0, 255);
+        cache.set_highlighter(Some(Rc::new(move |line: &str, before| {
+            seen.borrow_mut().push((line.len(), before));
+            (vec![(5..line.len(), red.into())], before + 1)
+        })));
+        let layout = cache.layout(
+            || Text::new(&text),
+            None,
+            14.,
+            Some(300.),
+            &FontStyle::default(),
+            0,
+            || (shape, rich()),
+        );
+        let last = layout.line_count() - 1;
+        for i in 0..=last {
+            let len = layout.line_range(i).len();
+            let start = if layout.hard_line(i).1 == 0 { 5 } else { 0 };
+            let want: LineSpans = if start < len {
+                vec![(start..len, red.into())]
+            } else {
+                vec![]
+            };
+            assert_eq!(*cache.spans(&layout, i).unwrap(), want, "{i}");
+        }
+        assert_eq!(*asked.borrow(), [(5, 0), (20_000, 1), (4, 2)]);
+    }
+
+    /// A piece's spans that shape it are its part of its line's too, and an
+    /// atom's span on the cut is on both sides of it.
+    #[test]
+    fn a_long_lines_pieces_are_styled_by_their_part_of_its_spans() {
+        let text = "word ".repeat(4_000);
+        let cache = Rc::new(LineCache::default());
+        let bold = SpanStyle::default().weight(700);
+        cache.set_highlighter(Some(Rc::new(move |line: &str, before| {
+            (vec![(0..line.len(), bold)], before)
+        })));
+        let layout = laid_at(&cache, &text, Some(300.));
+        assert!(layout.line_count() > 2);
+        let cut = layout.line_range(1).start;
+        let red: SpanStyle = crate::scene::Color(255, 0, 0, 255).into();
+        cache.set_atom_spans(Some(vec![(cut - 2..cut + 3, red)]));
+        let (above, below) = (layout.line_range(0).len(), layout.line_range(1).len());
+        let above_spans = [(0..above, bold), (above - 2..above, red)];
+        let below_spans = [(0..3, red), (0..below, bold)];
+        assert_eq!(*cache.spans(&layout, 0).unwrap(), above_spans);
+        assert_eq!(*cache.spans(&layout, 1).unwrap(), below_spans);
+        // Each shaped by them, its height kept, and the same when asked again.
+        let styled = layout.line(1);
+        assert!(Rc::ptr_eq(&styled, &layout.line(1)));
+        assert_eq!(layout.height(1), styled.size().1);
+    }
+
+    /// Lines with room or marks of their own are never in pieces: both are
+    /// given and drawn by the text's lines. Marks set or taken away later lay
+    /// a long line out anew.
+    #[test]
+    fn lines_with_room_or_marks_are_not_in_pieces() {
+        let text = format!("first\n{}\nlast", "word ".repeat(4_000));
+        let cache = Rc::new(LineCache::default());
+        let lay = |text: &str| laid_at(&cache, text, Some(300.));
+        assert!(lay(&text).line_count() > 3);
+        let marks = || MarksGiver::Each(Rc::new(|_, _: &str, _| Vec::new()));
+        assert!(cache.set_marks(Some(marks())));
+        let marked = lay(&text);
+        assert_eq!(marked.line_count(), 3);
+        assert!(!cache.set_marks(Some(marks())), "marks as before");
+        assert!(Rc::ptr_eq(&marked, &lay(&text)));
+        // An edit cuts none either.
+        assert_eq!(lay(&text.replacen("word", "words", 1)).line_count(), 3);
+        assert!(cache.set_marks(None));
+        assert!(lay(&text).line_count() > 3);
+        cache.set_insets(Some(Rc::new(|_, _: &str, _| LineInset::default())));
+        assert_eq!(lay(&text).line_count(), 3);
+        assert_eq!(lay(&text.replacen("word", "words", 1)).line_count(), 3);
+        cache.set_insets(None);
+        assert!(lay(&text).line_count() > 3);
+        // Short lines are laid out once, marks or not.
+        let cache = Rc::new(LineCache::default());
+        let short = laid_at(&cache, "a\nb", Some(300.));
+        assert!(!cache.set_marks(Some(marks())));
+        assert!(Rc::ptr_eq(&short, &laid_at(&cache, "a\nb", Some(300.))));
+    }
+    fn laid_at(cache: &Rc<LineCache>, text: &str, wrap: Option<f32>) -> Rc<LinesLayout> {
+        cache.layout(
+            || Text::new(text),
+            None,
+            14.,
+            wrap,
+            &FontStyle::default(),
+            0,
+            shaper,
+        )
     }
 
     /// A file of 100,000 lines shapes the lines asked for, not the file,

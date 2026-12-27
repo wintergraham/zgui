@@ -4,7 +4,7 @@ The joined tree: making it compile, then making zgx's own tests pass.
 
 **State: the workspace compiles on macOS with all its targets, and zgx's own tests pass there** (aarch64, Rust 1.99.0, a VM with a GPU and a 1x screen). Windows and Linux type-check, with their C and C++ stood in for; nothing has run on either. Counts and what couldn't run: section 6. All eight areas are in (gpu-rest merged at 839593f05).
 
-That holds with 53700b4ec (section 2c) and the native view fix (2d) merged. 2c's Direct3D 12 work is checked by reading and by its types only.
+That holds with 53700b4ec (section 2c), the native view fix (2d) and 18e4242ba (2g) merged. 2c's Direct3D 12 work is checked by reading and by its types only.
 
 ## 1. Fixes
 
@@ -145,6 +145,20 @@ Seen there, **not changed**:
 
 The first fault also explains the icons missing from Ask's narrow settings rail at 56c0ed54e. A flush works out the inks of what a translucent node holds, hidden or not, so the rows' cached ink was at x = inf. Shown, `Scene::shift` moved it by minus infinity, to NaN, and kept it as valid: a whole repaint draws such a row, one cut to its damage doesn't. Reproduced in zgx by a copy of the rail (e777bea2a, merged at 3aa8c8a65: the test alone, no code). Not yet seen fixed in Ask itself.
 
+## 2g. Ask's newer pin, 18e4242ba
+
+One commit on 53700b4ec: a wrapped line over 4 KB is laid out in pieces, so a document pasted as one paragraph no longer freezes its text area. v0.4.1 lays such a line out whole, as ours did.
+
+`editor_lines.rs` keeps all of v0.4.1's (spans that shape, atoms, pictures, room, marks, scroll groups, `LineCache::shown`) with the pieces on top. Highlighters are given the text's own lines and a piece takes its part of the spans, the atoms' too.
+
+| Different from 18e4242ba | Why |
+| --- | --- |
+| A text area whose lines have room (`set_line_insets`) or marks (`set_line_marks`) has no pieces: a very long paragraph there is shaped whole, as v0.4.1 does | Both are given by the text's line and drawn once for it (the space above it, a quote's rule, a scroll group). Marks set or taken away lay out anew a text with a line that long |
+| The lines above the caret aren't shaped before scrolling to it where lines have room | Each would be asked for its room at every draw: `a_theme_change_remeasures_nothing_..` counts it |
+| A caret between two pieces gives an input method one row (`EditorHandle::text_area`, `baseline_at`) | Both pieces hold that byte, so its place spanned two rows |
+
+Known limit: a picture (`SpanStyle::inline_svg`) whose text a cut falls in, one in 4 KB of the same line, would show in both pieces. Cuts come after a space where one is near, so a picture's text without spaces is safe in ordinary prose.
+
 ## 3. Tests changed
 
 - `types/zgx.d.luau` is written again from its source: `Props_keep_focus`, `Props_secondary_passes` and `Props_inert` are defined, and every type, field and function of v0.4.1's file is there.
@@ -171,6 +185,7 @@ The first fault also explains the icons missing from Ask's narrow settings rail 
 - New for 2d: zgx `tests/native_views.rs` `a_view_that_does_not_paint_keeps_its_mount`, and zgx-desktop `tests/native_mounts.rs` (macOS), with AppKit's own views: six ways of not painting, from the start and later, keep one superview and join the window once; a view at two nodes shows at the one that shows; a window whose only view is hidden mounts it, and lets go of it. With ac36e0044's filter put back in the macOS host, it fails at its first step. `a_page_registered_twice_is_shown_by_the_node_that_shows` also checks there is one mount.
 - New for 2e: zgx-gpu `src/emoji_tests.rs` edits lines of repeated and mixed emoji for 480 steps at 1x and 2x, moving between them, past what the atlas holds. With the old cells it panics as Ask did (`shelves.rs:213`, index 11 of 11). Its `field_places` (macOS) compares a field's caret, clicks and selection with the drawn glyphs at 1x, 1.5x and 2x, for emoji, skin tones and joiners, CJK and mixed lines, in one line, wrapped, and shown by lines. Also `shared_colour_cells_tests`, `tests/emoji_device_size.rs`, and two in `tests/canvas_text.rs`. **Sharing on Windows and Linux ran only as the old code on macOS, not there.**
 - New for 2f, each failing before its fix except where said: zgx `tests/layout_alone.rs` `a_change_under_a_box_not_displayed_is_given_no_box`; zgx-script `ui::a_hidden_rails_rows_change_without_a_box_or_a_frame`, a copy of Ask's settings rail and its highlight, and `ui::a_spring_or_tween_to_a_target_not_finite_ends`. `ui::rows_changed_while_hidden_draw_once_shown_and_scrolled` came after the fix; it fails with `scene.rs`, `scene_layout.rs` and `anim.rs` as they were before 2f. `incremental_layout_matches_a_fresh_one_with_parts_hidden_and_shown` hides and shows parts between random changes; it passed before as well, having no absolute box.
+- From 18e4242ba: its two tests in `editor_lines.rs`, written for spans and v0.4.1's cache, asserting the same. New beside them: `a_long_lines_pieces_are_styled_by_their_part_of_its_spans`, `lines_with_room_or_marks_are_not_in_pieces`, and zgx `tests/editor_long_documents.rs` `a_document_of_one_paragraph_shows_a_part_of_it_and_is_one_line`.
 
 ## 4. Open
 

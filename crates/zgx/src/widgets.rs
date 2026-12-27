@@ -322,6 +322,7 @@ impl NaturalCaches {
             for cache in [&caches.wrapped, &caches.unwrapped] {
                 cache.set_highlighter(lines.highlighter());
                 cache.set_insets(lines.insets());
+                cache.set_marks(lines.marks_giver());
             }
         }
         caches
@@ -1631,9 +1632,10 @@ impl EditorHandle {
         let Some(lines) = self.hint.shown_lines() else {
             return scene.text_baseline(self.text, at);
         };
+        // (Where a long line's piece ends the next starts: that one's.)
         let (line, node) = lines
             .into_iter()
-            .find(|(line, _)| line.start <= at && at <= line.end)?;
+            .rfind(|(line, _)| line.start <= at && at <= line.end)?;
         scene.text_baseline(node, at - line.start)
     }
     /// Where an input method's candidate window goes: under the clause it
@@ -1707,7 +1709,11 @@ impl EditorHandle {
             }
             let local = start.max(line.start) - line.start..end.min(line.end) - line.start;
             if let Some(piece) = scene.text_range_area(node, local) {
-                area = Some(area.map_or(piece, |area| area.union(piece)));
+                area = Some(match area {
+                    Some(area) if start < end => area.union(piece),
+                    // (A caret between a long line's pieces is on the next.)
+                    _ => piece,
+                });
             }
         }
         area
@@ -2151,17 +2157,22 @@ impl EditorHandle {
         if !self.multiline {
             return;
         }
-        self.hint
-            .line_cache()
-            .set_marks(marks.map(MarksGiver::Each));
-        self.refresh();
+        self.set_marks_giver(marks.map(MarksGiver::Each));
     }
     /// `set_line_marks`, however its marks are given.
     pub(crate) fn set_marks_giver(&self, marks: Option<MarksGiver>) {
         if !self.multiline {
             return;
         }
-        self.hint.line_cache().set_marks(marks);
+        if let Some(caches) = self.natural.caches.get() {
+            caches.wrapped.set_marks(marks.clone());
+            caches.unwrapped.set_marks(marks.clone());
+        }
+        // Its long lines are laid out another way with marks than without:
+        // measured again.
+        if self.hint.line_cache().set_marks(marks) {
+            self.natural.invalidate_spans();
+        }
         self.refresh();
     }
     /// Scroll the lines of scroll group `group` (`LineInset::scroll_group`)
@@ -8689,6 +8700,7 @@ impl Ui {
                     )
                 });
                 let lines = match draw_line_count.get() {
+                    // (Unwrapped, no line is in pieces: these are the text's.)
                     _ if unwrapped_long.is_some() => unwrapped_long.as_ref().unwrap().line_count(),
                     // Counted for this text (a scroll, a caret move).
                     Some((revision, count))
@@ -8829,6 +8841,9 @@ impl Ui {
                         affinity: TextAffinity::After,
                     }
                 };
+            if let Some(lines) = &long_lines {
+                lines.settle_above(caret_position, inner_height);
+            }
             let mut caret_rect = layout.caret_position(caret_position);
             // In a scroll group (`LineInset::scroll_group`): the group moves
             // to show a caret moved into what its frame cuts, and one
@@ -9728,11 +9743,13 @@ impl Ui {
                     if y >= inner_height {
                         break;
                     }
-                    if y + lines.height(i) > 0. {
-                        shown.push((i + 1, y));
+                    // A long line in pieces is numbered where it starts.
+                    let (line, piece) = lines.hard_line(i);
+                    if piece == 0 && y + lines.height(i) > 0. {
+                        shown.push((line + 1, y));
                     }
                 }
-                current = lines.line_of(display_cursor) + 1;
+                current = lines.hard_line(lines.line_of(display_cursor)).0 + 1;
             } else if numbered {
                 let starts: Vec<usize> = std::iter::once(0)
                     .chain(display.match_indices('\n').map(|(at, _)| at + 1))
@@ -9938,8 +9955,8 @@ impl Ui {
                 let focus = selection.focus.min(e.len());
                 let (line, start) = match &long_lines {
                     Some(lines) if e.preedit().is_none() => {
-                        let line = lines.line_of(focus);
-                        (line, lines.line_range(line).start)
+                        let line = lines.hard_line(lines.line_of(focus)).0;
+                        (line, e.line_around(focus).start)
                     }
                     _ => {
                         let start = e.line_around(focus).start;
@@ -10031,10 +10048,13 @@ impl Ui {
             // view and a page each side, or a page around the caret when it
             // is scrolled out of view (`SemanticNode::long_lines`).
             if let (Some(text), Some(lines)) = (e.long_text(), &long_lines) {
-                let caret = lines.line_of(selection.focus.min(e.len()));
+                let caret = text.line_of(selection.focus.min(e.len()));
+                // The text's lines, whatever pieces of them show.
+                let shown_lines = lines.hard_line(shown_lines.start).0
+                    ..lines.hard_line(shown_lines.end - 1).0 + 1;
                 let page = shown_lines.len().max(20);
                 let around = if shown_lines.contains(&caret) {
-                    shown_lines.clone()
+                    shown_lines
                 } else {
                     caret..caret + 1
                 };
