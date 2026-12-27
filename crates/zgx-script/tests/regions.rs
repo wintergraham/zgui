@@ -130,11 +130,11 @@ fn presence_applies_its_sizing_and_its_content_fills_it() {
     assert_eq!(h.rect("pane-b"), Rect::new(0., 0., 120., 300.));
 }
 
-/// A presence's box lays its content out as a one-cell grid with stretched
-/// items would, the presence's own `items` and `justify` included (a grid
-/// reads `items` down, and `justify` moves no track that fills the box).
+/// A presence's box lays its content out as an overlay would, the presence's
+/// own `items` (across) and `justify` (down) included. An overlay and not a
+/// one-cell grid, which reads `items` down: see `cell` in lower.rs.
 #[test]
-fn a_presence_box_lays_out_as_a_one_cell_grid() {
+fn a_presence_box_lays_out_as_an_overlay() {
     let content = [
         r#"ui.div { id = "content", w = 40, h = 20 }"#,
         r#"ui.text { id = "content", "a few words that wrap in the box", wrap = true }"#,
@@ -149,17 +149,10 @@ fn a_presence_box_lays_out_as_a_one_cell_grid() {
     ];
     for content in content {
         for props in props {
-            let items = if props.contains("items") {
-                ""
-            } else {
-                "items = 'stretch', "
-            };
             let presence =
                 format!("ui.presence(tab, function() return {content} end, {{ {props} }})");
-            let grid = format!(
-                "ui.column {{ grid = true, cols = 1, rows = 1, {items}{props}, {content} }}"
-            );
-            let rects: Vec<_> = [presence, grid]
+            let overlay = format!("ui.overlay {{ {props}, {content} }}");
+            let rects: Vec<_> = [presence, overlay]
                 .iter()
                 .map(|boxed| {
                     let mut h = Harness::inline(&format!(
@@ -172,17 +165,28 @@ fn a_presence_box_lays_out_as_a_one_cell_grid() {
             assert_eq!(rects[0], rects[1], "{props}: {content}");
         }
     }
+    // Where that is, for each of the two: across, then down.
+    for (props, x, y) in [
+        ("items = 'center'", 40., 0.),
+        ("justify = 'center'", 0., 40.),
+        ("items = 'end', justify = 'end'", 80., 80.),
+    ] {
+        let mut h = Harness::inline(&format!(
+            r#"local tab = ui.state("tab", "a")
+            return ui.column {{ w_full = true, h_full = true, items = "start",
+                ui.presence(tab, function() return ui.div {{ id = "content", w = 40, h = 20 }} end,
+                    {{ w = 120, h = 100, {props} }}) }}"#
+        ));
+        assert_eq!(h.rect("content"), Rect::new(x, y, 40., 20.), "{props}");
+    }
 }
 
 /// However it sets its width (or doesn't), a presence's box lays its content
-/// out and answers the room it has as a one-cell grid with stretched items
-/// does: its content wrapped or not, aligning itself, with margins or
-/// absolute, in a parent that sizes it, one sized by what it holds, and a
-/// row too narrow for it. A layout other than that grid has to hold here
-/// (an overlay differs where the width is left to the content, and moves a
-/// row's siblings by leaving taffy).
+/// out and answers the room it has as an overlay does: its content wrapped
+/// or not, aligning itself, with margins or absolute, in a parent that sizes
+/// it, one sized by what it holds, and a row too narrow for it.
 #[test]
-fn a_presence_box_follows_its_room_as_a_one_cell_grid_does() {
+fn a_presence_box_follows_its_room_as_an_overlay_does() {
     let props = [
         "p = 10",
         "h = 60",
@@ -219,9 +223,7 @@ fn a_presence_box_follows_its_room_as_a_one_cell_grid_does() {
             for (parent, beside) in parents {
                 let rects = [
                     format!("ui.presence(tab, function() return {content} end, {{ {props} }})"),
-                    format!(
-                        "ui.column {{ grid = true, cols = 1, rows = 1, items = 'stretch', {props}, {content} }}"
-                    ),
+                    format!("ui.overlay {{ {props}, {content} }}"),
                 ]
                 .map(|boxed| {
                     let parent = parent.replace('%', &boxed);
@@ -251,7 +253,7 @@ fn a_presence_box_follows_its_room_as_a_one_cell_grid_does() {
                 });
                 if rects[0] != rects[1] {
                     wrong.push(format!(
-                        "{props} in {parent}: {content}\n  presence {:?}\n  grid     {:?}",
+                        "{props} in {parent}: {content}\n  presence {:?}\n  overlay  {:?}",
                         rects[0], rects[1]
                     ));
                 }

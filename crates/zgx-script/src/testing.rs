@@ -641,6 +641,9 @@ impl TestApp {
         // this thread's time, a test's own clock where it has one.
         let _ = self.ui.advance_interactions(zgx::clock::now());
         self.lay_out();
+        // Nothing here flushes the scene, which is what wakes the loops
+        // that wait for something to show.
+        self.ui.scene.borrow().note_shown();
         // The frame is done, as a renderer's present ends one.
         zgx::profile::frame();
     }

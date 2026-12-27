@@ -7380,8 +7380,9 @@ fn a_pointer_event_says_where_and_the_keys_held() {
     });
     h.frames(2);
     let said = h.text("said");
-    // A move says how far it went (`dx`, `dy`) too, in its one table.
-    let moved = "alt=boolean,cmd=boolean,ctrl=boolean,dx=number,dy=number,local_x=number,local_y=number,meta=boolean,mine=boolean,shift=boolean,x=number,y=number";
+    // A move says how far it went (`dx`, `dy`) too, in its one table, and
+    // whether the button is down.
+    let moved = "alt=boolean,cmd=boolean,ctrl=boolean,dx=number,dy=number,local_x=number,local_y=number,meta=boolean,mine=boolean,pressed=boolean,shift=boolean,x=number,y=number";
     let at = format!(
         "{:.1} {:.1} 30.0 20.0 false false false false false true",
         x, y

@@ -1716,7 +1716,10 @@ impl Engine {
         let dur = if ms <= 0. {
             std::time::Duration::ZERO
         } else {
-            std::time::Duration::from_secs_f64((ms + 0.5) / 1000.)
+            // However long the delay a script asks for: capped, it is slept
+            // in turns.
+            let most = zgx::timer::MAX_SLEEP.as_secs_f64();
+            std::time::Duration::from_secs_f64(((ms + 0.5) / 1000.).min(most))
         };
         Some((dur, has_unseen))
     }

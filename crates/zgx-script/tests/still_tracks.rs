@@ -101,7 +101,8 @@ fn a_list_reordered_up_and_down_shows_what_writing_every_frame_showed() {
         12 => assert!(h.host.run_command("add_d")),
         _ => {}
     };
-    same(&list(""), &["a", "b", "c", "d", "e"], 20, run);
+    // (Rows move down alone: across, they have no track to skip.)
+    same(&list(""), &["a", "b", "c", "d", "e"], 0, run);
 }
 
 #[test]

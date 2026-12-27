@@ -22,12 +22,29 @@ The joined tree: making it compile, then making zgx's own tests pass.
 | zgx-script `lib.rs` `require_module`, `node.rs` `at_top_level` | Asked for by Ask's side: a module first required in an effect or a component had its timers, effects and cleanups owned by it, and lost them as it ran again or went. Upstream's behaviour, not a merge error | Evaluated untracked and outside the current build and effect, so they're the script's |
 | zgx-gpu `lib.rs` `prepare_layer_planned` | Our local `shown` (a layer's pixels, ASK-400) hid upstream's parameter `shown`, passed on further down: E0308 | Ours is `pixels` |
 | zgx-script `test_runner.rs`, a test | Compared `limits`, a `Cell` since our `set_limits`, with a `Limits`, as in `app_config.rs` | `.get()` |
+| zgx `scene_layout.rs`, `compute_retained` | A box in a line taffy lays out was as wide as the unwrapped text of a scroll inside it (zgx-script's mail example: 2,370 points of a window 800 wide). Upstream's unsized scrolls are as large as what they hold (19c01458f), and one asked with no room across, taffy's min-content probe, still answered with that. v0.4.1 with our overlay does the same; its one-cell grid hides it | With no room a box holding such a scroll answers with `automatic_minimum`, as in zgx's own lines |
+| zgx-script `element.rs`, `ui.editor.insert_atom`, `undo`, `redo` | After an event, ours puts back the selection a script asked for in it, unless something asked for another. These three move the caret and didn't say so, so an atom's caret ended up before it | They say so (`SELECT_ASKED`) |
+| zgx-script `anime/engine.rs`, `passive_timer_wait` | Ours: panicked on a delay too long for a `Duration` | At most `zgx::timer::MAX_SLEEP` at a time |
+| zgx `compose_variable.rs` | A list anchored at its end whose rows first came while it had no height didn't follow new rows: ours took only a scroll for leaving it at the end | The first pass with a height judges it too |
+| zgx `widgets.rs` `prepare_frame_once`, `has_pending_frame_work` | Layout held unsettled still ran after-layout callbacks (ours), and a reveal waiting for settled layout asks again in each: frames without end | Held, only after-settled callbacks run (a list pinning its scroll), as ours; after-layout ones wait, as upstream, and ask for no frame |
+| zgx `text_edit.rs`, `Edit` | Our app steps made every undo step 16 bytes larger | The token is kept where a text's step keeps its selections |
+| zgx `platform.rs`, the forwarding probe | Didn't know our `window_snapshot` | Added |
+| zgx-script `testing.rs`, `TestApp::frame` | Nothing flushes its scene, so our loops waiting out of sight never woke in a test | `Scene::note_shown` |
 
 ## 2. Behaviour changed
 
 Against upstream, on Windows: a font with no hinting of its own is light-hinted by swash, not drawn by DirectWrite. That is what ours did. Chrome's contrast still applies to it. A glyph drawn transformed isn't hinted, as before.
 
 Against both parents, everywhere: a required module's top level belongs to its script, whatever required it first (section 1). No upstream test or document says otherwise: `state.md`'s "what owns what" didn't mention modules and now does. `ui.use_state` and `ui.use_context` at a module's top level are now always errors; they worked when a component happened to require the module first. A module's `ui.on_mount` still runs as the component requiring it mounts.
+
+Against upstream, everywhere: a sized `ui.presence` stays the overlay ours made it (95196b7a1), not upstream's one-cell grid. `items` places its content across and `justify` down, as in Ask today; in the grid `items` is down. A grid is also one more taffy layout for every level of nested presences. In a row too narrow for it, a presence keeps its content's width where the grid would shrink below it.
+
+Against ours:
+
+- An unsized scroll is as large as what it holds, up to its line's room. A growing scroll that should start from nothing needs `basis = 0`, as upstream's own examples now have.
+- A list anchored at its end follows new rows also when its first rows came before it had a height.
+- While layout is held unsettled, after-layout callbacks wait for a settled one.
+- `ui.editor.insert_atom`, `undo` and `redo` win over a selection the script set earlier in the same event.
 
 ## 2b. Ask's newer pin, 04ffeee24
 
@@ -45,6 +62,17 @@ Canary's pin moved one commit after the port began; it's merged here. One confli
 - `types/zgx.d.luau` is written again from its source: `Props_keep_focus`, `Props_secondary_passes` and `Props_inert` are defined, and every type, field and function of v0.4.1's file is there.
 - New in zgx-script `tests/ownership.rs`: `a_module_first_required_in_an_effect_keeps_its_timers_as_the_effect_reruns` and `a_module_first_required_in_a_component_outlives_it`. Not run yet.
 
+- zgx `tests/links.rs`: a link's boxes reach 3 points beside its words and 1 above and below, as our hovered link's fill does (300cbe941). `a_links_fill_moves_none_of_its_boxes` (was `.._ring_..`) looks for our fill, not upstream's outline.
+- zgx-script, for what ours does on purpose:
+  - `still_tracks::a_list_reordered_up_and_down_..` expects no still track skipped: a row that only moves down has none across.
+  - `value::retained_frame_patch_..` expects a hidden loop to ask for no frame, not a slow one.
+  - `value::a_filtered_list_gives_back_its_own_rows` (was `.._long_list_..`) and `converted_at_idle`: a list of 128 or more plain records files only itself (5ecc6b473), so its rows come back equal rather than the same, and it adds less to the heap. 9b86e943 has the same code and test.
+  - `check::a_reload_writes_the_types_of_the_whole_app` waits for the lint's thread, which writes the file.
+  - `errors_say_where::a_computed_value_it_cant_keep_..` expects our warning and no error (23c50c046).
+  - `regions::a_presence_box_lays_out_as_an_overlay` and `.._follows_its_room_as_an_overlay_does` (were `.._one_cell_grid..`) compare with `ui.overlay`, for section 2's presence box, and the first also checks where `items` and `justify` put the content.
+  - `ui::a_pointer_event_says_where_and_the_keys_held` knows a move's `pressed`.
+- New in zgx `tests/layout_box_model.rs`: `a_box_holding_an_unsized_scroll_shrinks_in_a_line_taffy_lays_out`.
+- `luau_asserts_follow_debug_assertions` fails only inside an Ask checkout: Ask's `.cargo/config.toml` sets `LUAU_CXXFLAGS=-DNDEBUG` for what is under it. zgx's tests are run with it empty.
 - zgx-gpu `tests/direct_write_glyphs.rs` (Windows only): `texts_glyphs_are_direct_writes` expected DirectWrite's glyphs of Geist, which is a font with no hinting of its own. It checks DejaVu Sans, which has instructions, and the new `an_unhinted_fonts_glyphs_are_light_hinted` checks Geist against `light_hinted`. The quarter pixel check stays on DirectWrite's Geist. **Not run: it needs Windows.**
 - One duplicate removed (section 1).
 

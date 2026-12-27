@@ -569,8 +569,21 @@ impl Scene {
                     return self.content_minimum(child, constraints, known, space, style);
                 }
                 let size = self.measure(child, constraints);
+                // A box holding a scroll as wide as what it holds: with no
+                // room that scroll needs none, as zgx's own lines have it.
+                // Its natural width would hold the box, and the row, open.
+                let width = match known.width.is_none()
+                    && matches!(space.width, t::AvailableSpace::MinContent)
+                    && self.holds_unsized_scroll(child)
+                {
+                    true => {
+                        let least = self.automatic_minimum::<true>(child, constraints, true, size.0);
+                        size.0.min(least)
+                    }
+                    false => size.0,
+                };
                 t::Size {
-                    width: size.0,
+                    width,
                     height: size.1,
                 }
             })

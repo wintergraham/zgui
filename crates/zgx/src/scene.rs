@@ -16437,6 +16437,20 @@ impl Scene {
         self.layout_roots = roots;
         moved && self.node(self.root).dirty & LAYOUT != 0
     }
+    /// Whether box `id`, not clipping, holds a scroll view as wide as what
+    /// it holds (`scroll_natural`): its width with no room is then no floor
+    /// (`min_content`). Few scenes have one: asked of those there are.
+    pub(super) fn holds_unsized_scroll(&self, id: NodeId) -> bool {
+        self.cold.as_ref().is_some_and(|cold| {
+            !cold.scroll_naturals.is_empty()
+                && !clips(&self.node(self.laid_out_as(id)).style)
+                && cold.scroll_naturals.iter().any(|(scroll, asked)| {
+                    asked.iter().any(|(.., taken)| taken & 1 != 0)
+                        && self.contains(*scroll)
+                        && self.is_within(*scroll, id)
+                })
+        })
+    }
     /// Whether viewport `id`, about to be laid out alone, is a scroll view's whose
     /// answers took its content's size (`scroll_natural`) and whose content
     /// now answers otherwise there: then the scroll view's own answers have
@@ -19097,6 +19111,18 @@ impl Scene {
     /// last `flush`.
     pub fn has_pending_changes(&self) -> bool {
         !self.dirty.is_empty() || self.node(self.root).dirty != 0 || self.layout_stale()
+    }
+    /// For a harness with no renderer to flush the scene: a frame ended with
+    /// changes to show, so what waits for one (`changed_since`) looks again.
+    #[doc(hidden)]
+    pub fn note_shown(&self) {
+        if self.has_pending_changes()
+            || !self.damage.is_empty()
+            || self.damage_grid.is_some()
+            || !self.moves.is_empty()
+        {
+            changed();
+        }
     }
     pub(crate) fn geometry_revision(&self) -> u64 {
         self.geometry_revision.wrapping_add(self.unmoved)

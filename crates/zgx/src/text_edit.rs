@@ -407,8 +407,10 @@ struct Edit {
     /// as it did before atoms.
     atoms: u32,
     /// An app's own step (`push_app_step`): no text changed, `deleted`
-    /// and `inserted` are empty, and undoing it tells the app this.
-    app: Option<u64>,
+    /// and `inserted` are empty, and undoing it tells the app its token
+    /// (`app_token`), kept where a text's step keeps its selections. So
+    /// apps' steps cost the others nothing.
+    app: bool,
 }
 /// What `undo_step` took back or `redo_step` did again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,6 +432,28 @@ struct EditAtoms {
 impl Edit {
     fn bytes(&self) -> usize {
         self.deleted.len() + self.inserted.len()
+    }
+    /// An app's step, carrying `token`.
+    fn app_step(token: u64) -> Self {
+        // Its halves, which fit where a `usize` is 32 bits too.
+        let kept = Selection {
+            anchor: (token >> 32) as u32 as usize,
+            focus: token as u32 as usize,
+        };
+        Self {
+            start: 0,
+            deleted: String::new(),
+            inserted: String::new(),
+            before: kept,
+            after: kept,
+            atoms: 0,
+            app: true,
+        }
+    }
+    /// The token of an app's step; `None` for a text's.
+    fn app_token(&self) -> Option<u64> {
+        self.app
+            .then(|| (self.before.anchor as u64) << 32 | self.before.focus as u64)
     }
     /// What undoes it.
     fn inverted(self) -> Self {
@@ -470,7 +494,7 @@ impl Edit {
             before: first.before,
             after: second.after,
             atoms: 0,
-            app: None,
+            app: false,
         }
     }
 }
@@ -1330,7 +1354,7 @@ impl TextEditor {
                 before,
                 after: self.selection,
                 atoms,
-                app: None,
+                app: false,
             });
         }
         self.run = run;
@@ -1599,7 +1623,7 @@ impl TextEditor {
             before,
             after: self.selection,
             atoms,
-            app: None,
+            app: false,
         });
         Self::trim(
             &mut self.undo,
@@ -1626,7 +1650,7 @@ impl TextEditor {
         // An app's step (`push_app_step`) holds no text to join: the answer
         // stays a step of its own, and what was undone past it is let go,
         // its text gone.
-        let app = |step: Option<&Edit>| step.is_some_and(|edit| edit.app.is_some());
+        let app = |step: Option<&Edit>| step.is_some_and(|edit| edit.app);
         if self.undone && app(self.redo.back()) {
             self.redo.clear();
             self.redo_bytes = 0;
@@ -2282,15 +2306,7 @@ impl TextEditor {
         self.run = None;
         self.redo.clear();
         self.redo_bytes = 0;
-        self.undo.push_back(Edit {
-            start: self.selection.focus,
-            deleted: String::new(),
-            inserted: String::new(),
-            before: self.selection,
-            after: self.selection,
-            atoms: 0,
-            app: Some(token),
-        });
+        self.undo.push_back(Edit::app_step(token));
         Self::trim(
             &mut self.undo,
             &mut self.undo_bytes,
@@ -2310,7 +2326,7 @@ impl TextEditor {
     pub fn undo_step(&mut self) -> Option<HistoryStep> {
         self.run = None;
         let edit = self.undo.pop_back()?;
-        let step = match edit.app {
+        let step = match edit.app_token() {
             Some(token) => HistoryStep::App(token),
             None => {
                 self.undone = true;
@@ -2356,7 +2372,7 @@ impl TextEditor {
     pub fn redo_step(&mut self) -> Option<HistoryStep> {
         self.run = None;
         let edit = self.redo.pop_back()?;
-        let step = match edit.app {
+        let step = match edit.app_token() {
             Some(token) => HistoryStep::App(token),
             None => {
                 self.undone = false;

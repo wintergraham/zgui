@@ -39,7 +39,9 @@ fn a_long_list_replaced_is_let_go_of_as_the_window_goes_idle() {
     shared.set(long.clone());
     h.settle();
     assert_eq!(h.text("count"), "5000", "the script read it");
-    assert!(h.host.script_heap() > before + 1_000_000, "converted");
+    // (Its rows alone: a list of plain records files only itself in the
+    // cache, `raw_shared_plain_records`.)
+    assert!(h.host.script_heap() > before + 500_000, "converted");
     drop(long);
     // A short list next: nothing that doubles the cache.
     shared.set(rows(3));

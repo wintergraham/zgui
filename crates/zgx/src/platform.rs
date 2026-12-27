@@ -427,6 +427,7 @@ pub fn unforwarded(wrap: impl FnOnce(PlatformService) -> PlatformService) -> Vec
     let _ = w.clipboard_typed("");
     drop(w.clipboard_image());
     drop(w.set_clipboard_image(Arc::new(image)));
+    drop(w.window_snapshot());
     drop(w.set_clipboard_typed_image(String::new(), None, &[], Arc::from(&[][..])));
     drop(w.open_files(picker()));
     drop(w.save_file(picker()));
@@ -452,7 +453,7 @@ struct Probe {
 }
 impl Probe {
     /// Every `Platform` method, in the trait's order.
-    const METHODS: [&'static str; 35] = [
+    const METHODS: [&'static str; 36] = [
         "clipboard_text",
         "set_clipboard_text",
         "primary_text",
@@ -478,6 +479,7 @@ impl Probe {
         "clipboard_typed",
         "clipboard_image",
         "set_clipboard_image",
+        "window_snapshot",
         "set_clipboard_typed_image",
         "open_files",
         "save_file",
@@ -590,6 +592,10 @@ impl Platform for Probe {
     fn set_clipboard_image(&self, _: Arc<crate::image::ImageData>) -> Pending<bool> {
         self.heard("set_clipboard_image");
         Box::pin(async { true })
+    }
+    fn window_snapshot(&self) -> Pending<Option<crate::image::ImageData>> {
+        self.heard("window_snapshot");
+        Box::pin(async { None })
     }
     fn set_clipboard_typed_image(
         &self,

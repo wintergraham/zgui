@@ -1202,12 +1202,16 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                     } else {
                         requested.clamp(0., limit)
                     };
-                    // Whether it was left at the end: a move says, and only a move.
+                    // Whether it was left at the end: a move says, and only a
+                    // move, or a first pass with a height (with none, no list
+                    // that holds a row is at its end).
                     let scrolled = anchor.as_ref().is_none_or(|p| requested != p.position);
                     let at_end = if scrolled {
                         limit - position <= 0.5
                     } else {
-                        held_at_end || anchor.as_ref().is_some_and(|p| p.at_end)
+                        held_at_end
+                            || anchor.as_ref().is_some_and(|p| p.at_end)
+                            || placed.is_none_or(|was| was <= 0.) && limit - position <= 0.5
                     };
                     let mut holding = None;
                     if let Some(previous) = &anchor

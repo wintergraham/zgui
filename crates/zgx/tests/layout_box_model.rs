@@ -483,6 +483,36 @@ fn an_unsized_scroll_is_as_large_as_what_it_holds_and_shrinks_in_a_line() {
 }
 
 #[test]
+fn a_box_holding_an_unsized_scroll_shrinks_in_a_line_taffy_lays_out() {
+    // The row has a child with a basis, so taffy lays it out and asks the
+    // pane how narrow it can be. The scroll in it needs no room of its own:
+    // its content's natural width is no floor for the pane, which takes what
+    // the list leaves whether it is a column or an overlay.
+    for overlaid in [false, true] {
+        let mut ui = Ui::new(800., 400.);
+        let offset = ui.signal(0_f32);
+        let body = column()
+            .grow()
+            .child(scroll(offset).id("body").child(div().w(2000.).h(600.)));
+        let pane = match overlaid {
+            true => overlay().child(body),
+            false => column().child(body),
+        };
+        let h = ui.mount(
+            row()
+                .w(800.)
+                .h(400.)
+                .child(div().id("list").flex_basis(300.).shrink_0())
+                .child(pane.id("pane").grow()),
+        );
+        ui.prepare_frame();
+        assert_eq!(rect(&ui, &h, "list").width, 300., "overlaid: {overlaid}");
+        assert_eq!(rect(&ui, &h, "pane").width, 500., "overlaid: {overlaid}");
+        assert_eq!(rect(&ui, &h, "body").width, 500., "overlaid: {overlaid}");
+    }
+}
+
+#[test]
 fn a_growing_scroll_counts_what_it_holds_in_its_lines_content_size() {
     // A tab strip (a growing horizontal scroll that may shrink to nothing,
     // `min-width: 0`) in a content-sized column: the column is as wide as

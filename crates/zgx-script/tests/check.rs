@@ -277,6 +277,8 @@ fn a_reload_writes_the_types_of_the_whole_app() {
     let runtime = zgx::reactive::Runtime::new();
     let host = zgx_script::ScriptHost::new(&runtime, dir.join("app.luau"));
     host.reload().unwrap();
+    // Written with the lint, on a thread of its own: this waits for it.
+    host.lint_findings();
     let written = std::fs::read_to_string(&types).unwrap();
     assert!(written.contains("edge: string"), "{written}");
     zgx_script::app_types::write_types(&dir).unwrap();

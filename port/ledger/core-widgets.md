@@ -125,6 +125,7 @@ own in this area (the length of `switches::ALL`, now 11); the others only join c
 - **`keep_unsettled_layouts` stays** as the thread-wide form of upstream's `contain_layout_feedback`.
 - **A held layout still runs waiting after-layout and after-settled callbacks**, and lays out what they change. Upstream
   returns without running them.
+  *Changed since (compile.md): only the after-settled ones run.*
 
 **Upstream's over ours, nothing lost that I know of**
 

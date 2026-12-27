@@ -4428,7 +4428,7 @@ mod tests {
         assert_eq!(app.error(), None);
         let c = app.find("rowc").unwrap();
         app.frames(4);
-        assert!(app.clock.demanded_rate(60.).unwrap() < 10.);
+        assert_eq!(app.clock.demanded_rate(60.), None, "hidden, it waits");
         assert!(app.host.run_command("change"));
         app.settle();
         assert_eq!(app.text("doc"), "nilbC7true");
@@ -4700,33 +4700,40 @@ mod tests {
     }
 
     #[test]
-    fn a_filtered_long_list_gives_back_its_own_rows() {
-        // A mail list: thousands of small rows, read by a computed that
-        // keeps some (a mailbox, a search). Its rows go back as the very
-        // values they were, not walked field by field.
+    fn a_filtered_list_gives_back_its_own_rows() {
+        // A mail list: small rows, read by a computed that keeps some (a
+        // mailbox, a search). Its rows go back as the very values they were,
+        // not walked field by field. A list of plain records past
+        // `raw_shared_plain_records`' length files only itself, which opens
+        // it faster: its rows go back as equal ones.
         let lua = Lua::new();
         install_cache(&lua);
-        let rows: Vec<Value> = (0..200)
-            .map(|i| map(&[("id", (i as f64).into()), ("subject", "Hello".into())]))
-            .collect();
-        let list = Value::List(rows.clone().into());
-        lua.globals()
-            .set("rows", shared_lua(&list, &lua).unwrap())
-            .unwrap();
-        let kept: mlua::Value = lua
-            .load(
-                "local out = {} for i, r in rows do if i % 2 == 0 then table.insert(out, r) end end return out",
-            )
-            .eval()
-            .unwrap();
-        let back = convert(kept, None).unwrap();
-        let ptr = |v: &Value| match v {
-            Value::Map(m) => Slice::as_ptr(m) as *const u8,
-            _ => std::ptr::null(),
-        };
-        assert_eq!(back.list().len(), 100);
-        for (i, row) in back.list().iter().enumerate() {
-            assert_eq!(ptr(row), ptr(&rows[2 * i + 1]), "row {i}");
+        for (count, own) in [(100, true), (200, false)] {
+            let rows: Vec<Value> = (0..count)
+                .map(|i| map(&[("id", (i as f64).into()), ("subject", "Hello".into())]))
+                .collect();
+            let list = Value::List(rows.clone().into());
+            lua.globals()
+                .set("rows", shared_lua(&list, &lua).unwrap())
+                .unwrap();
+            let kept: mlua::Value = lua
+                .load(
+                    "local out = {} for i, r in rows do if i % 2 == 0 then table.insert(out, r) end end return out",
+                )
+                .eval()
+                .unwrap();
+            let back = convert(kept, None).unwrap();
+            let ptr = |v: &Value| match v {
+                Value::Map(m) => Slice::as_ptr(m) as *const u8,
+                _ => std::ptr::null(),
+            };
+            assert_eq!(back.list().len(), count / 2);
+            for (i, row) in back.list().iter().enumerate() {
+                assert_eq!(row, &rows[2 * i + 1], "row {i} of {count}");
+                if own {
+                    assert_eq!(ptr(row), ptr(&rows[2 * i + 1]), "row {i} of {count}");
+                }
+            }
         }
     }
 

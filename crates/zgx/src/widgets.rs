@@ -6078,9 +6078,14 @@ impl Ui {
     /// Whether anything in this UI (reclaiming removals, dirty scene nodes,
     /// or deferred layout callbacks) needs a frame pass.
     pub fn has_pending_frame_work(&self) -> bool {
+        let scene = self.scene.borrow();
         self.reclaiming()
-            || self.scene.borrow().has_pending_changes()
+            || scene.has_pending_changes()
+            // (Held, they wait for a layout that settles: no frame alone
+            // brings that.)
             || !self.storage.after_layout.borrow().is_empty()
+                && self.storage.unsettled.get()
+                    != Some((scene.layout_revision(), scene.geometry_revision()))
             || !self.storage.after_settled.borrow().is_empty()
     }
     /// Whether `PointerMove` can skip `try_prepare_frame()` because layout and
@@ -6930,11 +6935,12 @@ impl Ui {
         if let Some(held) = held
             && self.layout_still_held(held)
         {
-            // What waited for a settled layout runs against this one: it is
-            // as settled as it gets, and waiting on it asks for frames
-            // (`has_pending_frame_work`).
-            // What they change is laid out for this frame; the next settles it.
-            if self.run_after_layout() | self.run_after_settled() {
+            // What waited for a settled layout (a list pinning its scroll)
+            // runs against this one: it is as settled as it gets. What they
+            // change is laid out for this frame; the next settles it. What
+            // is asked after layout (a reveal) waits for one that settles:
+            // it asks again until then, which would keep frames coming.
+            if self.run_after_settled() {
                 self.scene.borrow_mut().prepare_layout();
                 self.input.validate_drag(&self.scene);
             }

@@ -626,7 +626,9 @@ fn link_rects(ui: &Ui, link: NodeId) -> Vec<zgx::scene::Rect> {
     rects
 }
 
-/// Where the link's words are, shaped afresh at the paragraph's width.
+/// Where the link's boxes go: its words, shaped afresh at the paragraph's
+/// width, and the 3 points beside them and 1 above and below that the fill
+/// under a hovered link reaches.
 fn words_at(ui: &Ui, paragraph: NodeId, range: std::ops::Range<usize>) -> Vec<zgx::scene::Rect> {
     use zgx::text_layout::TextLayout;
     let scene = ui.scene.borrow();
@@ -640,7 +642,14 @@ fn words_at(ui: &Ui, paragraph: NodeId, range: std::ops::Range<usize>) -> Vec<zg
         .into_iter()
         .filter_map(|r| r.intersection(zgx::scene::Rect::new(0., 0., bounds.width, bounds.height)))
         .filter(|r| r.width > 0. && r.height > 0.)
-        .map(|r| zgx::scene::Rect::new(bounds.x + r.x, bounds.y + r.y, r.width, r.height))
+        .map(|r| {
+            zgx::scene::Rect::new(
+                bounds.x + r.x - 3.,
+                bounds.y + r.y - 1.,
+                r.width + 6.,
+                r.height + 2.,
+            )
+        })
         .collect()
 }
 
@@ -774,7 +783,7 @@ fn a_links_boxes_come_from_the_lines_laid_out_where_its_host_says() {
 }
 
 #[test]
-fn a_links_ring_moves_none_of_its_boxes() {
+fn a_links_fill_moves_none_of_its_boxes() {
     let mut ui = Ui::new(600., 400.);
     let words = "Read the docs for the details of the layout below.";
     let _mounted = ui.mount(
@@ -795,17 +804,18 @@ fn a_links_ring_moves_none_of_its_boxes() {
     let root = ui.scene.borrow().root();
     let paragraph = paragraph_under(&ui, root).expect("the paragraph");
     let link = links(&ui)[0];
-    let ring = |ui: &Ui| match ui.scene.borrow().kind(link) {
-        zgx::scene::NodeKind::Panel { quad, .. } => quad.border_width,
-        // Not yet hovered or focused: no ring made.
-        zgx::scene::NodeKind::Container(_) => 0.,
+    // Ours is a rounded fill, not an outline.
+    let lit = |ui: &Ui| match ui.scene.borrow().kind(link) {
+        zgx::scene::NodeKind::Panel { quad, .. } => quad.fill.3 > 0,
+        // Not yet hovered or focused: no fill made.
+        zgx::scene::NodeKind::Container(_) => false,
         other => panic!("a link's box, not {other:?}"),
     };
     let rest = link_rects(&ui, link);
     assert!(rest.len() > 2, "its words on several lines: {rest:?}");
     assert_eq!(rest, words_at(&ui, paragraph, range.clone()));
-    assert_eq!(ring(&ui), 0.);
-    // Under the pointer, then focused from the keyboard: its ring shows,
+    assert!(!lit(&ui));
+    // Under the pointer, then focused from the keyboard: its fill shows,
     // and every box stays on its words.
     let first = rest[0];
     ui.dispatch(InputEvent::PointerMove {
@@ -814,7 +824,7 @@ fn a_links_ring_moves_none_of_its_boxes() {
     });
     ui.prepare_frame();
     ui.scene.borrow_mut().flush();
-    assert_eq!(ring(&ui), 1., "hovered: its ring");
+    assert!(lit(&ui), "hovered: its fill");
     assert_eq!(
         link_rects(&ui, link),
         rest,
@@ -829,7 +839,7 @@ fn a_links_ring_moves_none_of_its_boxes() {
     ui.prepare_frame();
     ui.scene.borrow_mut().flush();
     assert_eq!(ui.input.focused(), Some(link));
-    assert_eq!(ring(&ui), 1., "tabbed to: its ring");
+    assert!(lit(&ui), "tabbed to: its fill");
     assert_eq!(
         link_rects(&ui, link),
         rest,

@@ -175,7 +175,8 @@ return ui.column {}
 
 #[test]
 fn a_computed_value_it_cant_keep_names_ui_computed() {
-    let error = error_of(
+    // It keeps the rest of its value, and a warning says what it left out.
+    let h = Harness::inline(
         r#"
 local kept = ui.computed(function()
 	return function() end
@@ -183,9 +184,14 @@ end)
 return ui.text { function() return tostring(kept:get()) end }
 "#,
     );
+    h.frames(3);
+    assert_eq!(h.error(), None);
+    let warnings = h.host.warnings();
     assert!(
-        error.contains("in the function of ui.computed (defined at app:2):"),
-        "{error}"
+        warnings
+            .iter()
+            .any(|w| w.contains("app:2: the function defined here returned functions")),
+        "{warnings:?}"
     );
 }
 

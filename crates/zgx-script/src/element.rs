@@ -1341,6 +1341,7 @@ pub(crate) fn install_editor(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<
                 return Ok(false);
             };
             let mut done = false;
+            bump(&SELECT_ASKED);
             off_clock(lua, |_| done = editor.undo());
             settle(lua);
             Ok(done)
@@ -1354,6 +1355,7 @@ pub(crate) fn install_editor(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<
                 return Ok(false);
             };
             let mut done = false;
+            bump(&SELECT_ASKED);
             off_clock(lua, |_| done = editor.redo());
             settle(lua);
             Ok(done)
@@ -1423,6 +1425,8 @@ pub(crate) fn install_editor(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<
                 let key = key.unwrap_or_else(crate::atoms::fresh_key);
                 let wash = bg.as_deref().and_then(crate::node::parse_color);
                 let payload = crate::atoms::payload(key.clone(), &data, bg);
+                // The caret goes after it, wherever the script had just put it.
+                bump(&SELECT_ASKED);
                 let made = off_clock(lua, |_| {
                     let id = editor.insert_atom(&label, range, wash, Some(payload))?;
                     // What a reader reads for it instead of its text.
