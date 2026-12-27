@@ -1,6 +1,14 @@
 //! Fine-grained reactive state and a retained, damage-tracked scene.
 //! The core has no platform dependencies and can be targeted by template compilers.
 #![warn(missing_docs)]
+/// `eprintln!` that drops a line stderr can't take instead of panicking:
+/// an app may log to a file, and a full disk must not end it.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($arg)*);
+    }};
+}
 pub mod collections;
 /// The words zgx's own controls show (an editor's context menu), in the app's interface language.
 pub mod i18n;

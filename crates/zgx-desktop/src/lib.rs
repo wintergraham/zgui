@@ -21,6 +21,14 @@
 //! ```
 
 #![warn(missing_docs)]
+/// `eprintln!` that drops a line stderr can't take instead of panicking:
+/// an app may log to a file, and a full disk must not end it.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($arg)*);
+    }};
+}
 /// The `mimalloc` feature's allocator for the whole program.
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
