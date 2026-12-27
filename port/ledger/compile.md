@@ -28,6 +28,17 @@ Against upstream, on Windows: a font with no hinting of its own is light-hinted 
 
 Against both parents, everywhere: a required module's top level belongs to its script, whatever required it first (section 1). No upstream test or document says otherwise: `state.md`'s "what owns what" didn't mention modules and now does. `ui.use_state` and `ui.use_context` at a module's top level are now always errors; they worked when a component happened to require the module first. A module's `ui.on_mount` still runs as the component requiring it mounts.
 
+## 2b. Ask's newer pin, 04ffeee24
+
+Canary's pin moved one commit after the port began; it's merged here. One conflict, `route` in `native_view.rs`.
+
+| Part | Where it is |
+| --- | --- |
+| **macOS** windows aren't restorable, so AppKit doesn't picture them | `window_place.rs` `place`, as it was |
+| **macOS** what covers a popup is asked of the window server once per 100 ms and 24 points | `popup_window.rs`, as it was |
+| The walk stops at the first hit that takes the pointer | `PlaneSplit::taken`; `boxless` (upstream) is asked in `passes_pointer` |
+| A still pointer's route is worked out once | **Upstream has it**, nearly: `Scene::with_hits` keeps the last hit test for the point until the scene changes, so asking again walks no scene. `NativeViews::route`, its kept answer and `try_options_revision` are dropped: they need `options_revision`, which upstream's input state doesn't count. What repeats is a look at the topmost hits' options |
+
 ## 3. Tests changed
 
 - New in zgx-script `tests/ownership.rs`: `a_module_first_required_in_an_effect_keeps_its_timers_as_the_effect_reruns` and `a_module_first_required_in_a_component_outlives_it`. Not run yet.

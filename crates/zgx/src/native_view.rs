@@ -1216,62 +1216,60 @@ impl PlaneSplit {
             return PointerRoute::Ui;
         }
         let root = scene.root();
-        'hits: for hit in scene.hit_test_all(x, y) {
-            // (First: it says whether the input state can be read at all.)
-            match input.try_receives_pointer(scene, hit) {
-                None => return PointerRoute::Ui,
-                Some(false) => continue,
-                Some(true) => {}
-            }
-            if input.boxless(scene, hit) {
-                continue;
-            }
-            // Content the pointer passes through (`pointer_events = "none"`,
-            // up to the first node with listeners) is not there for input,
-            // even painted over the native view.
-            let mut node = Some(hit);
-            while let Some(id) = node {
-                match input.try_options(id) {
-                    None => return PointerRoute::Ui,
-                    Some(Some(options)) if input.passes(scene, id, &options) => continue 'hits,
-                    _ => {}
-                }
-                if id == root || self.native_nodes.contains(&id) {
-                    break;
-                }
-                match input.try_has_listeners(id) {
-                    Some(false) => node = scene.parent(id),
-                    _ => break,
-                }
-            }
-            if self.overlay.contains_key(&hit) {
-                return PointerRoute::Ui;
-            }
-            let mut node = Some(hit);
-            while let Some(id) = node {
-                if self.native_nodes.contains(&id) {
-                    return match input.try_is_enabled(scene, id) {
-                        Some(true) => PointerRoute::Native(id),
-                        _ => PointerRoute::Ui,
-                    };
-                }
-                match input.try_options(id) {
-                    None => return PointerRoute::Ui,
-                    Some(Some(options)) if options.disabled => return PointerRoute::Ui,
-                    _ => {}
-                }
-                if id != root {
-                    match input.try_has_listeners(id) {
-                        Some(false) => {}
-                        _ => return PointerRoute::Ui,
-                    }
-                } else {
-                    break;
-                }
-                node = scene.parent(id);
-            }
+        // Topmost first, no further than what takes it. The platform asks
+        // several times for each move of the pointer (the move itself, then
+        // AppKit's own hit tests): `with_hits` walks the scene for the first.
+        scene.with_hits(x, y, |hits| {
+            hits.iter()
+                .find_map(|hit| self.taken(scene, input, root, *hit))
+                .unwrap_or(PointerRoute::Ui)
+        })
+    }
+    /// Where the pointer over `hit` goes; `None` when it passes to what lies
+    /// under it.
+    fn taken(
+        &self,
+        scene: &Scene,
+        input: &InputDispatcher,
+        root: NodeId,
+        hit: NodeId,
+    ) -> Option<PointerRoute> {
+        match input.try_receives_pointer(scene, hit) {
+            None => return Some(PointerRoute::Ui),
+            Some(false) => return None,
+            Some(true) => {}
         }
-        PointerRoute::Ui
+        match self.passes_pointer(scene, input, hit) {
+            None => return Some(PointerRoute::Ui),
+            Some(true) => return None,
+            Some(false) => {}
+        }
+        if self.overlay.contains_key(&hit) {
+            return Some(PointerRoute::Ui);
+        }
+        let mut node = Some(hit);
+        while let Some(id) = node {
+            if self.native_nodes.contains(&id) {
+                return Some(match input.try_is_enabled(scene, id) {
+                    Some(true) => PointerRoute::Native(id),
+                    _ => PointerRoute::Ui,
+                });
+            }
+            match input.try_options(id) {
+                None => return Some(PointerRoute::Ui),
+                Some(Some(options)) if options.disabled => return Some(PointerRoute::Ui),
+                _ => {}
+            }
+            if id == root {
+                break;
+            }
+            match input.try_has_listeners(id) {
+                Some(false) => {}
+                _ => return Some(PointerRoute::Ui),
+            }
+            node = scene.parent(id);
+        }
+        None
     }
     /// Whether the pointer passes through `node`: content set to let it by
     /// (`pointer_events = "none"`), up to the first node with listeners, is

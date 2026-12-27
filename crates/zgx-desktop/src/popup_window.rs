@@ -1465,11 +1465,29 @@ mod macos {
         if (px - left - x).abs() > LAG || (py - top - y).abs() > LAG {
             return false;
         }
-        window_at(px, py).is_some_and(|number| {
+        // The window server answers `window_at` in a round trip this thread
+        // waits out, a tenth of a core for as long as the mouse moved over a
+        // window that isn't key: what it said holds for a moment nearby.
+        const HOLDS: std::time::Duration = std::time::Duration::from_millis(100);
+        const NEARBY: f64 = 24.;
+        thread_local! {
+            static SAID: std::cell::Cell<Option<(std::time::Instant, f64, f64, bool)>> =
+                const { std::cell::Cell::new(None) };
+        }
+        if let Some((at, x, y, said)) = SAID.get()
+            && at.elapsed() < HOLDS
+            && (px - x).abs() < NEARBY
+            && (py - y).abs() < NEARBY
+        {
+            return said;
+        }
+        let said = window_at(px, py).is_some_and(|number| {
             objc2_app_kit::NSApplication::sharedApplication(mtm)
                 .windowWithWindowNumber(number)
                 .is_none()
-        })
+        });
+        SAID.set(Some((std::time::Instant::now(), px, py, said)));
+        said
     }
     /// The backing scale of the screen holding `rect`'s centre (the
     /// parent's coordinates): a popup draws at the scale it shows at.
