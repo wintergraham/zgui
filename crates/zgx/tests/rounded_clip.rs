@@ -196,11 +196,58 @@ fn a_fade_inside_a_fade_keeps_the_outer_ones_edges() {
         .into_iter()
         .find(|item| item.id == node)
         .unwrap();
+    // Its own from the title (100 to 200: the box before it shrank), and the
+    // strip's, which the renderer multiplies in.
     let (rect, bands) = item.mask().expect("faded");
-    // The left from the strip; the right fading from where the strip starts
-    // (160) to where the title ends (150 + 100 clipped to 200).
+    assert_eq!(bands, [0., 12., 0., 0.]);
+    assert_eq!(rect, zgx::scene::Rect::new(100., 0., 100., 40.));
+    let (rect, bands) = item.outer_mask().expect("faded by the strip");
     assert_eq!(bands, [0., 40., 0., 40.]);
     assert_eq!(rect, zgx::scene::Rect::new(0., 0., 200., 40.));
+}
+
+#[test]
+fn a_fade_two_fades_out_still_reaches_what_is_inside() {
+    // A list fading at its top and bottom, around a strip fading at its
+    // sides, around a title fading at its end: two masks are multiplied, so
+    // the outer one is the list's and the strip's together.
+    let mut ui = Ui::new(400., 300.);
+    let view = ui.mount(
+        column()
+            .w(200.)
+            .h(100.)
+            .overflow_hidden()
+            .fade_sides(20., 0., 20., 0.)
+            .child(
+                row()
+                    .w(200.)
+                    .h(100.)
+                    .shrink_0()
+                    .overflow_hidden()
+                    .fade_sides(0., 40., 0., 40.)
+                    .child(
+                        row()
+                            .w(100.)
+                            .h(40.)
+                            .shrink_0()
+                            .overflow_hidden()
+                            .fade_sides(0., 12., 0., 0.)
+                            .child(div().id("title").w(300.).h(40.)),
+                    ),
+            ),
+    );
+    ui.prepare_frame();
+    let node = view.find("title").unwrap();
+    let scene = ui.scene.borrow();
+    let item = scene
+        .layer_items(None)
+        .into_iter()
+        .find(|item| item.id == node)
+        .unwrap();
+    assert_eq!(item.mask().expect("faded").1, [0., 12., 0., 0.]);
+    let (rect, bands) = item.outer_mask().expect("faded by both around it");
+    assert_eq!(bands, [20., 40., 20., 40.]);
+    assert_eq!(rect, zgx::scene::Rect::new(0., 0., 200., 100.));
 }
 
 #[test]

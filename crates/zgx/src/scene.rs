@@ -4142,8 +4142,8 @@ impl PaintItem<'_> {
         self.extras.as_ref().and_then(|extras| extras.mask)
     }
     /// The next fading ancestor's out from `mask`'s, which fades the item
-    /// too (its mask is the two multiplied). Nested fades apply the nearest
-    /// two; a third further out is left off.
+    /// too (its mask is the two multiplied). Fades further out than these two
+    /// are joined into it as one (`join_masks`).
     pub fn outer_mask(&self) -> Option<FadeMask> {
         self.extras.as_ref().and_then(|extras| extras.outer_mask)
     }
@@ -22248,8 +22248,7 @@ fn fades(style: &Style) -> bool {
             .any(|band| band.is_finite() && *band > 0.)
 }
 /// The mask a node passes to its children: its own when it fades its edges
-/// (over its clip, less `fade_insets`), joined with the one it inherited,
-/// otherwise the inherited one.
+/// (over its clip, less `fade_insets`), otherwise the one it inherited.
 fn fade_mask(
     inherited: Option<FadeMask>,
     clip: Option<Rect>,
@@ -22274,18 +22273,23 @@ fn fade_mask(
                 (clip.width - left - right).max(0.),
                 (clip.height - top - bottom).max(0.),
             );
-            Some(match inherited {
-                Some(outer) => join_masks(outer, (rect, bands)),
-                None => (rect, bands),
-            })
+            Some((rect, bands))
         }
         _ => inherited,
     }
 }
-/// One mask for content inside two: a title fading at its end, in a strip
-/// fading at its sides, still fades with the strip. Each edge takes the band
-/// of whichever mask fades it; where both do, it fades from where the first
-/// starts to where the first ends (never more opaque than either).
+/// The outer mask a node with a fade of its own passes to its children: the
+/// one it inherited, joined with that one's own outer mask. The renderer
+/// multiplies two masks; fades further out than that are still seen.
+fn outer_fade_mask(mask: Option<FadeMask>, outer: Option<FadeMask>) -> Option<FadeMask> {
+    match (mask, outer) {
+        (Some(mask), Some(outer)) => Some(join_masks(outer, mask)),
+        (mask, outer) => mask.or(outer),
+    }
+}
+/// One mask for two. Each edge takes the band of whichever mask fades it;
+/// where both do, it fades from where the first starts to where the first
+/// ends (never more opaque than either).
 fn join_masks((a, a_bands): FadeMask, (b, b_bands): FadeMask) -> FadeMask {
     // Each edge as a coordinate that grows inward: top, right, bottom, left.
     let inward = |r: Rect| [r.y, -(r.x + r.width), -(r.y + r.height), r.x];
@@ -22757,7 +22761,7 @@ macro_rules! layer_items_walk_impl {
                 let child_mask = fade_mask(mask, clip, &node.style, scene.overflow_of(id, node));
                 // A fade of its own: the one it replaces fades its children too.
                 let child_outer_mask = match child_mask != mask {
-                    true => mask,
+                    true => outer_fade_mask(mask, outer_mask),
                     false => outer_mask,
                 };
                 if child_mask != mask {
@@ -23132,7 +23136,7 @@ impl<'a> Iterator for PaintIter<'a> {
                 matrix: None,
                 mask: child_mask,
                 outer_mask: match child_mask != mask {
-                    true => mask,
+                    true => outer_fade_mask(mask, outer_mask),
                     false => outer_mask,
                 },
                 rounded: child_rounded,
