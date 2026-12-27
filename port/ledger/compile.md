@@ -161,25 +161,47 @@ Known limit: a picture (`SpanStyle::inline_svg`) whose text a cut falls in, one 
 
 ## 2h. Slower than Ask's 0.1.3: tab switching and zoom
 
-**Written from the code and the frame files of Ask's runs; not compiled, run or measured yet** (branch `port/speed`). Against our fork at 53700b4ec, Ask on the port took 36 ms against 20 for a cold tab switch, and 7.3 against 3.7 ms p95 for a zoom step.
+Branch `port/speed`, compiled and measured at be3d00858 on an M5 Pro with macOS 27.3.1. Against our fork at 53700b4ec, Ask on the port took 36 ms against 20 for a cold tab switch, and 7.3 against 3.7 ms p95 for a zoom step. **Ask itself has not been run with the fixes yet.**
 
 | What | Cause | Fix |
 | --- | --- | --- |
-| Tab switching: encodes of 5 to 25 ms that execute few instructions (200,000 to 325,000), so waits | Likely, not proven: the upload ring has four buffers. With all in flight, the port waited for every frame committed (`finish_all_direct`). Ours waited for one since 5c6219b87, which the merge lost | `MappedRing::make_room` waits for the direct frame committed first of those reading a buffer, and an idle buffer too small is replaced without a wait. The wait is noted in devtools' trace |
-| Zoom: each step laid the window out twice | Upstream's `text_rescaled` lays text out again at a new device scale, but as the next frame begins, after `apply_zoom` had already laid it out | `apply_zoom` takes it before its own layout |
-| Zoom: each step shaped every text again | Upstream lays text out for its device scale (runs a whole number of 64ths of a device pixel, Han faces by device size), and cleared the text cache as the scale changed | `TextCache::rescale` puts the texts aside, for the last three scales (`PARKED`), and takes them back with their scale. A window at rest, or a font changed, drops them |
+| Tab switching: encodes of 5 to 25 ms that execute few instructions (200,000 to 325,000), so waits | The upload ring has four buffers. With all in flight, the port waited for every frame committed (`finish_all_direct`). Ours waited for one since 5c6219b87, which the merge lost. The bench shows the wait; that it is what Ask's tab switch waits for is likely, not proven | `MappedRing::make_room` waits for the direct frame committed first of those reading a buffer, and an idle buffer too small is replaced without a wait. The wait is noted in devtools' trace |
+| Zoom: coming back to a scale shaped every text again | Upstream lays text out for its device scale (runs a whole number of 64ths of a device pixel, Han faces by device size), and cleared the text cache as the scale changed | `TextCache::rescale` puts the texts aside, for the last three scales (`PARKED`), and takes them back with their scale. A window at rest, or a font changed, drops them |
+| Zoom of a scrolled page: each step laid out twice, by reading the code; **not measured** | `text_rescaled` lays text out again at a new device scale, but as the next frame begins, after `apply_zoom` had already laid it out. It does so only for a page scrolled down (`zoom_anchors`), and the bench's was at its top, so its layout counts are the same with and without the fix | `apply_zoom` takes it before its own layout. `zoom_bench` now scrolls its page |
 
-Left as it is:
+`upload_wait_bench`, 32 layers, 120 bursts, medians, 7.8 ms a frame alone:
 
-- A scale not shown before still shapes every text once. Ours didn't: its layout didn't depend on the scale. Upstream's does on purpose, so this part of a zoom stays slower.
+| ms | Without | With |
+| --- | --- | --- |
+| Frame 5 of a burst | 39.97 | 17.67 |
+| Frame 6 | 0.03 | 7.38 |
+| A burst together | 40.2 | 25.2 |
+
+`zoom_bench 16 30`, page at its top, medians, ms and million instructions:
+
+| | 53700b4ec | Without | With |
+| --- | --- | --- | --- |
+| New scale, all | 3.74 / 52.3 | 7.22 / 83.4 | 7.26 / 83.3 |
+| its layout | 2.19 / 30.5 | 2.80 / 44.0 | 2.90 / 44.0 |
+| its paint | 1.53 / 21.7 | 4.30 / 38.9 | 4.20 / 38.7 |
+| Back to one, all | 1.74 / 22.4 | 3.56 / 54.5 | 2.46 / 28.0 |
+| its layout | 0.13 / 0.7 | 2.53 / 44.0 | 1.35 / 18.1 |
+| its paint | 1.55 / 21.2 | 0.94 / 10.0 | 0.97 / 9.6 |
+
+Left as it is, each from reading the code:
+
+- **A new scale's layout.** Every text is shaped once for the new device scale; ours only broke its lines again. Upstream's on purpose.
+- **A new scale's paint.** Coming back to a scale draws the same frame, its glyphs rasterized into a new atlas, for 9.6M instructions. The other 29M are what only a scale's first frame does: Core Text makes a font for each size and weight at that scale and Core Graphics its glyphs (`core_text_glyphs.rs`; ours drew them with swash), and the texts in view get their lines placed. That is upstream's text, so it stays; the step is under a 120 Hz frame. `zoom_bench 16 30 boxes` draws no text, to check that it is text's.
+- **Coming back, layout 18.1M against 0.7M.** The new scale invalidates every node (`fonts_replaced`), so each text is measured again, from the cache.
+- **Frame 5 waits about two GPU frames, not one.** `make_room` does wait for the oldest frame alone, and frame 6 then waits for one. Probably the GPU, rested for 100 ms, runs the burst's first frame slower than the 7.8 ms measured without a rest; `upload_wait_bench` now times a lone frame after a rest to tell. A window's own frames are held to two in flight by `wait_submission`, so they seldom fill the ring.
 - The port's paint takes about 2 ms more a tab switch, with about as many instructions in its largest frame. No cause found, nothing changed.
 - Hiding and showing the sidebar probably waited as tab switching did; not looked at apart.
 
-Benchmarks: `upload_wait_bench` (zgx-gpu; the port with and without the fix: 53700b4ec waits for each offscreen frame, so it can't be compared there) and `zoom_bench` (zgx-desktop; builds at 53700b4ec too).
+`upload_wait_bench` (zgx-gpu) compares the port with and without the fix: 53700b4ec waits for each offscreen frame. `zoom_bench` (zgx-desktop) builds at 53700b4ec too.
 
 ## 3. Tests changed
 
-- New with 2h, not run yet: zgx-gpu `upload.rs` `a_full_ring_waits_for_its_oldest_frame_alone` and `an_idle_buffer_too_small_is_replaced_without_a_wait`; zgx-text `prepared.rs` `a_scale_come_back_to_shapes_nothing` and `texts_put_aside_go_with_the_rest`.
+- New with 2h, passing: zgx-gpu `upload.rs` `a_full_ring_waits_for_its_oldest_frame_alone` and `an_idle_buffer_too_small_is_replaced_without_a_wait`; zgx-text `prepared.rs` `a_scale_come_back_to_shapes_nothing` and `texts_put_aside_go_with_the_rest`.
 - `types/zgx.d.luau` is written again from its source: `Props_keep_focus`, `Props_secondary_passes` and `Props_inert` are defined, and every type, field and function of v0.4.1's file is there.
 - New in zgx-script `tests/ownership.rs`: `a_module_first_required_in_an_effect_keeps_its_timers_as_the_effect_reruns` and `a_module_first_required_in_a_component_outlives_it`.
 - zgx `tests/links.rs`: a link's boxes reach 3 points beside its words and 1 above and below, as our hovered link's fill does (300cbe941). `a_links_fill_moves_none_of_its_boxes` (was `.._ring_..`) looks for our fill, not upstream's outline.
@@ -208,6 +230,8 @@ Benchmarks: `upload_wait_bench` (zgx-gpu; the port with and without the fix: 537
 
 ## 4. Open
 
+- **zgx-gpu `tests/baked_loops.rs:120` and `tests/zoomed_layers.rs:313` fail on an M5 Pro with macOS 27.3.1** ("red 0"), without 2h's fixes too (fe96636af), and not every time: `baked_loops` 6 of 6 without and 4 of 6 with them, `zoomed_layers` 6 of 6 on both, though it passed once before. Both passed on the builder. A read of the window (`shown_pixels`) misses the loop a layer plays over it. Cause not found by reading: the read looks where the loop is, and waits for the GPU. The best lead is a blank cell in the loop's sheet, the first ones most likely, as a fast Mac reads within the first 33 ms. If so the loop blinks on screen as well; if the read is at fault, only captures of a window miss it. `loop_read_probe` (zgx-gpu example) tells which. Ask's own code calls neither `shown_pixels` nor `shown_frame`; zgx-desktop does, for popups, drag images and captures. The tests are as they were.
+- `ShownFrame::read` waits for the window's frame but not for a loop's sheet just drawn (`shown_pixels` waits for both). By reading; not changed.
 - `present_altered`, `present_filter` and closing the last window (2c) need a real Windows, the last with a GPU rather than WARP.
 - Direct3D 11 with a driver's filter that has no DLL to know it by (2c). That path has no wgpu swap chain to fall back to: with `NvCamera64.dll` loaded, `presents_filtered` stays true for its new renderer as well. As upstream.
 - Light-hinted against DirectWrite's Geist should be looked at on a Windows screen at 100 to 150%, as gpu-rest suggests.
@@ -239,6 +263,8 @@ To see whether it notices anything, 60 names used across crates were taken away 
 It can't see types: a method called on the wrong type when another type has one by that name, borrows, trait bounds, `Send`, inference, or what macros make. Those are `cargo check`'s to find. On macOS they found one: a local that hid a parameter (section 1).
 
 ## 6. What ran
+
+With 2h, at be3d00858 on an M5 Pro with macOS 27.3.1: zgx-text 134 passed; zgx-desktop 505, without its examples; zgx-gpu 927, and the two files of section 4 failed. The benches' changes since, `loop_read_probe` and its test hook `debug_loop_cells` are not compiled yet.
 
 zgx, zgx-gpu, zgx-text, zgx-desktop, zgx-run and zgx-script (marked *) ran at e82818e14, with sections 2c to 2g in. The others ran at ac36e0044. `paste_bench`, there too in a debug build: a megabyte pasted as one paragraph takes 9 ms, its frame 3 ms, and the next key about 1 ms with its frame.
 
