@@ -30,6 +30,12 @@ The joined tree: making it compile, then making zgx's own tests pass.
 | zgx `text_edit.rs`, `Edit` | Our app steps made every undo step 16 bytes larger | The token is kept where a text's step keeps its selections |
 | zgx `platform.rs`, the forwarding probe | Didn't know our `window_snapshot` | Added |
 | zgx-script `testing.rs`, `TestApp::frame` | Nothing flushes its scene, so our loops waiting out of sight never woke in a test | `Scene::note_shown` |
+| zgx `scene.rs`, `fade_mask` | Ours joins nested fades into one mask, upstream multiplies the inner one and an outer one. Both ran, so an outer fade was applied twice | The inner mask is the node's own (upstream); `outer_fade_mask` joins those further out, so a third is still seen (ours) |
+| zgx-gpu `metal_frame.rs`, `context_of` | Contexts were told apart by wgpu's device number, which each context's own instance starts from the same: two could share pipelines of different devices | `new_context`: a number of the process's own |
+| zgx-gpu `lib.rs`, `render_once` | A frame drawn whole (another plane, a resize) left the frame kept before it in place and lost its own instances | It lets go of the old one first, as ours |
+| vendor/cosmic-text, `font/fallback`, `shape.rs` | A line of Japanese could mix two faces: macOS 26's PingFang draws now but has no kana, and `。` alone took the line's face before Core Text was asked | The line's face is chosen among the region's families that have all of its letters, by nearest weight (a variable face's axis counts); Core Text is asked first where it is there |
+| zgx-desktop `text_store.rs`, `focus` (**Windows'** input methods, and tests) | Focus leaving mid-composition typed the text twice: our editor commits it on blur (2f4e667c0), and so did upstream's store | The store lets go of a composition the editor ended |
+| zgx-run `audit.rs`, `start` | Our lint runs on a thread and may write the app's types after `audit_app` returned | The audit waits for it |
 
 ## 2. Behaviour changed
 
@@ -45,6 +51,9 @@ Against ours:
 - A list anchored at its end follows new rows also when its first rows came before it had a height.
 - While layout is held unsettled, after-layout callbacks wait for a settled one.
 - `ui.editor.insert_atom`, `undo` and `redo` win over a selection the script set earlier in the same event.
+- Edge fades ease as upstream's smoothstep, and one inside another multiplies with it.
+- An offscreen target over the size limit is refused, and the renderer keeps its size; ours clamped it.
+- Where PingFang lacks a line's letters (kana), Heiti may draw the line.
 
 ## 2b. Ask's newer pin, 04ffeee24
 
@@ -60,8 +69,7 @@ Canary's pin moved one commit after the port began; it's merged here. One confli
 ## 3. Tests changed
 
 - `types/zgx.d.luau` is written again from its source: `Props_keep_focus`, `Props_secondary_passes` and `Props_inert` are defined, and every type, field and function of v0.4.1's file is there.
-- New in zgx-script `tests/ownership.rs`: `a_module_first_required_in_an_effect_keeps_its_timers_as_the_effect_reruns` and `a_module_first_required_in_a_component_outlives_it`. Not run yet.
-
+- New in zgx-script `tests/ownership.rs`: `a_module_first_required_in_an_effect_keeps_its_timers_as_the_effect_reruns` and `a_module_first_required_in_a_component_outlives_it`.
 - zgx `tests/links.rs`: a link's boxes reach 3 points beside its words and 1 above and below, as our hovered link's fill does (300cbe941). `a_links_fill_moves_none_of_its_boxes` (was `.._ring_..`) looks for our fill, not upstream's outline.
 - zgx-script, for what ours does on purpose:
   - `still_tracks::a_list_reordered_up_and_down_..` expects no still track skipped: a row that only moves down has none across.
@@ -74,6 +82,11 @@ Canary's pin moved one commit after the port began; it's merged here. One confli
 - New in zgx `tests/layout_box_model.rs`: `a_box_holding_an_unsized_scroll_shrinks_in_a_line_taffy_lays_out`.
 - `luau_asserts_follow_debug_assertions` fails only inside an Ask checkout: Ask's `.cargo/config.toml` sets `LUAU_CXXFLAGS=-DNDEBUG` for what is under it. zgx's tests are run with it empty.
 - zgx-gpu `tests/direct_write_glyphs.rs` (Windows only): `texts_glyphs_are_direct_writes` expected DirectWrite's glyphs of Geist, which is a font with no hinting of its own. It checks DejaVu Sans, which has instructions, and the new `an_unhinted_fonts_glyphs_are_light_hinted` checks Geist against `light_hinted`. The quarter pixel check stays on DirectWrite's Geist. **Not run: it needs Windows.**
+- zgx `tests/rounded_clip.rs`: `a_fade_inside_a_fade_keeps_the_outer_ones_edges` expects two masks, and `a_fade_two_fades_out_still_reaches_what_is_inside` is new.
+- zgx-gpu: `effects` counts three passes for a sigma of 4 (a4a8eb0a5: halved, then across and down); `media_limits` expects an oversized offscreen target refused; `text_services` measures our hovered link's fill.
+- zgx-gpu `a_window_draws_on_while_a_fill_compiles`: passed or failed by the machine's speed, as our threads compile every shader made (`compile_made_shaders`). They wait while a test holds compiles too, and its shader is its own.
+- zgx-desktop, both failing on 9b86e943 by reading as well: `native_ime`'s two tests of late events expect the composed text kept on blur (2f4e667c0); `presentation_retry::tests::occlusion_preserves_..` expects the time an occluded window is asked about again.
+- zgx-desktop `titlebar_resize` asks for whole points: a 1x screen, as the VM's, has no half ones.
 - One duplicate removed (section 1).
 
 ## 4. Open

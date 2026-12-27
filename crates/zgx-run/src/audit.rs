@@ -90,6 +90,9 @@ fn start(script: &Path) -> Result<(TestApp, zgx::inspect::Inspector), String> {
         .scene
         .borrow_mut()
         .resize(config.width as f32, config.height as f32);
+    // Its lint, on a thread of its own, may write the app's types: done
+    // before the audit is, not in a directory its caller has let go of.
+    app.host.lint_findings();
     app.frames(2);
     Ok((app, inspector))
 }

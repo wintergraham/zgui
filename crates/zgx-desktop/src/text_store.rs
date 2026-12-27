@@ -46,8 +46,7 @@ pub(crate) struct TextStore {
     editor: Option<EditorHandle>,
     /// The composition's range in the document, while one is open.
     composition: Option<Range<usize>>,
-    /// The composition's text, the store's own: an editor drops its preedit
-    /// when it loses focus, and the composition is still committed into it.
+    /// The composition's text, the store's own.
     composing: String,
     /// The committed text a composition opened over (reconversion: the
     /// person selected it and pressed Convert, or Hanja), while it is open.
@@ -78,6 +77,9 @@ impl TextStore {
     /// the editor it began in, as IMM32's is, not carried into the next.
     pub(crate) fn focus(&mut self, editor: Option<EditorHandle>) {
         if self.editor.as_ref().map(|e| e.node) != editor.as_ref().map(|e| e.node) {
+            // The editor keeps what was composed as it loses focus
+            // (`finish_preedit`): committed here too, it would be in twice.
+            self.drop_cancelled();
             self.end_composition();
             self.editor = editor;
             self.seen = self.editor.as_ref().map(seen);
@@ -366,8 +368,8 @@ impl TextStore {
     }
     /// Whether the editor dropped the open composition (the app set its text
     /// or its selection, or made it read-only): then it is the store's no
-    /// longer, and nothing of it is committed. (A focus moving away commits
-    /// it first, `focus`.)
+    /// longer, and nothing of it is committed. (An editor losing focus has
+    /// committed it already.)
     fn drop_cancelled(&mut self) -> bool {
         let Some(editor) = &self.editor else {
             return false;
@@ -953,8 +955,8 @@ mod tests {
     }
 
     /// Focus moving mid-composition commits it into the editor it began in,
-    /// as IMM32's does, though that editor dropped its preedit on blur; none
-    /// of it follows into the next.
+    /// as IMM32's does, and once: that editor did so itself on blur. None of
+    /// it follows into the next.
     #[test]
     fn a_composition_open_when_focus_moves_commits_where_it_began() {
         let mut ui = Ui::new(400., 300.);
@@ -970,7 +972,7 @@ mod tests {
         store.focus(ui.focused_editor());
         store.start_composition(2..2);
         store.replace(2, 2, &utf16("안"));
-        // The click into the other editor: the first loses its preedit.
+        // The click into the other editor: the first commits its preedit.
         ui.input.focus(&ui.scene, view.find("second"));
         ui.prepare_frame();
         store.focus(ui.focused_editor());

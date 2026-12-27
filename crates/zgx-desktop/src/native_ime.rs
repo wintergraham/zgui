@@ -849,11 +849,13 @@ mod tests {
                 None
             );
         }
-        assert_eq!(value.get(), "");
+        // What was composed as focus left stays (`finish_preedit`), and what
+        // comes late adds nothing to it.
+        assert_eq!(value.get(), "中");
         assert!(editor.editor.borrow().preedit().is_none());
         focus.activate(&ui);
         dispatch(&mut ui, true, Some(editor.node), Ime::Commit("新".into())).unwrap();
-        assert_eq!(value.get(), "新");
+        assert_eq!(value.get(), "中新");
     }
 
     #[test]
@@ -882,7 +884,8 @@ mod tests {
                 None
             );
         }
-        assert_eq!(first_value.get(), "");
+        // Kept as focus left (`finish_preedit`), nothing late added.
+        assert_eq!(first_value.get(), "中");
         assert_eq!(second_value.get(), "");
         assert!(second.editor.borrow().preedit().is_none());
         dispatch(&mut ui, true, Some(second.node), Ime::Commit("新".into())).unwrap();
