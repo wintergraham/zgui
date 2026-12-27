@@ -346,7 +346,7 @@ mod tests {
         };
         let kept = default_app
             .apply(ScriptHost::new(&runtime, dir.join("app.luau")).limits(preconfigured));
-        assert_eq!(kept.0.limits, preconfigured);
+        assert_eq!(kept.0.limits.get(), preconfigured);
 
         // An explicit empty `"limits": {}` parses as `Some(Limits::default())`
         // and overrides a preconfigured host back to unbounded.
@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(empty_limits_app.limits, Some(Limits::default()));
         let cleared = empty_limits_app
             .apply(ScriptHost::new(&runtime, dir.join("app.luau")).limits(preconfigured));
-        assert_eq!(cleared.0.limits, Limits::default());
+        assert_eq!(cleared.0.limits.get(), Limits::default());
 
         // Invalid root `limits` and sub-byte `memory_mb` report path-scoped errors.
         std::fs::write(dir.join("zgx.json"), r#"{ "limits": { "bogus": 1 } }"#).unwrap();
