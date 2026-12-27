@@ -27,9 +27,10 @@
 //! to fall back to.
 //!
 //! Layer effects (content blurs and masks, `crate::effects`) draw their
-//! passes into the effect atlas here, as on Direct3D 12, with effects.wgsl.
+//! passes into the effect atlas here, with effects_d3d11.wgsl (effects.wgsl
+//! before its reduce became a pass of its own).
 //!
-//! The shaders are draw.wgsl, copy_offset.wgsl, effects.wgsl and polyline.wgsl (after
+//! The shaders are draw.wgsl, copy_offset.wgsl, effects_d3d11.wgsl and polyline.wgsl (after
 //! draw.wgsl, as `crate::polyline_source` joins them, without areas: FXC
 //! can't compile their shader, so canvases holding one rasterize here),
 //! translated by naga to HLSL (draw.hlsl, copy_offset.hlsl, effects.hlsl, polyline.hlsl)
@@ -85,7 +86,7 @@ const COPY_VS: &[u8] = include_bytes!("dxbc/copy_offset_vs.dxbc");
 const COPY_FS: &[u8] = include_bytes!("dxbc/copy_offset_fs.dxbc");
 const POLYLINE_VS: &[u8] = include_bytes!("dxbc/polyline_vs.dxbc");
 const POLYLINE_FS: &[u8] = include_bytes!("dxbc/polyline_fs_polyline.dxbc");
-/// effects.wgsl's: layer effects' passes (`crate::effects`).
+/// effects_d3d11.wgsl's: layer effects' passes (`crate::effects`).
 const EFFECTS_VS: &[u8] = include_bytes!("dxbc/effects_vs.dxbc");
 const EFFECTS_ACROSS: &[u8] = include_bytes!("dxbc/effects_fs_across.dxbc");
 const EFFECTS_DOWN: &[u8] = include_bytes!("dxbc/effects_fs_down.dxbc");
@@ -2918,7 +2919,7 @@ mod tests {
                 &[("zgx_image_effect", "ps_5_0", IMAGE_EFFECT_FS)][..],
             ),
             (
-                wgsl!("effects.wgsl"),
+                wgsl!("effects_d3d11.wgsl"),
                 Module::Effects,
                 "effects",
                 &[

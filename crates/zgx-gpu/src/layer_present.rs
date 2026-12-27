@@ -35,8 +35,9 @@ use objc2_metal::{
     MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
     MTLTextureUsage,
 };
-<<<<<<< HEAD
-use objc2_quartz_core::{CAAutoresizingMask, CALayer, CATransaction};
+use objc2_quartz_core::{
+    CAAutoresizingMask, CALayer, CAMetalDrawable, CAMetalLayer, CATransaction,
+};
 use std::{
     cell::Cell,
     ffi::c_void,
@@ -47,15 +48,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-||||||| d919995ea
-use objc2_quartz_core::{CAAutoresizingMask, CALayer, CATransaction};
-use std::{cell::Cell, ffi::c_void, ptr::null, rc::Rc};
-=======
-use objc2_quartz_core::{
-    CAAutoresizingMask, CALayer, CAMetalDrawable, CAMetalLayer, CATransaction,
-};
-use std::{cell::Cell, ffi::c_void, ptr::null, rc::Rc};
->>>>>>> v0.4.1
 
 /// A surface the renderer draws into and a layer shows.
 pub(crate) struct Buffer {
@@ -71,20 +63,15 @@ pub(crate) struct Buffer {
     pub metal: crate::metal_frame::Texture,
     /// Reading it to bring another surface up to date (copy_offset.wgsl).
     pub copy_source: std::cell::OnceCell<wgpu::BindGroup>,
-<<<<<<< HEAD
     /// Direct Metal command buffer last submitted to write this surface, if
     /// not yet known completed: waited on before CPU readback (`ShownFrame`)
     /// or buffer reuse.
     pub(crate) inflight: std::cell::RefCell<Option<crate::metal_frame::CommandBuffer>>,
-||||||| d919995ea
-=======
     /// A `CAMetalLayer` drawable's (`Drawables`): presented by Metal, never a
     /// tile; the layer's pool reuses it.
     pub drawable: bool,
->>>>>>> v0.4.1
 }
 impl Buffer {
-<<<<<<< HEAD
     /// Whether the last direct Metal command buffer writing this surface is
     /// still running on the GPU. Clears it once completed.
     pub(crate) fn gpu_busy(&self) -> bool {
@@ -109,8 +96,8 @@ impl Buffer {
         use objc2_metal::MTLCommandBuffer;
         if let Some(cmd) = self.inflight.borrow_mut().take() {
             cmd.waitUntilCompleted();
-||||||| d919995ea
-=======
+        }
+    }
     /// Whether the surface is tagged sRGB, as every frame's is.
     pub(crate) fn tagged_srgb(&self) -> bool {
         let wanted = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
@@ -124,7 +111,6 @@ impl Buffer {
                 tag == wanted
             }
             _ => false,
->>>>>>> v0.4.1
         }
     }
     /// The surface as a sample buffer, made on first use.
@@ -253,12 +239,7 @@ impl Buffer {
             view,
             metal,
             copy_source: Default::default(),
-<<<<<<< HEAD
             inflight: Default::default(),
-        })
-||||||| d919995ea
-        })
-=======
             drawable,
         }
     }
@@ -274,7 +255,6 @@ fn tag_srgb(surface: &IOSurfaceRef) {
         // SAFETY: IOSurface's colour-space key and a colour space's
         // property list form, as it documents.
         unsafe { surface.set_value(kIOSurfaceColorSpace, &list) };
->>>>>>> v0.4.1
     }
 }
 
@@ -481,11 +461,8 @@ pub(crate) struct Layer {
     video: Option<Video>,
     /// What the layers were last given, so a frame sets only what changed.
     opaque: Cell<bool>,
-<<<<<<< HEAD
     /// Cancellation flag for `ZGX_PRESENT_LOG`'s 4 ms GCD `Sampler` timer.
     sampler_alive: Option<Arc<AtomicBool>>,
-||||||| d919995ea
-=======
     /// The caret the host draws itself (`Layer::set_caret`), above the
     /// frames, and what it was last given.
     caret: Option<(Retained<CALayer>, Option<Caret>)>,
@@ -991,7 +968,6 @@ struct Drawables {
     /// and, once they do, the last wait, until the host skips a tick.
     watch: crate::phase_watch::PhaseWatch,
     rephase: Option<std::time::Duration>,
->>>>>>> v0.4.1
 }
 /// Hides the plain layer's tiles once the video layer above it shows a
 /// frame: until then they show the frame before; after, under a window's
@@ -1341,17 +1317,13 @@ impl Layer {
             video: None,
             tiles: Vec::new(),
             opaque: Cell::new(false),
-<<<<<<< HEAD
             sampler_alive,
-||||||| d919995ea
-=======
             caret: None,
             loops: Vec::new(),
             loops_due: None,
             drawables: None,
             probe: None,
             planes: Vec::new(),
->>>>>>> v0.4.1
         }
     }
     /// The next drawable of GPU view plane `key`, `size` pixels, its box

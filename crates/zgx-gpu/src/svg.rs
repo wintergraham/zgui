@@ -176,21 +176,12 @@ impl SvgCache {
         self.clock = self.clock.wrapping_add(1);
         let key = Key {
             source_id: source.source_id(),
-<<<<<<< HEAD
-            tint: source.tint().map(|c| {
-                if gpu_tint {
-                    [255, 255, 255, 255]
-                } else {
-                    [c.0, c.1, c.2, c.3]
-                }
+            tint: source.tint().map(|c| match gpu_tint {
+                true => [255; 4],
+                false => [c.0, c.1, c.2, c.3],
             }),
-||||||| d919995ea
-            tint: source.tint().map(|c| [c.0, c.1, c.2, c.3]),
-=======
-            tint: source.tint().map(|c| [c.0, c.1, c.2, c.3]),
             color: source.color().map(|c| [c.0, c.1, c.2, c.3]),
             scale: scale.to_bits(),
->>>>>>> v0.4.1
             width,
             height,
         };
@@ -205,13 +196,7 @@ impl SvgCache {
             return Ok(shown.transformed.clone());
         }
         if !self.entries.contains_key(&key) {
-<<<<<<< HEAD
-            let image = self.rasterize(source, width, height, key.tint)?;
-||||||| d919995ea
-            let image = self.rasterize(source, width, height)?;
-=======
-            let image = self.rasterize(source, width, height, scale)?;
->>>>>>> v0.4.1
+            let image = self.rasterize(source, width, height, scale, key.tint)?;
             let bytes = image.pixels().len();
             while (self.bytes + bytes > 32 * 1024 * 1024 || self.entries.len() >= MAX_ENTRIES)
                 && !self.entries.is_empty()
@@ -257,12 +242,8 @@ impl SvgCache {
         source: &SvgData,
         width: u32,
         height: u32,
-<<<<<<< HEAD
-        tint: Option<[u8; 4]>,
-||||||| d919995ea
-=======
         scale: f32,
->>>>>>> v0.4.1
+        tint: Option<[u8; 4]>,
     ) -> Result<Arc<ImageData>, GpuError> {
         // Its viewport: the box, in points, its pixels cover.
         let viewport = (width as f32 / scale, height as f32 / scale);

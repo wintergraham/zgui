@@ -199,7 +199,6 @@ impl FontCachedCodepointSupportInfo {
     }
 }
 
-<<<<<<< HEAD
 /// zgx patch: the locale fallback fonts are chosen for, when the app sets one (its interface language) over the
 /// system's: Japanese text on an English Windows otherwise takes its Han characters from the Chinese font. Read when a
 /// font system is made, and by [`FontSystem::sync_locale`] as text is shaped, so a change of language applies at once.
@@ -244,8 +243,8 @@ pub(crate) fn family_fallbacks(family: &str) -> Vec<&'static str> {
 
 fn locale_override() -> Option<String> {
     LOCALE_OVERRIDE.read().ok().and_then(|slot| slot.clone())
-||||||| d919995ea
-=======
+}
+
 /// zgx: whether any text has asked for hyphenation (`FontFeatures::HYPHENS`), set by
 /// the caller the first time one does (`note_hyphens`): until then, shaping a
 /// line looks for nothing.
@@ -288,7 +287,6 @@ pub struct PitchAsk<'a, 'f> {
 struct LinePitch {
     held: Option<Arc<str>>,
     family: FamilyOwned,
->>>>>>> v0.4.1
 }
 
 /// Access to the system fonts.
@@ -391,17 +389,12 @@ pub struct FontSystem {
     /// weight), read from its file the first time a match needs it.
     weight_axes: HashMap<fontdb::ID, Option<(f32, f32)>>,
 
-<<<<<<< HEAD
-    /// zgx patch: the colour emoji face, once looked for (`emoji_font`).
-    emoji_face: Option<Option<fontdb::ID>>,
-
     /// zgx patch: every family name's faces, indexed the first time a
     /// fallback looks one up (`ensure_family_index`). Finding a fallback
     /// family otherwise asked the database for every face's family names,
     /// once per face per family searched.
     family_index: Option<HashMap<String, Vec<fontdb::ID>>>,
-||||||| d919995ea
-=======
+
     /// zgx patch: an installed family's face is matched to a weight as
     /// DirectWrite matches it (`nearest_weight`), not as CSS does. On
     /// Windows, where Chrome matches installed families with DirectWrite.
@@ -429,7 +422,6 @@ pub struct FontSystem {
     /// (`set_emoji_size`).
     #[cfg(target_os = "macos")]
     pub(crate) emoji_size: Option<fn(u16) -> f32>,
->>>>>>> v0.4.1
 
     /// Scratch buffer for shaping and laying out.
     pub(crate) shape_buffer: ShapeBuffer,
@@ -447,15 +439,12 @@ pub struct FontSystem {
     /// List of fallbacks
     pub(crate) fallbacks: Fallbacks,
 
-<<<<<<< HEAD
     /// zgx patch: the `LOCALE_GENERATION` `locale` was chosen at.
     locale_generation: u64,
-||||||| d919995ea
-=======
+
     /// zgx: the family of the system's face (`is_system_family`), once found;
     /// forgotten when the database can change (`db_mut`).
     system_family: Option<Option<Box<str>>>,
->>>>>>> v0.4.1
 }
 
 /// zgx patch: a platform's fallback, what it gave each character at a
@@ -683,7 +672,14 @@ impl FontSystem {
             .map(|(k, v)| (k, Vec::from_iter(v)))
             .collect();
 
-        let fallbacks = Fallbacks::new(&impl_fallback, &[], han_locale(&locale));
+        let fallbacks = Fallbacks::new(&impl_fallback, &[], &locale);
+        // zgx patch: made with the app's locale, it is yet to be taken as a
+        // language set (`sync_locale`); with any other, it keeps that until
+        // the app's changes.
+        let locale_generation = match locale_override() {
+            Some(app) if app == locale => u64::MAX,
+            _ => LOCALE_GENERATION.load(core::sync::atomic::Ordering::Relaxed),
+        };
 
         Self {
             locale,
@@ -701,11 +697,7 @@ impl FontSystem {
             past_kerning: 0,
             font_matches_cache: HashMap::default(),
             first_font: Vec::new(),
-<<<<<<< HEAD
-            emoji_face: None,
             family_index: None,
-||||||| d919995ea
-=======
             first_fallback: Vec::new(),
             face_queries: Vec::new(),
             common_spans: Vec::new(),
@@ -722,7 +714,6 @@ impl FontSystem {
             #[cfg(target_os = "macos")]
             emoji_size: None,
             hyphenator: None,
->>>>>>> v0.4.1
             weight_axes: HashMap::default(),
             nearest_weight: cfg!(windows),
             font_codepoint_support_info_cache: HashMap::default(),
@@ -732,33 +723,20 @@ impl FontSystem {
             shape_buffer: ShapeBuffer::default(),
             dyn_fallback: Box::new(impl_fallback),
             fallbacks,
-<<<<<<< HEAD
-            locale_generation: LOCALE_GENERATION.load(core::sync::atomic::Ordering::Relaxed),
+            locale_generation,
+            system_family: None,
         }
     }
 
     /// zgx patch: follow the app's locale (`set_locale_override`) if it changed since this font system chose its
-    /// fallbacks, choosing them again.
+    /// fallbacks, as a language set on it (`set_language`) is: its faces before a line's own kana's or hangul's.
+    /// Before a line or a word is shaped, not while: it empties the caches shaping reads.
+    #[inline]
     pub fn sync_locale(&mut self) {
         let generation = LOCALE_GENERATION.load(core::sync::atomic::Ordering::Relaxed);
-        if generation == self.locale_generation {
-            return;
-        }
-        self.locale_generation = generation;
-        let wanted = locale_override().unwrap_or_else(Self::get_locale);
-        if wanted != self.locale {
-            self.locale = wanted;
-            self.fallbacks = Fallbacks::new(self.dyn_fallback.as_ref(), &[], &self.locale);
-            self.font_matches_cache.clear();
-            self.first_font.clear();
-            #[cfg(feature = "shape-run-cache")]
-            {
-                self.shape_run_cache = crate::ShapeRunCache::default();
-            }
-||||||| d919995ea
-=======
-            system_family: None,
->>>>>>> v0.4.1
+        if generation != self.locale_generation {
+            self.locale_generation = generation;
+            self.set_language(locale_override().as_deref());
         }
     }
 
@@ -788,7 +766,7 @@ impl FontSystem {
         self.language_set = language.is_some();
         self.han_by_language = self.language_set
             && ["zh", "ja", "ko"].iter().any(|l| is_language(&self.locale, l));
-        self.fallbacks = Fallbacks::new(&*self.dyn_fallback, &[], han_locale(&self.locale));
+        self.fallbacks = Fallbacks::new(&*self.dyn_fallback, &[], &self.locale);
         // zgx patch: what a search found went by the lists it replaces.
         self.common_spans.clear();
         self.common_ids.clear();
@@ -922,11 +900,7 @@ impl FontSystem {
         self.font_matches_cache.clear();
         self.system_family = None;
         self.first_font.clear();
-<<<<<<< HEAD
-        self.emoji_face = None;
         self.family_index = None;
-||||||| d919995ea
-=======
         self.first_fallback.clear();
         self.face_queries.clear();
         self.common_spans.clear();
@@ -943,7 +917,6 @@ impl FontSystem {
         if let Some(platform) = &mut self.platform {
             platform.faces.clear();
         }
->>>>>>> v0.4.1
         &mut self.db
     }
 
@@ -1212,7 +1185,6 @@ impl FontSystem {
         (self.locale, self.db)
     }
 
-<<<<<<< HEAD
     /// zgx patch: index every family name to its faces, so `faces_in_family`
     /// is a lookup rather than a scan of every face's names.
     pub(crate) fn ensure_family_index(&mut self) {
@@ -1236,8 +1208,8 @@ impl FontSystem {
             .expect("the family index is built before a fallback searches")
             .get(name)
             .map_or(&[], Vec::as_slice)
-||||||| d919995ea
-=======
+    }
+
     /// zgx: whether any face loaded so far kerns a glyph into a space after
     /// it (`space_kerned`): where none does, words are shaped alone without
     /// looking at their last glyphs.
@@ -1318,24 +1290,9 @@ impl FontSystem {
             .entry(id)
             .or_insert_with(|| space_kerned(db, id));
         (!glyphs.is_empty()).then(|| glyphs.clone())
->>>>>>> v0.4.1
     }
 
     /// Get a font by its ID and weight.
-    /// zgx patch: the platform's colour emoji font, if one is installed; its
-    /// face is searched for once.
-    pub(crate) fn emoji_font(&mut self) -> Option<Arc<Font>> {
-        let db = &self.db;
-        let id = *self.emoji_face.get_or_insert_with(|| {
-            crate::emoji::EMOJI_FAMILIES.iter().find_map(|name| {
-                db.faces()
-                    .find(|face| face.families.iter().any(|(family, _)| family == name))
-                    .map(|face| face.id)
-            })
-        });
-        self.get_font(id?, fontdb::Weight::NORMAL)
-    }
-
     pub fn get_font(&mut self, id: fontdb::ID, weight: fontdb::Weight) -> Option<Arc<Font>> {
         self.get_font_at(id, weight, 0)
     }
@@ -1836,32 +1793,9 @@ fn is_language(locale: &str, language: &str) -> bool {
         .is_some_and(|subtag| subtag.eq_ignore_ascii_case(language))
 }
 
-/// zgx: `locale` as the platform fallback lists name Han's languages
-/// (`han_unification`): `ja`, `ko`, `zh-HK`, `zh-TW`, or `zh-CN` for any
-/// other (simplified Chinese, the lists' default for every locale they
-/// don't name). A system's locale is `ja-JP`, say, which they never
-/// matched: upstream gave a Japanese system Chinese Han.
-fn han_locale(locale: &str) -> &'static str {
-    let mut subtags = locale.split(['-', '_']);
-    let language = subtags.next().unwrap_or_default();
-    if language.eq_ignore_ascii_case("ja") {
-        "ja"
-    } else if language.eq_ignore_ascii_case("ko") {
-        "ko"
-    } else if !language.eq_ignore_ascii_case("zh") {
-        "zh-CN"
-    } else if subtags.clone().any(|s| s.eq_ignore_ascii_case("hk") || s.eq_ignore_ascii_case("mo")) {
-        "zh-HK"
-    } else if subtags.any(|s| s.eq_ignore_ascii_case("tw") || s.eq_ignore_ascii_case("hant")) {
-        "zh-TW"
-    } else {
-        "zh-CN"
-    }
-}
-
 #[cfg(test)]
 mod han_locale_tests {
-    use super::han_locale;
+    use crate::fallback::han_region as han_locale;
 
     #[test]
     fn a_locale_names_han_as_the_fallback_lists_do() {

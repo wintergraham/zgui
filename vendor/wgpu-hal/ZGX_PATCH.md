@@ -92,6 +92,26 @@ pipelines never spend a module. zgx-gpu's `single_use_module_tests` and
 `device_loss` tests cover a second pipeline and a fill drawn again on a new
 device.
 
+## Metal: a source is compiled once, or not at all (Ask's fork)
+
+`metal::shared_library(device, source, options)` keeps every library compiled
+from MSL for the process, by device, language version and source: a second
+window's pipelines find theirs, and a source another thread is compiling is
+waited for, not compiled again beside it (Metal's compiler service runs only
+a few at once). The device's own pipelines and zgx-gpu's direct Metal path
+both go through it. Whether invariance is preserved isn't in that key: two
+callers giving one source with different answers would share the first's.
+
+Before Metal compiles a source, `shipped` looks for it among the `.metallib`
+files in the app bundle's `Contents/Resources/shaders` (or `ZGX_SHADER_DIR`),
+named by a hash of the source and the options that decide its compile, so a
+source changed since the build has no file and compiles as before.
+`ZGX_SHADER_RECORD=<dir>` writes each source a launch compiles, with the
+`metal` compiler's flags for it, which is what those files are made from. It
+saves 90 to 200 ms a library on a first launch in a VM. Upstream's libraries
+built by zgx-gpu's `build.rs` cover its own three shader files; these cover
+naga's output for the shaders an app makes.
+
 ## Direct3D 12: one adapter, one device
 
 `Instance::enumerate_adapters`, which wgpu-core's `request_adapter` ranks,

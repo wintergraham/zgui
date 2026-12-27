@@ -106,6 +106,16 @@ pub(crate) fn han_region(locale: &str) -> &'static str {
     }
 }
 
+/// zgx patch: `locale` as a fallback list is asked for `script`'s faces with
+/// it: for Han by the name of the forms it reads (`han_region`), which is all
+/// the lists compare; for any other script whole (Urdu's Arabic is Nastaliq).
+fn list_locale(script: Script, locale: &str) -> &str {
+    match script {
+        Script::Han | Script::Bopomofo => han_region(locale),
+        _ => locale,
+    }
+}
+
 /// zgx patch: a CJK letter: Han, kana, Hangul or Bopomofo.
 fn is_cjk_letter(c: char) -> bool {
     use unicode_script::UnicodeScript;
@@ -138,7 +148,6 @@ pub(crate) fn is_cjk(c: char) -> bool {
 /// Chinese. A Japanese face lacks simplified forms (哔), which then came from
 /// another face within the word.
 pub(crate) fn cjk_region(font_system: &mut FontSystem, line: &str) -> &'static str {
-    font_system.sync_locale();
     font_system.ensure_family_index();
     // Enough of a long line to judge it by; the faces' coverage is checked
     // against these.
@@ -175,33 +184,37 @@ pub(crate) fn cjk_region(font_system: &mut FontSystem, line: &str) -> &'static s
             continue;
         }
         tried.push(region);
-        let Some(id) = font_system
+        let faces: Vec<fontdb::ID> = font_system
             .dyn_fallback
             .script_fallback(Script::Han, region)
             .iter()
-            .find_map(|family| font_system.faces_in_family(family).first().copied())
-        else {
+            .filter_map(|family| font_system.faces_in_family(family).first().copied())
+            .collect();
+        // The first of its families that can be drawn: macOS's PingFang is
+        // listed, but has outlines only Core Text reads.
+        let Some(covered) = faces.into_iter().find_map(|id| covers(font_system, id, &letters)) else {
             continue;
         };
         first.get_or_insert(region);
-        if covers(font_system, id, &letters) {
+        if covered {
             return region;
         }
     }
     first.unwrap_or_else(|| han_region(&locale))
 }
 
+/// zgx patch: whether face `id` has every one of `letters`; `None` if it can't
+/// be drawn at all.
 #[cfg(feature = "swash")]
-fn covers(font_system: &mut FontSystem, id: fontdb::ID, letters: &str) -> bool {
-    font_system.get_font(id, fontdb::Weight::NORMAL).is_some_and(|font| {
-        let charmap = font.as_swash().charmap();
-        letters.chars().all(|c| charmap.map(c) != 0)
-    })
+fn covers(font_system: &mut FontSystem, id: fontdb::ID, letters: &str) -> Option<bool> {
+    let font = font_system.get_font(id, fontdb::Weight::NORMAL)?;
+    let charmap = font.as_swash().charmap();
+    Some(letters.chars().all(|c| charmap.map(c) != 0))
 }
 
 #[cfg(not(feature = "swash"))]
-fn covers(_: &mut FontSystem, _: fontdb::ID, _: &str) -> bool {
-    true
+fn covers(font_system: &mut FontSystem, id: fontdb::ID, _: &str) -> Option<bool> {
+    font_system.get_font(id, fontdb::Weight::NORMAL).map(|_| true)
 }
 
 /// zgx patch: how near a face's weight is to the one wanted, as CSS matches
@@ -276,7 +289,7 @@ impl Fallbacks {
         let mut script_fallback_ranges =
             HashMap::with_capacity_and_hasher(scripts.len(), BuildHasher::default());
         for &script in scripts {
-            let script_fallback = fallbacks.script_fallback(script, locale);
+            let script_fallback = fallbacks.script_fallback(script, list_locale(script, locale));
             lists.extend_from_slice(script_fallback);
             let script_fallback_range = new_range(&lists);
             script_fallback_ranges.insert(script, script_fallback_range);
@@ -308,7 +321,8 @@ impl Fallbacks {
             self.script_fallback_ranges
                 .entry(script)
                 .or_insert_with_key(|&script| {
-                    let script_fallback = fallbacks.script_fallback(script, &self.locale);
+                    let script_fallback =
+                        fallbacks.script_fallback(script, list_locale(script, &self.locale));
                     self.lists.extend_from_slice(script_fallback);
                     new_range(&self.lists)
                 });
@@ -412,20 +426,16 @@ impl<'a> FontFallbackIter<'a> {
         ideal_weight: fontdb::Weight,
         optical: u16,
     ) -> Self {
-        font_system.sync_locale();
         font_system
             .fallbacks
             .extend(font_system.dyn_fallback.as_ref(), scripts);
         // zgx patch: the family index every `face_contains_family` reads.
         font_system.ensure_family_index();
         font_system.monospace_fallbacks_buffer.clear();
-<<<<<<< HEAD
         let family_fallbacks = default_families
             .first()
             .map(|family| crate::font::family_fallbacks(font_system.db().family_name(*family)))
             .unwrap_or_default();
-||||||| d919995ea
-=======
         // zgx: the platform's stage starts again (`next_platform`); its
         // place is kept with it, so a search without one (every platform
         // but macOS) is the iterator it was.
@@ -433,7 +443,6 @@ impl<'a> FontFallbackIter<'a> {
         if let Some(platform) = &mut font_system.platform {
             platform.next = 0;
         }
->>>>>>> v0.4.1
         Self {
             font_system,
             font_match_keys,
@@ -466,7 +475,6 @@ impl<'a> FontFallbackIter<'a> {
         self
     }
 
-
     /// zgx patch: whether the font `next` gave first was its default
     /// family's face (no monospace, script or other fallback looked at).
     pub(crate) fn gave_default(&self) -> bool {
@@ -480,7 +488,6 @@ impl<'a> FontFallbackIter<'a> {
             && !self.end
     }
 
-<<<<<<< HEAD
     /// zgx patch: CJK text falls back to `region`'s faces (`cjk_region`),
     /// before any script's: one family for all of a run's Han, kana,
     /// Hangul and CJK symbols, in the face of each family nearest the
@@ -509,8 +516,27 @@ impl<'a> FontFallbackIter<'a> {
         faces.sort_by_key(|(rank, _)| *rank);
         self.cjk_faces = faces.into_iter().map(|(_, id)| id).collect();
         self.cjk_i = 0;
-||||||| d919995ea
-=======
+    }
+
+    /// zgx patch: the next of the line's CJK faces (`set_cjk`), if any is
+    /// left.
+    fn next_cjk(&mut self) -> Option<Arc<Font>> {
+        while let Some(id) = self.cjk_faces.get(self.cjk_i).copied() {
+            self.cjk_i += 1;
+            if let Some(font) = self.font_system.get_font_at(id, self.ideal_weight, self.optical) {
+                return Some(font);
+            }
+        }
+        None
+    }
+
+    /// zgx patch: whether this search looks through faces the kept first
+    /// fallback (`first_fallback`) knows nothing of: its family's own
+    /// fallbacks, and the CJK faces of its line, which vary by line.
+    fn looks_past_scripts(&self) -> bool {
+        !self.family_fallbacks.is_empty() || !self.cjk_faces.is_empty()
+    }
+
     /// zgx patch: whether `font`, which `next` gave first, is its default
     /// family's face. Monospace without a face of its own gives the
     /// fixed-width face with most of the word's characters instead, which
@@ -520,7 +546,6 @@ impl<'a> FontFallbackIter<'a> {
             && self
                 .default_font_match_key()
                 .is_some_and(|key| key.id == font.id())
->>>>>>> v0.4.1
     }
 
     /// zgx patch: as `next` leaves it after giving its default family's
@@ -567,7 +592,9 @@ impl<'a> FontFallbackIter<'a> {
         attrs: &crate::Attrs<'_>,
         scripts: &[Script],
     ) -> Option<(Arc<Font>, SearchPlace)> {
-        if !self.platform_waits() && self.has_platform() && self.platform_has_faces() {
+        if self.looks_past_scripts()
+            || !self.platform_waits() && self.has_platform() && self.platform_has_faces()
+        {
             return None;
         }
         self.font_system.first_fallback(attrs, scripts)
@@ -582,7 +609,9 @@ impl<'a> FontFallbackIter<'a> {
         font: &Arc<Font>,
         place: SearchPlace,
     ) {
-        if !self.platform_waits() && self.has_platform() && self.platform_has_faces() {
+        if self.looks_past_scripts()
+            || !self.platform_waits() && self.has_platform() && self.platform_has_faces()
+        {
             return;
         }
         self.font_system.keep_first_fallback(attrs, scripts, font, place);
@@ -766,21 +795,11 @@ impl<'a> FontFallbackIter<'a> {
     fn default_font_match_key(&self) -> Option<&FontMatchKey> {
         let default_family = self.default_families[self.default_i - 1];
         let default_family_name = self.font_system.db().family_name(default_family);
-<<<<<<< HEAD
-        let faces = self.family_faces(default_family_name);
-||||||| d919995ea
-=======
         let in_family = |m_key: &&FontMatchKey| self.face_contains_family(m_key.id, default_family_name);
->>>>>>> v0.4.1
 
         self.font_match_keys
             .iter()
             .filter(|m_key| m_key.font_weight_diff == 0 || m_key.variable_weight_match)
-<<<<<<< HEAD
-            .find(|m_key| faces.contains(&m_key.id))
-||||||| d919995ea
-            .find(|m_key| self.face_contains_family(m_key.id, default_family_name))
-=======
             .find(in_family)
             // zgx patch: a family without the weight asked for (a Medium of
             // a family that has Regular and Bold alone) draws in the face
@@ -795,7 +814,6 @@ impl<'a> FontFallbackIter<'a> {
                     .filter(|m_key| m_key.query)
                     .filter(in_family)
             })
->>>>>>> v0.4.1
     }
 
     fn next_item(&mut self, fallbacks: &Fallbacks) -> Option<<Self as Iterator>::Item> {
@@ -937,7 +955,6 @@ impl<'a> FontFallbackIter<'a> {
             }
         }
 
-<<<<<<< HEAD
         // zgx patch: the default family's own fallbacks, at the nearest
         // weight they have, before the script's and the system's faces.
         while self.family_i < self.family_fallbacks.len() {
@@ -956,20 +973,27 @@ impl<'a> FontFallbackIter<'a> {
             }
         }
 
-        while self.cjk_i < self.cjk_faces.len() {
-            let id = self.cjk_faces[self.cjk_i];
-            self.cjk_i += 1;
-            if let Some(font) = self.font_system.get_font_at(id, self.ideal_weight, self.optical) {
-||||||| d919995ea
-=======
+        // zgx patch: the line's one CJK face (`set_cjk`). Off macOS before the
+        // platform's choice, which goes by a character's script: on Windows a
+        // Chinese line's Han came from YaHei and its kana from Meiryo. On
+        // macOS Core Text goes first, whose cascade gives faces made for each
+        // other.
+        if cfg!(not(target_os = "macos")) {
+            if let Some(font) = self.next_cjk() {
+                return Some(font);
+            }
+        }
+
         // zgx: the platform's own choice for the characters the faces
         // above lack (macOS: Core Text's, as Chrome asks it), before the
         // lists, which can't name the faces it takes.
         if self.has_platform() && (self.given || !self.platform_waits()) {
             if let Some(font) = self.next_platform() {
->>>>>>> v0.4.1
                 return Some(font);
             }
+        }
+        if let Some(font) = self.next_cjk() {
+            return Some(font);
         }
 
         while self.script_i.0 < self.scripts.len() {
@@ -1047,20 +1071,6 @@ impl<'a> FontFallbackIter<'a> {
         while self.common_i < common_families.len() {
             let common_family = common_families[self.common_i];
             self.common_i += 1;
-<<<<<<< HEAD
-            let faces = self.family_faces(common_family);
-            for m_key in font_match_keys_iter(false) {
-                if faces.contains(&m_key.id) {
-                    if let Some(font) = self.font_system.get_font_at(m_key.id, self.ideal_weight, self.optical) {
-                        return Some(font);
-                    }
-||||||| d919995ea
-            for m_key in font_match_keys_iter(false) {
-                if self.face_contains_family(m_key.id, common_family) {
-                    if let Some(font) = self.font_system.get_font_at(m_key.id, self.ideal_weight, self.optical) {
-                        return Some(font);
-                    }
-=======
             // zgx: the family's faces, found once (`FontSystem::common_faces`):
             // each key's face looked for among them, not its names compared.
             let keys = self.font_match_keys;
@@ -1083,7 +1093,6 @@ impl<'a> FontFallbackIter<'a> {
                 from = at + 1;
                 if let Some(font) = self.font_system.get_font_at(keys[at].id, self.ideal_weight, self.optical) {
                     return Some(font);
->>>>>>> v0.4.1
                 }
             }
             log::debug!("failed to find family '{common_family}'");

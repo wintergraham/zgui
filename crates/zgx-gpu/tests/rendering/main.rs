@@ -67,6 +67,8 @@ mod nine_slice;
 mod outlines;
 #[path = "../paint_order.rs"]
 mod paint_order;
+#[path = "../progressive_blur.rs"]
+mod progressive_blur;
 #[path = "../rounded_clip.rs"]
 mod rounded_clip;
 #[path = "../rounded_corner_edge.rs"]

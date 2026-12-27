@@ -139,7 +139,6 @@ macro_rules! bench {
     }};
 }
 
-<<<<<<< HEAD
 /// Shaping time for a line that needs font fallback (CJK, emoji and
 /// codepoints no installed font holds) — every line unique so the patched
 /// word cache cannot serve it and the fallback iterator's scan runs.
@@ -165,8 +164,8 @@ macro_rules! fbench {
         }
         shaping.as_secs_f64() * 1e6 / 20_000.
     }};
-||||||| d919995ea
-=======
+}
+
 /// A font system with monospace an installed face, as zgx sets it
 /// (cosmic-text names Noto Sans Mono, seldom installed), so the patch's
 /// monospaced runs keep it (`first_font`).
@@ -272,7 +271,6 @@ fn upstream_fonts() -> upstream::FontSystem {
 
 fn patched_fonts() -> patched::FontSystem {
     compared_fonts!(patched)
->>>>>>> v0.4.1
 }
 
 fn next(seed: &mut u64) -> u64 {
@@ -359,9 +357,9 @@ fn main() {
         return;
     }
     // ASCII including controls and paragraph separators, and lines mixing in
-    // accents, CJK, right-to-left scripts and bidi controls.
+    // accents, CJK, right-to-left scripts, emoji and bidi controls.
     let ascii: Vec<char> = (0u8..128).map(char::from).filter(|c| *c != '\n').collect();
-    let other = ["é", "ü", "日本", "שלום", "مرحبا", "\u{200f}", "\u{202e}", "\u{2029}", "ﬁ", "\u{85}"];
+    let other = ["é", "ü", "日本", "שלום", "مرحبا", "🙂", "\u{200f}", "\u{202e}", "\u{2029}", "ﬁ", "\u{85}"];
     let mut seed = 0x9e37_79b9_7f4a_7c15;
     let mut texts: Vec<String> = ["", " ", "\t", "\n", "a\n", "\r\n", "12 34", "  lead", "trail  ", "x\u{1c}y", "fi ffl"]
         .map(String::from)

@@ -33,7 +33,8 @@ pub(crate) fn spawn<T: Send + Sync + 'static>(
             .name("zgx shader compile".into())
             .spawn(move || {
                 for job in receive {
-                    job();
+                    // Not while the host holds compiles off (`warm::hold`).
+                    crate::warm::gated(job);
                 }
             })
             .expect("a shader compiling thread");

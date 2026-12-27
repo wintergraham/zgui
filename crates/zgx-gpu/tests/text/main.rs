@@ -10,6 +10,8 @@ mod caret_place;
 #[cfg(target_os = "macos")]
 #[path = "../cjk_cascade.rs"]
 mod cjk_cascade;
+#[path = "../cjk_fallback.rs"]
+mod cjk_fallback;
 #[path = "../color_glyphs.rs"]
 mod color_glyphs;
 #[cfg(target_os = "macos")]
@@ -27,6 +29,8 @@ mod direct_write_glyphs;
 mod editor_mark_turn;
 #[path = "../editor_selection.rs"]
 mod editor_selection;
+#[path = "../emoji.rs"]
+mod emoji;
 #[cfg(target_os = "macos")]
 #[path = "../emoji_core_text.rs"]
 mod emoji_core_text;

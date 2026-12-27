@@ -32,16 +32,12 @@ pub(crate) struct SurfaceCache {
     submitted: std::cell::Cell<u64>,
     completed: Arc<AtomicU64>,
     conversion: Option<wgpu::ComputePipeline>,
-<<<<<<< HEAD
     linear_sampler: wgpu::Sampler,
-||||||| d919995ea
-=======
     /// When it last let go of a retired surface, while CoreVideo's cache may
     /// still hold that surface (`collect`).
     released: Option<std::time::Instant>,
     /// Frames `collect` polled and flushed after (`DebugCacheStats`).
     collections: u64,
->>>>>>> v0.4.1
 }
 impl SurfaceCache {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, GpuError> {
@@ -85,13 +81,9 @@ impl SurfaceCache {
             submitted: std::cell::Cell::new(0),
             completed: Arc::new(AtomicU64::new(0)),
             conversion: None,
-<<<<<<< HEAD
             linear_sampler,
-||||||| d919995ea
-=======
             released: None,
             collections: 0,
->>>>>>> v0.4.1
         })
     }
     pub fn submitted(&self) {

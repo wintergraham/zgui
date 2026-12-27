@@ -1102,13 +1102,9 @@ pub(crate) fn canvas_on(
             .map_err(|e| GpuError(e.into()))?
         }
         // Drawn over the fill by the renderer, not rasterized.
-<<<<<<< HEAD
         Some(Background::Image { .. } | Background::Shader(_) | Background::ShadedImage { .. }) => {
             Brush::Solid(style.fill)
-||||||| d919995ea
-        Some(Background::Image { .. } | Background::Shader(_)) => Brush::Solid(style.fill),
-=======
-        Some(Background::Image { .. } | Background::Shader(_)) => Brush::Solid(style.fill),
+        }
         Some(Background::Layers(layers)) => {
             laid(
                 &mut canvas,
@@ -1120,7 +1116,6 @@ pub(crate) fn canvas_on(
                 &cut,
             )?;
             Brush::Solid(Color(0, 0, 0, 0))
->>>>>>> v0.4.1
         }
     };
     if !matches!(detail.background, Some(Background::Layers(_))) {
@@ -1175,25 +1170,6 @@ pub(crate) fn canvas_on(
     }
     Ok(canvas)
 }
-<<<<<<< HEAD
-||||||| d919995ea
-/// How much of a box shadow covers a point at signed `distance` from its
-/// box (negative inside): the box blurred by a Gaussian of `sigma`
-/// (`BoxShadow::blur_radius`, half the CSS blur), 0.5·erfc(d / (sigma·√2)),
-/// so half at the edge. `draw.wgsl` computes the same.
-pub fn shadow_coverage(distance: f32, sigma: f32) -> f32 {
-    if sigma <= 0.001 {
-        return if distance <= 0. { 1. } else { 0. };
-    }
-    let x = distance / (sigma * std::f32::consts::SQRT_2);
-    let x2 = x * x;
-    // Winitzki's erf, within about 1e-4.
-    let erf =
-        x.signum() * (1. - (-x2 * (1.273_239_5 + 0.147 * x2) / (1. + 0.147 * x2)).exp()).sqrt();
-    0.5 - 0.5 * erf
-}
-
-=======
 /// Whether `style` is one of CSS's `double`, `groove`, `ridge`, `inset` and
 /// `outset` (`css_relief` draws them).
 fn relief(style: BorderStyle) -> bool {
@@ -2704,7 +2680,6 @@ fn notch(dx: f32, dy: f32, radius: f32, side: f32, sigma: f32) -> f32 {
     total * 0.5 * step / (sigma * 2.506_628_3)
 }
 
->>>>>>> v0.4.1
 /// Corner radius used by analytic outer shadows, with the same per-corner policy.
 pub fn shadow_corners(style: &QuadStyle, width: f32, height: f32, spread: f32) -> [f32; 4] {
     let c = style
@@ -2724,34 +2699,6 @@ pub fn shadow_corners(style: &QuadStyle, width: f32, height: f32, spread: f32) -
     )
     .map(|r| r.0)
 }
-<<<<<<< HEAD
-||||||| d919995ea
-
-#[cfg(test)]
-mod shadow_tests {
-    use super::shadow_coverage;
-    #[test]
-    fn shadow_coverage_is_a_blurred_edge() {
-        // Half at the box's edge, as a blurred box is (not fully opaque up
-        // to it, which drew a hard, dark band).
-        assert!((shadow_coverage(0., 12.) - 0.5).abs() < 1e-3);
-        // One sigma out and in: erfc(1/√2)/2 ≈ 0.159.
-        assert!((shadow_coverage(12., 12.) - 0.1587).abs() < 2e-3);
-        assert!((shadow_coverage(-12., 12.) - 0.8413).abs() < 2e-3);
-        // Gone by three sigmas, falling all the way.
-        assert!(shadow_coverage(36., 12.) < 0.002);
-        let mut last = 1.;
-        for d in -40..40 {
-            let c = shadow_coverage(d as f32, 12.);
-            assert!(c <= last + 1e-6);
-            last = c;
-        }
-        // No blur: a hard edge.
-        assert_eq!(shadow_coverage(0.5, 0.), 0.);
-        assert_eq!(shadow_coverage(-0.5, 0.), 1.);
-    }
-}
-=======
 
 #[cfg(test)]
 mod shadow_tests {
@@ -3047,4 +2994,3 @@ mod bleed_tests {
         }
     }
 }
->>>>>>> v0.4.1

@@ -359,7 +359,6 @@ fn shape_fallback(
     let glyph_positions = glyph_buffer.glyph_positions();
 
     let mut missing = Vec::new();
-<<<<<<< HEAD
     // zgx patch: a letter the face lacks that the shaper drew from its parts
     // (HarfBuzz decomposes "ế" to "ê" and a combining acute it finds in the
     // face) is missing too, so a face that has the letter draws it. A face's
@@ -367,10 +366,6 @@ fn shape_fallback(
     // drew the acute of "ế" and the tilde of "ỗ" over the circumflex.
     #[cfg(feature = "swash")]
     let decomposed = decomposed_clusters(font, run, glyph_infos);
-    glyphs.reserve(glyph_infos.len());
-||||||| d919995ea
-    glyphs.reserve(glyph_infos.len());
-=======
     // zgx patch: a word's glyphs (`ShapeWord::plain`, shaped into an empty
     // list and kept boxed) exactly, where `reserve` rounded a word of one
     // to three glyphs up to four, and boxing it moved it again.
@@ -378,7 +373,6 @@ fn shape_fallback(
         true => glyphs.reserve_exact(glyph_infos.len()),
         false => glyphs.reserve(glyph_infos.len()),
     }
->>>>>>> v0.4.1
     let glyph_start = glyphs.len();
     // zgx patch: without spans every glyph has the run's attributes, looked
     // up once rather than for each glyph.
@@ -466,7 +460,6 @@ fn shape_fallback(
     missing
 }
 
-<<<<<<< HEAD
 /// zgx patch: the clusters (byte offsets in `run`) holding a letter `font`'s
 /// character map lacks although the shaper gave the cluster glyphs: ones it
 /// composed from the letter's canonical parts. Letters only: spaces, joiners,
@@ -494,10 +487,26 @@ fn decomposed_clusters(font: &Font, run: &str, infos: &[harfrust::GlyphInfo]) ->
 }
 
 /// zgx patch: the CJK region (`cjk_region`) of the line a run with CJK
-/// text is in, so its CJK text takes one family whichever word it is in.
-fn run_cjk_region(font_system: &mut FontSystem, line: &str, run: &str) -> Option<&'static str> {
-    if run.is_ascii() || !run.chars().any(crate::fallback::is_cjk) {
+/// text is in, so its CJK text takes one family whichever word it is in; or
+/// the region its text says it is in (`FontFeatures::said_language`).
+fn run_cjk_region(
+    font_system: &mut FontSystem,
+    line: &str,
+    run: Range<usize>,
+    attrs_list: &AttrsList,
+) -> Option<&'static str> {
+    let text = &line[run.clone()];
+    if text.is_ascii() || !text.chars().any(crate::fallback::is_cjk) {
         return None;
+    }
+    match attrs_list.get_span(run.start).font_features.said_language() {
+        1 => return Some("ja"),
+        2 => return Some("ko"),
+        4 => return Some("zh-CN"),
+        5 => return Some("zh-TW"),
+        6 => return Some("zh-HK"),
+        // None, or a language whose text says nothing of CJK's forms.
+        _ => (),
     }
     let at = (line.as_ptr() as usize, line.len());
     if let Some((ptr, len, region)) = font_system.shape_buffer.line_cjk {
@@ -510,8 +519,8 @@ fn run_cjk_region(font_system: &mut FontSystem, line: &str, run: &str) -> Option
         font_system.shape_buffer.line_cjk = Some((at.0, at.1, region));
     }
     Some(region)
-||||||| d919995ea
-=======
+}
+
 /// zgx: the scripts of `run` (text not all ASCII) besides Common, Latin
 /// and Inherited, added to `scripts`; whether a cluster in it asks for
 /// emoji presentation (U+FE0F after it, or a keycap's U+20E3, both
@@ -1019,7 +1028,6 @@ fn emoji_sized(
     for glyph in glyphs {
         glyph.x_advance = (glyph.x_advance - spacing).mul_add(grown, spacing);
     }
->>>>>>> v0.4.1
 }
 
 /// zgx patch: out of line, so the word cache's path through `Shaping::run`
@@ -1059,7 +1067,7 @@ fn shape_run(
 
     log::trace!("      Run {:?}: '{}'", &scripts, &line[start_run..end_run],);
 
-    let cjk = run_cjk_region(font_system, line, run);
+    let cjk = run_cjk_region(font_system, line, start_run..end_run, attrs_list);
     let attrs = attrs_list.get_span(start_run);
 
     let (fonts, kept) = font_matches(font_system, &attrs);
@@ -1088,17 +1096,13 @@ fn shape_run(
         attrs.weight,
         attrs.optical,
     );
-<<<<<<< HEAD
-    if let Some(region) = cjk {
-        font_iter.set_cjk(region);
-    }
-||||||| d919995ea
-=======
     // zgx: the platform asked at the text's size on the device.
     #[cfg(target_os = "macos")]
     let font_iter = font_iter.platform_size(attrs.fallback_size());
     let mut font_iter = font_iter;
->>>>>>> v0.4.1
+    if let Some(region) = cjk {
+        font_iter.set_cjk(region);
+    }
 
     // zgx patch: whether the search has given its first face. Monospace's
     // gives its family's face whatever the word, but weighs every
@@ -1160,25 +1164,7 @@ fn shape_run(
     }
 
     let glyph_start = glyphs.len();
-    // zgx: an emoji (a run of its own, `ShapeWord::build`) in the colour face
-    // first; anything that face lacks falls back as other text does.
-    let emoji = crate::emoji::presents_as_emoji(run)
-        && font_iter.font_system().emoji_font().is_some_and(|emoji| {
-            let scratch = font_iter.shape_caches();
-            let missing = shape_fallback(
-                scratch, glyphs, &emoji, line, attrs_list, start_run, end_run, span_rtl,
-            );
-            let drawn = missing.is_empty() && glyphs.len() > glyph_start;
-            if drawn {
-                emoji_glyphs(&mut glyphs[glyph_start..], &font);
-            } else {
-                glyphs.truncate(glyph_start);
-            }
-            drawn
-        });
-    let mut missing = if emoji {
-        Vec::new()
-    } else {
+    let mut missing = {
         let scratch = font_iter.shape_caches();
         shape_fallback(
             scratch, glyphs, &font, line, attrs_list, start_run, end_run, span_rtl,
@@ -1386,22 +1372,6 @@ fn snap_to_cells(glyphs: &mut [ShapeGlyph], line: &str, spacing: LetterSpacing) 
     }
 }
 
-/// zgx: glyphs of the colour face sit on the line of the text's own font, so
-/// an emoji moves neither the baseline nor the line height. A bitmap has one
-/// image whatever the text's weight, slant or optical size: one atlas cell.
-fn emoji_glyphs(glyphs: &mut [ShapeGlyph], font: &Font) {
-    let scale = font.metrics().units_per_em as f32;
-    let ascent = font.metrics().ascent / scale;
-    let descent = -font.metrics().descent / scale;
-    for glyph in glyphs {
-        glyph.ascent = ascent;
-        glyph.descent = descent;
-        glyph.font_weight = fontdb::Weight::NORMAL;
-        glyph.font_optical = 0;
-        glyph.cache_key_flags.remove(crate::CacheKeyFlags::FAKE_ITALIC);
-    }
-}
-
 #[cfg(feature = "shape-run-cache")]
 fn shape_run_cached(
     glyphs: &mut Vec<ShapeGlyph>,
@@ -1461,7 +1431,7 @@ fn shape_run_cached(
         }
     }
     key.rtl = span_rtl;
-    key.cjk = run_cjk_region(font_system, line, &line[run_range.clone()]);
+    key.cjk = run_cjk_region(font_system, line, run_range.clone(), attrs_list);
     // As the attribute list's spans overlapping the run, in order, those
     // the defaults cover left out.
     let line_spans = &font_system.shape_buffer.line_spans;
@@ -2096,48 +2066,12 @@ impl ShapeWord {
             // Complex text path: Full grapheme iteration and attribute processing
             let mut start_run = word_range.start;
             let mut attrs = attrs_list.defaults();
-<<<<<<< HEAD
-            // zgx: each emoji is a run of its own: `shape_run` gives it the
-            // colour face, and a word holding two ("1️⃣2️⃣") or text beside one
-            // ("1️⃣2") shapes each part in its own font.
-            let mut after_emoji = false;
-            for (egc_i, egc) in word.grapheme_indices(true) {
-||||||| d919995ea
-            for (egc_i, _egc) in word.grapheme_indices(true) {
-=======
             // zgx: where each run's glyphs start, for a right-to-left word's
             // order (`runs_in_visual_order`).
             let mut runs = RunStarts::new();
             for (egc_i, _egc) in word.grapheme_indices(true) {
->>>>>>> v0.4.1
                 let start_egc = word_range.start + egc_i;
                 let attrs_egc = attrs_list.get_span(start_egc);
-<<<<<<< HEAD
-                let emoji = crate::emoji::presents_as_emoji(egc);
-                if !attrs.compatible(&attrs_egc)
-                    || ((emoji || after_emoji) && start_egc > start_run)
-                {
-                    shaping.run(
-                        &mut glyphs,
-                        font_system,
-                        line,
-                        attrs_list,
-                        start_run,
-                        start_egc,
-                        span_rtl,
-                    );
-||||||| d919995ea
-                if !attrs.compatible(&attrs_egc) {
-                    shaping.run(
-                        &mut glyphs,
-                        font_system,
-                        line,
-                        attrs_list,
-                        start_run,
-                        start_egc,
-                        span_rtl,
-                    );
-=======
                 if !attrs.compatible(&attrs_egc) {
                     // zgx: no empty run before a word whose first grapheme
                     // is in a span: it shaped nothing, for a run-cache lookup.
@@ -2155,12 +2089,10 @@ impl ShapeWord {
                             span_rtl,
                         );
                     }
->>>>>>> v0.4.1
 
                     start_run = start_egc;
                     attrs = attrs_egc;
                 }
-                after_emoji = emoji;
             }
             if start_run < word_range.end {
                 if span_rtl {
@@ -3196,6 +3128,9 @@ impl ShapeLine {
         shaping: Shaping,
         tab_width: u16,
     ) {
+        // zgx patch: the app's language may have changed (ASCII asks nothing of
+        // it).
+        font_system.sync_locale();
         match line_kind(attrs_list, line) {
             LineKind::Hinted => self.build_hinted(font_system, line, attrs_list, shaping, tab_width),
             LineKind::LeftToRight => {

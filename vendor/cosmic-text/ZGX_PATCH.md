@@ -225,38 +225,6 @@ keeps its code. zgx-gpu's `first_font` test shapes texts in turn under
 changing families, weights, sizes and scripts, with characters only another
 font has, to the same glyphs from the same fonts as each alone.
 
-<<<<<<< HEAD
-## Colour emoji
-
-A grapheme that presents as emoji (`src/emoji.rs`: a default emoji, or a
-character with U+FE0F, a skin tone, a joiner or a keycap after it) is a run of
-its own and tries the platform's colour face first. Fonts covering "1" or "❤"
-otherwise kept it, in monochrome, and a joined sequence could be split among
-fonts. Its glyphs take the ascent and descent of the text's own font, so an
-emoji moves neither baseline nor line height, and its weight, optical size and
-fake italic are cleared: a bitmap has one image, so one atlas cell. Plain Latin
-words never reach this (they take the ASCII path through `ShapeWord::build`);
-other text reads one character's range per grapheme. `check/` compares with
-upstream, so it leaves emoji out of its texts.
-
-## CJK text takes one face per line
-
-Each script fell back to its own family, and CJK punctuation, sound marks and
-fullwidth forms (Common in Unicode's scripts) to none: a Chinese title with a
-kaomoji ("哔哩哔哩 ( ゜- ゜)つロ 干杯") drew its Han from Hiragino Sans GB, its kana
-from Hiragino Sans and its ゜ from Arial Unicode, at three weights, and a
-Japanese face chosen for a line lacked simplified forms (哔), which came from
-another face within the word. A run with CJK text (`fallback::is_cjk`) now
-falls back to one region's faces before any script's: `cjk_region` picks, once
-per line while `ShapeLine::build` shapes it, the first region whose face has
-every CJK letter of the line (Hangul's, the locale's, kana's, then Chinese).
-`FontFallbackIter::set_cjk` orders that region's families by the face nearest
-the text's weight as CSS matches weights (Hiragino Sans GB has 300 and 600:
-500 text took its Han at 600). The region is in the shape run cache's key, as
-the same word takes another face in a line of another language. zgx-gpu's
-`cjk_fallback` test checks a Chinese and a Japanese line each take one face.
-||||||| d919995ea
-=======
 A family with no face of its own is kept too. Its search goes on to its
 fallbacks, by the run's scripts, and looks at no word's characters, so what it
 finds is kept for runs of the same scripts, with where it stopped, in a list
@@ -807,4 +775,100 @@ zgx-text's own placement of prepared words. A glyph whose exact place is a
 quarter pixel's edge (15 px Geist's often are: 25 units is 0.375 px) then
 lies a hair under it and is drawn in the quarter below, as Chrome draws it.
 Elsewhere advances are as before.
->>>>>>> v0.4.1
+
+## Ask's fork: what differs from zeronsh/zgx's copy
+
+The sections above are upstream's (zeronsh/zgx v0.4.1), but for the family
+index, which is the fork's. Those below are the fork's alone. The order a character's face is
+looked for in is now:
+
+1. its family's own face,
+2. the family's own fallbacks (`set_family_fallbacks`),
+3. off macOS, the line's one CJK face (`cjk_region`),
+4. the platform's choice (`set_platform_fallback`: Core Text on macOS,
+   Blink's table on Windows),
+5. on macOS, the line's one CJK face,
+6. the script's families, at the weight asked for and then at their nearest,
+7. the common families, then every face.
+
+The kept first fallback (`first_fallback`) knows nothing of 2, 3 and 5, so a
+run with any of them doesn't use it (`looks_past_scripts`).
+
+## A family's own fallbacks
+
+`set_family_fallbacks(family, &[..])` names faces that draw what `family`
+lacks, before the platform's and the script's, as a CSS `font-family` list
+does: Ask's Geist has no Vietnamese, and its fallback's letters are drawn to
+match. The nearest weight each has is taken. The list is the process's, by
+family name; it is set before text is shaped, as shaped words are cached.
+
+## The app's locale reaches every font system
+
+`set_locale_override(Some("ja"))` sets the language fallback fonts are chosen
+for, for every font system of the process, and `None` goes back to the
+system's. `FontSystem::sync_locale`, called as a line beyond ASCII is shaped,
+notices a change by a generation counter and calls upstream's `set_language`
+with it, so both ways of setting a language do the same: the lists are
+rebuilt, the shaped runs dropped, and a line's kana or hangul no longer
+decide its Han.
+
+A locale is mapped onto the names the Han lists use by `fallback::han_region`
+(upstream's `han_locale`, which it replaces; its tests run against it). Only
+Han and Bopomofo are asked by that name (`list_locale`): the others get the
+whole tag, as Arabic for an Urdu interface is Nastaliq.
+
+## CJK text takes one face per line
+
+Each script fell back to its own family, and CJK punctuation, sound marks and
+fullwidth forms (Common in Unicode's scripts) to none: a Chinese title with a
+kaomoji ("哔哩哔哩 ( ゜- ゜)つロ 干杯") drew its Han, its kana and its ゜ from
+three families at three weights, and a Japanese face chosen for a line lacked
+simplified forms (哔), which came from another face within the word. A run
+with CJK text (`fallback::is_cjk`) now falls back to one region's faces:
+`cjk_region` picks, once per line while `ShapeLine::build` shapes it, the
+first region whose face has every CJK letter of the line (Hangul's, the
+locale's, kana's, then Chinese), passing by a face that is listed but can't
+be drawn. A text that says its language (`FontFeatures::said_language`) has
+that region without a look at its letters. `FontFallbackIter::set_cjk` orders
+the region's families by the face nearest the text's weight as CSS matches
+weights (Hiragino Sans GB has 300 and 600: 500 text took its Han at 600). The
+region is in the shape run cache's key, as the same word takes another face
+in a line of another language.
+
+On macOS Core Text is asked first where zgx-gpu installs it, so there this
+draws what Core Text has no face for, and text in a font system without a
+platform fallback. On Windows it goes first: the platform's table goes by a
+character's script, and gave a Chinese line's Han from YaHei and its kana
+from Meiryo. zgx-gpu's `cjk_fallback` test checks a Chinese and a Japanese
+line each take one face. `check/` compares with upstream's 0.19.0, which has
+no such rule: a text with CJK may lay out differently there on purpose.
+
+## A letter composed from a face's marks is missing from it
+
+HarfBuzz draws a letter a face lacks from its canonical parts where the face
+has them: "ế" as Geist's "ê" and its combining acute, one drawn over the
+other. `decomposed_clusters` finds the clusters whose letter the face's
+character map lacks and counts them missing, so a face with the letter draws
+it. Text all ASCII pays one test.
+
+## Script families at their nearest weight, and which families
+
+A script's family without a face at the weight asked for is taken at its
+nearest, before the next family is looked at (upstream does so for common
+families alone, `common_at_any_weight`). The lists name the system's UI faces
+first: SF Arabic, SF Hebrew, Kohinoor Devanagari, Bangla MN and Thonburi on
+macOS; Segoe UI for Arabic, Hebrew, Greek and Cyrillic, Yu Gothic UI and
+Microsoft JhengHei UI (Hong Kong's too, before MingLiU_HKSCS) on Windows.
+
+## Light hinting on Windows
+
+An unhinted outline font without instructions of its own (Geist) drew its
+horizontal stems over two half-gray rows at Windows' 100 to 150% scales.
+There (`LIGHT_HINTING`) such a font's glyphs are hinted by skrifa's
+autohinter in its light mode, vertically alone, keeping linear advances
+(`LightHinter`, up to 64 font and size instances, dropped by
+`release_hinted`). A font with instructions, bitmaps or color layers, and a
+glyph slanted, thickened or marked not to be hinted, is drawn as before.
+`SwashCache::light_hinted` gives such a glyph's image or `None`, for a caller
+that draws the rest with DirectWrite: it must ask this first. On Linux
+upstream's hinting does the same, and macOS hints nothing.

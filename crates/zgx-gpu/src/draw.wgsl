@@ -123,37 +123,6 @@ fn shade(input:Out)->vec4<f32> { return shade_texel(input,vec4f(),false,true); }
 fn centred(at:vec2<f32>, box:vec4<f32>)->vec2<f32> {
  return (at-round((box.xy+box.zw*.5)*viewport.z*64.)/64.)/viewport.z;
 }
-<<<<<<< HEAD
-// A Gaussian-blurred rounded box's coverage at `p` (Evan Wallace's closed
-// form: exact across x via erf, four samples down y). `zgx_erf2` is the
-// Abramowitz-Stegun approximation, good to 5e-4.
-fn zgx_erf2(x:vec2<f32>)->vec2<f32> {
- let s=sign(x); let a=abs(x);
- var y=1.+(0.278393+(0.230389+0.078108*(a*a))*a)*a; y=y*y;
- return s-s/(y*y);
-}
-fn zgx_box_shadow_x(x:f32,y:f32,sigma:f32,corner:f32,half:vec2<f32>)->f32 {
- let delta=min(half.y-corner-abs(y),0.);
- let curved=half.x-corner+sqrt(max(0.,corner*corner-delta*delta));
- let i=0.5+0.5*zgx_erf2((x+vec2(-curved,curved))*(0.70710678/sigma));
- return i.y-i.x;
-}
-fn zgx_box_shadow(lower:vec2<f32>,upper:vec2<f32>,point:vec2<f32>,sigma:f32,corner:f32)->f32 {
- let center=(lower+upper)*0.5; let half=(upper-lower)*0.5; let p=point-center;
- let low=p.y-half.y; let high=p.y+half.y;
- let start=clamp(-3.*sigma,low,high); let end=clamp(3.*sigma,low,high);
- let step=(end-start)*0.25; var y=start+step*0.5; var value=0.;
- for (var i=0;i<4;i++) {
-   value+=zgx_box_shadow_x(p.x,p.y-y,sigma,corner,half)*exp(-y*y/(2.*sigma*sigma))*(0.39894228/sigma)*step;
-   y+=step;
- }
- return clamp(value,0.,1.);
-}
-fn shade(input:Out)->vec4<f32> { return shade_texel(input,vec4(0.),false); }
-||||||| d919995ea
-fn shade(input:Out)->vec4<f32> { return shade_texel(input,vec4(0.),false); }
-=======
->>>>>>> v0.4.1
 // `shade` with the texel `given` when `has_texel` (image_effects.wgsl's,
 // which works it out), rather than sampled at `uv`; a shadow's corner tiles
 // when `tiles` (`fs_plain` reads none).
@@ -229,27 +198,6 @@ fn shade_texel(input:Out, given:vec4<f32>, has_texel:bool, tiles:bool)->vec4<f32
      let hollow=select(0.,saturate(0.5-inside/aa),box.z>0.&&box.w>0.);
      color.a*=max(saturate(0.5-distance/aa)-hollow,0.);
    } else if v.shape.z>0. {
-<<<<<<< HEAD
-     // A CSS box-shadow: the rounded box blurred by a Gaussian (sigma, half
-     // the blur radius), painted only outside the element's own box (`uv`:
-     // the shadow's offset, `shape.w`: its spread).
-     var a=zgx_box_shadow(v.fade.xy,v.fade.xy+v.fade.zw,v.point,v.shape.z,radius);
-     let spread=v.shape.w;
-     let own=vec4(v.fade.xy-v.uv+vec2(spread),max(v.fade.zw-vec2(2.*spread),vec2(0.)));
-     let own_radius=max(radius-spread,0.);
-     let oq=abs(v.point-own.xy-own.zw*0.5)-(own.zw*0.5-vec2(own_radius));
-     let outside=length(max(oq,vec2(0.)))+min(max(oq.x,oq.y),0.)-own_radius;
-     a*=clamp(0.5+outside/max(fwidth(outside),0.5),0.,1.);
-     color.a*=a;
-||||||| d919995ea
-     // A box shadow (`shape.z` its sigma, half the CSS blur): the box
-     // blurred covers 0.5·erfc(d/(sigma·√2)) at signed distance d, half at
-     // its edge (not full: that read as a hard, dark band).
-     let x=distance/(v.shape.z*1.41421356);
-     let x2=x*x;
-     let e=sign(x)*sqrt(1.-exp(-x2*(1.27323954+0.147*x2)/(1.+0.147*x2)));
-     color.a*=0.5-0.5*e;
-=======
      // A box shadow (`shape.z` its sigma, half the CSS blur): only outside
      // its box, as CSS's (`shadow_outside`), but a continuous corner's, not
      // CSS's, under it too.
@@ -257,7 +205,6 @@ fn shade_texel(input:Out, given:vec4<f32>, has_texel:bool, tiles:bool)->vec4<f32
      // Its distance's blur alone: exact along a side, not round a rounded
      // corner (a tile's, above, is).
      color.a*=edge_blur(distance,v.shape.z);
->>>>>>> v0.4.1
    }
    // A square box's corner on whole pixels is covered as its edges are:
    // `fwidth` (the slopes' sum) adds both axes' there when the pixel's 2×2
