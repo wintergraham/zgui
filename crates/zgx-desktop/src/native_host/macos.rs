@@ -1216,8 +1216,26 @@ struct Clip {
     term: Option<zgx::terminal::Terminal>,
     placed: Option<NativePlacement>,
     background: Option<Retained<objc2_app_kit::NSColor>>,
+    /// How much its node showed zoomed when it last painted
+    /// (`PlaneSplit::native_zoom`), which its content keeps while hidden.
+    zoom: f64,
+}
+/// Whether another clip than the one ending in `inner` (another window's: a
+/// window has one a page) holds `view`.
+fn held_elsewhere(view: &NSView, inner: &NSView) -> bool {
+    // SAFETY: a superview clears its subviews' back pointer as it lets them
+    // go, so one still set is alive (main thread).
+    unsafe { view.superview() }.is_some_and(|held| {
+        !std::ptr::eq(&*held, inner) && held.downcast_ref::<CutView>().is_some()
+    })
 }
 impl Clip {
+    /// Its content, unless another window has taken it since.
+    fn held(&self) -> Option<&Retained<NSView>> {
+        self.content
+            .as_ref()
+            .filter(|content| !held_elsewhere(content, self.inner()))
+    }
     fn outer(&self) -> &CutView {
         &self.cuts[0].view
     }
@@ -1510,20 +1528,21 @@ impl Surfaces {
         // Unmounted: their cuts go (pages stay with their controllers). A
         // view with keyboard focus that is mounted again elsewhere (its node
         // rebuilt) gets it back once placed.
-        // The split's native nodes alone: one node a page, the one that
-        // shows (`NativeViews::shown_nodes`); a page's other nodes get no clip
-        // to take its view into.
+        // The split's mounts alone: one node a page, the one that shows
+        // (`NativeViews::shown_nodes`); a page's other nodes get no clip to
+        // take its view into. One that paints nothing now, or never has,
+        // keeps its view in the window, hidden.
         let views: Vec<_> = natives
             .views()
             .into_iter()
-            .filter(|(node, _)| split.is_native(*node))
+            .filter(|(node, _)| split.mounts().contains(node))
             .collect();
         let mut order_changed = false;
         let mut refocus: Option<Retained<NSView>> = None;
         self.clips.retain(|(node, clip)| {
             let kept = views.iter().any(|(other, _)| other == node);
             if !kept {
-                if let Some(content) = &clip.content {
+                if let Some(content) = clip.held() {
                     if has_focus(content) {
                         refocus = Some(content.clone());
                     }
@@ -1548,9 +1567,18 @@ impl Surfaces {
                 .1;
             // Mount what it shows (a page or a terminal is made on first mount),
             // its content at the window's zoom and the zoomed nodes' around it.
-            let zoom = self.zoom * f64::from(split.native_zoom(*node));
+            let painted = split.is_native(*node);
+            if painted {
+                clip.zoom = f64::from(split.native_zoom(*node));
+            }
+            let zoom = self.zoom * clip.zoom;
+            let inner: Retained<NSView> =
+                Retained::into_super(clip.cuts.last().unwrap().view.clone());
+            // Shown by another window while it paints nothing here: left
+            // there, as that window has it.
+            let elsewhere = |view: &NSView| !painted && held_elsewhere(view, &inner);
             let mut term = None;
-            let (view, web): (Option<Retained<NSView>>, Option<zgx::web_view::WebView>) =
+            let (mut view, mut web): (Option<Retained<NSView>>, Option<zgx::web_view::WebView>) =
                 match content {
                     // A closed page shows nothing (and gets no new page).
                     NativeContent::Web(web) if web.is_closed() => (None, Some(web.clone())),
@@ -1561,13 +1589,16 @@ impl Surfaces {
                                 .as_any()
                                 .downcast_ref::<webkit::MacWebView>()
                                 .map(|page| {
-                                    page.set_window_zoom(zoom);
+                                    if !elsewhere(page.view()) {
+                                        page.set_window_zoom(zoom);
+                                    }
                                     page.view().retain()
                                 });
                         (page, Some(web.clone()))
                     }
                     NativeContent::Terminal(terminal) => {
                         term = Some(terminal.clone());
+                        let zoom = |view: &NSView| (!elsewhere(view)).then_some(zoom);
                         (Self::terminal_view(terminal, zoom, self.mtm), None)
                     }
                     NativeContent::Platform(view) => {
@@ -1575,11 +1606,11 @@ impl Surfaces {
                     }
                     NativeContent::Glass(pane) => (glass_view(pane, self.mtm), None),
                 };
-            let inner: Retained<NSView> =
-                Retained::into_super(clip.cuts.last().unwrap().view.clone());
+            if view.as_deref().is_some_and(elsewhere) {
+                (view, web, term) = (None, None, None);
+            }
             let held = |view: &NSView| {
-                // SAFETY: a superview clears its subviews' back pointer as it
-                // lets them go, so one still set is alive (main thread).
+                // SAFETY: as in `held_elsewhere`.
                 unsafe { view.superview() }.is_some_and(|parent| std::ptr::eq(&*parent, &*inner))
             };
             let same = match (&clip.content, &view) {
@@ -1695,10 +1726,10 @@ impl Surfaces {
     /// A terminal's view: its Ghostty surface (made on first mount), or
     /// none without the `ghostty` feature or once it closed.
     #[allow(unused_variables)]
-    /// `term`'s view, following the window's `zoom`.
+    /// `term`'s view, following the window's `zoom` where it gives one.
     fn terminal_view(
         term: &zgx::terminal::Terminal,
-        zoom: f64,
+        zoom: impl Fn(&NSView) -> Option<f64>,
         mtm: MainThreadMarker,
     ) -> Option<Retained<NSView>> {
         #[cfg(feature = "ghostty")]
@@ -1708,7 +1739,9 @@ impl Surfaces {
                 .as_any()
                 .downcast_ref::<super::ghostty::MacTerminal>()
                 .map(|terminal| {
-                    terminal.set_zoom(zoom);
+                    if let Some(zoom) = zoom(terminal.view()) {
+                        terminal.set_zoom(zoom);
+                    }
                     terminal.view().retain()
                 })
         }
@@ -1733,6 +1766,7 @@ impl Surfaces {
             term: None,
             placed: None,
             background: None,
+            zoom: 1.,
         }
     }
     fn place(clip: &mut Clip, bounds: &NSRect, placement: Option<NativePlacement>) {
@@ -2069,7 +2103,7 @@ impl Drop for Surfaces {
     fn drop(&mut self) {
         let transaction = Transaction::begin();
         for (_, clip) in &self.clips {
-            if let Some(content) = &clip.content {
+            if let Some(content) = clip.held() {
                 content.removeFromSuperview();
             }
             clip.outer().removeFromSuperview();

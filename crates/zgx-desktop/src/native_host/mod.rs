@@ -243,9 +243,10 @@ impl NativeHost {
         }
         zgx_gpu::GpuRenderer::for_window_with_transparency(window, context, transparent)
     }
-    /// Whether this window has native views to keep up (now or last frame).
+    /// Whether this window has native views to keep up (now or last frame,
+    /// one that was hidden included: its view is still to be taken out).
     pub fn active(&self) -> bool {
-        !self.natives.is_empty() || !self.split.is_empty()
+        !self.natives.is_empty() || !self.split.is_empty() || !self.split.mounts().is_empty()
     }
     /// Whether a native view now on show splits the window into planes. One
     /// hidden with its tab, or its panel, keeps its place in `active` and splits
@@ -424,7 +425,13 @@ impl NativeHost {
             self.zoom = zoom;
             surfaces.set_zoom(zoom);
         }
-        let moved = surfaces.differs(&split, &self.split) || rezoomed;
+        // Views to attach, take out or swap, which a hidden one needs with
+        // nothing moved: it paints nothing, so no frame may come of it.
+        let remounted = split.mounts() != self.split.mounts()
+            || self
+                .planned
+                .is_none_or(|planned| planned.registrations != key.registrations);
+        let moved = surfaces.differs(&split, &self.split) || rezoomed || remounted;
         if moved {
             self.pending = true;
             #[cfg(target_os = "macos")]
