@@ -2,7 +2,7 @@
 
 The joined tree: making it compile, then making zgx's own tests pass.
 
-**State: nothing compiled yet.** The builder VM had 2.4 GB free, so the first `cargo check -p zgx` never got past the sync. What is below was found by reading: a script comparing the merged tree's items, literals, signatures and `mod` lines with both parents, and a look at each hit. `cargo check` has confirmed none of it.
+**State: nothing compiled yet**, and no test has run. All eight areas are in (gpu-rest merged at 839593f05, no conflict markers left). What is below was found by reading, with scripts that compare the merged tree with both parents (section 5). `cargo check` has confirmed none of it.
 
 ## 1. Fixes
 
@@ -16,17 +16,42 @@ The joined tree: making it compile, then making zgx's own tests pass.
 | zgx-desktop `application.rs`, a Windows test | `WindowManager` literal without `layout_feedback_logged` | Added, `None` |
 | zgx-gpu `view_host.rs` (Windows) | `preferred_dx12_adapter` takes our power preference now | `LowPower`: it looks for Direct3D 11's adapter, which `d3d11_frame::first_adapter` always takes by minimum power |
 | zgx-script `app_config.rs`, a test | Compared `limits`, a `Cell` since our `set_limits`, with a `Limits` | `.get()` |
+| zgx `dom.rs`, `background_css` | The match lacked our `Background::ShadedImage`, a compile error | Writes no CSS for it, as for a shader of the app's own |
+| zgx-gpu `lib.rs`, `shown_image` | Upstream's count of the images on screen (`prune_images`) didn't know `Background::ShadedImage`, so its texture could be dropped while shown. It compiled | Counted, as in zgx's `image_id` |
+| zgx-text `text.rs`, `drawn` (Windows) | Nothing called `SwashCache::light_hinted`: upstream's DirectWrite path came in front of where ours tried it, so Geist's horizontal strokes would smear over two rows (ASK-2) | Asked before DirectWrite. It answers only for a font with no hinting of its own |
 
 ## 2. Behaviour changed
 
-None.
+Against upstream, on Windows: a font with no hinting of its own is light-hinted by swash, not drawn by DirectWrite. That is what ours did. Chrome's contrast still applies to it. A glyph drawn transformed isn't hinted, as before.
 
 ## 3. Tests changed
 
-None by expectation. One duplicate removed (above).
+- zgx-gpu `tests/direct_write_glyphs.rs` (Windows only): `texts_glyphs_are_direct_writes` expected DirectWrite's glyphs of Geist, which is a font with no hinting of its own. It checks DejaVu Sans, which has instructions, and the new `an_unhinted_fonts_glyphs_are_light_hinted` checks Geist against `light_hinted`. The quarter pixel check runs on both. **Not run: it needs Windows.**
+- One duplicate removed (section 1).
 
 ## 4. Open
 
-- `crates/zgx-gpu/tests/{emoji,cjk_fallback,progressive_blur}.rs` are ours. Upstream turned `autotests` off and lists each test file in `tests/<area>/main.rs`; nothing lists these three, so they don't run. To list after gpu-rest is merged, if it didn't.
-- `warm::gated` is called by zgx-gpu's `lib.rs` and is gpu-rest's to define. `metal_frame.rs` still has both sides' signatures.
+- Light-hinted against DirectWrite's Geist should be looked at on a Windows screen at 100 to 150%, as gpu-rest suggests.
 - Windows with Direct3D 11: GPU views look for the low power adapter, while the Direct3D 12 path may choose the high performance one (`power_preference`). As upstream; not changed.
+- gpu-rest expects `translated_hlsl_matches` to fail until `blur.hlsl` and `dxbc/blur_*.dxbc` are made again on Windows with FXC (the `d3d11` feature only).
+
+Closed: `emoji`, `cjk_fallback` and `progressive_blur` are listed, and `warm::gated` exists, both by gpu-rest.
+
+## 5. The check across crates
+
+Over every `.rs` file of `crates/` and `vendor/{accesskit_macos,cosmic-text,wgpu-hal,winit}`, whatever its `cfg`, so Windows' and Linux's too. A hit counts if neither parent has it.
+
+| Checked | Left after the fixes |
+| --- | --- |
+| Every `use` and path between and within crates resolves, and is `pub` where another crate uses it | None |
+| Bare type names are declared or imported | None |
+| Calls to functions, associated functions and tuple variants pass as many arguments as they take (about 68,000 resolved, 23,000 of them across crates) | None |
+| Struct literals and patterns have the fields, and may name them | None |
+| Matches cover the enum's variants | None |
+| Trait impls have the trait's items | None |
+| Uses of a name whose signature differs between the parents | None |
+| Manifests: dependencies, features, targets, `Cargo.lock`; all 686 test files are listed | None |
+
+To see whether it notices anything, 60 names used across crates were taken away one at a time: 55 were noticed, 4 weren't there to take, 1 was missed.
+
+It can't see types: a method called on the wrong type when another type has one by that name, borrows, trait bounds, `Send`, inference, or what macros make. Those are `cargo check`'s to find.
