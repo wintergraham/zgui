@@ -54,7 +54,7 @@ pub fn rest_direct_write_glyphs() {
 }
 #[doc(hidden)]
 pub use font_cache::generic_families;
-pub use font_cache::set_desktop_sans_serif;
+pub use font_cache::{set_desktop_sans_serif, set_family_fallbacks, set_text_locale};
 
 /// Shapes using exactly the same font selection and line metrics as the renderer.
 pub fn measure_text(

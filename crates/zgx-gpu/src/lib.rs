@@ -13578,14 +13578,15 @@ impl GpuRenderer {
                 text::line_pitch(&mut fonts, item.font, font_size),
             ));
             b.set_size(text::wrap_width(Some(wrap)), Some(bounds.height));
+            b.lines = text::spare_lines();
             text::set_buffer_text(&mut fonts, &mut b, text, item.font, font_size.max(1.));
             b.shape_until_scroll(&mut fonts, false);
             Ok(b)
         };
         let (glyphs, decorations, prepared, epoch) = match b {
             Err(made) => made,
-            Ok(b) => (
-                glyphs_of::<CURVES>(
+            Ok(b) => {
+                let glyphs = glyphs_of::<CURVES>(
                     std::mem::take(&mut spare_glyphs),
                     b.layout_runs(),
                     &text::line_starts(&b),
@@ -13595,17 +13596,17 @@ impl GpuRenderer {
                     phase,
                     Some(color),
                     item.font,
-                ),
-                match (rich, item.font.underline) {
+                );
+                let decorations = match (rich, item.font.underline) {
                     (Some(rich), _) => text::rich_decorations(&b, rich, &mut fonts, self.scale),
                     (None, Some(line)) => {
                         text::plain_underlines(b.layout_runs(), font_size, line, self.scale)
                     }
                     (None, None) => Vec::new(),
-                },
-                None,
-                None,
-            ),
+                };
+                text::recycle_lines(b.lines);
+                (glyphs, decorations, None, None)
+            }
         };
         let shaped = Shaped {
             decorations,
@@ -23386,7 +23387,7 @@ impl GpuRenderer {
     /// queue stays.
     #[cfg(all(target_os = "macos", zgx_wgpu_hal_patched))]
     fn renew_queue(&mut self) {
-        self.finish_direct();
+        self.finish_all_direct();
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         // SAFETY: Only the queue's handle goes; wgpu's work on it has been waited
         // for, and nothing is being encoded (`renew` looks).
@@ -33427,6 +33428,8 @@ mod geometry_budget_and_surface_tests {
             by_node: super::KeptIndex::new(&[]),
             flushes: 0,
             revision: 0,
+            fade_revision: 0,
+            plane: None,
             identity: 0,
             atlas_epoch: 0,
             viewport: Rect::new(0., 0., 64., 64.),

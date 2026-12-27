@@ -1141,6 +1141,9 @@ thread_local! {
 /// editor convention. This does not read font-specific GDEF ligature caret tables.
 pub struct ShapedText {
     buffer: Buffer,
+    /// The source text. `buffer` may shape a different string (a clamped
+    /// rich text's truncated content, with an ellipsis), so every slice of
+    /// it by a glyph's bytes clamps (`slice`).
     text: Arc<str>,
     /// Where each line starts: boxed, not a `Vec`, so its 8 bytes of
     /// capacity hold `size` instead (a terminal's run is one a frame).
@@ -1154,6 +1157,18 @@ pub struct ShapedText {
     /// Its width and height (`size`), measured once: it is never laid out
     /// again.
     size: (f32, f32),
+}
+/// `start..end` clamped into `text`, each end snapped back to a char
+/// boundary (`ShapedText::clamped_range`).
+fn clamped_range(text: &str, start: usize, end: usize) -> Range<usize> {
+    let within = |at: usize| {
+        let mut at = at.min(text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    within(start)..within(end)
 }
 /// The start of the grapheme holding byte `at` of `text` (its end past it),
 /// found from `at`: walking the text's graphemes from its start cost a key
@@ -1196,6 +1211,7 @@ impl ShapedText {
         let line_height = line_pitch(fonts, font, size);
         let mut buffer = Buffer::new_empty(Metrics::new(size, line_height));
         buffer.set_size(wrap_width(width), None);
+        buffer.lines = spare_lines();
         set_buffer_text(fonts, &mut buffer, &text, font, size);
         // Editors need a visual row for the caret after a final line ending;
         // add it unless cosmic-text already ended with that empty line.
@@ -1300,6 +1316,19 @@ impl ShapedText {
     pub fn text(&self) -> &str {
         &self.text
     }
+    /// `start..end` of a glyph's cluster in the text, clamped into it and
+    /// snapped inward to char boundaries. Glyph ranges come from the shaped
+    /// buffer; where it disagrees with the text (a layout kept past a text
+    /// change, a stale cache) they may run past its end or land mid-scalar,
+    /// and slicing unclamped panics.
+    fn clamped_range(&self, start: usize, end: usize) -> Range<usize> {
+        clamped_range(&self.text, start, end)
+    }
+    /// `self.text` at `start..end`, clamped as `ShapedText::clamped_range`.
+    fn slice(&self, start: usize, end: usize) -> &str {
+        let range = self.clamped_range(start, end);
+        &self.text[range]
+    }
     /// Its width and height: its width up to a 64th of a pixel, as Blink
     /// lays text out (`layout_width`).
     pub fn size(&self) -> (f32, f32) {
@@ -1322,7 +1351,10 @@ impl ShapedText {
             cursor.index
         };
         Some(TextCursor {
-            byte_index: line_offset + index,
+            // A boundary of the text's characters, whatever was shaped.
+            byte_index: self
+                .clamped_range(line_offset + index, line_offset + index)
+                .end,
             affinity: cursor.affinity,
         })
     }
@@ -1349,7 +1381,7 @@ impl ShapedText {
                 if cursor.byte_index < start || cursor.byte_index > end {
                     continue;
                 }
-                let cluster = &self.text[start..end];
+                let cluster = self.slice(start, end);
                 let count = cluster.graphemes(true).count().max(1);
                 let before = cluster
                     .grapheme_indices(true)
@@ -1483,7 +1515,8 @@ pub(crate) fn selection_in<'a>(
             if cluster_start >= end || cluster_end <= start {
                 continue;
             }
-            let cluster = &text[cluster_start..cluster_end];
+            // Clamped, as `ShapedText::slice`.
+            let cluster = &text[clamped_range(text, cluster_start, cluster_end)];
             let count = cluster.graphemes(true).count().max(1);
             for (index, (local, grapheme)) in cluster.grapheme_indices(true).enumerate() {
                 if cluster_start + local >= end || cluster_start + local + grapheme.len() <= start {
@@ -1546,6 +1579,13 @@ pub(crate) fn inline_box_places<'a>(
     }
     boxes
 }
+impl Drop for ShapedText {
+    /// Its lines' allocations go to `spare_lines` for the next buffer built.
+    fn drop(&mut self) {
+        recycle_lines(std::mem::take(&mut self.buffer.lines));
+    }
+}
+
 impl zgx::text_layout::TextLayout for ShapedText {
     fn inline_boxes(&self) -> Vec<(usize, f32, f32)> {
         inline_box_places(self.buffer.layout_runs(), &self.line_offsets)
@@ -1635,6 +1675,7 @@ impl zgx::text_layout::TextLayout for ShapedText {
                 .iter()
                 .filter(|g| g.metadata != usize::MAX)
                 .map(|g| (offset + g.start, offset + g.end, g.x, g.w, g.level.is_rtl()))
+                .filter(|c| self.text.get(c.0..c.1).is_some())
                 .collect();
             #[cfg(test)]
             GLYPH_STEPS.with(|steps| steps.set(steps.get() + clusters.len()));
@@ -1649,7 +1690,7 @@ impl zgx::text_layout::TextLayout for ShapedText {
                         .unwrap_or(offset)
                         .min(self.text.len())
                 } else {
-                    offset
+                    offset.min(self.text.len())
                 };
                 lines.push(zgx::text_layout::LineCarets {
                     range: at..at,
@@ -1716,16 +1757,11 @@ impl zgx::text_layout::TextLayout for ShapedText {
         for run in self.buffer.layout_runs() {
             let offset = self.line_offsets[run.line_i];
             for glyph in run.glyphs {
-                if glyph.metadata == usize::MAX {
+                let (start, end) = (offset + glyph.start, offset + glyph.end);
+                if glyph.metadata == usize::MAX || self.text.get(start..end).is_none() {
                     continue;
                 }
-                clusters.push((
-                    offset + glyph.start,
-                    offset + glyph.end,
-                    glyph.x,
-                    glyph.w,
-                    glyph.level.is_rtl(),
-                ));
+                clusters.push((start, end, glyph.x, glyph.w, glyph.level.is_rtl()));
             }
         }
         #[cfg(test)]
@@ -3187,11 +3223,14 @@ fn rich_buffer_with_ellipsis(
     let size = clamped_size(original.layout_runs(), limit);
     let rows = Rows::of(original.layout_runs(), &original.lines, limit);
     match truncated(fonts, rich, width, limit, &rows) {
-        Some(buffer) => (
-            buffer,
-            rich.options().overflow == zgx::text_layout::TextOverflow::Ellipsis,
-            Some(size),
-        ),
+        Some(buffer) => {
+            recycle_lines(original.lines);
+            (
+                buffer,
+                rich.options().overflow == zgx::text_layout::TextOverflow::Ellipsis,
+                Some(size),
+            )
+        }
         None => (original, false, Some(size)),
     }
 }
@@ -3302,8 +3341,12 @@ fn cut(
     use zgx::text_layout::TextOverflow;
     let options = rich.options();
     let (starts, kept, rows) = (&rows.starts, &rows.kept, &rows.rows);
-    let overflow =
-        rows.len() > limit || width.is_some_and(|w| rows.iter().take(limit).any(|r| r.3 > w));
+    // A row fits where it was broken (`wrap_width`): a box sized to its text
+    // by summing padding and siblings can come out a float step narrower than
+    // the line ("Gmail", 32.6375 wide, in a box of 32.637497), which must not
+    // cut it.
+    let overflow = rows.len() > limit
+        || wrap_width(width).is_some_and(|w| rows.iter().take(limit).any(|r| r.3 > w));
     if !overflow {
         return None;
     }
@@ -3510,6 +3553,39 @@ thread_local! {
     /// (`ellipsis_width`): one a run's style, the same for every text.
     static ELLIPSES: std::cell::RefCell<rustc_hash::FxHashMap<(zgx::text_layout::FontStyle, u32), f32>> =
         Default::default();
+    /// Lines of dropped buffers, their allocations — a line's text, spans
+    /// and shape and layout caches — kept for the next buffer built
+    /// (`recycled` of the unshaped builders): freeing a shaped line's many
+    /// parts and growing them again costs more than shaping a short text
+    /// over them, as `prepared`'s `spare` lists.
+    static SPARE_LINES: std::cell::RefCell<Vec<cosmic_text::BufferLine>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Lines kept at once for `spare_lines`, and their texts' total bytes
+/// (the rest of a line's parts scale with them).
+const SPARE_LINE_CAP: usize = 64;
+const SPARE_LINE_TEXT: usize = 8 * 1024;
+/// Lines for a new buffer to fill again (`recycled` of the unshaped
+/// builders, `Buffer::set_rich_text` reuses them as it does its own).
+#[doc(hidden)]
+pub fn spare_lines() -> Vec<cosmic_text::BufferLine> {
+    SPARE_LINES.with(|spare| std::mem::take(&mut *spare.borrow_mut()))
+}
+/// A dropped buffer's lines kept for `spare_lines`, within the caps.
+#[doc(hidden)]
+pub fn recycle_lines(lines: Vec<cosmic_text::BufferLine>) {
+    // Dropped with the rest of its thread, they have nowhere to go.
+    let _ = SPARE_LINES.try_with(|spare| {
+        let spare = &mut *spare.borrow_mut();
+        let mut text: usize = spare.iter().map(|line| line.text().len()).sum();
+        for line in lines {
+            text += line.text().len();
+            if spare.len() == SPARE_LINE_CAP || text > SPARE_LINE_TEXT {
+                break;
+            }
+            spare.push(line);
+        }
+    });
 }
 /// The width of the ellipsis truncation appends to `rich` cut at `cut`, in
 /// the run there, as `rich_buffer` shapes it. Kept by the run's font and
@@ -3579,7 +3655,7 @@ fn rich_buffer_raw(
     height: Option<f32>,
     ellipsis: bool,
 ) -> Buffer {
-    let mut buffer = rich_buffer_unshaped(fonts, rich, ellipsis, Vec::new());
+    let mut buffer = rich_buffer_unshaped(fonts, rich, ellipsis, spare_lines());
     buffer.set_size(wrap_width(width), height);
     buffer.shape_until_scroll(fonts, false);
     buffer
@@ -3783,6 +3859,146 @@ mod rich_tests {
             db.push_face_info(alias);
         }
         FontSystem::new_with_locale_and_db("en-US".into(), db)
+    }
+    /// A truncated text's ellipsis glyph has bytes of the cut text plus "…",
+    /// past the text's end or inside one of its characters: lines, carets,
+    /// hits and selections are the text's alone (accessibility walks them).
+    #[test]
+    fn an_ellipsis_past_the_texts_end_leaves_its_lines_and_carets_in_the_text() {
+        use zgx::text_layout::{TextLayout, TextOptions, TextOverflow, TextPosition};
+        let mut fonts = bundled_test_fonts();
+        for text in [
+            "abcdefghij",
+            "abcdefghijk",
+            "été à côté",
+            "日本語のテキスト",
+        ] {
+            let rich = RichText::new(
+                text,
+                vec![TextRun {
+                    range: 0..text.len(),
+                    font_size: 20.,
+                    font: FontStyle {
+                        family: "zgx test first".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+            )
+            .unwrap()
+            .with_options(TextOptions {
+                overflow: TextOverflow::Ellipsis,
+                line_clamp: None,
+            });
+            for width in (20..120).step_by(3) {
+                let layout = ShapedText::with_runs(&mut fonts, &rich, Some(width as f32));
+                let lines = layout.line_carets(text).expect("lines");
+                for line in &lines {
+                    let shown = text.get(line.range.clone());
+                    assert!(shown.is_some(), "{text:?} at {width}: {:?}", line.range);
+                    assert_eq!(
+                        line.carets.len(),
+                        shown.unwrap().graphemes(true).count() + 1
+                    );
+                }
+                let offsets: Vec<usize> = (0..=text.len()).collect();
+                layout.carets_x(&offsets);
+                for at in 0..=text.len() + 4 {
+                    layout.caret_position(TextPosition {
+                        byte_offset: at,
+                        ..Default::default()
+                    });
+                    layout.visual_line_range(TextPosition {
+                        byte_offset: at,
+                        ..Default::default()
+                    });
+                }
+                for x in 0..width + 20 {
+                    let hit = layout.hit_test(x as f32, 5.).expect("a hit");
+                    assert!(text.is_char_boundary(hit.byte_index), "{text:?}: {hit:?}");
+                }
+                layout.selection(0..text.len());
+            }
+        }
+    }
+    /// A label in a box a float step narrower than its line (the box its
+    /// parent's width less padding and siblings left it) shows whole.
+    #[test]
+    fn ellipsis_leaves_a_line_a_float_step_wider_than_its_box() {
+        use zgx::text_layout::{TextOptions, TextOverflow};
+        let mut fonts = FontSystem::new();
+        for text in ["Gmail", "ChatGPT", "Google Translate"] {
+            let rich = RichText::new(
+                text,
+                vec![TextRun {
+                    range: 0..text.len(),
+                    font_size: 12.5,
+                    ..Default::default()
+                }],
+            )
+            .unwrap()
+            .with_options(TextOptions {
+                overflow: TextOverflow::Ellipsis,
+                line_clamp: std::num::NonZeroU32::new(1),
+            });
+            let width = rich_buffer(&mut fonts, &rich, None, None)
+                .layout_runs()
+                .map(|row| row.line_w)
+                .fold(0., f32::max);
+            let narrower = f32::from_bits(width.to_bits() - 1);
+            let buffer = rich_buffer(&mut fonts, &rich, Some(narrower), None);
+            assert!(
+                !buffer.lines.iter().any(|line| line.text().contains('…')),
+                "{text:?} ({width}) cut in {narrower}"
+            );
+        }
+    }
+    /// A clamped layout's buffer shapes the truncated content — a prefix,
+    /// plus an ellipsis whose glyph cluster can end past the source's last
+    /// byte — while `text` stays the source (accessibility reads it whole).
+    /// Slicing `text` by those glyph ranges clamps, never panics.
+    #[test]
+    fn an_ellipsized_layouts_slicing_clamps_past_the_text_end() {
+        use zgx::text_layout::{TextLayout, TextOptions, TextOverflow};
+        let mut fonts = bundled_test_fonts();
+        let text = "0123456789";
+        let rich = RichText::new(
+            text,
+            vec![TextRun {
+                range: 0..text.len(),
+                font_size: 18.,
+                ..Default::default()
+            }],
+        )
+        .unwrap()
+        .with_options(TextOptions {
+            overflow: TextOverflow::Ellipsis,
+            line_clamp: std::num::NonZeroU32::new(1),
+        });
+        let layout = ShapedText::with_runs(&mut fonts, &rich, Some(110.));
+        // The one row shown is "01234567…" — the '…' glyph's cluster ends at
+        // 11, a byte past the 10-byte source. Slicing the text by it was
+        // the reported panic ("end byte index 11 ... string of length 10").
+        assert!(
+            layout
+                .buffer
+                .lines
+                .iter()
+                .any(|line| line.text() == "01234567…"),
+            "the ellipsis glyph must reach past the text"
+        );
+        let lines = layout.line_carets(text).expect("its own text");
+        for line in &lines {
+            assert!(line.range.end <= text.len());
+            assert!(line.carets.iter().all(|x| x.is_finite()));
+        }
+        TextLayout::selection(&layout, 0..text.len());
+        layout.carets_x(&[0, 8, 10]);
+        layout.caret(TextCursor {
+            byte_index: 10,
+            affinity: Affinity::Before,
+        });
+        layout.hit_test(110., 5.);
     }
     /// A family without the weight asked for draws in its own nearest
     /// face, as CSS's font matching does: Medium text in a family with
@@ -4760,7 +4976,12 @@ impl RichDecoration {
         } else {
             run.and_then(|run| run.underline)
         };
-        line.map(|line| line.line_style()).unwrap_or_default()
+        // `Decoration::dashed` is `LineStyle::Dashed` by its older name.
+        line.map(|line| match line.is_dashed() {
+            true => zgx::rich_text::LineStyle::Dashed,
+            false => line.line_style(),
+        })
+        .unwrap_or_default()
     }
     /// This decoration's colour under `rich`, which has the same shape.
     pub fn color_in(&self, rich: &zgx::rich_text::RichText) -> zgx::scene::Color {

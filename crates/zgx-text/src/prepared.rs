@@ -1418,6 +1418,10 @@ pub struct TextCache {
     drawn_bytes: usize,
     /// `trim`s so far: drawn entries are marked with the latest.
     trims: u64,
+    /// Set while the cache is changed or its measurements read: still set at
+    /// the next call, a panic stopped one half way (and was contained), and
+    /// it starts again (`recover`).
+    busy: bool,
     /// Texts shaped, and requests served without shaping, for tests and stats.
     pub shaped: u64,
     /// Requests served without shaping.
@@ -1463,6 +1467,25 @@ impl TextCache {
         let (shaped, hits) = (self.shaped, self.hits);
         *self = Self::default();
         (self.shaped, self.hits) = (shaped, hits);
+    }
+    /// The last call stopped half way by a panic a host contained: every
+    /// prepared text goes, to be shaped again as it is next asked for (a
+    /// frame's worth of shaping), rather than keep a cache that is not what
+    /// it says and panics again on every frame after. Said once a process.
+    #[cold]
+    #[inline(never)]
+    fn recover(&mut self) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            eprintln!("zgx: prepared text is shaped again from scratch (a panic stopped a change)");
+        });
+        *self = Self {
+            clock: self.clock,
+            trims: self.trims,
+            shaped: self.shaped,
+            hits: self.hits,
+            ..Self::default()
+        };
     }
     /// Whether `rich` goes through the cache: clamped or ellipsized text is
     /// laid out by its own path.
@@ -1656,6 +1679,7 @@ impl TextCache {
             return (self.measure_plain(fonts, text, font_size, font, width), 0.);
         }
         let hash = self.plain_entry(fonts, text, font_size, font, Need::Measure);
+        self.busy = true;
         let entry = self.entries.get_mut(&hash).expect("prepared");
         // A width it was measured at is its size again, as `sized` keeps it
         // (no reach: a width a host asks for again is not a drag's).
@@ -1668,6 +1692,7 @@ impl TextCache {
             (Some(compact), _) => compact.size_reach(&self.slab, width, entry.metrics.line_height),
             // A stream's paragraph (`Entry::size`).
             (None, Some(words)) => words.measure(width, entry.metrics.line_height),
+            // (`sized` ends the call.)
             (None, None) => return (self.sized(fonts, hash, width), 0.),
         };
         let reach = (
@@ -1771,6 +1796,9 @@ impl TextCache {
         font: &FontStyle,
         need: Need,
     ) -> u64 {
+        if self.busy {
+            self.recover();
+        }
         // A text long enough to be a stream's (`STREAMED`), looked up out of
         // line: every other text's lookup is as it was.
         if text.len() >= STREAMED {
@@ -1936,6 +1964,7 @@ impl TextCache {
         };
     }
     fn sized(&mut self, fonts: &mut FontSystem, hash: u64, width: Option<f32>) -> (f32, f32) {
+        self.busy = true;
         // Measuring changes no compact (`update` is not needed).
         let entry = self.entries.get_mut(&hash).expect("prepared");
         let size = entry.size(fonts, &self.slab, width);
@@ -1954,6 +1983,7 @@ impl TextCache {
         width: Option<f32>,
         count: usize,
     ) -> Laid<'_> {
+        self.busy = true;
         self.update(hash, |entry| entry.lay_out_lines(fonts, width, count));
         self.evict(hash);
         let entry = &self.entries[&hash];
@@ -1981,6 +2011,10 @@ impl TextCache {
     /// the screen goes, keeping memory to what is shown. Measurements of
     /// text that is not drawn (`measure_detached`) are kept apart.
     pub fn trim(&mut self, drawn: impl IntoIterator<Item = u64>) {
+        if self.busy {
+            self.recover();
+        }
+        self.busy = true;
         // Each drawn entry marked where it is, once (two nodes may draw
         // one text), rather than a set of them looked up for every entry.
         self.trims += 1;
@@ -2024,6 +2058,7 @@ impl TextCache {
         if self.entries.capacity() > 2 * self.entries.len() + 64 {
             self.entries.shrink_to_fit();
         }
+        self.busy = false;
     }
     /// A window at rest: as `trim`, and what is kept only to make the next
     /// text quicker goes with it, its blocks otherwise holding on to pages of
@@ -2083,6 +2118,9 @@ impl TextCache {
         caret_row: bool,
         need: Need,
     ) -> u64 {
+        if self.busy {
+            self.recover();
+        }
         // A rich stream's state, or a later one (a Markdown paragraph):
         // hashed on from its last (plain text asks in `plain_entry`).
         let hashed = match source {
@@ -2132,7 +2170,10 @@ impl TextCache {
         // Only a text that is not short can grow from or supersede another
         // (`SUPERSEDED`).
         let long = key.text.len() > SUPERSEDED;
-        self.prepare(fonts, source, caret_row, need, key, hash, known, long)
+        self.busy = true;
+        let hash = self.prepare(fonts, source, caret_row, need, key, hash, known, long);
+        self.busy = false;
+        hash
     }
     /// `entry` for a text not prepared as it is needed (`known`: its
     /// measurements kept): shaped, from its words or a line. `long`: it is
@@ -2650,8 +2691,10 @@ impl TextCache {
         taken
     }
     /// Past a budget, drop the least recently used (never `keep`): shaped
-    /// lines first, keeping measurements where the text has them.
+    /// lines first, keeping measurements where the text has them. The end of
+    /// each call that measured or laid out `keep` (`busy`).
     fn evict(&mut self, keep: u64) {
+        self.busy = true;
         if self.shaped_bytes > SHAPED_BUDGET {
             // Words go with the text they were shaped for, at the next text
             // shaped (`sweep_words`).
@@ -2687,6 +2730,7 @@ impl TextCache {
             }
             self.recent.retain(|hash| self.entries.contains_key(hash));
         }
+        self.busy = false;
     }
     /// Entries matching `filter`, least recently used first, except `keep`.
     fn by_age(&self, keep: u64, filter: impl Fn(&Entry) -> bool) -> Vec<u64> {
@@ -4235,6 +4279,150 @@ mod tests {
                 *size
             );
         }
+    }
+
+    /// Every kept compact lies inside a live chunk.
+    fn assert_slab_holds(cache: &TextCache) {
+        for entry in cache.entries.values() {
+            if let Some(compact) = &entry.compact {
+                let chunk = cache.slab.chunks[compact.chunk()].as_ref();
+                assert!(
+                    chunk.is_some_and(|chunk| compact.end as usize <= chunk.data.len())
+                        && (compact.start < compact.end || compact.start == 0),
+                    "{:?}: chunk {} at {}..{}",
+                    entry.key.text,
+                    compact.chunk(),
+                    compact.start,
+                    compact.end
+                );
+            }
+        }
+    }
+
+    /// A text of no words (an empty line) takes no room, at its chunk's
+    /// start, so dropping the text before it at the chunk's end (which
+    /// shortens the chunk) leaves nothing past the end: when that chunk, no
+    /// longer the newest, is mostly gaps and its texts move, each is where
+    /// its compact says.
+    #[test]
+    fn a_chunk_moved_after_its_end_was_dropped_keeps_its_empty_texts() {
+        let mut fonts = FontSystem::new();
+        let font = FontStyle::default();
+        let mut cache = TextCache::default();
+        // Two lines: kept as lines, which cost enough for a trim to drop.
+        let words = |tag: &str, count: usize| -> zgx::TextStr {
+            format!("{tag} {}\nend", "word ".repeat(count)).into()
+        };
+        let mut draw = |cache: &mut TextCache, text: &zgx::TextStr| -> u64 {
+            cache
+                .layout_plain(&mut fonts, text, 14., &font, Some(320.))
+                .key()
+        };
+        // One chunk: a large text, a small one, one that drops, then an
+        // empty line, which went at the dropped one's end.
+        let large = words("large", 700);
+        let small = words("small", 50);
+        let dropped = words("dropped", 600);
+        let empty: zgx::TextStr = "\n".into();
+        let large_key = draw(&mut cache, &large);
+        let small_key = draw(&mut cache, &small);
+        draw(&mut cache, &dropped);
+        let empty_key = draw(&mut cache, &empty);
+        let chunk_of = |cache: &TextCache, key: u64| {
+            let compact = cache.entries[&key].compact.as_ref().expect("compact");
+            (compact.chunk(), compact.end - compact.start)
+        };
+        assert_eq!(chunk_of(&cache, large_key).0, chunk_of(&cache, small_key).0);
+        assert_eq!(
+            chunk_of(&cache, empty_key).1,
+            0,
+            "an empty line has no words"
+        );
+        cache.trim([large_key, small_key, empty_key]);
+        assert!(cache.entries.len() == 3, "only the dropped text went");
+        assert_slab_holds(&cache);
+        // A text too big for the room left starts the newest chunk.
+        let newest = words("newest", 1000);
+        let newest_key = draw(&mut cache, &newest);
+        assert_ne!(
+            chunk_of(&cache, newest_key).0,
+            chunk_of(&cache, small_key).0
+        );
+        // The large text goes: the first chunk is mostly gaps, and its
+        // texts move to the newest.
+        cache.trim([small_key, empty_key, newest_key]);
+        assert_slab_holds(&cache);
+        assert_eq!(
+            chunk_of(&cache, small_key).0,
+            chunk_of(&cache, newest_key).0
+        );
+        for text in [&small, &empty, &newest] {
+            for width in [None, Some(200.)] {
+                assert_eq!(
+                    cache.measure_plain(&mut fonts, text, 14., &font, width),
+                    ShapedText::with_font(&mut fonts, text.clone(), 14., width, &font).size()
+                );
+            }
+        }
+    }
+
+    /// A cache not as it says (a chunk gone from under its texts), or left
+    /// half changed by a panic, starts again at the next call rather than
+    /// panicking on every frame after.
+    #[test]
+    fn a_broken_cache_starts_again() {
+        let mut fonts = FontSystem::new();
+        let font = FontStyle::default();
+        let mut cache = TextCache::default();
+        let texts: Vec<zgx::TextStr> = (0..6)
+            .map(|i| format!("{i} {}\nand", "word ".repeat(40)).into())
+            .collect();
+        let measured = |fonts: &mut FontSystem, text: &zgx::TextStr, width| {
+            ShapedText::with_font(fonts, text.clone(), 14., width, &font).size()
+        };
+        let contained = |call: &mut dyn FnMut()| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).is_err()
+        };
+        for text in &texts {
+            cache.layout_plain(&mut fonts, text, 14., &font, Some(320.));
+        }
+        // Its chunk gone: measuring at a new width reads it, and panics once.
+        cache.slab.chunks.iter_mut().for_each(|chunk| *chunk = None);
+        assert!(contained(&mut || {
+            cache.measure_plain(&mut fonts, &texts[0], 14., &font, Some(200.));
+        }));
+        assert_eq!(
+            cache.measure_plain(&mut fonts, &texts[0], 14., &font, Some(200.)),
+            measured(&mut fonts, &texts[0], Some(200.))
+        );
+        assert_eq!(cache.entries.len(), 1, "started again");
+        // Dropping texts whose chunk is gone: once too.
+        for text in &texts {
+            cache.layout_plain(&mut fonts, text, 14., &font, Some(320.));
+        }
+        cache.slab.chunks.iter_mut().for_each(|chunk| *chunk = None);
+        for hash in cache.entries.keys().copied().collect::<Vec<_>>() {
+            // As a chunk gone under a text being dropped for the budget.
+            if contained(&mut || {
+                cache.busy = true;
+                let entry = cache.remove(hash);
+                cache.retire(entry);
+            }) {
+                break;
+            }
+        }
+        cache.trim([]);
+        assert!(cache.entries.is_empty(), "started again");
+        // And it keeps working.
+        for text in &texts {
+            cache.layout_plain(&mut fonts, text, 14., &font, Some(320.));
+            assert_eq!(
+                cache.measure_plain(&mut fonts, text, 14., &font, Some(150.)),
+                measured(&mut fonts, text, Some(150.))
+            );
+        }
+        assert!(!cache.busy);
+        assert_slab_holds(&cache);
     }
 
     /// An interface's first layout measures every text; once most are gone,
