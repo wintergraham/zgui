@@ -143,7 +143,7 @@ Seen there, **not changed**:
 | A box under a node not displayed gets a width of f32::MAX or infinity, and x = inf, when something in it changes | Lost in the join. What is hidden is measured under a mark, a forced width of infinity. Ours refused such a box as a layout boundary; upstream's rules for where a walk may stop (`is_layout_boundary`, `stops_alone`, `set_style_within`) don't ask, and only our `is_allotted_boundary` still did. So a box of a fixed size, as a scroll view's viewport is, was laid out by itself under that mark | Asked for again under that mark, a box is measured as hidden (`measure_uncached`). The stops stay upstream's, but for a box in its parent's flow, which isn't laid out alone while hidden. Refusing every stop, as ours did, left work for the next layout above, which `compose_remove_native` counts |
 | A tween or spring to a NaN never ends | It stops where the value equals its target, and a NaN equals nothing. The same in v0.4.1 and in ours, which never made the NaN | A target that isn't a number is passed over and the last one kept, as a sound's binding does (`audio.rs`). One with no end is landed on at once |
 
-The first fault also explains the icons missing from Ask's narrow settings rail at 56c0ed54e. A flush works out the inks of what a translucent node holds, hidden or not, so the rows' cached ink was at x = inf. Shown, `Scene::shift` moved it by minus infinity, to NaN, and kept it as valid: a whole repaint draws such a row, one cut to its damage doesn't. Reproduced in zgx by a copy of the rail (e777bea2a, merged at 3aa8c8a65: the test alone, no code). Not yet seen fixed in Ask itself.
+The first fault also explains the icons missing from Ask's narrow settings rail at 56c0ed54e. A flush works out the inks of what a translucent node holds, hidden or not, so the rows' cached ink was at x = inf. Shown, `Scene::shift` moved it by minus infinity, to NaN, and kept it as valid: a whole repaint draws such a row, one cut to its damage doesn't. Reproduced in zgx by a copy of the rail (e777bea2a, merged at 3aa8c8a65: the test alone, no code). Both are confirmed fixed in Ask built with 0099ac9f0, by the test agent, with Ask's own guard in `popover.luau` and without it: 5 frame records in 15 seconds at rest where there were 1,800, and the rail's icons and highlight drawn at every step.
 
 ## 2g. Ask's newer pin, 18e4242ba
 
@@ -221,12 +221,12 @@ It can't see types: a method called on the wrong type when another type has one 
 
 ## 6. What ran
 
-zgx, zgx-gpu, zgx-text, zgx-desktop, zgx-run and zgx-script (marked *) ran at 6bee7a98f, with sections 2c to 2f in. After it, only that test was added: zgx-script's `ui` ran again with it, 737 passed and 1 ignored. The others ran at ac36e0044, whose code they still are.
+zgx, zgx-gpu, zgx-text, zgx-desktop, zgx-run and zgx-script (marked *) ran at e82818e14, with sections 2c to 2g in. The others ran at ac36e0044. `paste_bench`, there too in a debug build: a megabyte pasted as one paragraph takes 9 ms, its frame 3 ms, and the next key about 1 ms with its frame.
 
 | Crate, on macOS | Passed | Failed | Ignored |
 | --- | --- | --- | --- |
-| zgx * | 2,236 | 0 | 2 |
-| zgx-script, all features * | 1,923 | 0 | 11 |
+| zgx * | 2,241 | 0 | 2 |
+| zgx-script, all features * | 1,924 | 0 | 11 |
 | zgx-script's native and module tests | 57 | 0 | 0 |
 | zgx-gpu, default features, on the GPU * | 925 | 0 | 3 |
 | zgx-gpu, no features | 863 | 13 | 3 |
@@ -248,7 +248,7 @@ zgx, zgx-gpu, zgx-text, zgx-desktop, zgx-run and zgx-script (marked *) ran at 6b
 
 The 13 draw PNG and SVG pictures, which zgx-gpu without features doesn't read. They don't ask for the features, in v0.4.1 either.
 
-Checked, not run (`cargo check`, all without errors; Windows' and Linux's workspace and `d3d11` again at 6bee7a98f, the rest at ac36e0044):
+Checked, not run (`cargo check`, all without errors; Windows' and Linux's workspace and `d3d11` again at e82818e14, the rest at ac36e0044):
 
 | | macOS | Windows (x86_64, MSVC) | Linux (x86_64, GNU) |
 | --- | --- | --- | --- |
