@@ -8991,7 +8991,7 @@ impl Host {
         // (`Ui::advance_interactions`) below, as input draws at once when
         // unpaced. While a display link paces frames, interactions advance on
         // the next tick instead of injecting an extra unpaced drawable.
-        let _due = self
+        let due = self
             .context
             .ui
             .next_interaction_deadline()
@@ -9060,14 +9060,10 @@ impl Host {
                 }
             }
         }
-<<<<<<< HEAD
         #[cfg(windows)]
         self.touchpad_input()?;
-||||||| d919995ea
-=======
         let target_time = self.current_frame.map(|frame| frame.time);
         let pixel_step = self.device_pixel();
->>>>>>> v0.4.1
         if self.scroll.pending() {
             // Each refresh applies the motion due by then; with no refreshes
             // coming (hidden, minimized), everything applies at once.
@@ -9080,26 +9076,22 @@ impl Host {
                 });
                 self.scroll.flush()
             } else if self.frame_arrived {
-<<<<<<< HEAD
-                let now = std::time::Instant::now();
-                let due = self.refresh_due.take();
-                let due = due.filter(|_| zgx::switches::SCROLL_DUE.on());
-                let delta = self.scroll.sample(due.unwrap_or(now));
+                // The refresh this frame is for, however late it started, or now.
+                let due = self
+                    .refresh_due
+                    .take()
+                    .filter(|_| zgx::switches::SCROLL_DUE.on());
+                let delta = self.scroll.sample_for(
+                    due.unwrap_or_else(std::time::Instant::now),
+                    target_time,
+                    self.frame_interval,
+                    pixel_step,
+                );
                 zgx_gpu::present_log::log(|| {
                     let (dx, dy) = delta.unwrap_or_default();
                     format!("scroll-step {dx:.2} {dy:.2}")
                 });
                 delta
-||||||| d919995ea
-                self.scroll.sample(std::time::Instant::now())
-=======
-                self.scroll.sample_for(
-                    std::time::Instant::now(),
-                    target_time,
-                    self.frame_interval,
-                    pixel_step,
-                )
->>>>>>> v0.4.1
             } else {
                 None
             };
@@ -9353,7 +9345,6 @@ impl Host {
         if let Some(caption) = &mut self.caption {
             caption.sync(&mut self.context.ui);
         }
-<<<<<<< HEAD
         // Input reaching `Ui` from any caller — the window's own events,
         // a replayed tape, devtools' clicks — leaves a stamp
         // (`Ui::last_input_stamp`); the frame answering it draws at once
@@ -9386,6 +9377,12 @@ impl Host {
         // coalesce into one frame per display refresh, and skip `draw()`
         // completely when nothing is dirty, pending, or forced.
         let now = std::time::Instant::now();
+        // What was contained since the last frame shows its banner though
+        // nothing else is there to draw (the banner itself is).
+        for message in crate::contain::take_reported() {
+            self.show_error(&message);
+        }
+        self.show_issues();
         let a11y_dirty = self.context.ui.assistive_technology()
             && (self.accessibility_geometry_dirty
                 || self.last_accessibility
@@ -9402,34 +9399,24 @@ impl Host {
             || self.presentation.ready(now)
             || self.native.has_pending()
             || self.popups_dirty()
+            || self.popups.deadline().is_some_and(|at| at <= now)
             || self.renderer_retry.is_some_and(|at| at <= now)
+            || self.render_retry.is_some_and(|at| at <= now)
+            || self.plane_retry.is_some_and(|at| at <= now)
+            || (self.renderer.is_some()
+                && zgx::gpu_view::plane_frames() != self.plane_frames)
             || a11y_dirty;
-||||||| d919995ea
-        // A key typed while frames follow the refresh draws at once: waiting
-        // for the next refresh's frame cost it a refresh (8 ms at 120 Hz)
-        // more than at rest. The newest frame is the one shown.
-=======
-        // A key typed, or a press, while frames follow the refresh draws at
-        // once: waiting for the next refresh's frame cost it a refresh (8 ms
-        // at 120 Hz) more than at rest. The newest frame is the one shown.
-        // Input acting since the last frame (`Ui::acted_at`) draws so too,
-        // whoever dispatched it (a click lands as its press lifts).
+        // A caret Core Animation draws moved, or its blink started again,
+        // with no pixel of the window's to paint (`sync_caret`).
         #[cfg(target_os = "macos")]
-        let acted = acted_since(self.context.ui.acted_at(), self.presented_at);
->>>>>>> v0.4.1
+        let needs_draw = needs_draw
+            || self
+                .caret_applied
+                .is_some_and(|applied| applied != self.context.ui.native_caret().0);
         #[cfg(target_os = "macos")]
-<<<<<<< HEAD
         let paced = {
             let unlimited = self.context.frame_mode.get() == FrameMode::Unlimited;
             let link_running = self.vsync_paced
-||||||| d919995ea
-        let paced = !std::mem::take(&mut self.input_arrived)
-            && (self.vsync_paced
-=======
-        let paced = !std::mem::take(&mut self.input_arrived)
-            && !acted
-            && (self.vsync_paced
->>>>>>> v0.4.1
                 || self
                     .display_link
                     .as_ref()
@@ -9461,15 +9448,11 @@ impl Host {
                 hold.is_some()
             }
         };
-        // A timed interaction (a caret's blink) waits out the refresh too.
-        #[cfg(target_os = "macos")]
-        let due = due && self.input_draw_at.is_none_or(|at| at <= std::time::Instant::now());
         // Cap unpaced and input-triggered redraws on Windows to at most once
         // per display refresh (matching macOS), preventing high-rate pointer
         // events or shell wakes from flooding Mailbox/Present1(0) and blowing
         // past DXGI dirty-rect tracking (`UNSEEN_KEPT`).
         #[cfg(windows)]
-<<<<<<< HEAD
         let paced = {
             let unlimited = self.context.frame_mode.get() == FrameMode::Unlimited;
             let now = std::time::Instant::now();
@@ -9483,6 +9466,8 @@ impl Host {
             if input_ready {
                 self.input_arrived = false;
             }
+            // Its frame doesn't wait clear of the compositor's latch either.
+            self.input_draw = input_ready;
             let paced = !input_ready
                 && self
                     .display_link
@@ -9498,30 +9483,8 @@ impl Host {
             }
             paced || held.is_some()
         };
-        #[cfg(windows)]
-        let due = due && self.input_draw_at.is_none_or(|at| at <= std::time::Instant::now());
-||||||| d919995ea
-        let paced = !std::mem::take(&mut self.input_arrived)
-            && self
-                .display_link
-                .as_ref()
-                .is_some_and(|link| link.running());
-=======
-        let input = std::mem::take(&mut self.input_arrived);
-        #[cfg(windows)]
-        {
-            self.input_draw = input;
-        }
-        #[cfg(windows)]
-        let paced = !input
-            && self
-                .display_link
-                .as_ref()
-                .is_some_and(|link| link.running());
->>>>>>> v0.4.1
         #[cfg(not(any(target_os = "macos", windows)))]
         let paced = false;
-<<<<<<< HEAD
         // A present found the window occluded and nothing from the platform
         // may say when it can be seen again (a display waking, a session
         // unlocking, a window uncloaked): ask its swap chain, and draw once it
@@ -9551,29 +9514,16 @@ impl Host {
             self.check_shown(now);
             self.check_filtered(now);
         }
-        let needs_draw = needs_draw || self.force;
-||||||| d919995ea
-=======
         // A hold just over, let go or run out, draws now, whatever paces
         // frames: nothing new need have changed since, so no refresh may be
         // on its way.
-        let hold_over = hold_ended(
-            &mut self.frames_held,
-            &self.context.ui,
-            std::time::Instant::now(),
-        );
->>>>>>> v0.4.1
+        let hold_over = hold_ended(&mut self.frames_held, &self.context.ui, now);
+        let needs_draw = needs_draw || self.force || hold_over;
         // Scene damage accumulates until the refresh paints it in one frame.
-<<<<<<< HEAD
-        if needs_draw && (!paced || due || self.frame_arrived || self.force) {
-||||||| d919995ea
-        if !paced || due || self.frame_arrived || self.force {
-=======
-        // Do not let a timed interaction (`_due`) bypass `paced` while the
+        // Do not let a timed interaction (`due`) bypass `paced` while the
         // display link is running: that injected a second drawable 0.1 ms
         // after the refresh's frame during elastic bounce and jammed the pool.
-        if !paced || self.frame_arrived || self.force || hold_over {
->>>>>>> v0.4.1
+        if needs_draw && (!paced || self.frame_arrived || self.force || hold_over) {
             #[cfg(target_os = "macos")]
             {
                 self.refresh_frame = paced && self.frame_arrived;
@@ -9609,6 +9559,10 @@ impl Host {
     /// (new/removed popup roots, changed popup layer revisions or bounds,
     /// changed scale, or an active drag preview).
     fn popups_dirty(&self) -> bool {
+        // Only a GPU window's draw shows popups in windows of their own.
+        if self.renderer.is_none() {
+            return false;
+        }
         let scene = self.context.ui.scene.borrow();
         let popups = scene.popups();
         if !self.popups.showing() && popups.is_empty() {
@@ -9796,20 +9750,17 @@ impl Host {
         #[cfg(target_os = "macos")]
         {
             self.current_refresh_start = fired_at.or_else(|| Some(std::time::Instant::now()));
+            // The timer, taking over, doesn't make this refresh's frame again
+            // (`FrameTimer::missed`); its own ticks set their own.
+            self.refresh_served = self.current_refresh_start;
         }
         self.frame_arrived = true;
-<<<<<<< HEAD
         self.refresh_due = None;
-        self.frame_deadline = None;
-||||||| d919995ea
-        self.frame_deadline = None;
-=======
         self.current_frame = Some(frame);
         // A native tick leaves the watchdog where it is (`arm_watchdog`).
         if !self.frame_watchdog {
             self.frame_deadline = None;
         }
->>>>>>> v0.4.1
         self.frame_heartbeat = Some(std::time::Instant::now());
         if self.frames_presented() {
             self.frames.deliver(frame);
@@ -9818,12 +9769,10 @@ impl Host {
             }
         }
     }
-<<<<<<< HEAD
     /// Whether the window draws without waiting for a change (`FrameMode`).
     fn continuous(&self) -> bool {
         self.context.frame_mode.get() != FrameMode::OnChange
-||||||| d919995ea
-=======
+    }
     /// A tick skipped to put drawables back in phase. Profiling
     /// (`ZGX_PROFILE`) or in a debug build, what led to it: the longest
     /// gaps between this window's last frames, as the stall that filled the
@@ -9849,19 +9798,9 @@ impl Host {
                 gaps.join(", ")
             );
         }
->>>>>>> v0.4.1
     }
     fn poll_frame_deadline(&mut self, now: std::time::Instant) {
-<<<<<<< HEAD
         if let Some(deadline) = self.frame_deadline.filter(|deadline| now >= *deadline) {
-            #[cfg(target_os = "macos")]
-            let on_grid = self.vsync_paced;
-            #[cfg(not(target_os = "macos"))]
-            let on_grid = false;
-||||||| d919995ea
-        if self.frame_deadline.is_some_and(|deadline| now >= deadline) {
-=======
-        if self.frame_deadline.is_some_and(|deadline| now >= deadline) {
             // The watchdog, left where it was as the native source ticked
             // (`arm_watchdog`): due `WATCHDOG` after its last tick.
             #[cfg(any(target_os = "macos", windows))]
@@ -9874,11 +9813,15 @@ impl Host {
             self.frame_deadline = None;
             #[cfg(target_os = "macos")]
             self.late_sample.start(now);
->>>>>>> v0.4.1
+            #[cfg(target_os = "macos")]
+            let on_grid = self.vsync_paced;
+            #[cfg(not(target_os = "macos"))]
+            let on_grid = false;
             let frame = self.frame_timer.frame(now, self.frame_interval);
             self.deliver_frame(frame);
-            self.refresh_due =
-                on_grid.then(|| crate::scroll_resample::due(deadline, now, self.frame_interval));
+            // A refresh `deliver_frame` skipped served nothing.
+            self.refresh_due = (on_grid && self.frame_arrived)
+                .then(|| crate::scroll_resample::due(deadline, now, self.frame_interval));
             #[cfg(target_os = "macos")]
             {
                 self.refresh_served = self.refresh_due;
@@ -9935,15 +9878,12 @@ impl Host {
         };
         Some((now - phase, period))
     }
-<<<<<<< HEAD
     /// When this window's next frame is due, while input has it moving
     /// (`main_thread::frame_due`): a scroll, a fling, or within
     /// `INPUT_FULL_RATE` of any other input.
     #[cfg(target_os = "macos")]
     fn frame_due(&self, now: std::time::Instant) -> Option<std::time::Instant> {
-        let moving = self.scroll.active(now)
-            || self.touch.flinging()
-            || self.input_until.is_some_and(|until| now < until);
+        let moving = self.scroll_live(now) || self.input_until.is_some_and(|until| now < until);
         if !moving || !self.frames_presented() {
             return None;
         }
@@ -9962,8 +9902,7 @@ impl Host {
         let since = now.saturating_duration_since(last).as_secs_f64();
         let refreshes = (since / self.frame_interval.as_secs_f64()).floor() + 1.;
         Some(last + self.frame_interval.mul_f64(refreshes))
-||||||| d919995ea
-=======
+    }
     /// Whether a scroll is live in the window: a gesture, its momentum
     /// (macOS's coast), a touch's fling, or an active elastic/paging/reveal
     /// scroll animation.
@@ -10032,25 +9971,17 @@ impl Host {
         let heartbeat = *self.frame_heartbeat.get_or_insert(now);
         self.frame_deadline = watchdog_armed(self.frame_watchdog, self.frame_deadline, heartbeat);
         self.frame_watchdog = true;
->>>>>>> v0.4.1
     }
     /// Start, stop or schedule this window's frame source to match demand.
     fn sync_frames(&mut self) {
         let now = std::time::Instant::now();
-<<<<<<< HEAD
-        let scrolling = self.scroll.active(now) || self.touch.flinging() || self.touchpad_active();
+        let scrolling = self.scroll_live(now) || self.touchpad_active();
         let continuous = self.continuous();
-        let wanted =
-            (self.frames.wants_frame() || scrolling || continuous) && self.frames_presented();
-||||||| d919995ea
-        let scrolling = self.scroll.active(now) || self.touch.flinging();
-        let wanted = (self.frames.wants_frame() || scrolling) && self.frames_presented();
-=======
-        let scrolling = self.scroll_live(now);
-        let wanted =
-            (self.frames.wants_frame() || scrolling || self.context.ui.spare_work_wanted())
-                && self.frames_presented();
->>>>>>> v0.4.1
+        let wanted = (self.frames.wants_frame()
+            || scrolling
+            || continuous
+            || self.context.ui.spare_work_wanted())
+            && self.frames_presented();
         if !wanted {
             self.frame_heartbeat = None;
             self.frame_deadline = None;
@@ -10079,27 +10010,6 @@ impl Host {
         let presented = self.frames_presented();
         #[cfg(target_os = "macos")]
         if let Some(link) = &mut self.display_link {
-            // A scroll's frames start on the display's own refreshes: on a
-            // grid half a refresh off, most finish too late for the one they
-            // are for.
-            if wanted && scrolling {
-                self.exact_until = Some(now + EXACT_LINGER);
-            }
-            let exact = link.follow_exactly(
-                self.exact_until.is_some_and(|until| now < until)
-                    && presented
-                    && !continuous
-                    && zgx::switches::SCROLL_TIMER.on()
-                    && zgx::switches::EXACT_GRID.on(),
-            );
-            if exact && let Some((at, period)) = link.reported() {
-                self.frame_timer = self.frame_timer.realigned(at, period);
-                if self.frame_interval != period {
-                    self.frame_interval = period;
-                    self.context.ui.set_refresh_interval(period);
-                }
-                self.vsync_synced = Some(now);
-            }
             let refresh = 1. / self.frame_interval.as_secs_f64();
             let panel_max = link
                 .max_refresh_hz()
@@ -10112,30 +10022,6 @@ impl Host {
             let inputting = self.input_until.is_some_and(|until| now < until) || continuous;
             let rate = self
                 .frames
-<<<<<<< HEAD
-                .demanded_rate(refresh)
-                .filter(|rate| !scrolling && !inputting && *rate < refresh - 0.5);
-            // Keep sampling consecutive output times through a gesture:
-            // a ProMotion panel can report 60 Hz while delivering 120 Hz.
-            // Only a request for a lower rate hands off to the timer.
-            let animating = wanted && rate.is_none();
-            // Unlimited frames replace one another on the plain layer: the
-            // video layer would queue them, one a refresh.
-            let unlimited = self.context.frame_mode.get() == FrameMode::Unlimited;
-            self.link_paced = animating;
-||||||| d919995ea
-                .demanded_rate(refresh)
-                .filter(|rate| !scrolling && !inputting && *rate < refresh - 0.5);
-            // Animating at the display's rate, the link paces every frame:
-            // locked to the display, frames reach the window server one a
-            // refresh, where a timer's wake-ups wander by milliseconds and
-            // leave some refreshes without a new frame. Otherwise (slower
-            // updates, scrolling) a timer paces them on the grid the link last
-            // reported, and the link (a thread spinning to each refresh) runs
-            // again only to resync.
-            let animating = wanted && rate.is_none() && !scrolling;
-            self.link_paced = animating;
-=======
                 .demanded_rate(panel_max)
                 .filter(|rate| !scrolling && !inputting && *rate < panel_max - 0.5);
             // Animating at the display's rate, or scrolling into CAMetalLayer
@@ -10145,25 +10031,23 @@ impl Host {
             // no timer wander. Slower updates and tile-path scrolls use the
             // aligned timer instead.
             let full_rate = wanted && rate.is_none();
->>>>>>> v0.4.1
+            // Unlimited frames replace one another on the plain layer: the
+            // video layer would queue them, one a refresh.
+            let unlimited = self.context.frame_mode.get() == FrameMode::Unlimited;
             if let Some(renderer) = &mut self.renderer {
-<<<<<<< HEAD
-                renderer.set_full_rate(wanted && rate.is_none() && !unlimited);
-||||||| d919995ea
-                renderer.set_full_rate(wanted && rate.is_none());
-=======
-                renderer.set_full_rate(full_rate);
+                renderer.set_full_rate(full_rate && !unlimited);
                 renderer.set_scrolling(scrolling);
             }
             // Drawables are paced by the view's own link (`CADisplayLink`),
             // tiles by the display's (`CVDisplayLink`, see
             // `frame_source::display_link`). Check `wants_drawables()` too so
-            // the very first frame of a scroll starts on `CADisplayLink`.
+            // the very first frame of a scroll starts on `CADisplayLink`. A window
+            // drawing every refresh (`FrameMode`) keeps the link through scrolls.
             let drawables = self
                 .renderer
                 .as_ref()
                 .is_some_and(|renderer| renderer.drawables_showing() || renderer.wants_drawables());
-            let animating = full_rate && (!scrolling || drawables);
+            let animating = full_rate && (!scrolling || drawables || continuous);
             self.link_paced = animating;
             // A GPU view's plane keeps to the window's clock: on the view's
             // link, skipping a tick when its drawables waited, its frames
@@ -10172,9 +10056,27 @@ impl Host {
             // paced as well, but the window server's GPU rose from 1.9% to
             // 8.0%, near a composited view's 9.1%.
             link.set_view_clock(drawables);
-            if wanted && drawables {
-                link.set_preferred_rate(rate);
->>>>>>> v0.4.1
+            // A scroll's frames start on the display's own refreshes: on a
+            // grid half a refresh off, most finish too late for the one they
+            // are for. (Drawables' frames follow the view's own link.)
+            if wanted && scrolling {
+                self.exact_until = Some(now + EXACT_LINGER);
+            }
+            let exact = link.follow_exactly(
+                self.exact_until.is_some_and(|until| now < until)
+                    && presented
+                    && !continuous
+                    && !drawables
+                    && zgx::switches::SCROLL_TIMER.on()
+                    && zgx::switches::EXACT_GRID.on(),
+            );
+            if exact && let Some((at, period)) = link.reported() {
+                self.frame_timer = self.frame_timer.realigned(at, period);
+                if self.frame_interval != period {
+                    self.frame_interval = period;
+                    self.context.ui.set_refresh_interval(period);
+                }
+                self.vsync_synced = Some(now);
             }
             let synced = !animating && self.vsync_synced.is_some();
             let timed = wanted && synced;
@@ -10199,50 +10101,36 @@ impl Host {
                         // (whole refreshes apart, on the same ones), so the
                         // cadence holds as the link and the timer take turns.
                         let every = rate.map_or(1, |rate| zgx::frame::divisor(refresh, rate));
-<<<<<<< HEAD
                         // The last frame took until after the next refresh
                         // fell due: started now, one can still make it. Waiting
                         // for the one after would cost the scroll two.
                         let missed = self
                             .refresh_served
-                            .filter(|_| scrolling && every == 1 && zgx::switches::CATCH_UP.on())
+                            .filter(|_| {
+                                scrolling
+                                    && every == 1
+                                    // Such frames start late in their refresh by design (`LateSample`).
+                                    && !starts_late(self.frame_interval, scrolling)
+                                    && zgx::switches::CATCH_UP.on()
+                            })
                             .and_then(|served| {
                                 self.frame_timer.missed(served, now, self.frame_interval)
                             });
-                        self.frame_deadline = Some(missed.unwrap_or_else(|| {
+                        let next = missed.unwrap_or_else(|| {
                             self.frame_timer
                                 .next_deadline_every(now, self.frame_interval, every)
-                        }));
-||||||| d919995ea
-                        self.frame_deadline = Some(self.frame_timer.next_deadline_every(
-                            now,
-                            self.frame_interval,
-                            every,
-                        ));
-=======
-                        let next =
-                            self.frame_timer
-                                .next_deadline_every(now, self.frame_interval, every);
-                        self.frame_watchdog = false;
-                        self.frame_deadline = Some(if scrolling && every == 1 {
-                            self.late_sample.deadline(now, next, self.frame_interval)
-                        } else {
-                            next
                         });
->>>>>>> v0.4.1
+                        self.frame_watchdog = false;
+                        self.frame_deadline = Some(match missed {
+                            Some(_) => next,
+                            None if scrolling && every == 1 => {
+                                self.late_sample.deadline(now, next, self.frame_interval)
+                            }
+                            None => next,
+                        });
                     }
                 } else {
-<<<<<<< HEAD
-                    let heartbeat = *self.frame_heartbeat.get_or_insert(now);
-                    self.frame_deadline = Some(heartbeat + crate::frame_source::WATCHDOG);
-||||||| d919995ea
-                    link.set_preferred_rate(rate);
-                    let heartbeat = *self.frame_heartbeat.get_or_insert(now);
-                    self.frame_deadline = Some(heartbeat + crate::frame_source::WATCHDOG);
-=======
-                    link.set_preferred_rate(rate);
                     self.arm_watchdog(now);
->>>>>>> v0.4.1
                 }
             }
             return;
