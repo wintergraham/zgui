@@ -210,7 +210,6 @@ impl Clipboard {
 
     pub(crate) fn get_text(&mut self) -> Result<String> {
         match &mut self.backend {
-<<<<<<< HEAD
             Backend::Native(clipboard) => {
                 #[cfg(target_os = "linux")]
                 if let Some(local) = local(Selection::Clipboard) {
@@ -221,14 +220,9 @@ impl Clipboard {
                 }
                 Ok(clipboard.get_text()?)
             }
-||||||| d919995ea
-            Backend::Native(clipboard) => Ok(clipboard.get_text()?),
-=======
-            Backend::Native(clipboard) => Ok(clipboard.get_text()?),
             Backend::Memory(memory) => memory
                 .with(|held| held.text.clone())
                 .ok_or_else(|| "the clipboard holds no text".into()),
->>>>>>> v0.4.1
             #[cfg(target_os = "linux")]
             Backend::Wayland(clipboard) => Ok(clipboard.load(false)?),
         }

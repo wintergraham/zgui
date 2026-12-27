@@ -133,7 +133,9 @@ fn localized_with_app(english: &str) -> Option<String> {
 }
 #[cfg(target_os = "macos")]
 fn localized_some(english: &str) -> Option<String> {
-    LOCALIZER.with_borrow(|l| l.clone()).and_then(|l| l(english))
+    LOCALIZER
+        .with_borrow(|l| l.clone())
+        .and_then(|l| l(english))
 }
 impl AppMenu {
     /// The title of the app's own items in macOS's application menu
@@ -552,8 +554,11 @@ fn entries(
                     .disabled(!enabled)
                     .on_click(move || dispatch(action.clone()))
             }
-            AppMenuEntry::Submenu(menu) => compose::submenu(localized(&menu.label), cx.state(false))
-                .children(self::entries(cx, menu.entries, dispatch.clone())),
+            AppMenuEntry::Submenu(menu) => compose::submenu(
+                localized(&menu.label),
+                cx.state(false),
+            )
+            .children(self::entries(cx, menu.entries, dispatch.clone())),
             // As zgx's separator draws one, in the theme's divider colour.
             AppMenuEntry::Separator => compose::row()
                 .h(1.)

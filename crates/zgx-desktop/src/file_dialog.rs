@@ -144,16 +144,8 @@ pub struct FileDialogs {
     cancellations: Rc<RefCell<Vec<Weak<Cancel>>>>,
 }
 impl FileDialogs {
-<<<<<<< HEAD
-    /// The window they belong to, while it is open.
-    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
-||||||| d919995ea
-    /// The window they belong to, while it is open.
-    #[cfg(target_os = "macos")]
-=======
     /// The window they belong to, while it is open: dialogs' parent, and
     /// what a notification's click brings forward.
->>>>>>> v0.4.1
     pub(crate) fn window(&self) -> Option<std::sync::Arc<Window>> {
         self.native.borrow().as_ref()?.upgrade()
     }

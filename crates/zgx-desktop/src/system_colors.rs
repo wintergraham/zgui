@@ -388,7 +388,6 @@ fn preference_tokens(preferences: SystemPreferences) -> Vec<(TokenId, TokenInput
     tokens
 }
 
-<<<<<<< HEAD
 /// The app's interface language's way, over the system's (`set_layout_direction`): 0 the system's, 1 left to right,
 /// 2 right to left.
 static APP_DIRECTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -407,8 +406,8 @@ pub fn set_layout_direction(rtl: Option<bool>) {
         std::sync::atomic::Ordering::Relaxed,
     );
     zgx::scene::set_mirror_physical(rtl == Some(true));
-||||||| d919995ea
-=======
+}
+
 /// What transparency turned off makes of the themes' tokens: glass opaque,
 /// unblurred. An app's theme that sets them keeps its own.
 #[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
@@ -469,7 +468,6 @@ pub(crate) fn preferred_languages() -> Vec<String> {
             .map(String::from_utf16_lossy)
             .collect()
     }
->>>>>>> v0.4.1
 }
 
 /// The way the user's language runs (`ZGX_DIRECTION=rtl` or `ltr`
