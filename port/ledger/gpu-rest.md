@@ -139,8 +139,8 @@ Checked by hand, since no compiler does: each shader struct against the Rust tha
 ## 5. Unsure
 
 - `tests/pixels.rs`, `tests/canvas.rs`: the restated image and canvas expectations come from reading upstream's cache, not from a run.
-- `tests/emoji.rs`, `tests/cjk_fallback.rs`: written for our shaping, never run against upstream's. A failure may be the test's.
-- `vendor/cosmic-text/src/font/fallback/mod.rs`: on macOS Core Text chooses per character before the line's CJK face does, so a Chinese title with kana in it may still mix two faces.
+- `tests/emoji.rs`, `tests/cjk_fallback.rs`: written for our shaping, never run against upstream's. A failure may be the test's. **Both pass on macOS.**
+- `vendor/cosmic-text/src/font/fallback/mod.rs`: on macOS Core Text chooses per character before the line's CJK face does, so a Chinese title with kana in it may still mix two faces. **Answered: it could; one face is chosen for the line now (compile.md, section 1).**
 - `vendor/cosmic-text/src/font/fallback/windows.rs`: upstream's tests of Chrome's per-script faces may expect another face than our one per line.
 - `vendor/cosmic-text/src/font/system.rs:735`, `sync_locale`: runs when a fallback is looked for, so text in ASCII alone doesn't. Harmless as far as I can see.
 - `vendor/cosmic-text/check/src/main.rs`: it compares with stock cosmic-text, and will list our intended differences for Han text.
