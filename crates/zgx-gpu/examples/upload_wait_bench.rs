@@ -4,7 +4,8 @@
 //! drawn again every frame. A burst is 6 frames, then a rest in which the GPU
 //! catches up. The upload ring has four buffers, so the fifth frame of a burst
 //! finds them all in flight: it should wait for the first frame, not for all
-//! four. About 25 seconds.
+//! four. A frame alone after such a rest is timed too: a GPU that rested runs
+//! slower at first, and the first frame of a burst with it. About 30 seconds.
 //!
 //! Run (macOS): cargo run --release -p zgx-gpu --example upload_wait_bench
 //! [bursts] [layers] (120, and measured; give the count one run printed to
@@ -90,6 +91,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         frame(&mut gpu)?;
         gpu.debug_finish();
     }
+    let mut rested = Vec::new();
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        frame(&mut gpu)?;
+        gpu.debug_finish();
+        rested.push(started.elapsed().as_secs_f64() * 1e3);
+    }
+    std::thread::sleep(Duration::from_millis(100));
     let metal = gpu.debug_metal_frames();
     let mut frames = Vec::new();
     let mut totals = Vec::new();
@@ -119,6 +129,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         values[((values.len() - 1) as f64 * q).round() as usize]
     };
     println!("{layers} layers, {alone:.1} ms a frame waited for; {bursts} bursts of {BURST}");
+    println!(
+        "a frame waited for after a rest: median {:.2} ms, p95 {:.2} ms",
+        at(&mut rested, 0.5),
+        at(&mut rested, 0.95)
+    );
     let over = frames.iter().filter(|took| **took > 2. * alone).count();
     println!(
         "render: median {:.2} ms, p95 {:.2} ms, max {:.2} ms; {over} of {} frames over two GPU frames",

@@ -1,13 +1,15 @@
 //! What a step of a window's zoom costs the CPU: a sidebar of rows beside a
-//! page of wrapping text, zoomed as a browser's page zoom is. Each step's
+//! page of wrapping text scrolled part way (a zoom then keeps what is in view
+//! in place, which lays out at once), zoomed as a browser's is. Each step's
 //! phases are summed until the window rests again (instructions, and time),
 //! and reported apart for scales not shown before and for scales come back to
 //! (in, in, out, out, out, in, over and over). About 45 seconds.
 //!
 //! Run: cargo run --release -p zgx-desktop --example zoom_bench [new] [back]
-//! (steps to a new scale, 40, and back to one, 72). Its window must stay in
-//! view: a covered one draws nothing. It uses only what 0.1.3 had too, so the
-//! file builds there as it is.
+//! [boxes] (steps to a new scale, 40, and back to one, 72; `boxes` draws a box
+//! for each text, so what is left of a step isn't text's). Its window must
+//! stay in view: a covered one draws nothing. It uses only what 0.1.3 had too,
+//! so the file builds there as it is.
 use std::time::Duration;
 use zgx::{compose::prelude::*, profile};
 use zgx_desktop::{Application, WindowOptions};
@@ -18,7 +20,21 @@ type Step = Vec<(&'static str, f64, f64)>;
 /// Long enough for a step's frames, short of the window's rest.
 const SETTLE: Duration = Duration::from_millis(350);
 
-fn sidebar() -> View {
+/// A text, or with `boxes` a box about as large.
+fn words(words: String, size: f32, wrap: bool, boxes: bool) -> View {
+    if boxes {
+        let lines = if wrap { 2. } else { 1. };
+        return div()
+            .w(120.)
+            .h(size * 1.3 * lines)
+            .shrink_0()
+            .bg(rgb(0x3a4252));
+    }
+    let text = text(words).text_size(size);
+    if wrap { text.text_wrap(true) } else { text }
+}
+
+fn sidebar(boxes: bool) -> View {
     column()
         .w(240.)
         .h_full()
@@ -36,11 +52,16 @@ fn sidebar() -> View {
                 .items_center()
                 .rounded(6.)
                 .child(div().w(14.).h(14.).rounded(4.).bg(rgb(0x4a90e2)))
-                .child(text(format!("Tab {i}: a page's title, number {}", i * 37)).text_size(13.))
+                .child(words(
+                    format!("Tab {i}: a page's title, number {}", i * 37),
+                    13.,
+                    false,
+                    boxes,
+                ))
         }))
 }
 
-fn page() -> View {
+fn page(boxes: bool) -> View {
     column()
         .w_full()
         .p(24.)
@@ -49,18 +70,19 @@ fn page() -> View {
             column()
                 .w_full()
                 .gap(4.)
-                .child(text(format!("Section {i}")).text_size(17.))
-                .child(
-                    text(format!(
+                .child(words(format!("Section {i}"), 17., false, boxes))
+                .child(words(
+                    format!(
                         "Paragraph {i} says {} things in words that wrap at the page's width, \
                      {} of them over again, and ends on line {}.",
                         i * 7,
                         i * 3 + 1,
                         i * 11
-                    ))
-                    .text_size(14.)
-                    .text_wrap(true),
-                )
+                    ),
+                    14.,
+                    true,
+                    boxes,
+                ))
         }))
 }
 
@@ -114,6 +136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let new: usize = args.next().map_or(40, |v| v.parse().expect("new scales"));
     let back: usize = args.next().map_or(72, |v| v.parse().expect("steps back"));
+    let boxes = args.next().is_some_and(|v| v == "boxes");
     Application::new()
         .window(WindowOptions {
             title: "zgx zoom bench".into(),
@@ -129,8 +152,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .h_full()
                     .bg(rgb(0x14181f))
                     .text_color(rgb(0xe8e8f0))
-                    .child(sidebar())
-                    .child(scroll(offset).grow().min_w(0.).h_full().child(page())),
+                    .child(sidebar(boxes))
+                    .child(
+                        scroll(offset.clone())
+                            .grow()
+                            .min_w(0.)
+                            .h_full()
+                            .child(page(boxes)),
+                    ),
             );
             let ui = cx.ui.downgrade();
             cx.tasks.spawn(async move {
@@ -140,6 +169,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
                 zgx::timer::sleep(Duration::from_millis(1500)).await;
+                // Laid out by now, so there is this far to scroll.
+                offset.set(900.);
                 zoom(1.);
                 zgx::timer::sleep(Duration::from_millis(1000)).await;
                 let mut first: Vec<Step> = Vec::new();
