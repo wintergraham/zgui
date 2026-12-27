@@ -34,16 +34,12 @@ mod image_cache;
 mod image_on_demand;
 #[path = "../image_updates.rs"]
 mod image_updates;
-<<<<<<< HEAD
 #[path = "../moving_layers.rs"]
 mod moving_layers;
 #[path = "../progressive_blur.rs"]
 mod progressive_blur;
-||||||| d919995ea
-=======
 #[path = "../reactive_outline_width.rs"]
 mod reactive_outline_width;
->>>>>>> v0.4.1
 #[path = "../repaints.rs"]
 mod repaints;
 #[path = "../rounded_clip.rs"]

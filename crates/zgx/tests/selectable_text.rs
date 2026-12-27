@@ -1747,7 +1747,6 @@ fn a_selection_drags_into_a_field_and_a_press_on_it_let_go_clicks() {
     assert_eq!(ui.selected_text(), "", "a click collapses it");
 }
 
-<<<<<<< HEAD
 #[test]
 fn a_press_on_a_control_ends_with_its_release_wherever_the_control_went() {
     // A control in the text (an expand toggle) taken away during its press,
@@ -2051,10 +2050,13 @@ fn text_sliding_under_a_resting_press_is_not_dragged_over() {
     move_to(&mut ui, 30., 50.);
     release(&mut ui, 30., 50.);
     assert_eq!(ui.selected_text(), " step\nSecon");
-    // Text that stays where it is selects from the first character crossed.
+    // Text that stays where it is selects from the character pressed, once
+    // the pointer is out of the press's slop.
     press(&mut ui, 18., 70., false);
     move_to(&mut ui, 21.5, 70.);
-    release(&mut ui, 21.5, 70.);
+    assert_eq!(ui.selected_text(), "");
+    move_to(&mut ui, 22.5, 70.);
+    release(&mut ui, 22.5, 70.);
     assert_eq!(ui.selected_text(), "r");
 }
 
@@ -2142,8 +2144,8 @@ fn text_arriving_over_a_resting_press_is_not_dragged_over() {
     move_to(&mut ui, 30.5, 10.);
     release(&mut ui, 30.5, 10.);
     assert_eq!(ui.selected_text(), "");
-||||||| d919995ea
-=======
+}
+
 /// Extending past a zoomed scroll view's edge with the keyboard scrolls it
 /// just enough to show the focus, in its own points, as unzoomed.
 #[test]
@@ -2845,5 +2847,4 @@ fn selected_text_and_html_ignore_stale_nodes_before_sync() {
         scene.document_order(middle, live),
         scene.document_order(live, middle).reverse()
     );
->>>>>>> v0.4.1
 }

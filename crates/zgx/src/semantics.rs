@@ -378,11 +378,8 @@ pub struct Semantics {
     /// The text node showing a field's text (`set_text_node`), whose lines
     /// assistive technology is given the geometry of: few nodes have one.
     text_nodes: HashMap<NodeId, NodeId>,
-<<<<<<< HEAD
     /// Nodes whose label waits for their content (`defer_name`).
     names_due: Vec<NodeId>,
-||||||| d919995ea
-=======
     /// A field's text shown a line at a time (`set_text_lines`): where each
     /// shown line starts in it, and the node showing it.
     text_lines: HashMap<NodeId, Vec<(usize, NodeId)>>,
@@ -400,7 +397,6 @@ pub struct Semantics {
 struct Controls {
     ids: Box<[String]>,
     registry: std::rc::Rc<std::cell::RefCell<HashMap<String, Vec<NodeId>>>>,
->>>>>>> v0.4.1
 }
 impl Default for Semantics {
     fn default() -> Self {
@@ -419,14 +415,10 @@ impl Default for Semantics {
             long: HashMap::new(),
             errors: HashMap::new(),
             text_nodes: HashMap::new(),
-<<<<<<< HEAD
-            names_due: Vec::new(),
-||||||| d919995ea
-=======
             text_lines: HashMap::new(),
             labelled_by: HashMap::new(),
             controls: HashMap::new(),
->>>>>>> v0.4.1
+            names_due: Vec::new(),
         }
     }
 }

@@ -2924,19 +2924,16 @@ pub trait Styled: Sized {
         self.styles_mut().fields_mut(bit::BLUR).overflow_mut().blur = Some(value).into();
         self
     }
-<<<<<<< HEAD
     /// Directional or per-side progressive ramp for `blur` (`BlurFade::from_top()`,
     /// `BlurFade::from_bottom().to(96.)`, `BlurFade::sides(t, r, b, l)`).
     fn blur_fade(mut self, value: crate::scene::BlurFade) -> Self {
         self.styles_mut().rare_mut().blur_fade = Some(value);
         self
-||||||| d919995ea
-=======
+    }
     /// Backdrop blur (CSS `backdrop-filter: blur()`), by its clear name: what
     /// lies behind blurs, not the node (`filter_blur`). `blur` is this too.
     fn backdrop_blur(self, value: impl Into<crate::theme::Themed<f32>>) -> Self {
         self.blur(value)
->>>>>>> v0.4.1
     }
     /// Content blur (CSS `filter: blur()`): the node and its subtree blur by
     /// this sigma in logical pixels, spreading past its bounds, under its

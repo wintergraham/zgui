@@ -39,22 +39,15 @@ pub mod frame;
 #[doc(hidden)]
 pub mod frame_hold;
 pub mod idle;
-pub mod profile;
-<<<<<<< HEAD
 pub mod process;
-||||||| d919995ea
-=======
+pub mod profile;
 pub mod spare;
->>>>>>> v0.4.1
 pub mod switches;
 #[cfg(feature = "trace")]
 pub mod trace;
 
 pub mod caret_blink;
-<<<<<<< HEAD
 pub(crate) mod caret_glide;
-||||||| d919995ea
-=======
 pub mod clock;
 pub(crate) mod drag_scroll;
 pub(crate) mod editor_atom_clipboard;
@@ -63,7 +56,6 @@ pub(crate) mod editor_atom_style;
 pub(crate) mod editor_autocorrect;
 pub(crate) mod editor_edge;
 pub(crate) mod editor_gap;
->>>>>>> v0.4.1
 pub(crate) mod editor_lines;
 pub(crate) mod editor_menu;
 pub(crate) mod editor_spell;

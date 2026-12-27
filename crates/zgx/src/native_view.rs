@@ -1227,38 +1227,13 @@ impl PlaneSplit {
             return PointerRoute::Ui;
         }
         let root = scene.root();
-<<<<<<< HEAD
-        for hit in scene.hit_test_all(x, y) {
+        'hits: for hit in scene.hit_test_all(x, y) {
+            // (First: it says whether the input state can be read at all.)
             match input.try_receives_pointer(scene, hit) {
                 None => return PointerRoute::Ui,
                 Some(false) => continue,
                 Some(true) => {}
             }
-            match self.passes_pointer(scene, input, hit) {
-                None => return PointerRoute::Ui,
-                Some(true) => continue,
-                Some(false) => {}
-||||||| d919995ea
-        'hits: for hit in scene.hit_test_all(x, y) {
-            // Content the pointer passes through (`pointer_events = "none"`,
-            // up to the first node with listeners) is not there for input,
-            // even painted over the native view.
-            let mut node = Some(hit);
-            while let Some(id) = node {
-                match input.try_options(id) {
-                    None => return PointerRoute::Ui,
-                    Some(Some(options)) if options.pass_through => continue 'hits,
-                    _ => {}
-                }
-                if id == root || self.native_nodes.contains(&id) {
-                    break;
-                }
-                match input.try_has_listeners(id) {
-                    Some(false) => node = scene.parent(id),
-                    _ => break,
-                }
-=======
-        'hits: for hit in scene.hit_test_all(x, y) {
             if input.boxless(scene, hit) {
                 continue;
             }
@@ -1279,7 +1254,6 @@ impl PlaneSplit {
                     Some(false) => node = scene.parent(id),
                     _ => break,
                 }
->>>>>>> v0.4.1
             }
             if self.overlay.contains_key(&hit) {
                 return PointerRoute::Ui;
@@ -1310,7 +1284,6 @@ impl PlaneSplit {
         }
         PointerRoute::Ui
     }
-<<<<<<< HEAD
     /// Whether the pointer passes through `node`: content set to let it by
     /// (`pointer_events = "none"`), up to the first node with listeners, is
     /// not there for input, even painted over a native view. `None` while zgx
@@ -1321,12 +1294,17 @@ impl PlaneSplit {
         input: &InputDispatcher,
         node: NodeId,
     ) -> Option<bool> {
+        // (Answers `None` first where the input state can't be read.)
+        input.try_options(node)?;
+        if input.boxless(scene, node) {
+            return Some(true);
+        }
         let root = scene.root();
         let mut at = Some(node);
         while let Some(id) = at {
             match input.try_options(id) {
                 None => return None,
-                Some(Some(options)) if options.passes(scene, id) => return Some(true),
+                Some(Some(options)) if input.passes(scene, id, &options) => return Some(true),
                 _ => {}
             }
             if id == root || self.native_nodes.contains(&id) {
@@ -1361,8 +1339,8 @@ impl PlaneSplit {
             }
         }
         None
-||||||| d919995ea
-=======
+    }
+
     /// `route`, and why ([`RouteWhy`]): the same walk, saying which step
     /// decided, for diagnostics (`zgx inspect route`). Apart from `route`,
     /// which hit testing calls on every pointer event.
@@ -1378,6 +1356,11 @@ impl PlaneSplit {
         }
         let root = scene.root();
         'hits: for hit in scene.hit_test_all(x, y) {
+            match input.try_receives_pointer(scene, hit) {
+                None => return (PointerRoute::Ui, RouteWhy::Busy),
+                Some(false) => continue,
+                Some(true) => {}
+            }
             if input.boxless(scene, hit) {
                 continue;
             }
@@ -1462,6 +1445,5 @@ mod corner_fit_tests {
         assert!((b - 400. / 11.).abs() < 1e-4, "{b}");
         // Nothing overflows: as given, held to half.
         assert_eq!(radii([8., 2., 30., 0.], 100., 40.), [8., 2., 20., 0.]);
->>>>>>> v0.4.1
     }
 }

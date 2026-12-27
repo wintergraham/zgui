@@ -172,9 +172,8 @@ pub(crate) fn register(
     shown
 }
 
-<<<<<<< HEAD
 /// `root`'s scroll view's stretch, followed into `out` (`View::report_stretch`).
-pub(crate) fn report(ui: &mut Ui, root: NodeId, out: Signal<f32>) {
+pub(crate) fn report_stretch(ui: &mut Ui, root: NodeId, out: Signal<f32>) {
     let shown = ui
         .elastic_state()
         .borrow()
@@ -192,8 +191,8 @@ pub(crate) fn report(ui: &mut Ui, root: NodeId, out: Signal<f32>) {
             out.set(now);
         }
     });
-||||||| d919995ea
-=======
+}
+
 /// `view` is stretched (or springing back): kept with the others.
 fn keep_moving(ui: &Ui, view: &Rc<Elastic>) {
     let mut state = ui.elastic_state().borrow_mut();
@@ -233,7 +232,6 @@ pub(crate) fn report(ui: &Ui, id: NodeId) -> Option<(f32, f32, f32)> {
                 view.shown.with_untracked(|s| *s),
             )
         })
->>>>>>> v0.4.1
 }
 
 fn active(ui: &Ui) -> Option<Rc<Elastic>> {

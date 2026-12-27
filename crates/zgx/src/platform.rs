@@ -283,7 +283,6 @@ pub trait Platform {
         let _ = image;
         Box::pin(async { false })
     }
-<<<<<<< HEAD
     /// The window as the user sees it now, native views (web pages, video)
     /// included: the window server's composite of it, as straight RGBA in
     /// device pixels covering the content view, read off the UI thread.
@@ -291,8 +290,7 @@ pub trait Platform {
     /// over a change (a theme swept off). None takes none.
     fn window_snapshot(&self) -> Pending<Option<crate::image::ImageData>> {
         Box::pin(async { None })
-||||||| d919995ea
-=======
+    }
     /// Put `png` (an encoded PNG) on the clipboard as the platform's image
     /// beside `text`, its `html` where given and `types` (as
     /// `set_clipboard_typed`'s), all in one change of the clipboard: a copy
@@ -312,7 +310,6 @@ pub trait Platform {
         let _ = png;
         let took = self.set_clipboard_typed(text, html, types);
         Box::pin(async move { took })
->>>>>>> v0.4.1
     }
     /// The files the user picks to open: none if they cancel.
     fn open_files(&self, picker: FilePicker) -> Pending<Result<Vec<PathBuf>, String>>;
