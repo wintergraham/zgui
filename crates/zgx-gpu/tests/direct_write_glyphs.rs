@@ -6,7 +6,9 @@
 //! Chrome's is), and text's glyphs (`text::glyph_image`) are
 //! DirectWrite's, or light-hinted ones for a font with no hinting of its
 //! own, given Chrome's contrast for their colour.
-use cosmic_text::{CacheKey, CacheKeyFlags, FontSystem, SwashCache, SwashImage, fontdb};
+use cosmic_text::{
+    CacheKey, CacheKeyFlags, FontSystem, SubpixelBin, SwashCache, SwashImage, fontdb,
+};
 use zgx_gpu::text::ChromeText;
 
 const DEJAVU: &[u8] = include_bytes!("../../../comparisons/fonts/DejaVuSans.ttf");
@@ -109,6 +111,18 @@ fn texts_glyphs_are_direct_writes() {
 #[test]
 fn an_unhinted_fonts_glyphs_are_light_hinted() {
     texts_glyphs(GEIST, |swash, fonts, key| {
+        let along = CacheKey {
+            x_bin: SubpixelBin::One,
+            ..key
+        };
+        let mut direct_write =
+            |key| zgx_gpu::direct_write_glyph(fonts, key).expect("DirectWrite draws it");
+        let (still, along) = (direct_write(key), direct_write(along));
+        let (_, _, shift) = compare(&still, &along);
+        assert!(
+            (shift - 0.25).abs() < 0.1,
+            "{key:?}: a quarter pixel along moved its ink {shift:.2} px"
+        );
         swash.light_hinted(fonts, key).expect("light-hinted")
     });
 }
@@ -128,23 +142,21 @@ fn texts_glyphs(
     let black = zgx_gpu::text::smoothing(zgx::scene::Color(0, 0, 0, 255));
     for size in [12., 13., 26.] {
         for c in "Retained views hold".chars().filter(|c| *c != ' ') {
-            let key = |x: f32| {
-                CacheKey::new(
-                    id,
-                    charmap.map(c),
-                    size,
-                    (x, 0.),
-                    fontdb::Weight::NORMAL,
-                    0,
-                    CacheKeyFlags::empty(),
-                )
-                .0
-            };
+            let key = CacheKey::new(
+                id,
+                charmap.map(c),
+                size,
+                (0., 0.),
+                fontdb::Weight::NORMAL,
+                0,
+                CacheKeyFlags::empty(),
+            )
+            .0;
             let what = format!("{c:?} at {size} px");
-            let theirs = drawn(&mut swash, &mut fonts, key(0.));
+            let theirs = drawn(&mut swash, &mut fonts, key);
             let at = |p: cosmic_text::Placement| (p.left, p.top, p.width, p.height);
             for level in [black, white] {
-                let ours = zgx_gpu::text::smoothed(key(0.), level);
+                let ours = zgx_gpu::text::smoothed(key, level);
                 let ours = zgx_gpu::text::glyph_image(&mut swash, &mut fonts, ours).expect("drawn");
                 let contrasted: Vec<u8> = (theirs.data.iter())
                     .map(|&a| zgx_gpu::text::chrome_contrast(a, level, ChromeText::Windows))
@@ -155,14 +167,6 @@ fn texts_glyphs(
                     "{what} at level {level}"
                 );
             }
-            let mut direct_write =
-                |x| zgx_gpu::direct_write_glyph(&mut fonts, key(x)).expect("DirectWrite draws it");
-            let (still, along) = (direct_write(0.), direct_write(0.25));
-            let (_, _, shift) = compare(&still, &along);
-            assert!(
-                (shift - 0.25).abs() < 0.1,
-                "{what}: a quarter pixel along moved its ink {shift:.2} px"
-            );
         }
     }
 }
