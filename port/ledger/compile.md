@@ -114,6 +114,26 @@ Popup windows host no native views of their own. Windows' child windows (`child.
 
 Seen while there, **not changed, by reading**: on X11, one window at two nodes stays unmapped when the node registered first shows again (both parents). With one page at two nodes that are both hidden, the one registered last has it, so it may change clips within its window.
 
+## 2e. Emoji: glyph cells and widths
+
+`port/compare`, 5d43e7f4c: five commits on fde5bf52e, merged here. The first two faults were found in the ported Ask's composer; the others by looking for the same mistakes nearby. The panic came of the join: sharing a colour glyph's cell across offsets is ours, giving cells back one at a time is v0.4.1's. The last three are v0.4.1's own.
+
+| Fault | Cause | Fix |
+| --- | --- | --- |
+| A panic in `shelves.rs` while text with emoji changes | A colour glyph's cell is listed under each subpixel offset it was met at, and was given back once for each | Cells are held, counted and given back by where they lie (`free_glyphs`) |
+| An emoji drawn up to three quarters of a pixel off (macOS) | Core Text draws an emoji at its offset, so the shared cell showed the one met first | No sharing on macOS; Windows and Linux share as before |
+| A field's caret, clicks and selection too far right after emoji at 1.5x and 2x (macOS) | `editor_font` left `FontStyle::device_scale` at 1x, where an emoji under 25 device pixels is set wider | It takes the field's scale |
+| A sharp shadow beside a blurred one shows other glyphs | Its kept quads (`BlurredText::phased`) read cells that had been given back | `free_glyphs` clears them, so they are placed again |
+| A canvas's centred or end-anchored label with emoji lies off its anchor at 1.5x and 2x (macOS), and `measure_text` in a drawing is too wide | Measured at 1x, drawn at the scene's scale | `Scene::measure_text_on_device`. A canvas that pans and zooms sets its text once, in points, and measures so still |
+
+Looked at and right: the caches of SVGs, icons, texts and editor layouts, blurred glyphs' cells, and a window moving between scales.
+
+Seen there, **not changed**:
+- An anchored canvas label isn't placed again when only the window's scale changes, until the canvas redraws.
+- Text drawn into a canvas's raster is spaced as at 1x.
+- `device_text.rs` drops the entries of transformed glyphs past 1,024 matrices without giving their cells back, so they stay taken until the atlas starts again.
+- `ui.measure_text` in scripts measures at 1x. Ask doesn't call it.
+
 ## 3. Tests changed
 
 - `types/zgx.d.luau` is written again from its source: `Props_keep_focus`, `Props_secondary_passes` and `Props_inert` are defined, and every type, field and function of v0.4.1's file is there.
@@ -138,6 +158,7 @@ Seen while there, **not changed, by reading**: on X11, one window at two nodes s
 - One duplicate removed (section 1).
 - From 53700b4ec, as they were: zgx `tests/drag_drop.rs` `a_drag_outlives_the_keyboard_moving_within_its_window`, and zgx-gpu `tests/present_altered.rs`, **not run**: it needs Windows with a desktop.
 - New for 2d: zgx `tests/native_views.rs` `a_view_that_does_not_paint_keeps_its_mount`, and zgx-desktop `tests/native_mounts.rs` (macOS), with AppKit's own views: six ways of not painting, from the start and later, keep one superview and join the window once; a view at two nodes shows at the one that shows; a window whose only view is hidden mounts it, and lets go of it. With ac36e0044's filter put back in the macOS host, it fails at its first step. `a_page_registered_twice_is_shown_by_the_node_that_shows` also checks there is one mount.
+- New for 2e: zgx-gpu `src/emoji_tests.rs` edits lines of repeated and mixed emoji for 480 steps at 1x and 2x, moving between them, past what the atlas holds. With the old cells it panics as Ask did (`shelves.rs:213`, index 11 of 11). Its `field_places` (macOS) compares a field's caret, clicks and selection with the drawn glyphs at 1x, 1.5x and 2x, for emoji, skin tones and joiners, CJK and mixed lines, in one line, wrapped, and shown by lines. Also `shared_colour_cells_tests`, `tests/emoji_device_size.rs`, and two in `tests/canvas_text.rs`. **Sharing on Windows and Linux ran only as the old code on macOS, not there.**
 
 ## 4. Open
 
@@ -173,14 +194,14 @@ It can't see types: a method called on the wrong type when another type has one 
 
 ## 6. What ran
 
-The six crates marked * ran at 01177ec06, with sections 2c and 2d in. The others ran at ac36e0044, whose code they still are.
+zgx, zgx-gpu, zgx-text, zgx-desktop, zgx-run and zgx-script (marked *) ran at 28b73c247, with sections 2c to 2e in. The others ran at ac36e0044, whose code they still are.
 
 | Crate, on macOS | Passed | Failed | Ignored |
 | --- | --- | --- | --- |
 | zgx * | 2,234 | 0 | 2 |
 | zgx-script, all features * | 1,921 | 0 | 11 |
 | zgx-script's native and module tests | 57 | 0 | 0 |
-| zgx-gpu, default features, on the GPU * | 914 | 0 | 3 |
+| zgx-gpu, default features, on the GPU * | 925 | 0 | 3 |
 | zgx-gpu, no features | 863 | 13 | 3 |
 | zgx-text * | 132 | 0 | 0 |
 | zgx-components | 44 | 0 | 0 |
@@ -200,7 +221,7 @@ The six crates marked * ran at 01177ec06, with sections 2c and 2d in. The others
 
 The 13 draw PNG and SVG pictures, which zgx-gpu without features doesn't read. They don't ask for the features, in v0.4.1 either.
 
-Checked, not run (`cargo check`, all without errors; Windows' and Linux's workspace and `d3d11` again at 01177ec06, the rest at ac36e0044):
+Checked, not run (`cargo check`, all without errors; Windows' and Linux's workspace and `d3d11` again at 28b73c247, the rest at ac36e0044):
 
 | | macOS | Windows (x86_64, MSVC) | Linux (x86_64, GNU) |
 | --- | --- | --- | --- |
