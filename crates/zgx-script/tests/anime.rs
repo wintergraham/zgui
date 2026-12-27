@@ -969,7 +969,7 @@ fn an_animation_begun_while_a_timer_waits_starts_at_its_start() {
             ui.show(function() return done:get() end, ui.div { id = "done", w = 1, h = 1 }),
         }"##,
     );
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    h.skip_frames(15);
     h.click("go");
     h.settle();
     h.frame();
@@ -979,7 +979,10 @@ fn an_animation_begun_while_a_timer_waits_starts_at_its_start() {
     assert!(mid > 30. && mid < 70., "halfway there, at {mid}");
     h.run_ms(100.);
     close(h.x("box"), 100., "arrives");
-    assert!(h.wait_until(|h| h.find("done").is_some()), "the timer still completes");
+    assert!(
+        h.wait_until(|h| h.find("done").is_some()),
+        "the timer still completes"
+    );
 }
 
 #[test]
@@ -1323,8 +1326,8 @@ fn a_loop_no_one_can_see_waits_until_it_shows() {
     assert_eq!(h.x("spin"), x, "unseen, it stands still");
     assert_eq!(
         h.clock.demanded_rate(120.),
-        Some(4.),
-        "and the engine only looks now and then"
+        None,
+        "and the engine asks for no frame"
     );
     h.click("b");
     h.run_ms(300.);
@@ -1333,7 +1336,6 @@ fn a_loop_no_one_can_see_waits_until_it_shows() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn a_loop_on_a_hidden_element_waits_until_it_shows() {
     // A fill's clock mounted inside a `hidden` branch: its parent shows,
     // but nothing of it does, so the loop waits too — for every key, since
@@ -1352,8 +1354,8 @@ fn a_loop_on_a_hidden_element_waits_until_it_shows() {
     assert_eq!(h.x("spin"), 0., "hidden, it stands still");
     assert_eq!(
         h.clock.demanded_rate(120.),
-        Some(4.),
-        "and the engine only looks now and then"
+        None,
+        "and the engine asks for no frame"
     );
     assert!(h.host.run_command("show"));
     h.run_ms(300.);
@@ -1382,15 +1384,24 @@ fn a_paint_only_loop_on_a_box_nothing_shows_waits() {
     );
     h.frame();
     h.run_ms(300.);
-    assert_eq!(h.blur("shader"), 0., "drawn nowhere, its clock stands still");
+    assert_eq!(
+        h.blur("shader"),
+        0.,
+        "drawn nowhere, its clock stands still"
+    );
     let x = h.x("mover");
     assert_ne!(x, 0., "a track that may show it keeps running: {x}");
     assert_eq!(h.clock.demanded_rate(120.), Some(30.));
     assert!(h.host.run_command("show"));
     h.run_ms(300.);
-    assert!(h.blur("shader") != 0., "given a box, it moves: {}", h.blur("shader"));
-||||||| d919995ea
-=======
+    assert!(
+        h.blur("shader") != 0.,
+        "given a box, it moves: {}",
+        h.blur("shader")
+    );
+}
+
+#[test]
 fn a_kept_tabs_hidden_loop_waits_until_it_shows() {
     let mut h = Harness::inline(
         r##"local items = ui.state("items", { { id = "a", label = "A" }, { id = "b", label = "B" } })
@@ -1418,8 +1429,8 @@ fn a_kept_tabs_hidden_loop_waits_until_it_shows() {
     assert_eq!(h.x("spin"), x, "hidden, it stands still");
     assert_eq!(
         h.clock.demanded_rate(120.),
-        Some(4.),
-        "and the engine only looks now and then"
+        None,
+        "and the engine asks for no frame"
     );
     assert!(h.host.run_command("a"));
     h.run_ms(300.);
@@ -1450,11 +1461,7 @@ fn an_animation_started_beside_unseen_loops_starts_on_the_next_frame() {
     h.click("b");
     h.frame();
     h.run_ms(300.);
-    assert_eq!(
-        h.clock.demanded_rate(120.),
-        Some(4.),
-        "only unseen loops play"
-    );
+    assert_eq!(h.clock.demanded_rate(120.), None, "only unseen loops play");
     assert!(h.host.run_command("grow"));
     let mut width = 286.;
     for _ in 0..20 {
@@ -1550,7 +1557,6 @@ fn a_fade_and_a_spring_in_a_popup_past_the_window_play_and_its_window_draws() {
     assert!(x > 0. && x < 100., "it springs: {x}");
     assert_eq!(h.ui.scene.borrow().popups(), [root], "still open");
     assert_ne!(h.ui.scene.borrow().layer_revision(root), revision);
->>>>>>> v0.4.1
 }
 
 #[test]

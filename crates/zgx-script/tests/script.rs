@@ -212,12 +212,11 @@ fn runaway_scripts_hit_their_time_budget() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn a_slow_host_action_is_off_the_handlers_clock() {
     // The app's work isn't the script's: a handler goes on after an action
     // that took longer than its whole budget.
-    let mut h = Harness::inline(
-        r#"local draft = ui.state("draft", "typed")
+    let budget = Duration::from_millis(50);
+    let code = r#"local draft = ui.state("draft", "typed")
         return ui.column {
             ui.button { id = "send", w = 80, h = 30, on_click = function()
                 ui.batch(function()
@@ -228,9 +227,13 @@ fn a_slow_host_action_is_off_the_handlers_clock() {
                 end)
             end },
             ui.text { "{draft}", id = "draft" },
-        }"#,
-    );
-    let budget = Limits::default().call;
+        }"#;
+    let mut h = Harness::new(move |runtime| {
+        ScriptHost::inline(runtime, "app", code).limits(Limits {
+            call: Some(budget),
+            ..Limits::default()
+        })
+    });
     h.host.action("send", move |_| {
         let started = Instant::now();
         while started.elapsed() < budget * 2 {
@@ -240,8 +243,9 @@ fn a_slow_host_action_is_off_the_handlers_clock() {
     h.click("send");
     assert_eq!(h.host.error().get(), None);
     assert_eq!(h.text("draft"), "cleared");
-||||||| d919995ea
-=======
+}
+
+#[test]
 fn slow_calls_and_large_heaps_do_not_crash_scenes_under_default_or_app_budgets() {
     // Under default limits and `Limits::app_budgets()`, neither a call taking
     // longer than the old 50 ms budget nor a heap past 40 MB aborts the scene.
@@ -291,7 +295,6 @@ fn slow_calls_and_large_heaps_do_not_crash_scenes_under_default_or_app_budgets()
     limited.click("work");
     let error = limited.host.error().get().unwrap_or_default();
     assert!(error.contains("time budget"), "{error}");
->>>>>>> v0.4.1
 }
 
 #[test]

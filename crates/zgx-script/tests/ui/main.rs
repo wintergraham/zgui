@@ -80,11 +80,6 @@ mod intrinsic_sizes;
 mod layout_gaps;
 #[path = "../layout_motion.rs"]
 mod layout_motion;
-<<<<<<< HEAD
-#[path = "../progressive_blur.rs"]
-mod progressive_blur;
-||||||| d919995ea
-=======
 #[path = "../layout_unsettled.rs"]
 mod layout_unsettled;
 #[path = "../lazy_branches.rs"]
@@ -133,7 +128,8 @@ mod panel_width_auto;
 mod pointer_lock;
 #[path = "../pointer_through.rs"]
 mod pointer_through;
->>>>>>> v0.4.1
+#[path = "../progressive_blur.rs"]
+mod progressive_blur;
 #[path = "../regions.rs"]
 mod regions;
 #[path = "../reload_focus.rs"]

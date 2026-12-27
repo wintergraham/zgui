@@ -605,7 +605,6 @@ fn timers_fire_on_their_clock_and_stop() {
     assert_eq!(h.text("out"), "3 1", "every stopped at 3, after fired once");
 }
 
-<<<<<<< HEAD
 #[test]
 fn paused_timers_hold_until_resumed() {
     let mut h = Harness::inline(
@@ -615,14 +614,8 @@ fn paused_timers_hold_until_resumed() {
         ui.after(120, function() after:set(1) end)
         return ui.column { ui.text { "{n} {after}", id = "out" } }"#,
     );
-    // Timers pump in `settle`; the script's every(10) needs wall time.
-    let pump = |h: &mut Harness, ms: u64| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
-        while std::time::Instant::now() < deadline {
-            h.settle();
-            std::thread::sleep(std::time::Duration::from_millis(4));
-        }
-    };
+    // A test's frames are its timers' clock.
+    let pump = |h: &mut Harness, ms: f64| h.frames((ms * 60. / 1000.).ceil() as usize);
     let count = |h: &mut Harness| {
         h.text("out")
             .split(' ')
@@ -630,7 +623,7 @@ fn paused_timers_hold_until_resumed() {
             .and_then(|n| n.parse::<u32>().ok())
             .unwrap_or(0)
     };
-    pump(&mut h, 80);
+    pump(&mut h, 80.);
     let fired = count(&mut h);
     assert!(
         fired >= 2,
@@ -638,7 +631,7 @@ fn paused_timers_hold_until_resumed() {
         h.text("out")
     );
     h.host.set_timers_paused(true);
-    pump(&mut h, 80);
+    pump(&mut h, 80.);
     assert_eq!(count(&mut h), fired, "paused: {:?}", h.text("out"));
     assert!(
         h.text("out").ends_with(" 0"),
@@ -646,14 +639,15 @@ fn paused_timers_hold_until_resumed() {
         h.text("out")
     );
     h.host.set_timers_paused(false);
-    pump(&mut h, 80);
+    pump(&mut h, 80.);
     assert!(count(&mut h) > fired, "resumed: {:?}", h.text("out"));
     assert!(
         h.text("out").ends_with(" 1"),
         "ui.after fired on resume: {:?}",
         h.text("out")
-||||||| d919995ea
-=======
+    );
+}
+
 /// A test's timers keep its time, which its frames advance: one fires
 /// between the frames it falls between, however long the test takes, never
 /// mid-step on the wall clock. `ui.after(0)` runs as the test next lays out
@@ -685,7 +679,6 @@ fn timers_keep_a_tests_time_not_the_wall_clock() {
         h.text("log"),
         "next every every 30 every ",
         "at 20, 30 and 33.3 ms"
->>>>>>> v0.4.1
     );
 }
 
