@@ -3,6 +3,14 @@
 //! out but never draws it (a headless service measuring as a window does).
 //! zgx-gpu re-exports all of it.
 #![warn(missing_docs)]
+/// `eprintln!` that drops a line stderr can't take instead of panicking:
+/// an app may log to a file, and a full disk must not end it.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($arg)*);
+    }};
+}
 use cosmic_text::FontSystem;
 use std::{cell::RefCell, rc::Rc};
 use zgx::scene::Scene;

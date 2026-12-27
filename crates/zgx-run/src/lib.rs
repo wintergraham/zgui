@@ -1,6 +1,14 @@
 //! Running a zgx Luau script as a desktop app: its commands (`ui.command`)
 //! as the native menu bar (`menus`), and a whole app from a script and an
 //! optional `zgx.json` beside it (`run`), as the `zgx-run` binary does.
+/// `eprintln!` that drops a line stderr can't take instead of panicking:
+/// an app may log to a file, and a full disk must not end it.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($arg)*);
+    }};
+}
 use std::{
     path::{Path, PathBuf},
     time::Duration,

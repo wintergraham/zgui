@@ -1674,7 +1674,7 @@ impl InputDispatcher {
                 continue;
             }
             let key_down = matches!(event, InputEvent::KeyDown { .. });
-            result = self.dispatch_impl(scene, event, None, false);
+            result = self.dispatch_impl(scene, event, None, false, false);
             if key_down {
                 suppress_text = result.default_prevented;
             }
@@ -3673,7 +3673,7 @@ impl InputDispatcher {
     /// Route `event` as the platform delivers it: pointer events to what is
     /// under the pointer or captures it, keys to the focused node.
     pub fn dispatch(&self, scene: &Rc<RefCell<Scene>>, event: InputEvent) -> DispatchResult {
-        self.dispatch_entry(scene, event, None)
+        self.dispatch_entry(scene, event, None, false)
     }
     /// `dispatch(Blur)` for a window that only lost the keyboard to one of
     /// its own native views (a web page focused as its tab is pressed) and
@@ -3681,13 +3681,15 @@ impl InputDispatcher {
     /// goes on, its capture with it. A plain `Blur` ends the capture without
     /// a word to the node that had it, so the rest of the press went to
     /// whatever lay under the pointer: a tab slid along its strip stopped
-    /// under the next tab, and never heard its release.
+    /// under the next tab, and never heard its release. A drag under way
+    /// goes on too: one that selects another tab as it hovers moves the
+    /// keyboard to that tab's page, and was cancelled by it.
     pub fn blur_keeping_pointer(&self, scene: &Rc<RefCell<Scene>>) -> DispatchResult {
         let held = {
             let s = self.state.borrow();
             (s.captured, s.capture_button, s.pressed, s.capture_on_move)
         };
-        let result = self.dispatch(scene, InputEvent::Blur);
+        let result = self.dispatch_entry(scene, InputEvent::Blur, None, true);
         let (captured, button, pressed, on_move) = held;
         let live = |id: &NodeId| self.enabled(&scene.borrow(), *id);
         let captured = captured.filter(live);
@@ -3714,7 +3716,7 @@ impl InputDispatcher {
         event: InputEvent,
         modifiers: Modifiers,
     ) -> DispatchResult {
-        self.dispatch_entry(scene, event, Some(modifiers))
+        self.dispatch_entry(scene, event, Some(modifiers), false)
     }
     /// A dispatch from outside: while a pointer lock is held or its Escape
     /// still down, the lock's routing first (`dispatch_pointer_lock`), and
@@ -3726,6 +3728,7 @@ impl InputDispatcher {
         scene: &Rc<RefCell<Scene>>,
         event: InputEvent,
         modifiers: Option<Modifiers>,
+        keeps_drag: bool,
     ) -> DispatchResult {
         if (LOCKS_ENGAGED.with(Cell::get) != 0
             || matches!(
@@ -3738,7 +3741,7 @@ impl InputDispatcher {
         {
             return result;
         }
-        self.dispatch_impl(scene, event, modifiers, true)
+        self.dispatch_impl(scene, event, modifiers, true, keeps_drag)
     }
     fn dispatch_impl(
         &self,
@@ -3746,6 +3749,7 @@ impl InputDispatcher {
         event: InputEvent,
         modifiers: Option<Modifiers>,
         bindings: bool,
+        keeps_drag: bool,
     ) -> DispatchResult {
         // A handler that panics skips this dispatch's own clean-up (a
         // released press, a capture ending): if it unwinds, the gesture it
@@ -3792,7 +3796,7 @@ impl InputDispatcher {
             }
             _ => {}
         }
-        if self.dispatch_drag(scene, &event) {
+        if !keeps_drag && self.dispatch_drag(scene, &event) {
             return DispatchResult {
                 default_prevented: true,
                 ..Default::default()

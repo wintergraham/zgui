@@ -71,17 +71,28 @@ static WHOLE: std::sync::LazyLock<bool> =
 static NEVER_SHOWN: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_DXGI_NEVER_SHOWN").is_some());
 
-/// Whether NVIDIA's Game Filter (Freestyle) is loaded in this process: it
-/// draws its filter into each buffer as it is presented. A swap chain of the
-/// renderer's own keeps its buffers as the retained frame, so what a frame
-/// doesn't repaint is filtered again at every present: colors drift further
-/// each time, in rectangles where the damage was. wgpu's swap chain is given
-/// the whole frame, from a target the filter never sees, for each present.
+/// Set once a buffer came back from being presented with other pixels than
+/// it was given (`Watch`).
+static ALTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether something outside zgx draws a filter into each buffer as it is
+/// presented. A swap chain of the renderer's own keeps its buffers as the
+/// retained frame, so what a frame doesn't repaint is filtered again at every
+/// present: colors drift further each time, in rectangles where the damage
+/// was, and a sharpening filter grows rings around every edge. wgpu's swap
+/// chain is given the whole frame, from a target the filter never sees, for
+/// each present.
 ///
-/// The driver loads the DLL as it makes a device, for an app it filters and
+/// NVIDIA's Game Filter (Freestyle) is known by its DLL, before a frame is
+/// drawn: the driver loads it as it makes a device, for an app it filters and
 /// only while the user has filters on (`FreestyleEnabled`; seen with driver
-/// 32.0.16.2147): the overlay alone doesn't.
+/// 32.0.16.2147): the overlay alone doesn't. A filter inside the driver
+/// itself (Intel's Image Sharpening, say) has none, and is known by what it
+/// does (`Watch`).
 pub(crate) fn filtered() -> bool {
+    if ALTERED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     // SAFETY: Looks a loaded module up by name, and doesn't keep it.
     unsafe { GetModuleHandleW(windows::core::w!("NvCamera64.dll")) }.is_ok()
@@ -121,6 +132,194 @@ pub(crate) struct Buffer {
     pub view: wgpu::TextureView,
     /// Reading it to bring another buffer up to date (copy_offset.wgsl).
     pub copy_source: std::cell::OnceCell<wgpu::BindGroup>,
+}
+
+/// Looks now and then at whether a presented buffer comes back as it was
+/// given: strips of one are copied as it is presented, and again before the
+/// next frame draws into it, and compared once the GPU is done with both.
+/// Nothing in zgx draws into a buffer between the two, and flip-sequential
+/// buffers keep what they held.
+#[derive(Default)]
+pub(crate) struct Watch {
+    look: Option<Look>,
+    /// Looks taken, and when the next one is.
+    looks: u32,
+    next: Option<std::time::Instant>,
+}
+struct Look {
+    index: usize,
+    /// The frame the buffer was presented with.
+    frame: u64,
+    strips: [wgpu::Origin3d; STRIPS],
+    size: wgpu::Extent3d,
+    given: wgpu::Buffer,
+    /// What came back, once copied, and how many of the two can be read.
+    back: Option<(wgpu::Buffer, std::sync::Arc<std::sync::atomic::AtomicU32>)>,
+}
+/// Strips a look compares, each `STRIP` pixels wide and as high as the
+/// window: they cross text and icons wherever the window has them. Further
+/// looks take others.
+const STRIPS: usize = 4;
+/// Its rows are the 256 bytes a copy's rows are a multiple of.
+const STRIP: u32 = 64;
+/// Between looks, only while frames are presented: often for a window's first
+/// ones, then rarely, for a filter turned on later.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+const LOOK_LATER: std::time::Duration = std::time::Duration::from_secs(30);
+const FIRST_LOOKS: u32 = 15;
+
+impl Watch {
+    /// The buffers go (a resize): what was copied of one says nothing.
+    pub fn forget(&mut self) {
+        self.look = None;
+    }
+    /// Buffer `index` is about to be presented with `frame`, all of it drawn
+    /// by what `encoder` has so far.
+    pub fn given(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        index: usize,
+        frame: u64,
+    ) {
+        let now = std::time::Instant::now();
+        let (width, height) = (texture.width(), texture.height());
+        if self.look.is_some() || self.next.is_some_and(|next| now < next) || width < STRIP {
+            return;
+        }
+        let every = if self.looks < FIRST_LOOKS {
+            LOOK_EVERY
+        } else {
+            LOOK_LATER
+        };
+        self.next = Some(now + every);
+        // Spread over the width, other places each time.
+        let strips = std::array::from_fn(|i| {
+            let at = f64::from(self.looks) * STRIPS as f64 + i as f64;
+            let x = (at * 0.618_033_988_75).fract() * f64::from(width - STRIP);
+            wgpu::Origin3d {
+                x: x as u32,
+                y: 0,
+                z: 0,
+            }
+        });
+        self.looks = self.looks.saturating_add(1);
+        let size = wgpu::Extent3d {
+            width: STRIP,
+            height,
+            depth_or_array_layers: 1,
+        };
+        self.look = Some(Look {
+            index,
+            frame,
+            strips,
+            size,
+            given: copy_strips(device, encoder, texture, &strips, size),
+            back: None,
+        });
+    }
+    /// The next frame draws into buffer `index`, holding `held`, and hasn't
+    /// yet.
+    pub fn back(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        index: usize,
+        held: Option<u64>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let Some(look) = &mut self.look else {
+            return;
+        };
+        if let Some((back, ready)) = &look.back {
+            if ready.load(Ordering::Acquire) < 2 {
+                return;
+            }
+            let altered = *look.given.get_mapped_range(..) != *back.get_mapped_range(..);
+            self.look = None;
+            if altered && !ALTERED.swap(true, Ordering::Relaxed) {
+                eprintln!("zgx: a presented buffer came back with other pixels than it was given");
+            }
+            return;
+        }
+        if look.index != index {
+            return;
+        }
+        if held != Some(look.frame) {
+            self.look = None;
+            return;
+        }
+        // `ZGX_DXGI_FILTER=1`: a filter stood in for (tests/present_altered.rs).
+        if zgx::env::var_os("ZGX_DXGI_FILTER").is_some() {
+            let size = wgpu::Extent3d {
+                width: texture.width(),
+                height: 1,
+                depth_or_array_layers: 1,
+            };
+            queue.write_texture(
+                texture.as_image_copy(),
+                &vec![0x5a; size.width as usize * 4],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size.width * 4),
+                    rows_per_image: None,
+                },
+                size,
+            );
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let back = copy_strips(device, &mut encoder, texture, &look.strips, look.size);
+        queue.submit([encoder.finish()]);
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        for buffer in [&look.given, &back] {
+            let ready = ready.clone();
+            // Failed, the two are never both ready: this look says nothing,
+            // and the renderer is being made again.
+            buffer.map_async(wgpu::MapMode::Read, .., move |mapped| {
+                if mapped.is_ok() {
+                    ready.fetch_add(1, Ordering::Release);
+                }
+            });
+        }
+        look.back = Some((back, ready));
+    }
+}
+/// `strips` of `texture`, each `size`, one after another in a buffer to read.
+fn copy_strips(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    strips: &[wgpu::Origin3d; STRIPS],
+    size: wgpu::Extent3d,
+) -> wgpu::Buffer {
+    // Copies start at multiples of 512 bytes.
+    let strip = u64::from(STRIP * 4 * size.height).next_multiple_of(512);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("presented strips"),
+        size: strip * STRIPS as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    for (i, &origin) in strips.iter().enumerate() {
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                origin,
+                ..texture.as_image_copy()
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: strip * i as u64,
+                    bytes_per_row: Some(STRIP * 4),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+    }
+    buffer
 }
 
 /// What a swap chain presents on: wgpu's Direct3D 12 queue, or (d3d11_frame.rs)
@@ -176,7 +375,6 @@ impl Owner {
 
 /// The window's swap chain and the composition visual showing it.
 pub(crate) struct Chain {
-    device: wgpu::Device,
     owner: Owner,
     hwnd: HWND,
     swap_chain: IDXGISwapChain3,
@@ -201,6 +399,10 @@ pub(crate) struct Chain {
     _visual: IDCompositionVisual,
     _target: IDCompositionTarget,
     _dcomp: IDCompositionDevice,
+    /// Last, so it goes after the raw objects above: when it is the last of
+    /// its device, wgpu unloads Direct3D with it, and releasing them after
+    /// that calls code that is no longer there.
+    device: wgpu::Device,
 }
 
 impl Chain {

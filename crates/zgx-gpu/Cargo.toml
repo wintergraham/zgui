@@ -157,6 +157,10 @@ name = "present_filter"
 [[test]]
 name = "autohint_styles_kept"
 
+# A process of its own: it stands in for a filter with an environment variable.
+[[test]]
+name = "present_altered"
+
 # Tests of a format need its feature.
 # On the main thread, as layer presentation runs (`fn main`).
 [[test]]

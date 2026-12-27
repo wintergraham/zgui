@@ -346,6 +346,13 @@ chain: whole copies of a target the filter never sees, each filtered once.
 A window already open changes over within a second
 (`GpuRenderer::presents_filtered`).
 
+A filter inside the driver itself (Intel's Image Sharpening, say) loads no DLL
+to know it by. So while frames are presented, strips of a buffer are copied as
+it is presented and again as it comes back for the next frame, every two
+seconds at first and every thirty later; once they differ, the window changes
+over in the same way (`dxgi_present::Watch`). `ZGX_DXGI_FILTER=1` stands in for
+such a filter.
+
 Frames of an app's own timing (a 60 Hz stream, a timer) are drawn as their
 timer fires, at whatever phase it has against the display's refresh. DWM
 latches a frame for a refresh shortly before its vblank. Measured as each

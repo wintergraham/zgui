@@ -4,6 +4,8 @@ The joined tree: making it compile, then making zgx's own tests pass.
 
 **State: the workspace compiles on macOS with all its targets, and zgx's own tests pass there** (aarch64, Rust 1.99.0, a VM with a GPU and a 1x screen). Windows and Linux type-check, with their C and C++ stood in for; nothing has run on either. Counts and what couldn't run: section 6. All eight areas are in (gpu-rest merged at 839593f05).
 
+**That is true of ac36e0044. The merge of 53700b4ec on top of it (section 2c) has NOT been compiled, on any system, and none of its tests have run.** It was joined and checked by reading; its Rust parses.
+
 ## 1. Fixes
 
 | Where | What was wrong | Fix |
@@ -70,6 +72,29 @@ Canary's pin moved one commit after the port began; it's merged here. One confli
 | The walk stops at the first hit that takes the pointer | `PlaneSplit::taken`; `boxless` (upstream) is asked in `passes_pointer` |
 | A still pointer's route is worked out once | **Upstream has it**, nearly: `Scene::with_hits` keeps the last hit test for the point until the scene changes, so asking again walks no scene. `NativeViews::route`, its kept answer and `try_options_revision` are dropped: they need `options_revision`, which upstream's input state doesn't count. What repeats is a look at the topmost hits' options |
 
+## 2c. Ask's newer pin, 53700b4ec
+
+**Not compiled and not run anywhere yet.** Four commits after 04ffeee24. Conflicts in `zgx-gpu/{Cargo.toml,src/lib.rs,src/dxgi_present.rs}`, `zgx/src/input.rs` and `docs/windows.md`.
+
+| Commit | Where it is |
+| --- | --- |
+| 1210b963c: a log line stderr refuses is dropped, not a panic (ASK-977) | The `eprintln!` of zgx, zgx-gpu, zgx-desktop and zgx-script, as it was. **Also in zgx-text and zgx-run**: upstream split zgx-text from zgx-gpu, so its lines had lost the guard, and Ask uses zgx-run itself. zgx-video, zgx-c, zgx-module and the `zgx-run` binary still print with std's: Ask uses none of them, and ours guarded none |
+| 2421f988d: a drag goes on when the keyboard moves into a native view (ASK-961) | `dispatch_impl` takes `keeps_drag`, as ours. In the port `blur_keeping_pointer` went through `dispatch`, for what the pointer lock does on a blur, so `dispatch_entry` carries the flag and both hold |
+| 6e19ed7aa: a renderer's swap chain lets go of Direct3D before it's unloaded | **The cause was in upstream's code too.** `Chain` had `device: wgpu::Device` first, so the last renderer to go could unload `d3d12.dll` while the chain's own queue, device and buffers were still to be released. Upstream shares the device between renderers, but holds it weakly; only WARP's is held for the process, which hides this on a machine without a GPU. `device` is the last field again |
+| 53700b4ec: a window leaves its swap chain once a driver's filter draws into its buffers | **The cause was in upstream's code too**: its chain also keeps the frame in two flip-sequential buffers, and `filtered` knew only `NvCamera64.dll`. The fix reaches the new path, below |
+
+How the filter's check meets upstream's presenting, by reading:
+
+- Every Direct3D 12 present of a chain of our own goes through Windows' `present_layer`. `Watch::given` copies its strips there, in the frame's last encoder, after everything drawn and before the buffer turns to `PRESENT`.
+- `Watch::back` runs in `begin_layer_frame`, as a buffer is chosen and before anything draws into it. The catch-up and scroll copies only read the shown buffer.
+- The frame's number given is the one `LayerPresent::presented` records, so a present that failed, or a buffer drawn since, drops the look instead of comparing.
+- Upstream also lets the buffers go in `match_background` and `resize_to`; both forget the look, as `begin_layer_frame` does.
+- Once noticed, `presents_filtered` says so, zgx-desktop's `check_filtered` makes the renderer again, and the new one takes wgpu's swap chain.
+- Surfaces that present through wgpu's swap chain already (planes, `for_window_visual`) copy whole frames, which are filtered once. Not watched, as in ours.
+- `view_host.rs` has a device before its raw fence as well, but keeps its `Instance` last, which holds the library. Not changed.
+
+**Not covered: Direct3D 11** (`d3d11` feature, off by default). Its frames are submitted as they're recorded, so `given` never runs and no filter is noticed by its pixels. The unload can't happen there: `d3d11.dll` is linked, not loaded.
+
 ## 3. Tests changed
 
 - `types/zgx.d.luau` is written again from its source: `Props_keep_focus`, `Props_secondary_passes` and `Props_inert` are defined, and every type, field and function of v0.4.1's file is there.
@@ -92,9 +117,12 @@ Canary's pin moved one commit after the port began; it's merged here. One confli
 - zgx-desktop, both failing on 9b86e943 by reading as well: `native_ime`'s two tests of late events expect the composed text kept on blur (2f4e667c0); `presentation_retry::tests::occlusion_preserves_..` expects the time an occluded window is asked about again.
 - zgx-desktop `titlebar_resize` asks for whole points: a 1x screen, as the VM's, has no half ones.
 - One duplicate removed (section 1).
+- From 53700b4ec, as they were, **not run**: zgx `tests/drag_drop.rs` `a_drag_outlives_the_keyboard_moving_within_its_window`, and zgx-gpu `tests/present_altered.rs`, which needs Windows with a desktop.
 
 ## 4. Open
 
+- **Section 2c's merge is to be compiled**: `cargo check` on macOS and for Windows, with and without `d3d11`; then on macOS the tests of zgx, zgx-text, zgx-gpu, zgx-desktop, zgx-script and zgx-run. `present_altered`, `present_filter` and closing the last window need a real Windows, the last with a GPU rather than WARP.
+- Direct3D 11 with a driver's filter that has no DLL to know it by (2c). That path has no wgpu swap chain to fall back to: with `NvCamera64.dll` loaded, `presents_filtered` stays true for its new renderer as well. As upstream.
 - Light-hinted against DirectWrite's Geist should be looked at on a Windows screen at 100 to 150%, as gpu-rest suggests.
 - Windows with Direct3D 11: GPU views look for the low power adapter, while the Direct3D 12 path may choose the high performance one (`power_preference`). As upstream; not changed.
 - gpu-rest expects `translated_hlsl_matches` to fail until `blur.hlsl` and `dxbc/blur_*.dxbc` are made again on Windows with FXC (the `d3d11` feature only).
@@ -125,7 +153,7 @@ It can't see types: a method called on the wrong type when another type has one 
 
 ## 6. What ran
 
-Each number is the crate's latest run, all of the current code but for the last commit's few lines off macOS.
+Each number is the crate's latest run, all of ac36e0044's code but for that commit's few lines off macOS. Nothing here has run with section 2c's merge.
 
 | Crate, on macOS | Passed | Failed | Ignored |
 | --- | --- | --- | --- |
