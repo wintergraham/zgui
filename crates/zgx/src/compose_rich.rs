@@ -6,22 +6,11 @@ use crate::{
     text_layout::{FontFamily, LetterSpacing, LineHeight},
 };
 use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
-<<<<<<< HEAD
-/// A link's click, told the keys held (a ⌘-click) and where its text is.
-||||||| d919995ea
-/// A link's click, told the keys held (a ⌘-click).
-=======
-/// A link's click, told the keys held (a ⌘-click): `true` back handled
-/// it, and its `href` doesn't open.
->>>>>>> v0.4.1
+/// A link's click, told the keys held (a ⌘-click) and where its text is:
+/// `true` back handled it, and its `href` doesn't open.
 #[derive(Clone)]
-<<<<<<< HEAD
-pub(crate) struct InlineAction(Rc<RefCell<dyn FnMut(crate::input::Modifiers, crate::scene::Rect)>>);
-||||||| d919995ea
-pub(crate) struct InlineAction(Rc<RefCell<dyn FnMut(crate::input::Modifiers)>>);
-=======
-pub(crate) struct InlineAction(Rc<RefCell<dyn FnMut(crate::input::Modifiers) -> bool>>);
->>>>>>> v0.4.1
+pub(crate) struct InlineAction(Rc<RefCell<LinkClick>>);
+type LinkClick = dyn FnMut(crate::input::Modifiers, crate::scene::Rect) -> bool;
 impl std::fmt::Debug for InlineAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("InlineAction")
@@ -43,7 +32,7 @@ impl SpanMenu {
 impl InlineAction {
     /// Run it, told the keys held: whether it handled the click.
     pub(crate) fn call(&self, held: crate::input::Modifiers) -> bool {
-        (self.0.borrow_mut())(held)
+        (self.0.borrow_mut())(held, crate::scene::Rect::default())
     }
 }
 /// A span's own context menu (`TextSpan::context_menu`).
@@ -71,11 +60,8 @@ pub(crate) struct Link {
     pub href: Option<Arc<str>>,
     /// It restyles under the pointer, so no hover fill.
     pub styled_hover: bool,
-<<<<<<< HEAD
     /// Shown as chosen (`TextSpan::active`): the pressed fill, pointer or not.
     pub active: bool,
-||||||| d919995ea
-=======
     /// What few runs have: its own menu, its label. One pointer, as the
     /// menu alone took: most links have neither.
     pub rare: Option<Rc<LinkRare>>,
@@ -108,7 +94,6 @@ pub(crate) struct Run {
     pub range: Range<usize>,
     pub index: usize,
     pub href: Option<Arc<str>>,
->>>>>>> v0.4.1
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Content {
@@ -178,15 +163,6 @@ pub struct TextSpan {
     pub(crate) strikethrough: Option<crate::rich_text::Decoration>,
     pub(crate) padding: [f32; 2],
     pub(crate) radius: f32,
-<<<<<<< HEAD
-    pub(crate) hover: Option<SpanHover>,
-    pub(crate) icon: Option<SpanIcon>,
-    pub(crate) active: bool,
-    pub(crate) underline_color: Option<crate::theme::Themed<Color>>,
-||||||| d919995ea
-    pub(crate) hover: Option<SpanHover>,
-    pub(crate) icon: Option<SpanIcon>,
-=======
     /// What few spans have (a hover style, an icon, a menu), apart: most
     /// carry none.
     pub(crate) extras: Option<Box<SpanExtras>>,
@@ -201,6 +177,8 @@ pub(crate) struct SpanExtras {
     pub link: Option<Rc<LinkRare>>,
     /// Not underlined, though a link (`TextSpan::no_underline`).
     pub plain: bool,
+    /// A link shown as chosen (`TextSpan::active`).
+    pub active: bool,
     /// Room after the text, where it isn't `padding`'s across
     /// (`TextSpan::padding_end`).
     pub padding_end: Option<f32>,
@@ -243,7 +221,6 @@ pub fn fade_now() -> f64 {
     crate::clock::system_now()
         .duration_since(crate::time::SystemTime::UNIX_EPOCH)
         .map_or(0., |d| d.as_secs_f64() * 1000.)
->>>>>>> v0.4.1
 }
 /// How a link span looks under the pointer (`TextSpan::hover`): CSS's
 /// `a:hover { text-decoration: underline }`.
@@ -267,17 +244,7 @@ pub fn text_span(text: impl Into<Arc<str>>) -> TextSpan {
         strikethrough: None,
         padding: [0.; 2],
         radius: 0.,
-<<<<<<< HEAD
-        hover: None,
-        icon: None,
-        active: false,
-        underline_color: None,
-||||||| d919995ea
-        hover: None,
-        icon: None,
-=======
         extras: None,
->>>>>>> v0.4.1
     }
 }
 impl TextSpan {
@@ -309,20 +276,14 @@ impl TextSpan {
         self.padding = [x.max(0.), y.max(0.)];
         self
     }
-<<<<<<< HEAD
-    /// Its underline in `color` rather than the text's (CSS
-    /// `text-decoration-color`): a line under clear text, laid over words
-    /// drawn elsewhere, marks them without drawing them twice.
-    pub fn underline_color(mut self, color: impl Into<crate::theme::Themed<Color>>) -> Self {
-        self.underline_color = Some(color.into());
-        self
-    }
     /// A link shown as chosen (the menu it opens is open, say): the
     /// rounded fill it has under the pointer, deeper, and kept there.
     pub fn active(mut self, active: bool) -> Self {
-        self.active = active;
-||||||| d919995ea
-=======
+        if active || self.extras.is_some() {
+            self.extras.get_or_insert_default().active = active;
+        }
+        self
+    }
     /// The span a box of its own, as CSS's `display: inline-flex` makes
     /// it: its line height and `padding` are its box, baseline-aligned, and
     /// its line's box grows to hold it as CSS's does (each glyph's
@@ -339,7 +300,6 @@ impl TextSpan {
     /// edge, its name with more room after it.
     pub fn padding_end(mut self, end: f32) -> Self {
         self.extras.get_or_insert_default().padding_end = Some(end.max(0.));
->>>>>>> v0.4.1
         self
     }
     /// The span background's corner radius.
@@ -366,17 +326,17 @@ impl TextSpan {
         self,
         mut callback: impl FnMut(crate::input::Modifiers) + 'static,
     ) -> Self {
-<<<<<<< HEAD
         self.on_click_at(move |held, _| callback(held))
     }
     /// `on_click_with`, told too where the link's text is in the window
     /// (its first line's, when it wraps): for a menu to open under the
     /// words that opened it.
     pub fn on_click_at(
-||||||| d919995ea
-=======
-        self.on_click_handled(move |held| {
-            callback(held);
+        self,
+        mut callback: impl FnMut(crate::input::Modifiers, crate::scene::Rect) + 'static,
+    ) -> Self {
+        self.on_click_handled_at(move |held, at| {
+            callback(held, at);
             false
         })
     }
@@ -384,15 +344,16 @@ impl TextSpan {
     /// back keeps its `href` from opening (an app that opens its own links
     /// in a pane of its own, or asks first).
     pub fn on_click_handled(
->>>>>>> v0.4.1
+        self,
+        mut callback: impl FnMut(crate::input::Modifiers) -> bool + 'static,
+    ) -> Self {
+        self.on_click_handled_at(move |held, _| callback(held))
+    }
+    /// `on_click_handled`, told too where the link's text is
+    /// (`on_click_at`).
+    pub fn on_click_handled_at(
         mut self,
-<<<<<<< HEAD
-        callback: impl FnMut(crate::input::Modifiers, crate::scene::Rect) + 'static,
-||||||| d919995ea
-        callback: impl FnMut(crate::input::Modifiers) + 'static,
-=======
-        callback: impl FnMut(crate::input::Modifiers) -> bool + 'static,
->>>>>>> v0.4.1
+        callback: impl FnMut(crate::input::Modifiers, crate::scene::Rect) -> bool + 'static,
     ) -> Self {
         self.action = Some(InlineAction(Rc::new(RefCell::new(callback))));
         self
@@ -880,41 +841,19 @@ pub(crate) fn mount_links(
         hover: Rc<Cell<bool>>,
         /// Its context menu is mounted.
         menu: bool,
-<<<<<<< HEAD
-        /// Restyled under the pointer: no fill for hover.
-||||||| d919995ea
-        /// Restyled under the pointer: no ring for hover.
-=======
         /// A link's pointer and keys are heard (not for a run with only a
         /// menu).
         events: bool,
-        /// Restyled under the pointer: no ring for hover.
->>>>>>> v0.4.1
+        /// Restyled under the pointer: no fill for hover.
         styled: Rc<Cell<bool>>,
         /// Shown as chosen: filled, pointer or not.
         active: Rc<Cell<bool>>,
     }
-<<<<<<< HEAD
-    // The paragraph's and owner's bounds, watched only once it has links:
-    // every watched node is republished as anything above it moves, so a
-    // transcript of plain paragraphs paid for two watchers each on every
-    // scroll frame.
-    let mut watch: Option<(
-        crate::reactive::Signal<Rect>,
-        crate::reactive::Signal<Rect>,
-        crate::reactive::Signal<u64>,
-    )> = None;
-||||||| d919995ea
-    let bounds = ui.observe_bounds(paragraph);
-    let owner_bounds = ui.observe_bounds(owner);
-    let engine = ui.observe_text_geometry_revision();
-=======
     // Its box and its owner's, watched once it has a link to place: most
     // paragraphs never do, and each box watched is published at every
     // layout that moves it.
     let mut observed: Option<(crate::reactive::Signal<Rect>, crate::reactive::Signal<Rect>)> = None;
     let engine = ui.observe_text_geometry_revision();
->>>>>>> v0.4.1
     let theme = ui.theme_scope();
     let weak = ui.downgrade();
     // What opens and copies `href`s: the host's platform, if any.
@@ -932,34 +871,12 @@ pub(crate) fn mount_links(
     ui.retain(owner, guard);
     ui.bind(owner, move || {
         let data = content.get();
-<<<<<<< HEAD
-        if watch.is_none() && data.links.is_empty() && mounted.is_empty() && targets.is_empty() {
-            return;
-        }
-||||||| d919995ea
-        let bounds = bounds.get();
-        let owner_bounds = owner_bounds.get();
-        let engine = engine.get();
-=======
->>>>>>> v0.4.1
         let Some(mut ui) = weak.upgrade() else {
             return;
         };
         if !ui.scene.borrow().contains(owner) {
             return;
         }
-        let (bounds, owner_bounds, engine) = watch
-            .get_or_insert_with(|| {
-                (
-                    ui.observe_bounds(paragraph),
-                    ui.observe_bounds(owner),
-                    ui.observe_text_geometry_revision(),
-                )
-            })
-            .clone();
-        let bounds = bounds.get();
-        let owner_bounds = owner_bounds.get();
-        let engine = engine.get();
         let now: Vec<_> = data
             .links
             .iter()
@@ -1049,6 +966,7 @@ pub(crate) fn mount_links(
                     focus: Rc::new(Cell::new(false)),
                     hover: Rc::new(Cell::new(false)),
                     styled: Rc::new(Cell::new(link.styled_hover)),
+                    active: Rc::new(Cell::new(link.active)),
                     menu: false,
                     events: false,
                 });
@@ -1062,63 +980,27 @@ pub(crate) fn mount_links(
                 ui.scene
                     .borrow_mut()
                     .set_cursor(node, Some(crate::cursor::Cursor::Pointer));
-<<<<<<< HEAD
-                let fragments = Rc::new(RefCell::new(Vec::new()));
-                let action = Rc::new(RefCell::new((link.action.clone(), link.href.clone())));
-                let focus = Rc::new(Cell::new(false));
-                let hover = Rc::new(Cell::new(false));
-                let styled = Rc::new(Cell::new(link.styled_hover));
-                let active = Rc::new(Cell::new(link.active));
                 let (nodes, callback, focused, hovered, restyled, chosen, under) = (
-                    fragments.clone(),
-                    action.clone(),
-                    focus.clone(),
-                    hover.clone(),
-                    styled.clone(),
-                    active.clone(),
-||||||| d919995ea
-                let fragments = Rc::new(RefCell::new(Vec::new()));
-                let action = Rc::new(RefCell::new((link.action.clone(), link.href.clone())));
-                let focus = Rc::new(Cell::new(false));
-                let hover = Rc::new(Cell::new(false));
-                let styled = Rc::new(Cell::new(link.styled_hover));
-                let (nodes, callback, focused, hovered, restyled, under) = (
-                    fragments.clone(),
-                    action.clone(),
-                    focus.clone(),
-                    hover.clone(),
-                    styled.clone(),
-=======
-                let (nodes, callback, focused, hovered, restyled, under) = (
                     entry.fragments.clone(),
                     entry.action.clone(),
                     entry.focus.clone(),
                     entry.hover.clone(),
                     entry.styled.clone(),
->>>>>>> v0.4.1
+                    entry.active.clone(),
                     hovered.clone(),
                 );
                 let weak = ui.downgrade();
                 let ring = theme.clone();
                 let open = platform.clone();
-<<<<<<< HEAD
                 let placed = ui.downgrade();
-                // A click's: its own action with the keys held and where its
-                // text is (the node, less its fill's reach), then its `href`
-                // opened.
-||||||| d919995ea
-                // A click's: its own action with the keys held, then its
-                // `href` opened.
-=======
                 // Read as a link opens: most views provide no guard, and
                 // looking for what is not there walks every scope.
                 let services = environment.services.clone();
-                // A click's: its own action with the keys held, then its
-                // `href` opened, unless the action handled it.
->>>>>>> v0.4.1
+                // A click's: its own action with the keys held and where its
+                // text is (the node, less its fill's reach), then its `href`
+                // opened, unless the action handled it.
                 let activate = move |link: &LinkTarget, held| {
-<<<<<<< HEAD
-                    if let Some(action) = &link.0 {
+                    let handled = link.action.as_ref().is_some_and(|action| {
                         let (pad_x, pad_y) = LINK_FILL_PAD;
                         let at = placed
                             .upgrade()
@@ -1133,22 +1015,10 @@ pub(crate) fn mount_links(
                                 )
                             })
                             .unwrap_or_default();
-                        (action.0.borrow_mut())(held, at);
-                    }
-                    if let (Some(url), Some(platform)) = (&link.1, &open)
-||||||| d919995ea
-                    if let Some(action) = &link.0 {
-                        (action.0.borrow_mut())(held);
-                    }
-                    if let (Some(url), Some(platform)) = (&link.1, &open)
-=======
-                    let handled = link
-                        .action
-                        .as_ref()
-                        .is_some_and(|action| (action.0.borrow_mut())(held));
+                        (action.0.borrow_mut())(held, at)
+                    });
                     if !handled
                         && let (Some(url), Some(platform)) = (&link.href, &open)
->>>>>>> v0.4.1
                         && opens(url)
                         && services
                             .get::<crate::platform::LinkGuard>()
@@ -1238,24 +1108,7 @@ pub(crate) fn mount_links(
                     if !scene.contains(node) {
                         return;
                     }
-<<<<<<< HEAD
                     let quad = link_fill(|t| ring.color_untracked(t), lit, chosen.get());
-||||||| d919995ea
-                    let quad = QuadStyle {
-                        border_width: border,
-                        border_color: ring.color_untracked(crate::theme::tok::FOCUS_RING),
-                        ..Default::default()
-                    };
-=======
-                    // Painted over the link's lines (`border_over`): a ring
-                    // taking room would move the boxes inside it.
-                    let quad = QuadStyle {
-                        border_width: border,
-                        border_color: ring.color_untracked(crate::theme::tok::FOCUS_RING),
-                        border_over: true,
-                        ..Default::default()
-                    };
->>>>>>> v0.4.1
                     scene.set_kind(
                         node,
                         NodeKind::Panel {
@@ -1269,43 +1122,10 @@ pub(crate) fn mount_links(
                         }
                     }
                 });
-<<<<<<< HEAD
-                mounted.push(Mounted {
-                    node,
-                    fragments,
-                    action,
-                    focus,
-                    hover,
-                    styled,
-                    active,
-                    menu: false,
-                });
-||||||| d919995ea
-                mounted.push(Mounted {
-                    node,
-                    fragments,
-                    action,
-                    focus,
-                    hover,
-                    styled,
-                    menu: false,
-                });
-=======
->>>>>>> v0.4.1
             }
             entry.styled.set(link.styled_hover);
-<<<<<<< HEAD
             entry.active.set(link.active);
-            let old = entry
-                .action
-                .replace((link.action.clone(), link.href.clone()));
-||||||| d919995ea
-            let old = entry
-                .action
-                .replace((link.action.clone(), link.href.clone()));
-=======
             let old = entry.action.replace(LinkTarget::of(link));
->>>>>>> v0.4.1
             drop(old);
             if !ui.scene.borrow().contains(owner) {
                 return;
@@ -1373,18 +1193,7 @@ pub(crate) fn mount_links(
                     layout: Layout::Overlay,
                     quad: quad.clone(),
                 },
-<<<<<<< HEAD
             );
-||||||| d919995ea
-                border_color: theme.color(crate::theme::tok::FOCUS_RING),
-                ..Default::default()
-            };
-=======
-                border_color: theme.color(crate::theme::tok::FOCUS_RING),
-                border_over: true,
-                ..Default::default()
-            };
->>>>>>> v0.4.1
             for (i, rect) in rects.iter().skip(1).enumerate() {
                 let style = Style {
                     absolute: true,
@@ -1421,25 +1230,12 @@ pub(crate) fn mount_icons(
     content: crate::reactive::Signal<Content>,
 ) {
     use crate::scene::{NodeId, NodeKind, Style};
-<<<<<<< HEAD
-    // Watched only once it has icons (see `mount_links`).
-    let mut watch: Option<(
-        crate::reactive::Signal<crate::scene::Rect>,
-        crate::reactive::Signal<crate::scene::Rect>,
-        crate::reactive::Signal<u64>,
-    )> = None;
-||||||| d919995ea
-    let bounds = ui.observe_bounds(paragraph);
-    let owner_bounds = ui.observe_bounds(owner);
-    let engine = ui.observe_text_geometry_revision();
-=======
     // Watched once it has an icon, as links' boxes are (`mount_links`).
     let mut observed: Option<(
         crate::reactive::Signal<crate::scene::Rect>,
         crate::reactive::Signal<crate::scene::Rect>,
     )> = None;
     let engine = ui.observe_text_geometry_revision();
->>>>>>> v0.4.1
     let weak = ui.downgrade();
     let mut mounted: Vec<NodeId> = Vec::new();
     // The icons' rects, kept while the text and its width are the same:
@@ -1448,34 +1244,12 @@ pub(crate) fn mount_icons(
     let mut rects: Vec<Option<crate::scene::Rect>> = Vec::new();
     ui.bind(owner, move || {
         let data = content.get();
-<<<<<<< HEAD
-        if watch.is_none() && data.icons.is_empty() && mounted.is_empty() {
-            return;
-        }
-||||||| d919995ea
-        let bounds = bounds.get();
-        let owner_bounds = owner_bounds.get();
-        let engine = engine.get();
-=======
->>>>>>> v0.4.1
         let Some(mut ui) = weak.upgrade() else {
             return;
         };
         if !ui.scene.borrow().contains(owner) {
             return;
         }
-        let (bounds, owner_bounds, engine) = watch
-            .get_or_insert_with(|| {
-                (
-                    ui.observe_bounds(paragraph),
-                    ui.observe_bounds(owner),
-                    ui.observe_text_geometry_revision(),
-                )
-            })
-            .clone();
-        let bounds = bounds.get();
-        let owner_bounds = owner_bounds.get();
-        let engine = engine.get();
         while mounted.len() > data.icons.len() {
             ui.remove(mounted.pop().unwrap());
         }
