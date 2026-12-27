@@ -175,6 +175,52 @@ fn edited_emoji_are_drawn_as_afresh() {
     });
 }
 
+/// A sharp shadow beside a blurred one draws its glyphs at offsets of its
+/// own, in cells no text's glyphs hold: given back, they are drawn again,
+/// not read where other glyphs now lie.
+#[test]
+fn a_sharp_shadows_cells_given_back_are_drawn_again() {
+    use zgx::scene::{TextShadow, Transform};
+    let (w, h) = (300., 160.);
+    let all = [Rect::new(0., 0., w, h)];
+    let mut scene = Scene::new(w, h);
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Column));
+    let line = |text: &str| NodeKind::Text {
+        text: text.into(),
+        font_size: 30.,
+        color: Color(255, 255, 255, 255),
+    };
+    let style = || Style {
+        width: Some(w),
+        height: Some(h / 2.),
+        ..Default::default()
+    };
+    let shadowed = scene.append(scene.root(), line("Hard"), style());
+    let other = scene.append(scene.root(), line(""), style());
+    let shadow = |x, blur, color| TextShadow {
+        offset: Transform { x, y: 36. },
+        blur,
+        color,
+    };
+    let shadows = [
+        shadow(0.5, 0., Color(255, 0, 0, 255)),
+        shadow(120., 2., Color(0, 0, 255, 255)),
+    ];
+    scene.set_text_shadows(shadowed, Some(shadows.to_vec().into()));
+    let mut gpu = GpuRenderer::new(w as u32, h as u32).unwrap();
+    gpu.install_text(&mut scene);
+    scene.flush();
+    gpu.render(&scene, &all).unwrap();
+    gpu.trim();
+    // Glyphs as tall, taking the cells given back.
+    scene.set_kind(other, line("bdfhklBDEFGHKL"));
+    scene.flush();
+    gpu.render(&scene, &all).unwrap();
+    let mut fresh = GpuRenderer::new_with_context(w as u32, h as u32, &gpu.context()).unwrap();
+    fresh.render(&scene, &all).unwrap();
+    assert!(gpu.readback().unwrap() == fresh.readback().unwrap());
+}
+
 /// Where a field puts its caret, a click and its selection, beside where its
 /// glyphs are drawn. macOS: there an emoji's advance, and the font Han falls
 /// back to, go by the size on the device (`FontStyle::device_scale`).
