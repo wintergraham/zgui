@@ -121,7 +121,6 @@ impl VariableHeights {
         self.index.borrow().row_at(offset)
     }
 }
-<<<<<<< HEAD
 /// How many built rows past its range an end-anchored measured list keeps on either side.
 const KEPT_PAST_RANGE: usize = 6;
 /// How many times in one preparation rows may measure short of filling the
@@ -131,8 +130,6 @@ const KEPT_PAST_RANGE: usize = 6;
 /// what a preparation allows.
 const SHORT_PASSES: usize = 3;
 
-||||||| d919995ea
-=======
 #[cfg(feature = "dom")]
 impl VariableHeights {
     /// Measured rows' one-pixel floor, as a measured list applies it.
@@ -146,7 +143,6 @@ impl VariableHeights {
         self.end.get()
     }
 }
->>>>>>> v0.4.1
 struct Anchor {
     revision: u64,
     length: usize,
@@ -928,15 +924,11 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
             let wheel_offset = offset.clone();
             let wheel_size = size.clone();
             let wheel_extent = extent.clone();
-<<<<<<< HEAD
             // A wheel down at the end, with nowhere further to go: an end-anchored
             // list stays there from here on.
             let repin = Rc::new(Cell::new(false));
             let wheel_repin = repin.clone();
-||||||| d919995ea
-=======
             let weak = ui.downgrade();
->>>>>>> v0.4.1
             ui.on_event(root, false, move |cx| {
                 if cx.phase == EventPhase::Capture || cx.default_prevented() || ancestor {
                     return;
@@ -1037,17 +1029,12 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
             // focus goes with it (the keyboard's, not a scroll's).
             let mut pending_reveal: Option<(usize, RowAlign, f32, Option<NodeId>, bool)> = None;
             let mut anchor: Option<Anchor> = None;
-<<<<<<< HEAD
             // A view left away from the end, clamped by content shorter than it
             // was: until layout settles that may only be a pass on the way (a row
             // measures before it animates), so its anchor is kept and the clamp
             // only shows; once settled, the clamp is where it is.
             let clamp_settled = Rc::new(Cell::new(false));
             let clamp_waiting = Rc::new(Cell::new(false));
-            // How many rows there were when it last placed them.
-            let mut placed_count = 0_usize;
-||||||| d919995ea
-=======
             // The view's height last pass.
             let mut placed: Option<f32> = None;
             // The anchor row's key, for a list that keeps its place: rows
@@ -1055,7 +1042,6 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
             // there by its key. Beside the anchor, not in it, so that other
             // lists' passes neither move nor drop a key.
             let mut anchor_key: Option<K> = None;
->>>>>>> v0.4.1
             ui.bind(root, move || {
                 heights.revision.get();
                 let mounted = mounted_revision.get();
@@ -1066,25 +1052,23 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                 }
                 let (width, mut height) = size.get();
                 let requested = offset.get();
-<<<<<<< HEAD
-                // Out of layout (hidden, or a box with no room yet): the rows it has stay as they are, so a list
-                // kept built while hidden shows again at once instead of building them all again.
-                // (Rows added or removed meanwhile are placed as usual: the ones it has may no longer exist.)
-                if (width <= 0. || height <= 0.)
-                    && !entries.is_empty()
-                    && heights.index.borrow().count() == placed_count
-                {
-                    return;
-                }
-||||||| d919995ea
-=======
                 // Read here, before any return, so that the pass stays
                 // subscribed to them.
                 let request = navigation
                     .as_ref()
                     .map(|navigation| navigation.request.get());
                 let (serial, row, align) = reveal.get();
->>>>>>> v0.4.1
+                // Out of layout (hidden, or a box with no room yet): the rows it
+                // has stay as they are, so a list kept built while hidden shows
+                // again at once instead of building them all again. (Rows added
+                // or removed meanwhile are placed as usual: the ones it has may
+                // no longer exist.)
+                if (width <= 0. || height <= 0.)
+                    && entries.values().next().is_some()
+                    && heights.index.borrow().count() == last_length
+                {
+                    return;
+                }
                 let mut pending_measurement = false;
                 let mut measurement_changed = false;
                 let mut deferred_measurement = false;
@@ -1193,13 +1177,8 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                     .map(|(index, align, _, _, keys)| (index, align, keys));
                 let asked = (serial != handled_reveal).then_some((row, align, false));
                 handled_reveal = serial;
-<<<<<<< HEAD
                 let settled_clamp = clamp_settled.replace(false);
                 let held_at_end = repin.replace(false);
-                let (length, total, position, target, geometry, next_anchor, holding) = {
-||||||| d919995ea
-                let (length, total, position, target, geometry, next_anchor) = {
-=======
                 let (
                     length,
                     total,
@@ -1210,8 +1189,8 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                     dragged,
                     ended_folded,
                     next_anchor,
+                    holding,
                 ) = {
->>>>>>> v0.4.1
                     let model = heights.index.borrow();
                     let length = model.count();
                     let total = model.content_height();
@@ -1220,19 +1199,19 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                     // is the end; NaN, the top.
                     let mut position = if requested.is_nan() {
                         0.
-<<<<<<< HEAD
-                    }
-                    .min(limit);
+                    } else {
+                        requested.clamp(0., limit)
+                    };
                     // Whether it was left at the end: a move says, and only a move.
-                    let moved = anchor.as_ref().is_none_or(|p| requested != p.position);
-                    let at_end = if moved {
+                    let scrolled = anchor.as_ref().is_none_or(|p| requested != p.position);
+                    let at_end = if scrolled {
                         limit - position <= 0.5
                     } else {
                         held_at_end || anchor.as_ref().is_some_and(|p| p.at_end)
                     };
                     let mut holding = None;
                     if let Some(previous) = &anchor
-                        && !moved
+                        && !scrolled
                         && !at_end
                         && previous.held
                         && !settled_clamp
@@ -1240,14 +1219,6 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                     {
                         holding = Some((previous.index, previous.within));
                     }
-||||||| d919995ea
-                    }
-                    .min(limit);
-=======
-                    } else {
-                        requested.clamp(0., limit)
-                    };
->>>>>>> v0.4.1
                     if let Some(previous) = &anchor
                         && previous.revision != revision
                         && requested == previous.position
@@ -1271,7 +1242,7 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                             as f32;
                         position = wanted.min(last).min(limit);
                         if heights.end.get() && position < wanted && !settled_clamp {
-                            holding = Some((previous.index, previous.within));
+                            holding = Some((index, previous.within));
                         }
                     }
                     // The part the view around it shows.
@@ -1319,14 +1290,14 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                                 || (first < row && range.end == end)
                         });
                         if more
-                            && !moved
+                            && !scrolled
                             && short.replace(short.get() + 1) == 0
                             && let Some(ui) = weak.upgrade()
                         {
                             let short = short.clone();
                             ui.after_settled(Box::new(move || short.set(0)));
                         }
-                        let hurry = more && !moved && short.get() > SHORT_PASSES;
+                        let hurry = more && !scrolled && short.get() > SHORT_PASSES;
                         if let Some((previous_first, previous_start, previous_end)) = discovery
                             && previous_first == first
                         {
@@ -1373,29 +1344,28 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                     } else {
                         discovery = None;
                     }
-<<<<<<< HEAD
-                    // A transcript's rows built already stay a while past the range: a row in view growing
-                    // and shrinking (a fold, a step arriving) moves the range by a row or two, and mounting
-                    // what just left is what's slow.
+                    // A transcript's rows built already stay a while past the
+                    // range: a row in view growing and shrinking (a fold, a
+                    // step arriving) moves the range by a row or two, and
+                    // mounting what just left is what's slow. Only those built
+                    // up to it, none between left out: a jump builds no more
+                    // than it shows. (Spare time's rows are kept beside these:
+                    // a list whose view never moved keeps none of its own.)
                     if measured && heights.end.get() && !range.is_empty() {
-                        let (mut low, mut high) = (usize::MAX, 0);
+                        let mut above = [false; KEPT_PAST_RANGE];
+                        let mut below = [false; KEPT_PAST_RANGE];
                         for entry in entries.values() {
                             let index = entry.index.with_untracked(|i| *i);
-                            low = low.min(index);
-                            high = high.max(index + 1);
+                            if index < range.start && range.start - index <= KEPT_PAST_RANGE {
+                                above[range.start - index - 1] = true;
+                            } else if index >= range.end && index - range.end < KEPT_PAST_RANGE {
+                                below[index - range.end] = true;
+                            }
                         }
-                        range.start = low.max(range.start.saturating_sub(KEPT_PAST_RANGE)).min(range.start);
-                        range.end = high.min(range.end.saturating_add(KEPT_PAST_RANGE)).min(length).max(range.end);
+                        let run = |built: &[bool]| built.iter().take_while(|built| **built).count();
+                        range.start -= run(&above);
+                        range.end = (range.end + run(&below)).min(length);
                     }
-                    placed_count = length;
-                    let geometry: Vec<_> = model.rows(range).collect();
-                    let next_anchor = first.map(|index| Anchor {
-                        revision,
-||||||| d919995ea
-                    let geometry: Vec<_> = model.rows(range).collect();
-                    let next_anchor = first.map(|index| Anchor {
-                        revision,
-=======
                     // Measured, a row must be built to know its height. Given
                     // it, one too thin to show isn't: rows folded away would
                     // otherwise all fit in the view, and all be built.
@@ -1455,7 +1425,12 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                             position,
                             index,
                             within: (position - model.row_offset(index)).max(0.),
-                            at_end: limit - position <= 0.5,
+                            at_end: if target.is_some() {
+                                limit - position <= 0.5
+                            } else {
+                                at_end
+                            },
+                            held: false,
                         }),
                         None if length == 0 => Some(Anchor {
                             revision,
@@ -1464,36 +1439,22 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                             index: 0,
                             within: 0.,
                             at_end: true,
+                            held: false,
                         }),
                         None => None,
                     };
                     (
->>>>>>> v0.4.1
                         length,
                         total,
                         position,
-<<<<<<< HEAD
-                        index,
-                        within: (position - model.row_offset(index)).max(0.),
-                        at_end: if target.is_some() { limit - position <= 0.5 } else { at_end },
-                        held: false,
-                    });
-                    (length, total, position, target, geometry, next_anchor, holding)
-||||||| d919995ea
-                        index,
-                        within: (position - model.row_offset(index)).max(0.),
-                        at_end: limit - position <= 0.5,
-                    });
-                    (length, total, position, target, geometry, next_anchor)
-=======
                         target,
                         geometry,
                         thin,
                         dragged,
                         ended_folded,
                         next_anchor,
+                        holding,
                     )
->>>>>>> v0.4.1
                 };
                 // Release the index borrow before application key/build callbacks.
                 let mut keys: Vec<_> = geometry
@@ -1670,24 +1631,11 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                                 })
                             })
                     };
-<<<<<<< HEAD
                     if let Some((index, within)) = holding {
                         anchor.index = index;
                         anchor.within = within;
                         anchor.held = true;
                     } else if measured
-                        && let Some((_, index, top, _)) =
-                            keys.iter().find(|(key, _, top, row_height)| {
-                                top + row_height > anchor.position && measured_row(key)
-                            })
-||||||| d919995ea
-                    if measured
-                        && let Some((_, index, top, _)) =
-                            keys.iter().find(|(key, _, top, row_height)| {
-                                top + row_height > anchor.position && measured_row(key)
-                            })
-=======
-                    if measured
                         && anchor.position > 0.
                         && let Some((_, (_, index, top, _))) =
                             keys.iter()
@@ -1695,14 +1643,12 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                                 .find(|(i, (key, _, top, row_height))| {
                                     top + row_height > anchor.position && measured_row(*i, key)
                                 })
->>>>>>> v0.4.1
                     {
                         anchor.index = *index;
                         anchor.within = anchor.position - top;
                     }
                     anchor
                 });
-<<<<<<< HEAD
                 if holding.is_some()
                     && !clamp_waiting.replace(true)
                     && let Some(ui) = weak.upgrade()
@@ -1714,8 +1660,7 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                         settled.set(true);
                         revision.update(|value| *value = value.wrapping_add(1));
                     }));
-||||||| d919995ea
-=======
+                }
                 // Its row's key, kept by a list that keeps its place: the
                 // last pass's while the row is the same (most passes), else
                 // the row's among those shown, which run in order from the
@@ -1738,7 +1683,6 @@ fn variable_list<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                             Some(keys[at].0.clone())
                         })();
                     }
->>>>>>> v0.4.1
                 }
                 let Some(mut ui) = weak.upgrade() else {
                     return;
