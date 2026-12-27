@@ -168,7 +168,6 @@ pub enum ScrollGesture {
     /// Momentum scrolling ended.
     MomentumEnded,
 }
-<<<<<<< HEAD
 /// What the trackpad is doing in a scroll gesture (`Ui::trackpad`), as its
 /// phases (`ScrollGesture`) say: the fingers on it, or the momentum after
 /// they lift.
@@ -227,8 +226,7 @@ impl Trackpad {
             ScrollGesture::Ended | ScrollGesture::MomentumEnded => now,
         }
     }
-||||||| d919995ea
-=======
+}
 /// A step back or forward through where an app has been, as a browser's
 /// Back and Forward go: a trackpad's swipe between pages (macOS) reaches
 /// the view under it as this action, in an [`InputEvent::Action`]
@@ -240,7 +238,6 @@ pub enum Navigation {
     Back,
     /// Forward again, to where it went back from.
     Forward,
->>>>>>> v0.4.1
 }
 /// An input event, routed to nodes by the [`InputDispatcher`]. Positions
 /// are in window points from the top left.
@@ -518,15 +515,11 @@ pub struct EventContext {
     prevented: bool,
     focus: Option<NodeId>,
     capture: Option<Option<NodeId>>,
-<<<<<<< HEAD
     /// A node to capture the pointer for once it moves, unless what it was
     /// pressed on starts a drag or takes it (`capture_pointer_on_move`).
     capture_on_move: Option<NodeId>,
-||||||| d919995ea
-=======
     /// The ancestors a press's capture covers most of (`capture_filling`).
     capture_fills: Vec<NodeId>,
->>>>>>> v0.4.1
     pointer_modifiers: Modifiers,
     click_count: u8,
     drag_threshold: f32,
@@ -560,12 +553,8 @@ impl EventContext {
             prevented: false,
             focus: None,
             capture: None,
-<<<<<<< HEAD
             capture_on_move: None,
-||||||| d919995ea
-=======
             capture_fills: Vec::new(),
->>>>>>> v0.4.1
             pointer_modifiers: Modifiers::default(),
             click_count: 0,
             drag_threshold: DRAG_THRESHOLD,
@@ -719,43 +708,23 @@ impl EventContext {
         self.prevented_by.get_or_insert(self.current_target);
     }
     /// A scroll view moved along its axis (`horizontal` or not) for this
-<<<<<<< HEAD
-    /// wheel event: the event is used, and the gesture latches to the view,
-    /// when that is the swipe's main axis. Otherwise the other axis goes on
-    /// to the views around it (a vertical swipe over a horizontal carousel
-    /// still scrolls the page); a trackpad's sideways jitter on a vertical
-    /// swipe over a list neither reaches the page nor stretches it.
-||||||| d919995ea
-    /// wheel event: the event is used, unless it also moves along the other
-    /// axis, which goes on to the views around it (a vertical swipe over a
-    /// horizontal carousel still scrolls the page).
-=======
     /// wheel event: the event is used, unless it moves further along the
     /// other axis, which goes on to the views around it (a vertical swipe over
     /// a horizontal carousel still scrolls the page). What drifts off a swipe
     /// mostly along this axis goes with it: passed on, it would move the view
     /// around this one and, being what that view moved last, latch the
     /// gesture there (`scroll_latch`), leaving this one stopped.
->>>>>>> v0.4.1
     pub(crate) fn scrolled(&mut self, horizontal: bool) {
         if let InputEvent::Scroll {
             delta_x, delta_y, ..
         } = &mut self.event
         {
-            // As the latch reads a swipe's axis.
-            let main = (delta_x.abs() > delta_y.abs()) == horizontal;
             let (own, other) = if horizontal {
                 (delta_x, delta_y)
             } else {
                 (delta_y, delta_x)
             };
-<<<<<<< HEAD
-            if !main && *other != 0. && other.is_finite() {
-||||||| d919995ea
-            if *other != 0. && other.is_finite() {
-=======
             if other.is_finite() && other.abs() > own.abs() {
->>>>>>> v0.4.1
                 *own = 0.;
                 return;
             }
@@ -945,36 +914,18 @@ pub struct NodeInput {
     /// Its place in Tab order, as HTML's `tabindex`: positive indices first,
     /// in order, then 0s in document order; negative leaves Tab order.
     pub tab_index: i32,
-    /// Pressing the node (or what it holds) leaves focus where it is, as
-    /// `mousedown` with `preventDefault` does on the web: chrome inside an
-    /// editor's popup that must not take the caret away.
-    pub keeps_focus: bool,
     /// HTML's `inert`: the node and everything it holds, listeners
     /// included, are absent for input. The pointer reaches what is below
     /// (where `pass_through` stops at the first listener) and nothing in it
     /// takes focus: a closed panel left mounted to fade out.
     pub inert: bool,
-    /// A box laid out around content that may be put away: while nothing
-    /// it holds is displayed (`display: none` or invisible), the pointer
-    /// passes through it as through `pass_through` (a presence's box over a
-    /// page whose content is hidden).
-    pub hollow: bool,
     /// A secondary press (or a control-click on macOS) passes through it as
     /// through `pass_through`, to what is under it: a scrim that closes an
     /// open menu on a press, where a right-click elsewhere should open the
     /// menu of what it lands on instead.
     pub secondary_passes: bool,
 }
-impl NodeInput {
-    /// Whether the pointer passes through `id`, which takes input as these
-    /// options say, to what is under it: `pass_through`, or `hollow` with
-    /// nothing in it displayed.
-    pub fn passes(&self, scene: &Scene, id: NodeId) -> bool {
-        self.pass_through || (self.hollow && !scene.displays_content(id))
-    }
-}
 type Callback = Rc<RefCell<dyn FnMut(&mut EventContext)>>;
-<<<<<<< HEAD
 /// Whether the pointer can target `node`: neither it nor an ancestor is inert.
 fn receives_pointer(
     options: &crate::scene::NodeMap<NodeInput>,
@@ -985,12 +936,9 @@ fn receives_pointer(
         .chain(scene.ancestors(node))
         .any(|id| options.get(&id).is_some_and(|o| o.inert))
 }
-||||||| d919995ea
-=======
 /// `set_tab_hook`'s: the focused node, whether backward, and where Tab
 /// would go; true if it takes the move.
 pub(crate) type TabHook = Rc<dyn Fn(NodeId, bool, Option<NodeId>) -> bool>;
->>>>>>> v0.4.1
 struct Entry {
     token: u64,
     callback: Callback,
@@ -1160,19 +1108,15 @@ struct State {
     /// The hovered node (the pointer's hit target) and its ancestors, up to
     /// the active modal root.
     hover: Vec<NodeId>,
-<<<<<<< HEAD
     /// A trackpad gesture is scrolling (`freeze_hover`): content sliding
     /// under the resting pointer isn't hovered. `Some(true)` once what
     /// was hovered has been let go.
     hover_frozen: Option<bool>,
-||||||| d919995ea
-=======
     /// The nodes told of hover, outermost first: each has had its enter,
     /// none its leave yet. `set_hover` tells them until they are `hover`,
     /// a step at a time, so a listener's own dispatch takes them on from
     /// where they are.
     hover_told: Vec<NodeId>,
->>>>>>> v0.4.1
     /// Where the pointer last was over the window (None: outside it).
     pointer: Option<(f32, f32)>,
     /// What files dragged in from outside are over (the hit target), then
@@ -1185,17 +1129,13 @@ struct State {
     /// scrolls, then tells what is under them again (`drag_scroll`).
     file_point: Option<(f32, f32, std::path::PathBuf)>,
     pressed: Option<NodeId>,
-<<<<<<< HEAD
     /// The local transforms `pressed` and its ancestors had as the primary
     /// button went down, before anything heard the press (`press_targets`).
     press_transforms: Vec<(NodeId, LocalTransform)>,
-||||||| d919995ea
-=======
     /// What the last press landed on, as its listeners run and after: a
     /// popup opening from a press on its trigger counts it as focused, as a
     /// browser's press focuses a button first.
     last_press: Option<NodeId>,
->>>>>>> v0.4.1
     key_pressed: Option<(NodeId, Key)>,
     /// The window's semantics: a control's role says which keys activate it
     /// (`activates`).
@@ -1262,26 +1202,6 @@ struct State {
     /// The last interaction was the pointer (a press), not the keyboard:
     /// what it focuses shows no focus ring (`focus_visible_now`).
     pointer_modality: bool,
-<<<<<<< HEAD
-    /// Monotonic counter bumped whenever listener registrations, node input
-    /// options, modal scopes, or non-modal layers change, to validate
-    /// `hit_cache`.
-    options_revision: u64,
-    /// Cached primary hit result for
-    /// `(x.to_bits(), y.to_bits(), interaction_revision, options_revision)`:
-    /// `(hover_hit, hit_target, hover_target)`. Shared between `dispatch()`
-    /// and `hover_cursor_at()` so pointer moves do one hit-test walk.
-    hit_cache: Option<(
-        u32,
-        u32,
-        u64,
-        u64,
-        Option<NodeId>,
-        Option<NodeId>,
-        Option<NodeId>,
-    )>,
-||||||| d919995ea
-=======
     /// Focus is moving by Tab or an assistive technology
     /// (`navigate_focus`), not a press or a program.
     navigating: bool,
@@ -1338,7 +1258,6 @@ impl State {
         self.settled = self.gestures;
         self.activation = None;
     }
->>>>>>> v0.4.1
 }
 /// Routes input events to the nodes listening for them, and holds focus,
 /// pointer capture, modal scopes and key bindings. Clones share one
@@ -1369,10 +1288,6 @@ impl Drop for InputBinding {
                 drag::save_drag_orphan(&mut s, self.node, &entry.callback);
             }
             let mut disabled_observer = None;
-            if removed.is_some() {
-                s.options_revision = s.options_revision.wrapping_add(1);
-                s.hit_cache = None;
-            }
             if s.entries.get(&self.node).is_some_and(Vec::is_empty) {
                 s.entries.remove(&self.node);
                 // A hollow node has options: only one removed can be.
@@ -1460,15 +1375,6 @@ impl InputDispatcher {
         state.unfocused_keys.retain(|n| *n != node);
         state.unfocused_keys.push(node);
     }
-<<<<<<< HEAD
-    /// A trackpad's fingers touched (`ScrollGesture::Began`): a new gesture,
-    /// which goes to the scroll view under the pointer however soon after
-    /// the last one, as AppKit latches each gesture (its momentum included)
-    /// to its own view. The pause only ends a gesture that has no phases.
-    pub(crate) fn end_scroll_latch(&self) {
-        self.state.borrow_mut().scroll_latch = None;
-||||||| d919995ea
-=======
     /// `node` takes a step back or forward ([`Navigation`]) from what is
     /// under it: a trackpad's swipe over it navigates rather than scrolls
     /// where nothing between scrolls that way (`Ui::set_navigation_swipes`).
@@ -1531,7 +1437,6 @@ impl InputDispatcher {
     /// a row, which a person's hand could not make that fast.
     pub fn forget_clicks(&self) {
         self.state.borrow_mut().clicks.0 = None;
->>>>>>> v0.4.1
     }
     /// How soon after a press another on the same spot counts as a double
     /// (then triple) click: the system's double-click time, which the
@@ -1805,8 +1710,6 @@ impl InputDispatcher {
         s.next = s.next.checked_add(1).expect("input binding IDs exhausted");
         let token = s.next;
         s.options.insert(node, options);
-        s.options_revision = s.options_revision.wrapping_add(1);
-        s.hit_cache = None;
         if options.disabled {
             s.clicks.0 = None;
         }
@@ -1861,8 +1764,6 @@ impl InputDispatcher {
             .expect("input binding IDs exhausted");
         let token = state.next;
         state.options.entry(node).or_default();
-        state.options_revision = state.options_revision.wrapping_add(1);
-        state.hit_cache = None;
         let entry = Entry {
             token,
             callback: Rc::new(RefCell::new(callback)),
@@ -1907,8 +1808,6 @@ impl InputDispatcher {
         let observer = {
             let mut state = self.state.borrow_mut();
             state.options.insert(node, options);
-            state.options_revision = state.options_revision.wrapping_add(1);
-            state.hit_cache = None;
             if options.disabled {
                 state.clicks.0 = None;
             }
@@ -1932,8 +1831,6 @@ impl InputDispatcher {
             };
             let mut state = self.state.borrow_mut();
             state.options.entry(node).or_default().disabled = disabled;
-            state.options_revision = state.options_revision.wrapping_add(1);
-            state.hit_cache = None;
             if disabled {
                 if state.clicks.0.is_some_and(|click| inside(click.target)) {
                     state.clicks.0 = None;
@@ -2091,8 +1988,6 @@ impl InputDispatcher {
             }
         }
         s.groups.remove(&node);
-        s.options_revision = s.options_revision.wrapping_add(1);
-        s.hit_cache = None;
         if removed.is_some() {
             crate::shrink_sparse(&mut s.entries);
             crate::shrink_sparse(&mut s.options);
@@ -2122,102 +2017,12 @@ impl InputDispatcher {
     /// focus, a press, a drag or a scope still names, as removing them does
     /// (`Ui::remove`, which leaves the others' registrations to be freed
     /// later: nothing routes to a node the scene no longer has, but through
-<<<<<<< HEAD
-    /// these).
-    pub(crate) fn forget_removed(&self, scene: &Scene) {
-        let mut named: Vec<NodeId> = Vec::new();
-        {
-||||||| d919995ea
-    /// these).
-    pub(crate) fn forget_removed(&self, scene: &Scene) {
-        let named: Vec<NodeId> = {
-=======
     /// these). The scene is read only to find them: unregistering drops
     /// their listeners, whose destructors may remove nodes.
     pub(crate) fn forget_removed(&self, scene: &RefCell<Scene>) {
         let named: Vec<NodeId> = {
             let scene = scene.borrow();
->>>>>>> v0.4.1
             let s = self.state.borrow();
-<<<<<<< HEAD
-            let mut check = |id: NodeId| {
-                if !scene.contains(id) {
-                    named.push(id);
-                }
-            };
-            if let Some(id) = s.focused {
-                check(id);
-            }
-            if let Some(id) = s.captured {
-                check(id);
-            }
-            if let Some(id) = s.pressed {
-                check(id);
-            }
-            if let Some((id, _)) = &s.key_pressed {
-                check(*id);
-            }
-            if let Some(click) = s.clicks.0 {
-                check(click.target);
-            }
-            for &id in &s.hover {
-                check(id);
-            }
-            if let Some(id) = s.file_hovered {
-                check(id);
-            }
-            if let Some((id, ..)) = s.scroll_latch {
-                check(id);
-            }
-            if let Some(drag) = &s.drag {
-                for id in drag.nodes() {
-                    check(id);
-                }
-            }
-            if let Some(id) = s.drag_ending {
-                check(id);
-            }
-            if let Some(id) = s.visit.as_ref().and_then(drag::Visit::node) {
-                check(id);
-            }
-            for scope in &s.scopes {
-                check(scope.root);
-                if let Some(prev) = scope.previous {
-                    check(prev);
-                }
-            }
-            for &id in &s.layers {
-                check(id);
-            }
-            for &id in &s.unfocused_keys {
-                check(id);
-            }
-        }
-||||||| d919995ea
-            s.focused
-                .into_iter()
-                .chain(s.captured)
-                .chain(s.pressed)
-                .chain(s.key_pressed.as_ref().map(|(id, _)| *id))
-                .chain(s.clicks.0.map(|click| click.target))
-                .chain(s.hover.iter().copied())
-                .chain(s.file_hovered)
-                .chain(s.scroll_latch.map(|(id, ..)| id))
-                .chain(s.drag.iter().flat_map(drag::DragSession::nodes))
-                .chain(s.drag_ending)
-                .chain(s.visit.as_ref().and_then(drag::Visit::node))
-                .chain(
-                    s.scopes
-                        .iter()
-                        .flat_map(|scope| [Some(scope.root), scope.previous])
-                        .flatten(),
-                )
-                .chain(s.layers.iter().copied())
-                .chain(s.unfocused_keys.iter().copied())
-                .filter(|id| !scene.contains(*id))
-                .collect()
-        };
-=======
             s.focused
                 .into_iter()
                 .chain(s.captured)
@@ -2242,7 +2047,6 @@ impl InputDispatcher {
                 .filter(|id| !scene.contains(*id))
                 .collect()
         };
->>>>>>> v0.4.1
         for id in named {
             self.unregister(id);
         }
@@ -2321,7 +2125,6 @@ impl InputDispatcher {
         let hit = self.hover_target(&scene.borrow(), x, y);
         self.set_hover(scene, hit);
     }
-<<<<<<< HEAD
     /// A trackpad gesture began scrolling (its fingers, or its momentum):
     /// until `thaw_hover`, layout moving under the resting pointer leaves
     /// hover be (see `refresh_hover`).
@@ -2334,12 +2137,11 @@ impl InputDispatcher {
         if self.state.borrow_mut().hover_frozen.take().is_some() {
             self.refresh_hover(scene);
         }
-||||||| d919995ea
-=======
+    }
     /// Hover where the pointer passed (`Ui::try_pointer_passed`): what a
     /// move to `x, y` does to hover, its enters and leaves, and nothing more.
     pub fn pointer_passed(&self, scene: &Rc<RefCell<Scene>>, x: f32, y: f32) {
-        let hit = self.hit_target(&scene.borrow(), x, y);
+        let hit = self.hover_target(&scene.borrow(), x, y);
         self.set_hover(scene, hit);
     }
     /// What a press at `x, y` lands on, as dispatch finds it: the nearest
@@ -2360,7 +2162,6 @@ impl InputDispatcher {
             node = scene.parent(id);
         }
         None
->>>>>>> v0.4.1
     }
     /// Move hover to `hit` and its ancestors, as the DOM's `mouseenter` and
     /// `mouseleave` do: a node hears `PointerLeave` once the pointer is
@@ -2826,8 +2627,6 @@ impl InputDispatcher {
         if layer {
             s.layers.push(root);
         }
-        s.options_revision = s.options_revision.wrapping_add(1);
-        s.hit_cache = None;
     }
     /// Keep `trigger` live while `root`'s scope is active, though outside it
     /// (a popover's trigger row in its parent's panel, which toggles it), or
@@ -2894,24 +2693,6 @@ impl InputDispatcher {
             return false;
         }
         let previous = self.focused();
-<<<<<<< HEAD
-        {
-            let mut state = self.state.borrow_mut();
-            state.scopes.push(FocusScope {
-                root,
-                previous,
-                porous,
-            });
-            state.options_revision = state.options_revision.wrapping_add(1);
-            state.hit_cache = None;
-        }
-||||||| d919995ea
-        self.state.borrow_mut().scopes.push(FocusScope {
-            root,
-            previous,
-            porous,
-        });
-=======
         // Opened from the keyboard, or by a press on its trigger (which a
         // browser's press would have focused): focus may go back to it.
         let pressed = self.state.borrow().last_press;
@@ -2928,7 +2709,6 @@ impl InputDispatcher {
             trigger,
             keyboard,
         });
->>>>>>> v0.4.1
         let next = self.next_focus(&scene.borrow(), false);
         self.focus(scene, next);
         scene.borrow().contains(root)
@@ -2967,15 +2747,7 @@ impl InputDispatcher {
     /// what opened it if that was from the keyboard, else to nothing. Never
     /// to the window's first focusable node.
     pub fn pop_focus_scope(&self, scene: &Rc<RefCell<Scene>>) -> bool {
-        let scope = {
-            let mut state = self.state.borrow_mut();
-            let scope = state.scopes.pop();
-            if scope.is_some() {
-                state.options_revision = state.options_revision.wrapping_add(1);
-                state.hit_cache = None;
-            }
-            scope
-        };
+        let scope = self.state.borrow_mut().scopes.pop();
         let Some(scope) = scope else {
             return false;
         };
@@ -3014,13 +2786,7 @@ impl InputDispatcher {
                 self.pop_focus_scope(scene);
                 continue;
             }
-            let scope = {
-                let mut state = self.state.borrow_mut();
-                let scope = state.scopes.remove(index);
-                state.options_revision = state.options_revision.wrapping_add(1);
-                state.hit_cache = None;
-                scope
-            };
+            let scope = self.state.borrow_mut().scopes.remove(index);
             {
                 let scene = scene.borrow();
                 let mut state = self.state.borrow_mut();
@@ -3664,7 +3430,6 @@ impl InputDispatcher {
             focus_changed: old != self.focused(),
         }
     }
-<<<<<<< HEAD
     /// `EventContext::capture_pointer_on_move`: a press leaves the node
     /// waiting; its first move, if nothing captured or started a drag in
     /// it, captures to the node and reaches it too. A release or a capture
@@ -3714,10 +3479,7 @@ impl InputDispatcher {
     /// Make a node inert, or live again (`NodeInput::inert`).
     pub fn set_inert(&self, node: NodeId, inert: bool) {
         let mut state = self.state.borrow_mut();
-        let options = state.options.entry(node).or_default();
-        options.inert = inert;
-        state.options_revision = state.options_revision.wrapping_add(1);
-        state.hit_cache = None;
+        state.options.entry(node).or_default().inert = inert;
     }
     /// Whether the pointer can target `node`: neither it nor an ancestor is
     /// inert.
@@ -3730,20 +3492,27 @@ impl InputDispatcher {
         let state = self.state.try_borrow().ok()?;
         Some(receives_pointer(&state.options, scene, node))
     }
+    /// Whether a hit on `hit` is on no box: a contents node (`switch`, a
+    /// script's `ui.show`) fills the box of what it holds but has none of its
+    /// own, and nor does a `display: contents` one (a script's, or what holds
+    /// a component in place for what scripts add beside it), so only what it
+    /// holds can take the pointer, unless it listens itself.
+    pub(crate) fn boxless(&self, scene: &Scene, hit: NodeId) -> bool {
+        (scene.is_contents(hit) || scene.is_display_contents(hit)) && !self.has_listeners(hit)
+    }
     /// The cursor the pointer shows at `x`, `y`. While a press holds the
     /// pointer it is the pressed node's, over it or dragged off it, until
     /// the release: a press never changes it. Otherwise it is the cursor of
-    /// the topmost node the pointer stops at, as `hit_target` finds it:
-    /// past what `pointer_events(false)` lets through (a full-window layer
-    /// holding popovers) and inert subtrees, so hovering a control shows
-    /// the cursor pressing it does. `None` leaves it to the control's role.
+    /// what a press there would reach (`hover_cursor_at`), so hovering a
+    /// control shows the cursor pressing it does. `None` leaves it to the
+    /// control's role.
     pub fn cursor_at(&self, scene: &Scene, x: f32, y: f32) -> Option<crate::cursor::Cursor> {
         if let Some(pressed) = self.captured().filter(|id| scene.contains(*id)) {
             let hit = self.state.borrow().press_hit;
             return match hit.filter(|hit| scene.contains(*hit) && scene.is_within(*hit, pressed)) {
                 // Resolved as hovering it did, re-read so a grip's cursor
                 // still turns to the closed hand as it drags.
-                Some(hit) if scene.shows_cursors() => scene.cursor_over(hit),
+                Some(hit) if scene.has_cursors() => scene.cursor_over(hit),
                 Some(_) => None,
                 None => scene.cursor_for(pressed),
             };
@@ -3764,242 +3533,51 @@ impl InputDispatcher {
                 .unwrap_or(pressed),
         )
     }
-    /// `cursor_at` with no press held: what is under the pointer alone.
+    /// `cursor_at` with no press held: the cursor over `x, y`, from what a
+    /// press there would reach: past inert subtrees and what the pointer
+    /// passes through, unless that says a cursor of its own (a drag's
+    /// overlay), as CSS's `pointer-events: none` has it.
     pub fn hover_cursor_at(&self, scene: &Scene, x: f32, y: f32) -> Option<crate::cursor::Cursor> {
-        if !scene.shows_cursors() {
-            return None;
-        }
-        let key = (
-            x.to_bits(),
-            y.to_bits(),
-            scene.interaction_revision(),
-            self.state.borrow().options_revision,
-        );
-        let hit = if let Some((cx, cy, cg, co, hover_hit, _, _)) = self.state.borrow().hit_cache
-            && (cx, cy, cg, co) == key
-        {
-            hover_hit
-        } else {
-            self.hover_hit(scene, x, y)
-        };
-        hit.and_then(|hit| scene.cursor_over(hit))
-    }
-    /// Compute `(hover_hit, hit_target, hover_target)` in a single
-    /// `hit_test_until(x, y, ...)` walk, caching primary queries.
-    fn hit_targets(
-        &self,
-        scene: &Scene,
-        x: f32,
-        y: f32,
-        secondary: bool,
-    ) -> (Option<NodeId>, Option<NodeId>, Option<NodeId>) {
-        self.hit_targets_held(scene, x, y, secondary, None)
-    }
-    /// `hit_targets`, with the nodes of `held` where those transforms put
-    /// them (`Scene::hit_test_held`), which is never cached.
-    fn hit_targets_held(
-        &self,
-        scene: &Scene,
-        x: f32,
-        y: f32,
-        secondary: bool,
-        held: Option<&[(NodeId, LocalTransform)]>,
-    ) -> (Option<NodeId>, Option<NodeId>, Option<NodeId>) {
-        let cached = !secondary && held.is_none();
-        if cached {
-            let state = self.state.borrow();
-            let key = (
-                x.to_bits(),
-                y.to_bits(),
-                scene.interaction_revision(),
-                state.options_revision,
-            );
-            if let Some((cx, cy, cg, co, hover_hit, target, hovered)) = state.hit_cache
-                && (cx, cy, cg, co) == key
-            {
-                return (hover_hit, target, hovered);
-            }
-        }
-        let (hover_hit, target, hovered) = {
-            let state = self.state.borrow();
-            let mut hover_hit = None;
-            let mut fallback = None;
-            let mut found: Option<(Option<NodeId>, Option<NodeId>)> = None;
-            // Topmost first, no further than the node that takes it.
-            let take = |hit| {
-                if !receives_pointer(&state.options, scene, hit) {
-                    return false;
-                }
-                if hover_hit.is_none() {
-                    let mut node = Some(hit);
-                    let mut passes = false;
-                    while let Some(id) = node {
-                        if state
-                            .options
-                            .get(&id)
-                            .is_some_and(|options| options.passes(scene, id))
-                        {
-                            passes = true;
-                            break;
-                        }
-                        if state.entries.contains_key(&id) {
-                            break;
-                        }
-                        node = scene.parent(id);
-                    }
-                    if !passes {
-                        hover_hit = Some(hit);
-                    }
-                }
-                if found.is_none() {
-                    let mut node = Some(hit);
-                    while let Some(id) = node {
-                        let options = state.options.get(&id);
-                        if options.is_some_and(|options| {
-                            options.passes(scene, id) || (secondary && options.secondary_passes)
-                        }) {
-                            break;
-                        }
-                        if options.is_some_and(|options| options.disabled) {
-                            found = Some((None, scene.parent(id)));
-                            break;
-                        }
-                        if state.entries.contains_key(&id) {
-                            // A document-level capture listener must not make an empty overlay
-                            // obscure interactive siblings below it.
-                            if id == scene.root() {
-                                fallback = Some(id);
-                                break;
-                            }
-                            let target = self.enabled(scene, id).then_some(id);
-                            found = Some((target, target));
-                            break;
-                        }
-                        node = scene.parent(id);
-                    }
-                }
-                hover_hit.is_some() && found.is_some()
-            };
-            match held {
-                Some(held) => scene.hit_test_held(x, y, held, take),
-                None => scene.hit_test_until(x, y, take),
-            };
-            let (target, hovered) = match found {
-                Some(targets) => targets,
-                None => {
-                    let target = fallback.filter(|id| self.enabled(scene, *id));
-                    (target, target)
-                }
-            };
-            (hover_hit, target, hovered)
-        };
-        if cached {
-            let mut state = self.state.borrow_mut();
-            let rev = state.options_revision;
-            state.hit_cache = Some((
-                x.to_bits(),
-                y.to_bits(),
-                scene.interaction_revision(),
-                rev,
-                hover_hit,
-                target,
-                hovered,
-            ));
-        }
-        (hover_hit, target, hovered)
-    }
-    /// The node hovering at `x`, `y` takes its cursor from: the topmost hit
-    /// that dispatch would reach.
-    fn hover_hit(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
-        let state = self.state.borrow();
-        scene.hit_test_until(x, y, |hit| {
-            if !receives_pointer(&state.options, scene, hit) {
-                return false;
-||||||| d919995ea
-    fn hit_target(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
-        let mut fallback = None;
-        'hits: for hit in scene.hit_test_all(x, y) {
-=======
-    /// Whether a hit on `hit` is on no box: a contents node (`switch`, a
-    /// script's `ui.show`) fills the box of what it holds but has none of its
-    /// own, and nor does a `display: contents` one (a script's, or what holds
-    /// a component in place for what scripts add beside it), so only what it
-    /// holds can take the pointer, unless it listens itself.
-    pub(crate) fn boxless(&self, scene: &Scene, hit: NodeId) -> bool {
-        (scene.is_contents(hit) || scene.is_display_contents(hit)) && !self.has_listeners(hit)
-    }
-    /// The cursor over `x, y`, from what a press there would reach: past what
-    /// the pointer passes through, unless that says a cursor of its own (a
-    /// drag's overlay), as CSS's `pointer-events: none` has it.
-    pub fn cursor_at(&self, scene: &Scene, x: f32, y: f32) -> Option<crate::cursor::Cursor> {
         if !scene.has_cursors() {
             return None;
         }
         // (The hits a move's dispatch found, not walked again.)
         scene.with_hits(x, y, |hits| {
-            'hits: for &hit in hits {
-                if self.boxless(scene, hit) {
-                    continue;
-                }
-                let mut node = Some(hit);
-                while let Some(id) = node {
-                    if self
-                        .options(id)
-                        .is_some_and(|options| self.passes(scene, id, &options))
-                    {
-                        match scene.own_cursor(id) {
-                            Some(cursor) => return Some(cursor),
-                            None => continue 'hits,
+            for &hit in hits {
+                match self.stops_pointer(scene, hit) {
+                    Ok(()) => return scene.cursor_over(hit),
+                    Err(Some(passed)) => {
+                        if let Some(cursor) = scene.own_cursor(passed) {
+                            return Some(cursor);
                         }
                     }
-                    if self.has_listeners(id) {
-                        break;
-                    }
-                    node = scene.parent(id);
+                    Err(None) => {}
                 }
-                return scene.cursor_over(hit);
             }
             None
         })
     }
-    fn hit_target(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
-        scene.with_hits(x, y, |hits| self.hit_target_in(scene, hits))
-    }
-    fn hit_target_in(&self, scene: &Scene, hits: &[NodeId]) -> Option<NodeId> {
-        let mut fallback = None;
-        'hits: for &hit in hits {
-            if self.boxless(scene, hit) {
-                continue;
->>>>>>> v0.4.1
+    /// Whether the pointer stops at `hit`, where its cursor comes from. If
+    /// not, the node that lets it through (`passes`), or `None` where nothing
+    /// there takes the pointer at all (no box, or inert).
+    fn stops_pointer(&self, scene: &Scene, hit: NodeId) -> Result<(), Option<NodeId>> {
+        if self.boxless(scene, hit) || !self.receives_pointer(scene, hit) {
+            return Err(None);
+        }
+        let mut node = Some(hit);
+        while let Some(id) = node {
+            if self
+                .options(id)
+                .is_some_and(|options| self.passes(scene, id, &options))
+            {
+                return Err(Some(id));
             }
-            let mut node = Some(hit);
-            while let Some(id) = node {
-<<<<<<< HEAD
-                if state
-                    .options
-                    .get(&id)
-                    .is_some_and(|options| options.passes(scene, id))
-                {
-                    return false;
-||||||| d919995ea
-                let options = self.options(id);
-                if options.is_some_and(|options| options.pass_through) {
-                    continue 'hits;
-=======
-                let (options, hollow) = self.options_hollow(id);
-                if options.is_some_and(|options| options.pass_through)
-                    || (hollow && !scene.displays_content(id))
-                {
-                    continue 'hits;
->>>>>>> v0.4.1
-                }
-                if state.entries.contains_key(&id) {
-                    break;
-                }
-                node = scene.parent(id);
+            if self.has_listeners(id) {
+                break;
             }
-            true
-        })
+            node = scene.parent(id);
+        }
+        Ok(())
     }
     fn hit_target(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
         self.pointer_targets(scene, x, y, false).0
@@ -4013,13 +3591,9 @@ impl InputDispatcher {
     fn hover_target(&self, scene: &Scene, x: f32, y: f32) -> Option<NodeId> {
         self.pointer_targets(scene, x, y, false).1
     }
-    /// What a press at `x`, `y` reaches; `secondary` for a secondary press,
-    /// which passes through `secondary_passes` nodes.
-    fn hit_target_for(&self, scene: &Scene, x: f32, y: f32, secondary: bool) -> Option<NodeId> {
-        self.pointer_targets(scene, x, y, secondary).0
-    }
     /// What a press at `x`, `y` reaches, and what the pointer there hovers
-    /// (`hover_target`): the same, but over a disabled node.
+    /// (`hover_target`): the same, but over a disabled node. `secondary` for
+    /// a secondary press, which passes through `secondary_passes` nodes.
     fn pointer_targets(
         &self,
         scene: &Scene,
@@ -4027,8 +3601,47 @@ impl InputDispatcher {
         y: f32,
         secondary: bool,
     ) -> (Option<NodeId>, Option<NodeId>) {
-        let (_, target, hovered) = self.hit_targets(scene, x, y, secondary);
-        (target, hovered)
+        scene.with_hits(x, y, |hits| self.targets_in(scene, hits, secondary))
+    }
+    /// `pointer_targets`, of the nodes `hits`, topmost first.
+    fn targets_in(
+        &self,
+        scene: &Scene,
+        hits: &[NodeId],
+        secondary: bool,
+    ) -> (Option<NodeId>, Option<NodeId>) {
+        let mut fallback = None;
+        'hits: for &hit in hits {
+            if self.boxless(scene, hit) || !self.receives_pointer(scene, hit) {
+                continue;
+            }
+            let mut node = Some(hit);
+            while let Some(id) = node {
+                let (options, hollow) = self.options_hollow(id);
+                if options.is_some_and(|options| {
+                    options.pass_through || (secondary && options.secondary_passes)
+                }) || (hollow && !scene.displays_content(id))
+                {
+                    continue 'hits;
+                }
+                if options.is_some_and(|options| options.disabled) {
+                    return (None, scene.parent(id));
+                }
+                if self.has_listeners(id) {
+                    // A document-level capture listener must not make an empty overlay
+                    // obscure interactive siblings below it.
+                    if id == scene.root() {
+                        fallback = Some(id);
+                        break;
+                    }
+                    let target = self.enabled(scene, id).then_some(id);
+                    return (target, target);
+                }
+                node = scene.parent(id);
+            }
+        }
+        let target = fallback.filter(|id| self.enabled(scene, *id));
+        (target, target)
     }
     /// `pointer_targets` while a press may be held: a pointer still where
     /// what it pressed was as it went down is still on it. A button that
@@ -4055,9 +3668,9 @@ impl InputDispatcher {
         {
             return now;
         }
-        let (_, target, hovered) = self.hit_targets_held(scene, x, y, secondary, Some(held));
-        match target == Some(pressed) {
-            true => (target, hovered),
+        let then = self.targets_in(scene, &scene.hit_test_held(x, y, held), secondary);
+        match then.0 == Some(pressed) {
+            true => then,
             false => now,
         }
     }
@@ -4156,15 +3769,11 @@ impl InputDispatcher {
             }
         }
         let _unwinding = Unwinding(&self.state);
-<<<<<<< HEAD
+        self.flush_deferred_drag_end();
         // A node removed since the last event without `Ui::remove` (or by a
         // handler of the last one) leaves no capture, press, focus or
         // click behind for this one to route to.
-        self.forget_removed(&scene.borrow());
-||||||| d919995ea
-=======
-        self.flush_deferred_drag_end();
->>>>>>> v0.4.1
+        self.forget_removed(scene);
         if let Some(held) = modifiers {
             self.state.borrow_mut().modifiers = held;
         }
@@ -4216,27 +3825,34 @@ impl InputDispatcher {
         // A secondary press, or a control-click on macOS: what opens a
         // context menu, and passes through `secondary_passes` nodes.
         let secondary = match &event {
-            InputEvent::PointerDown { button: PointerButton::Secondary, .. }
-            | InputEvent::PointerUp { button: PointerButton::Secondary, .. } => true,
-            InputEvent::PointerDown { button: PointerButton::Primary, .. } => {
-                cfg!(target_os = "macos") && modifiers.is_some_and(|m| m.control)
+            InputEvent::PointerDown {
+                button: PointerButton::Secondary,
+                ..
             }
+            | InputEvent::PointerUp {
+                button: PointerButton::Secondary,
+                ..
+            } => true,
+            InputEvent::PointerDown {
+                button: PointerButton::Primary,
+                ..
+            } => cfg!(target_os = "macos") && modifiers.is_some_and(|m| m.control),
             _ => false,
         };
-        let mut press_resolved: Option<(u64, u64, (Option<NodeId>, Option<NodeId>))> = None;
         if let InputEvent::PointerDown { x, y, .. } = &event
             && self.captured().is_none()
         {
             let scene = scene.borrow();
-            let (hit, target, hovered) = self.hit_targets(&scene, *x, *y, secondary);
+            let (hit, target) = scene.with_hits(*x, *y, |hits| {
+                let hit = hits
+                    .iter()
+                    .copied()
+                    .find(|hit| self.stops_pointer(&scene, *hit).is_ok());
+                (hit, self.targets_in(&scene, hits, secondary).0)
+            });
             let mut state = self.state.borrow_mut();
             state.press_hit = hit;
             state.press_target = target;
-            press_resolved = Some((
-                scene.interaction_revision(),
-                state.options_revision,
-                (target, hovered),
-            ));
         }
         let previous = self.state.borrow().clicks.0.map(|click| click.target);
         if previous.is_some_and(|target| !self.enabled(&scene.borrow(), target)) {
@@ -4323,88 +3939,43 @@ impl InputDispatcher {
         if capture.is_none() {
             self.set_capture(None, &event);
         }
-<<<<<<< HEAD
-        // A press ends a wheel gesture's latch, as a click stops a scroll
-        // view's momentum on macOS: what a flick still sends after it goes
-        // where the pointer is, not on moving the view the flick moved (a
-        // menu opened by that click, anchored there, would close).
-        if let InputEvent::PointerDown {
-            button: PointerButton::Primary,
-            ..
-        } = &event
-        {
-||||||| d919995ea
-=======
         // A press never leaves scrolling pinned: what scrolls next is what's
         // under the pointer then.
         if matches!(event, InputEvent::PointerDown { .. }) {
->>>>>>> v0.4.1
             self.state.borrow_mut().scroll_latch = None;
         }
         // The rest of a wheel gesture goes to the scroll view it latched
         // to, alone, as macOS latches one: it neither chains to the views
         // around it at an edge nor moves to one that slides under the
-<<<<<<< HEAD
-        // pointer. A pause ends the gesture. A wheel's gesture (no phases:
-        // a mouse, or any wheel on Windows) also ends when the pointer
-        // leaves the view, so scrolling on over another view moves that
-        // one at once; a trackpad's, momentum included, holds wherever the
-        // pointer goes, as AppKit's does.
-||||||| d919995ea
-        // pointer. A pause ends the gesture.
-=======
         // pointer. A pause ends the gesture, as does a trackpad's next one
         // (`scroll_gesture`); a mouse wheel's notch after the pointer moved
-        // is one of its own.
->>>>>>> v0.4.1
+        // is one of its own. So is any scroll without phases (a Windows
+        // touchpad's) once the pointer has left the view: a gesture with
+        // them, momentum included, holds wherever the pointer goes, as
+        // AppKit's does.
         if let InputEvent::Scroll {
             x,
             y,
             delta_x,
             delta_y,
-<<<<<<< HEAD
-            ..
-||||||| d919995ea
-            delta_x, delta_y, ..
-=======
->>>>>>> v0.4.1
         } = &event
         {
             let now = Instant::now();
-<<<<<<< HEAD
-            let horizontal = delta_x.abs() > delta_y.abs();
-            let phased = self.state.borrow().hover_frozen.is_some();
-            let latched = self.state.borrow().scroll_latch.filter(|(node, axis, at)| {
-                let scene = scene.borrow();
-                *axis == horizontal
-                    && now.saturating_duration_since(*at) < SCROLL_LATCH
-                    && scene.contains(*node)
-                    && self.enabled(&scene, *node)
-                    && (phased
-                        || scene
-                            .visible_bounds(*node)
-                            .is_some_and(|r| {
-                                (r.x..r.x + r.width).contains(x)
-                                    && (r.y..r.y + r.height).contains(y)
-                            }))
-||||||| d919995ea
-            let horizontal = delta_x.abs() > delta_y.abs();
-            let latched = self.state.borrow().scroll_latch.filter(|(node, axis, at)| {
-                *axis == horizontal
-                    && now.saturating_duration_since(*at) < SCROLL_LATCH
-                    && scene.borrow().contains(*node)
-                    && self.enabled(&scene.borrow(), *node)
-=======
             let (x, y, delta_x, delta_y) = (*x, *y, *delta_x, *delta_y);
             let wheel = mouse_wheel_shift().is_some();
+            let phased = self.state.borrow().hover_frozen.is_some();
             let latched = self.state.borrow().scroll_latch.and_then(|latch| {
+                let scene = scene.borrow();
                 let turn = scroll_turn(latch.axis, latch.turn, delta_x, delta_y)?;
                 (now.saturating_duration_since(latch.at) < SCROLL_LATCH
                     && !(wheel && (x - latch.pointer.0).hypot(y - latch.pointer.1) > WHEEL_MOVED)
-                    && scene.borrow().contains(latch.node)
-                    && self.enabled(&scene.borrow(), latch.node))
+                    && scene.contains(latch.node)
+                    && self.enabled(&scene, latch.node)
+                    && (phased
+                        || scene.visible_bounds(latch.node).is_some_and(|r| {
+                            (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y)
+                        })))
                 .then_some(ScrollLatch { turn, ..latch })
->>>>>>> v0.4.1
             });
             if let Some(latch) = latched {
                 let node = latch.node;
@@ -4422,36 +3993,12 @@ impl InputDispatcher {
                 };
             }
         }
-<<<<<<< HEAD
         let hit = match &event {
-            InputEvent::PointerDown { x, y, .. } => {
-                let s = scene.borrow();
-                let rev = (s.interaction_revision(), self.state.borrow().options_revision);
-                if let Some((gr, or, targets)) = press_resolved
-                    && (gr, or) == rev
-                {
-                    targets
-                } else {
-                    self.pointer_targets(&s, *x, *y, secondary)
-                }
-            }
             InputEvent::PointerUp { x, y, .. } | InputEvent::PointerMove { x, y } => {
                 self.press_targets(&scene.borrow(), *x, *y, secondary)
             }
-            InputEvent::Scroll { x, y, .. }
-||||||| d919995ea
-        let hit = match &event {
             InputEvent::PointerDown { x, y, .. }
-            | InputEvent::PointerUp { x, y, .. }
-            | InputEvent::PointerMove { x, y }
             | InputEvent::Scroll { x, y, .. }
-=======
-        let mut hit = match &event {
-            InputEvent::PointerDown { x, y, .. }
-            | InputEvent::PointerUp { x, y, .. }
-            | InputEvent::PointerMove { x, y }
-            | InputEvent::Scroll { x, y, .. }
->>>>>>> v0.4.1
             | InputEvent::Pinch { x, y, .. }
             | InputEvent::FileHover { x, y, .. }
             | InputEvent::FileDrop { x, y, .. }
@@ -4461,7 +4008,7 @@ impl InputDispatcher {
             }
             _ => (None, None),
         };
-        let (hit, hovered) = hit;
+        let (mut hit, hovered) = hit;
         if matches!(event, InputEvent::PointerMove { .. }) {
             let mut state = self.state.borrow_mut();
             if state
@@ -4477,14 +4024,7 @@ impl InputDispatcher {
         if matches!(
             event,
             InputEvent::PointerMove { .. } | InputEvent::PointerLeave
-<<<<<<< HEAD
-        ) {
-            self.set_hover(scene, hovered);
-||||||| d919995ea
-        ) {
-            self.set_hover(scene, hit);
-=======
-        ) && self.set_hover(scene, hit)
+        ) && self.set_hover(scene, hovered)
         {
             let scene = scene.borrow();
             hit = hit.filter(|id| scene.contains(*id));
@@ -4492,7 +4032,6 @@ impl InputDispatcher {
                 capture = None;
                 self.set_capture(None, &event);
             }
->>>>>>> v0.4.1
         }
         let mut target = match &event {
             InputEvent::PointerDown { .. }
@@ -4585,7 +4124,6 @@ impl InputDispatcher {
         } else {
             0
         };
-<<<<<<< HEAD
         if let InputEvent::PointerDown {
             button: PointerButton::Primary,
             ..
@@ -4602,8 +4140,6 @@ impl InputDispatcher {
                 );
             }
         }
-||||||| d919995ea
-=======
         // This press's, whatever becomes of it (`keep_focus_for_press`).
         // And, in the same borrow, what it lands on (`last_press`) and the
         // scopes open before it: whether it opens a popup (below).
@@ -4617,7 +4153,6 @@ impl InputDispatcher {
         } else {
             (false, None)
         };
->>>>>>> v0.4.1
         let mut prevented = false;
         if let Some(id) = target {
             let mut ctx = self.route_pointer(
@@ -4699,30 +4234,18 @@ impl InputDispatcher {
                     self.state.borrow_mut().pressed = target;
                     let mut node = target.filter(|id| self.enabled(&scene.borrow(), *id));
                     let mut focus = None;
-                    let mut keep = false;
                     while let Some(id) = node {
-                        let options = self.options(id);
-                        if options.is_some_and(|o| o.focusable) {
+                        if self.options(id).is_some_and(|o| o.focusable) {
                             focus = Some(id);
-                            break;
-                        }
-                        if options.is_some_and(|o| o.keeps_focus) {
-                            keep = true;
                             break;
                         }
                         node = scene.borrow().parent(id);
                     }
-<<<<<<< HEAD
-                    if !keep && (target.is_some() || self.focus_scope().is_none()) {
-||||||| d919995ea
-                    if target.is_some() || self.focus_scope().is_none() {
-=======
                     if !keep_focus
                         && (target.is_some() || self.focus_scope().is_none())
                         && (self.state.borrow().keeping_focus.is_empty()
                             || !self.press_keeps_focus(scene, target, *x, *y))
                     {
->>>>>>> v0.4.1
                         self.focus(scene, focus);
                     }
                 }

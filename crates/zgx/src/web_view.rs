@@ -1598,13 +1598,8 @@ impl Focusable {
         match content {
             NativeContent::Web(web) => Some(Self::Web(web.clone())),
             NativeContent::Terminal(term) => Some(Self::Terminal(term.clone())),
-<<<<<<< HEAD
             NativeContent::Platform(_) => Some(Self::Platform),
-||||||| d919995ea
-            NativeContent::Platform(_) => None,
-=======
-            NativeContent::Platform(_) | NativeContent::Glass(_) => None,
->>>>>>> v0.4.1
+            NativeContent::Glass(_) => None,
         }
     }
     fn focused(&self) -> bool {

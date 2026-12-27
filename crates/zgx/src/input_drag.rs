@@ -737,13 +737,7 @@ impl InputDispatcher {
                 // `pointer_events = "none"`: drops land on what is under it.
                 if self
                     .options(id)
-<<<<<<< HEAD
-                    .is_some_and(|options| options.passes(scene, id))
-||||||| d919995ea
-                if self.options(id).is_some_and(|options| options.pass_through) {
-=======
                     .is_some_and(|options| self.passes(scene, id, &options))
->>>>>>> v0.4.1
                 {
                     continue 'hits;
                 }

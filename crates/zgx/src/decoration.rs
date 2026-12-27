@@ -134,7 +134,6 @@ pub enum Background {
     /// corners, under its border and children. Its uniforms are the node's
     /// (`Scene::set_shader_uniforms`).
     Shader(Arc<FillShader>),
-<<<<<<< HEAD
     /// A fragment shader filling the box, as `Shader`, that reads `image`
     /// too: its source calls `zgx_image(uv)` for the image's straight-alpha
     /// colour at `uv` (0 to 1 across the box, linearly filtered, clamped at
@@ -147,6 +146,12 @@ pub enum Background {
         /// The image it samples.
         image: Arc<crate::image::ImageData>,
     },
+    /// Backgrounds laid as CSS lays them (see `BackgroundLayers`): what
+    /// styles give a box whose background a plain fill or `Linear` can't
+    /// say, a gradient inside a border among them. Rasterized, its corners
+    /// cut, under its border and children.
+    #[doc(hidden)]
+    Layers(Arc<BackgroundLayers>),
 }
 /// The sources of every shader made ([`FillShader::new`]), in order, so a
 /// renderer can compile them ahead of their first draw (compiling one takes
@@ -187,14 +192,7 @@ pub mod made_shaders {
             sources = MORE.wait(sources).unwrap_or_else(|e| e.into_inner());
         }
         sources.get(seen..).map(<[_]>::to_vec).unwrap_or_default()
-||||||| d919995ea
-=======
-    /// Backgrounds laid as CSS lays them (see `BackgroundLayers`): what
-    /// styles give a box whose background a plain fill or `Linear` can't
-    /// say, a gradient inside a border among them. Rasterized, its corners
-    /// cut, under its border and children.
-    #[doc(hidden)]
-    Layers(Arc<BackgroundLayers>),
+    }
 }
 /// What a box's styles say of its background beyond its paint, each CSS's
 /// property of the name (`None`: not set): what `css_layers` lays.
@@ -1086,7 +1084,6 @@ impl BorderImageRepeat {
     /// CSS's syntax for it.
     pub fn css(self) -> String {
         format!("{} {}", self.x.css(), self.y.css())
->>>>>>> v0.4.1
     }
 }
 /// A fill written as a WGSL function the GPU runs for every pixel of a box:
@@ -1187,32 +1184,25 @@ impl FillShader {
     /// `source`, its time advancing at most `fps` times a second (a dither
     /// drifting at 30 fps redraws at 30 fps): `None` for every frame.
     pub fn new(source: impl Into<Arc<str>>, fps: Option<f32>) -> Arc<Self> {
-        Self::made(source.into(), fps, false)
+        let source = source.into();
+        made_shaders::add(&source, false);
+        Self::made(source, fps)
     }
     /// A layer shader (`fn filter`, run over a layer's pixels) from
     /// `source`, as [`FillShader::new`]: told apart only so a renderer
     /// compiles it ahead as one.
     pub fn layer(source: impl Into<Arc<str>>, fps: Option<f32>) -> Arc<Self> {
-        Self::made(source.into(), fps, true)
+        let source = source.into();
+        made_shaders::add(&source, true);
+        Self::made(source, fps)
     }
-    fn made(source: Arc<str>, fps: Option<f32>, layer: bool) -> Arc<Self> {
+    fn made(source: Arc<str>, fps: Option<f32>) -> Arc<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-<<<<<<< HEAD
-        made_shaders::add(&source, layer);
-||||||| d919995ea
-=======
-        let source: Arc<str> = source.into();
->>>>>>> v0.4.1
         Arc::new(Self {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-<<<<<<< HEAD
-||||||| d919995ea
-            source: source.into(),
-=======
             reads_backdrop: source.contains("zgx_backdrop"),
             reads_window: names_window(&source),
             runs_each_frame: false,
->>>>>>> v0.4.1
             source,
             fps: fps.filter(|fps| fps.is_finite() && *fps > 0.),
             inputs: None,
@@ -1228,7 +1218,9 @@ impl FillShader {
         fps: Option<f32>,
         inputs: ShaderInputs,
     ) -> Arc<Self> {
-        let mut shader = Self::new(source, fps);
+        // Not among `made_shaders`: compiled ahead alone, it would lack the
+        // names its inputs give it.
+        let mut shader = Self::made(source.into(), fps);
         let made = Arc::get_mut(&mut shader).expect("just made");
         made.reads_window |= inputs.geometry.is_some()
             || inputs.passes.iter().any(|pass| names_window(&pass.source));

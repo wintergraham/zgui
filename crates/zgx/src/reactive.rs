@@ -748,7 +748,6 @@ impl Runtime {
     pub fn deferring(&self) -> bool {
         self.inner.batch_depth.get() != 0 || self.inner.flushing.get()
     }
-<<<<<<< HEAD
     /// Whether a batch is open now (`deferring`, excluding flushes): writes
     /// made inside one publish together when it ends (`before_flush`).
     pub(crate) fn batching(&self) -> bool {
@@ -760,13 +759,11 @@ impl Runtime {
     /// (a theme's token values) is settled before anything reads it.
     pub(crate) fn before_flush(&self, f: impl FnOnce() + 'static) {
         self.inner.pre_flush.borrow_mut().push(Box::new(f));
-||||||| d919995ea
-=======
+    }
     /// Whether effects are running: some queued ones may still hold what a
     /// subtree that just mounted looks like.
     pub(crate) fn flushing(&self) -> bool {
         self.inner.flushing.get()
->>>>>>> v0.4.1
     }
     /// Defers effects until the outermost batch finishes; mutations remain visible.
     pub fn batch<R>(&self, f: impl FnOnce() -> R) -> R {
@@ -786,7 +783,6 @@ impl Runtime {
         let _guard = Guard(self);
         f()
     }
-<<<<<<< HEAD
     /// Run `callback` once the event in hand has been handled whole (the
     /// `hold` it is dispatched in has ended): after a field has applied its
     /// own edit and the default actions have run, so a script's focus or
@@ -844,8 +840,7 @@ impl Runtime {
         }
         let _guard = Guard(self);
         f()
-||||||| d919995ea
-=======
+    }
     /// Holds the effects writes wake until the returned guard drops, as a
     /// batch does, with no flush at all when none woke; nothing (`None`)
     /// inside a batch or a flush, where writes already wait. For a removal,
@@ -890,6 +885,7 @@ impl Runtime {
                 if !unwinding() {
                     if (self.2)() {
                         self.0.flush_watched(&mut self.1);
+                        self.0.finish_deferred();
                     } else {
                         self.0.flush();
                     }
@@ -904,6 +900,7 @@ impl Runtime {
     pub(crate) fn rerun_watched(&self, ids: &[EffectId], mut watch: impl FnMut(EffectId, bool)) {
         self.requeue(ids);
         self.flush_watched(&mut watch);
+        self.finish_deferred();
     }
     /// Queue observers `ids` to run again at the next flush, not now.
     pub(crate) fn requeue(&self, ids: &[EffectId]) {
@@ -931,6 +928,7 @@ impl Runtime {
             }
         }
         let _guard = Guard(&self.inner);
+        self.run_before_flush();
         let _span = (crate::profile::enabled()
             && !(self.inner.queued.borrow().is_empty() && self.inner.pending.borrow().is_empty()))
         .then(|| crate::profile::span(crate::profile::Phase::Update));
@@ -991,7 +989,6 @@ impl Runtime {
             let _watched = Watched(watch, id);
             self.inner.run(id);
         }
->>>>>>> v0.4.1
     }
     /// Run queued observers now, even inside a batch, as React's
     /// `flushSync` does: for code about to read what an observer writes (a
@@ -1008,24 +1005,38 @@ impl Runtime {
         // Effects only: deferred work still waits for the batch.
         self.flush_effects();
     }
-<<<<<<< HEAD
-    /// Run queued observers, then what was deferred outside a hold.
-    /// Reentrant writes join the current flush.
-||||||| d919995ea
-    /// Run queued observers. Reentrant writes join the current flush.
-=======
-    /// Whether a flush now would find nothing to run: no observer queued, and
-    /// no write waiting to queue one. `settle` then does nothing.
+    /// Whether a flush now would find nothing to run: no observer queued, no
+    /// write waiting to queue one, and nothing asked to run before them
+    /// (`before_flush`). `settle` then does nothing.
     #[doc(hidden)]
     pub fn nothing_due(&self) -> bool {
-        self.inner.queued.borrow().is_empty() && self.inner.pending.borrow().is_empty()
+        self.inner.queued.borrow().is_empty()
+            && self.inner.pending.borrow().is_empty()
+            && self.inner.pre_flush.borrow().is_empty()
     }
-    /// Run queued observers. Reentrant writes join the current flush.
->>>>>>> v0.4.1
+    /// Run queued observers, then what was deferred outside a hold.
+    /// Reentrant writes join the current flush.
+
     pub fn flush(&self) {
         self.flush_effects();
+        self.finish_deferred();
+    }
+    /// After a flush: what waited for it (`defer`), if anything did.
+    #[inline]
+    fn finish_deferred(&self) {
         if !self.inner.deferred.borrow().is_empty() {
             self.run_deferred();
+        }
+    }
+    /// Publishes a batch held back (`before_flush`) settle ahead of the
+    /// effects a flush is about to run; one may leave another queued.
+    #[inline]
+    fn run_before_flush(&self) {
+        while !self.inner.pre_flush.borrow().is_empty() {
+            let callbacks = std::mem::take(&mut *self.inner.pre_flush.borrow_mut());
+            for callback in callbacks {
+                callback();
+            }
         }
     }
     fn flush_effects(&self) {
@@ -1040,17 +1051,7 @@ impl Runtime {
             }
         }
         let _guard = Guard(&self.inner);
-        // Publishes a batch held back (`before_flush`) settle ahead of the
-        // effects about to run; one may leave another queued.
-        loop {
-            let callbacks = std::mem::take(&mut *self.inner.pre_flush.borrow_mut());
-            if callbacks.is_empty() {
-                break;
-            }
-            for callback in callbacks {
-                callback();
-            }
-        }
+        self.run_before_flush();
         // Only a flush with work: most find nothing queued.
         let _span = (crate::profile::enabled()
             && !(self.inner.queued.borrow().is_empty() && self.inner.pending.borrow().is_empty()))
@@ -1357,8 +1358,7 @@ impl Drop for HeldEffects {
     fn drop(&mut self) {
         let inner = &self.0.inner;
         inner.batch_depth.set(inner.batch_depth.get() - 1);
-        if !unwinding() && (!inner.queued.borrow().is_empty() || !inner.pending.borrow().is_empty())
-        {
+        if !unwinding() && !(self.0.nothing_due() && inner.deferred.borrow().is_empty()) {
             self.0.flush();
         }
     }
