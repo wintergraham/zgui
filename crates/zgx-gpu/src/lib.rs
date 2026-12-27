@@ -1990,6 +1990,9 @@ struct LayerPresent {
     /// Windows: the swap chain whose buffers are the surfaces.
     #[cfg(windows)]
     chain: Option<dxgi_present::Chain>,
+    /// Windows: whether its buffers come back as they were presented.
+    #[cfg(windows)]
+    watch: dxgi_present::Watch,
     /// Surfaces, each with the frame it holds (None: none yet).
     buffers: Vec<(OwnSurface, Option<u64>)>,
     /// The surface the layer shows: the last presented frame.
@@ -10573,6 +10576,7 @@ impl GpuRenderer {
             self.target_copy_bind = None;
             let present = self.layer_present.as_mut().expect("presenting");
             let mut chain = present.chain.take().ok_or_else(gone)?;
+            present.watch.forget();
             chain.release(present.buffers.drain(..).map(|(buffer, _)| buffer));
             present.shown = None;
             present.history.clear();
@@ -10599,6 +10603,10 @@ impl GpuRenderer {
                 )
             });
         }
+        let (buffer, held) = &present.buffers[index];
+        present
+            .watch
+            .back(&self.device, &self.queue, &buffer.texture, index, *held);
         present.catch_up = present.catch_up_for(index, whole, width, height);
         present_log::log(|| {
             format!(
@@ -10673,7 +10681,15 @@ impl GpuRenderer {
             .take()
             .unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
         {
-            let present = self.layer_present.as_ref().expect("presenting");
+            let present = self.layer_present.as_mut().expect("presenting");
+            let texture = &present.buffers[index].0.texture;
+            present.watch.given(
+                &self.device,
+                &mut encoder,
+                texture,
+                index,
+                present.frame + 1,
+            );
             // Presented, a buffer is in the common state the compositor reads.
             encoder.transition_resources(
                 std::iter::empty(),
