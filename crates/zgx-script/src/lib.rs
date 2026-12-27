@@ -7333,7 +7333,10 @@ mod tests {
             "{error}"
         );
         assert_eq!(error.matches("ms in one call").count(), 1, "{error}");
-        assert!(vm.deadline.as_ref().unwrap().get().is_none(), "no call left running");
+        assert!(
+            vm.deadline.as_ref().unwrap().get().is_none(),
+            "no call left running"
+        );
     }
 }
 

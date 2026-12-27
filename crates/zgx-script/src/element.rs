@@ -1274,7 +1274,12 @@ fn bump(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>) -> u64 {
 /// nothing the script asked since changed it and the field's own edit (or
 /// its text arriving from state) moved it: an inline completion keeps its
 /// suffix selected as typing goes on.
-fn select_and_keep(lua: &mlua::Lua, editor: zgx::widgets::EditorHandle, anchor: usize, focus: usize) {
+fn select_and_keep(
+    lua: &mlua::Lua,
+    editor: zgx::widgets::EditorHandle,
+    anchor: usize,
+    focus: usize,
+) {
     {
         let editor = editor.clone();
         off_clock(lua, move |_| editor.set_selection(anchor, focus));
@@ -1502,7 +1507,9 @@ impl UserData for ElementUd {
         // `a == b`: the same node, however each handle reached the script
         // (each handler call makes a new one).
         methods.add_meta_method(mlua::MetaMethod::Eq, |_, e, other: mlua::AnyUserData| {
-            Ok(other.borrow::<ElementUd>().is_ok_and(|o| Rc::ptr_eq(&e.0, &o.0)))
+            Ok(other
+                .borrow::<ElementUd>()
+                .is_ok_and(|o| Rc::ptr_eq(&e.0, &o.0)))
         });
         // On the script's clock, as `offset_at` is: a query, not an update,
         // and each new width lays out every line, so a loop of widths off it
@@ -1870,21 +1877,28 @@ impl UserData for ElementUd {
         // it: an effect only while something runs. Its `layer_params` and
         // `layerParam` animations carry on. For an element whose props set
         // no `layer_shader` of their own (a restyle puts that one back).
-        methods.add_method("set_layer_shader", |_, e, shader: Option<mlua::AnyUserData>| {
-            let shader = match shader {
-                Some(ud) => Some(
-                    ud.borrow::<crate::node::LayerShaderUd>()
-                        .map_err(|_| mlua::Error::runtime("set_layer_shader takes a ui.layer_shader or nil"))?
-                        .0
-                        .clone(),
-                ),
-                None => None,
-            };
-            if let Some(handle) = e.0.handle.get() {
-                handle.set_layer_shader(shader);
-            }
-            Ok(())
-        });
+        methods.add_method(
+            "set_layer_shader",
+            |_, e, shader: Option<mlua::AnyUserData>| {
+                let shader = match shader {
+                    Some(ud) => Some(
+                        ud.borrow::<crate::node::LayerShaderUd>()
+                            .map_err(|_| {
+                                mlua::Error::runtime(
+                                    "set_layer_shader takes a ui.layer_shader or nil",
+                                )
+                            })?
+                            .0
+                            .clone(),
+                    ),
+                    None => None,
+                };
+                if let Some(handle) = e.0.handle.get() {
+                    handle.set_layer_shader(shader);
+                }
+                Ok(())
+            },
+        );
         methods.add_method("has_class", |_, e, class: String| {
             Ok(e.0.classes.iter().any(|c| **c == *class))
         });

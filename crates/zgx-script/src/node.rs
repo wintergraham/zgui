@@ -4157,13 +4157,13 @@ fn blur_side(name: &str) -> Option<zgx::scene::BlurSide> {
     })
 }
 
-fn blur_fade_map(entries: &[(Rc<str>, Value)]) -> Option<zgx::scene::BlurFade> {
+fn blur_fade_map(entries: &[crate::value::Field]) -> Option<zgx::scene::BlurFade> {
     let mut from = None;
     let mut start = Length::Px(0.);
     let mut end = Length::Percent(1.);
     let mut sides = [0_f32; 4];
     let mut has_sides = false;
-    for (k, v) in entries {
+    for crate::value::Field(k, v) in entries {
         match &**k {
             "from" => {
                 let Value::Str(s) = v else { return None };
