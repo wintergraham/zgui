@@ -1372,9 +1372,6 @@ fn texel_at(texture: &wgpu::Texture, x: u32, y: u32) -> wgpu::TexelCopyTextureIn
         aspect: wgpu::TextureAspect::All,
     }
 }
-/// How much of a scroll view what draws over it may repaint for its scroll to
-/// still be worth a copy (`copy_blocker`).
-const STILL_SHARE: f32 = 0.5;
 /// What keeps a scroll move from being a copy of the pixels drawn
 /// (`copy_blocker`), for devtools' note on the frame (`zgx inspect frames`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1528,6 +1525,40 @@ pub fn scroll_copy_repaints(
     }
     Some(repaint)
 }
+/// The strips of `scroll`'s view past the box of `round`, a rounded clip
+/// around it that holds still: content laid out wider than the box a card's
+/// border leaves, or up over its top edge. The copy carries what shows there
+/// (the border) off with the content and covers it with content, so they
+/// repaint, where they are and where the copy puts them. To whole pixels: a
+/// pixel the edge crosses is the content's only in part.
+fn past_round(
+    round: &zgx::scene::RoundRect,
+    scroll: &zgx::scene::ScrollMove,
+    scale: f32,
+) -> impl Iterator<Item = Rect> {
+    let (clip, r) = (scroll.clip, round.rect);
+    let (left, top) = ((r.x * scale).ceil() / scale, (r.y * scale).ceil() / scale);
+    let right = ((r.x + r.width) * scale).floor() / scale;
+    let bottom = ((r.y + r.height) * scale).floor() / scale;
+    let (cr, cb) = (clip.x + clip.width, clip.y + clip.height);
+    let (dx, dy) = (scroll.dx, scroll.dy);
+    [
+        Rect::new(clip.x, clip.y, clip.width, top - clip.y),
+        Rect::new(clip.x, bottom, clip.width, cb - bottom),
+        Rect::new(clip.x, clip.y, left - clip.x, clip.height),
+        Rect::new(right, clip.y, cr - right, clip.height),
+    ]
+    .into_iter()
+    // (Not a hair's width of rounding between the two.)
+    .filter(move |strip| strip.width * scale > 1e-3 && strip.height * scale > 1e-3)
+    .flat_map(move |strip| {
+        [
+            strip,
+            Rect::new(strip.x + dx, strip.y + dy, strip.width, strip.height),
+        ]
+    })
+    .filter_map(move |rect| rect.intersection(clip))
+}
 /// Whether moving `scroll`'s pixels reproduces the frame (`None`), and what
 /// keeps it from it otherwise: its content is one contiguous run of paint
 /// items none of which reads what lies under it; beneath it the clip shows a
@@ -1623,6 +1654,11 @@ fn copy_blocker_of(
         return Some(Some(CopyBlocker::TwoFades));
     }
     *fade = around.mask();
+    if let Some(extras) = &around.extras {
+        for round in extras.rounded.iter().flatten() {
+            carried.extend(past_round(round, scroll, scale));
+        }
+    }
     let paints = |item: &zgx::scene::PaintItem<'_>| -> Option<Rect> {
         let bounds = match item.kind {
             // A layer: all it holds, turned and scaled as it is.
@@ -1646,9 +1682,7 @@ fn copy_blocker_of(
         if item.effects.opacity <= 0. {
             return None;
         }
-        zgx::native_view::paint_bounds(item)
-            .intersection(item.clip?)?
-            .intersection(clip)
+        bounds.intersection(item.clip?)?.intersection(clip)
     };
     let repainted = |rect: Rect| {
         damage.iter().any(|d| {
@@ -1980,104 +2014,6 @@ fn uniform_across(item: &zgx::scene::PaintItem<'_>, clip: Rect, scale: f32) -> O
         }
     }
     Some(dirty)
-}
-/// What a copy of `scroll`'s pixels gets wrong where a rounded clip that
-/// holds still as the content moves cuts it: the view's own, or an
-/// ancestor's (a card's corners). The copy carries what shows outside that
-/// clip off with the content (a border's arc stamped along the edge) and
-/// covers it with content. Each cut corner's square, and where the view
-/// reaches past the clip's box (content laid out wider than the card's
-/// border leaves it: that edge's border, stamped as a line), the strip
-/// beyond it; each where it is and where the copy puts it, to repaint.
-/// `None` for a feathered clip, whose fade runs along every edge.
-fn still_corners(scene: &Scene, scroll: &zgx::scene::ScrollMove, scale: f32) -> Option<Vec<Rect>> {
-    let clip = scroll.clip;
-    let holds = |outer: Rect| {
-        const E: f32 = 1e-3;
-        outer.x <= clip.x + E
-            && outer.y <= clip.y + E
-            && outer.x + outer.width >= clip.x + clip.width - E
-            && outer.y + outer.height >= clip.y + clip.height - E
-    };
-    let mut cuts: Vec<Rect> = Vec::new();
-    let mut push = |rect: Rect| {
-        let moved = Rect::new(
-            rect.x + scroll.dx,
-            rect.y + scroll.dy,
-            rect.width,
-            rect.height,
-        );
-        for rect in [rect, moved]
-            .into_iter()
-            .filter_map(|r| r.intersection(clip))
-        {
-            if rect.width > 0. && rect.height > 0. && !cuts.contains(&rect) {
-                cuts.push(rect);
-            }
-        }
-    };
-    let mut seen: Vec<zgx::scene::RoundRect> = Vec::new();
-    let mut looked: Option<*const zgx::scene::PaintExtras> = None;
-    for item in scene.layer_items_within(None, Some(&[clip])) {
-        let Some(extras) = &item.extras else {
-            continue;
-        };
-        // (A subtree shares its extras: looked at once.)
-        if looked.is_some_and(|at| std::ptr::eq(at, &**extras))
-            || !scene.is_within(item.id, scroll.node)
-        {
-            continue;
-        }
-        looked = Some(&**extras);
-        // What clips the view and its children is the view's and its
-        // ancestors', which hold still; deeper, a rounded clip around the
-        // whole view is too. One smaller than the view is the content's own
-        // (a row's corners) and moves with it.
-        let child = item.id == scroll.node || scene.parent(item.id) == Some(scroll.node);
-        for round in extras
-            .rounded
-            .iter()
-            .flatten()
-            .filter(|r| child || holds(r.rect))
-        {
-            if seen.contains(round) {
-                continue;
-            }
-            seen.push(*round);
-            if round.feather.points() > 0. {
-                return None;
-            }
-            let r = round.rect;
-            let [tl, tr, br, bl] = round.radii;
-            for (x, y, radius) in [
-                (r.x, r.y, tl),
-                (r.x + r.width - tr, r.y, tr),
-                (r.x + r.width - br, r.y + r.height - br, br),
-                (r.x, r.y + r.height - bl, bl),
-            ] {
-                if radius > 0. {
-                    push(Rect::new(x, y, radius, radius));
-                }
-            }
-            // The clip past the box's edges, to whole pixels: a pixel the
-            // edge crosses is the content's only in part.
-            let (left, top) = ((r.x * scale).ceil() / scale, (r.y * scale).ceil() / scale);
-            let right = ((r.x + r.width) * scale).floor() / scale;
-            let bottom = ((r.y + r.height) * scale).floor() / scale;
-            let (cr, cb) = (clip.x + clip.width, clip.y + clip.height);
-            for strip in [
-                Rect::new(clip.x, clip.y, clip.width, top - clip.y),
-                Rect::new(clip.x, bottom, clip.width, cb - bottom),
-                Rect::new(clip.x, clip.y, left - clip.x, clip.height),
-                Rect::new(right, clip.y, cr - right, clip.height),
-            ] {
-                if strip.width > 0. && strip.height > 0. {
-                    push(strip);
-                }
-            }
-        }
-    }
-    Some(cuts)
 }
 /// Whether rectangles spanning `clip` side to side (or top to bottom) cover
 /// it, meeting on whole device pixels: no seam lets anything beneath show.
@@ -4371,10 +4307,10 @@ struct BlurPlan {
     /// Each slot with its size in texels and whether it is blurred (else a
     /// copy of an area).
     slots: Vec<(SlotRecord, (u32, u32), bool)>,
-    /// Per-pass slot draws: `(slot_index, atlas_scissor, needs_reduce, blurred)`.
-    /// A slot with a dead interior hole splits into up to four perimeter strips;
-    /// factor-1 blurred slots skip `reduce` and sample the target directly in `across`.
-    slot_draws: Vec<(u32, Scissor, bool, bool)>,
+    /// What each pass draws of the slots: a slot's index, a part of the atlas,
+    /// and whether it is blurred. A slot whose middle nothing samples (a fade
+    /// from several sides) is drawn as up to four strips around it.
+    slot_draws: Vec<(u32, Scissor, bool)>,
     /// The filter and output of each draw back.
     draws: Vec<(u32, Scissor)>,
     mixed: bool,
@@ -5477,10 +5413,10 @@ fn switch(name: &str) -> Option<bool> {
 /// `ZGX_GPU_SOFTWARE=1`: Windows draws on WARP, Direct3D 12's software
 /// rasterizer, and opens no device on a GPU, so no GPU driver runs in the
 /// process. For a machine whose driver is suspected (a host sets it before
-/// any thread starts). Not `software_only`, which also says to draw such
-/// windows without wgpu at all.
-#[cfg(windows)]
-fn warp_asked() -> bool {
+/// any thread starts). Read each time, and all `could_use_gpu` asks:
+/// `software_only` is kept from its first read, so an app started while a
+/// driver was resetting would never go back to the GPU by it.
+fn software_asked() -> bool {
     switch("ZGX_GPU_SOFTWARE").unwrap_or(false)
 }
 /// `WGPU_FORCE_FALLBACK_ADAPTER=1` (wgpu's own name): the software adapter
@@ -5494,14 +5430,17 @@ pub(crate) fn fallback_adapter_forced() -> bool {
 }
 /// Whether the only adapter the GPU renderer could draw with is a software
 /// one, found without opening a device (whose driver keeps its memory once
-/// made): `WGPU_FORCE_FALLBACK_ADAPTER=1`; on Linux no render node
+/// made): `ZGX_GPU_SOFTWARE=1`, `WGPU_FORCE_FALLBACK_ADAPTER=1`; on Linux
+/// no render node
 /// (`/dev/dri/renderD*`), so Mesa draws with llvmpipe or lavapipe; on
 /// Windows no DXGI adapter but software ones (WARP, the Basic Render
 /// Driver). macOS always has a GPU. Read once.
 #[doc(hidden)]
 pub fn software_only() -> bool {
     static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ONLY.get_or_init(|| fallback_adapter_forced() || no_hardware_adapter())
+    *ONLY.get_or_init(|| {
+        software_asked() || fallback_adapter_forced() || no_hardware_adapter()
+    })
 }
 #[cfg(target_os = "linux")]
 fn no_hardware_adapter() -> bool {
@@ -5568,7 +5507,7 @@ fn preferred_dx12_adapter(
     // SAFETY: the hal instance is only read (DXGI's adapters listed, one
     // exposed), never destroyed or changed.
     let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }?;
-    let exposed = if warp_asked() {
+    let exposed = if software_asked() {
         hal.expose_software_adapter()?
     } else {
         hal.expose_preferred_adapter(power)?
@@ -6077,6 +6016,18 @@ fn compile_made_shaders(
 /// Threads compiling shaders ahead (`compile_made_shaders`): about what
 /// Metal's compiler service runs at once without slowing each compile.
 const SHADER_THREADS: usize = if cfg!(target_os = "macos") { 3 } else { 4 };
+/// What a frame fails with when the GPU took the window's surface but makes
+/// no swap chain on it (`GpuError::is_unpresentable`).
+const UNPRESENTABLE: &str = "the GPU presents nothing to the window";
+/// Linux: contexts made from now on draw on the processor (Mesa's lavapipe).
+static SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Linux: make every later context on a software driver, for a system whose
+/// GPU drivers offer a window a surface and then refuse it a swap chain (some
+/// hybrid NVIDIA laptops, under Xwayland): nothing would ever draw there.
+/// `ZGX_GPU_SOFTWARE=1` starts so. Whether it wasn't on already.
+pub fn draw_in_software() -> bool {
+    !SOFTWARE.swap(true, std::sync::atomic::Ordering::Relaxed) && !software_asked()
+}
 impl GpuContext {
     /// Whether `other` is this context (a clone of it), not another.
     #[doc(hidden)]
@@ -6167,9 +6118,9 @@ impl GpuContext {
         };
         let software = cfg!(target_os = "linux")
             && (SOFTWARE.load(std::sync::atomic::Ordering::Relaxed)
-                || switch("ZGX_GPU_SOFTWARE") == Some(true));
+                || software_asked());
         #[cfg(windows)]
-        let software = software || warp_asked();
+        let software = software || software_asked();
         keep_compiled_shaders();
         let power = power_preference();
         // Direct3D 12's compiler: DXC where the app ships Microsoft's
@@ -6609,7 +6560,7 @@ impl GpuContext {
     #[cfg(windows)]
     pub fn could_use_gpu(&self) -> bool {
         self.is_software()
-            && !warp_asked()
+            && !software_asked()
             && !fallback_adapter_forced()
             && system::lists_gpu()
     }
@@ -16121,20 +16072,6 @@ impl GpuRenderer {
         mut stats: GpuStats,
     ) -> GpuStats {
         let _span = zgx::profile::span(zgx::profile::Phase::Encode);
-<<<<<<< HEAD #95
-        let quads_bytes = quads.len() * size_of::<Quad>();
-        let clips_bytes: &[u8] = bytemuck::cast_slice(clips);
-        let points_bytes: &[u8] = points.map_or(&[][..], bytemuck::cast_slice);
-        // `Quad` (128 B) and `Region` (160 B) are both 16-byte aligned, so
-        // packing `[quads, clips, points]` into `MappedRing` keeps both clip
-        // regions and polyline points aligned with zero per-frame allocations.
-        let clips_range = (!clips_bytes.is_empty()).then_some((quads_bytes, clips_bytes.len()));
-        let points_range =
-            (!points_bytes.is_empty()).then_some((quads_bytes + clips_bytes.len(), points_bytes.len()));
-        let vertices = {
-||||||| d919995ea
-        let vertices = {
-=======
         // A drawable frame is not waited for as it presents (Metal presents
         // it); its ring buffers release asynchronously once the GPU completes,
         // so only wait when the mapped ring has no ready slot for this frame.
@@ -16144,17 +16081,22 @@ impl GpuRenderer {
             .as_ref()
             .is_some_and(|mapped| !mapped.borrow().has_ready(needed))
         {
-            self.finish_direct();
+            // (All of them: a tile's frame is handed on before it is done,
+            // so the last one may not be `metal_inflight`'s.)
+            self.finish_all_direct();
         }
         let (vertices, remap) = {
->>>>>>> v0.4.1
             use objc2::Message;
             let mapped = self
                 .mapped
                 .as_mut()
                 .expect("checked by the caller")
                 .get_mut();
-            let parts = [bytemuck::cast_slice(&quads), clips_bytes, points_bytes];
+            // Polyline strokes' points after the quads, where drawn.
+            let parts = [
+                bytemuck::cast_slice(&quads),
+                points.map_or(&[][..], bytemuck::cast_slice),
+            ];
             let (_, allocated) = match &self.kept_upload {
                 Some((kept, bytes)) => mapped.write_kept(&parts, kept, *bytes, size_of::<Quad>()),
                 None => mapped.write_parts(&parts),
@@ -16177,26 +16119,13 @@ impl GpuRenderer {
             .map(|(_, members)| {
                 let plan = self.plan_blur(&batch_filters(&draws, regions, members))?;
                 let slots: Vec<SlotRecord> = plan.slots.iter().map(|slot| slot.0).collect();
-                let reduce_rects: Vec<(u32, Scissor)> = plan
+                let rects: Vec<(u32, Scissor)> = plan
                     .slot_draws
                     .iter()
-                    .filter(|&&(_, _, reduce, _)| reduce)
-                    .map(|&(index, scissor, _, _)| (index, scissor))
+                    .map(|&(slot, rect, _)| (slot, rect))
                     .collect();
-<<<<<<< HEAD #96
-                let blur_rects: Vec<(u32, Scissor)> = plan
-                    .slot_draws
-                    .iter()
-                    .filter(|&&(_, _, _, blur)| blur)
-                    .map(|&(index, scissor, _, _)| (index, scissor))
-                    .collect();
-                Some((plan, slots, reduce_rects, blur_rects))
-||||||| d919995ea
-                Some((plan, slots, rects))
-=======
                 let halved = halved(&plan.slots);
                 Some((plan, slots, rects, halved))
->>>>>>> v0.4.1
             })
             .collect();
         // Its blur as the last frame left it in the atlas: drawn back alone.
@@ -16255,78 +16184,15 @@ impl GpuRenderer {
                 &target,
                 &vertices,
                 self.viewport_values,
-                clips_range,
-                points_range,
+                bytemuck::cast_slice(clips),
+                // After the quads (as written above).
+                points.map(|points| (quads.len() * size_of::<Quad>(), size_of_val(points))),
                 &effect_passes,
                 bands.first().map(|band| {
                     let size = band.viewport;
                     (&*band_targets[0], [size.width, size.height, self.scale, 0.])
                 }),
             );
-<<<<<<< HEAD #97
-            let present = self.layer_present.as_ref();
-            if let (Some(instances), Some(present), Some(shown)) = (catch_up, present, shown) {
-                pass.texture(&present.buffers[shown].0.metal);
-                pass.copies(frame, instances);
-                stats.draw_calls += 1;
-            }
-            pass.texture(&atlas);
-            let clear = if self.split_shading {
-                Shading::Basic
-            } else {
-                Shading::Full
-            };
-            // The image or layer the quads sample (neither: the glyph atlas).
-            let mut sampled = (None, None);
-            let splits = batches.iter().map(|(start, _)| *start);
-            let mut from = 0;
-            // The batch drawn back at the start of the pass after its blur.
-            let mut blurred = None;
-            for (segment, end) in splits.chain([draws.len()]).enumerate() {
-                if let Some((plan, slots)) = blurred.take() {
-                    let plan: &BlurPlan = plan;
-                    let records = metal_frame::BlurRecords {
-                        blurs: bytemuck::cast_slice(&plan.blurs),
-                        slots: bytemuck::cast_slice(slots),
-                    };
-                    let blur = blur_atlas.as_ref().expect("planned");
-                    pass.mixes(frame, &blur[0], &records, &plan.draws);
-                    stats.draw_calls += plan.draws.len();
-                    stats.blur_output_pixels += plan
-                        .draws
-                        .iter()
-                        .map(|(_, (_, _, w, h))| u64::from(*w) * u64::from(*h))
-                        .sum::<u64>();
-||||||| d919995ea
-            let present = self.layer_present.as_ref();
-            if let (Some(instances), Some(present), Some(shown)) = (catch_up, present, shown) {
-                pass.texture(&present.buffers[shown].0.metal);
-                pass.copies(frame, instances);
-                stats.draw_calls += 1;
-            }
-            pass.texture(&atlas);
-            let clear = if self.split_shading {
-                Shading::Basic
-            } else {
-                Shading::Full
-            };
-            // The image or layer the quads sample (neither: the glyph atlas).
-            let mut sampled = (None, None);
-            let splits = batches.iter().map(|(start, _)| *start);
-            let mut from = 0;
-            // The batch drawn back at the start of the pass after its blur.
-            let mut blurred = None;
-            for (segment, end) in splits.chain([draws.len()]).enumerate() {
-                if let Some((plan, slots, _)) = blurred.take() {
-                    let plan: &BlurPlan = plan;
-                    let records = metal_frame::BlurRecords {
-                        blurs: bytemuck::cast_slice(&plan.blurs),
-                        slots: bytemuck::cast_slice(slots),
-                    };
-                    let blur = blur_atlas.as_ref().expect("planned");
-                    pass.mixes(frame, &blur[0], &records, &plan.draws);
-                    stats.draw_calls += plan.draws.len();
-=======
             // A fade's bands first (bands.rs), each into its texture.
             for (index, band) in bands.iter().enumerate() {
                 if index > 0 {
@@ -16336,7 +16202,6 @@ impl GpuRenderer {
                         true,
                         [size.width, size.height, self.scale, 0.],
                     );
->>>>>>> v0.4.1
                 }
                 pass.texture(&atlas);
                 let mut sampled = TextureSource::Atlas;
@@ -16371,11 +16236,6 @@ impl GpuRenderer {
                         stats.instances += (batch.end - batch.start) as usize;
                     });
                 }
-<<<<<<< HEAD #98
-                let Some(Some((plan, slots, reduce_rects, blur_rects))) = plans.get(segment) else {
-||||||| d919995ea
-                let Some(Some((plan, slots, rects))) = plans.get(segment) else {
-=======
                 stats.render_passes += 1;
             }
             if !bands.is_empty() {
@@ -16409,6 +16269,11 @@ impl GpuRenderer {
                     let blur = blur_atlas.as_ref().expect("planned");
                     pass.mixes(frame, &blur[0], &records, &plan.draws);
                     stats.draw_calls += plan.draws.len();
+                    stats.blur_output_pixels += plan
+                        .draws
+                        .iter()
+                        .map(|(_, (_, _, w, h))| u64::from(*w) * u64::from(*h))
+                        .sum::<u64>();
                 }
                 let kept = self.kept_now();
                 for (index, (region, region_scissor)) in regions.iter().enumerate() {
@@ -16446,7 +16311,6 @@ impl GpuRenderer {
                     });
                 }
                 let Some(Some((plan, slots, rects, halved))) = plans.get(segment) else {
->>>>>>> v0.4.1
                     from = end;
                     continue;
                 };
@@ -16454,52 +16318,6 @@ impl GpuRenderer {
                     blurs: bytemuck::cast_slice(&plan.blurs),
                     slots: bytemuck::cast_slice(slots),
                 };
-<<<<<<< HEAD #99
-                let blur = blur_atlas.as_ref().expect("planned");
-                pass.blur(
-                    frame,
-                    &target,
-                    [&blur[0], &blur[1]],
-                    &records,
-                    reduce_rects,
-                    blur_rects,
-                );
-                pass.resume(&target);
-                pass.texture(&atlas);
-                sampled = (None, None);
-                let active_slots = plan
-                    .slots
-                    .iter()
-                    .filter(|(_, (w, h), _)| *w > 0 && *h > 0)
-                    .count();
-                let reduce_draws = reduce_rects.iter().filter(|(_, r)| r.2 > 0 && r.3 > 0).count();
-                let blur_draws = blur_rects.iter().filter(|(_, r)| r.2 > 0 && r.3 > 0).count();
-                let reduce_texels: u64 = reduce_rects
-                    .iter()
-                    .map(|(_, r)| u64::from(r.2) * u64::from(r.3))
-                    .sum();
-                let blur_texels: u64 = blur_rects
-                    .iter()
-                    .map(|(_, r)| u64::from(r.2) * u64::from(r.3))
-                    .sum();
-                let passes = 2 + usize::from(!reduce_rects.is_empty());
-                stats.draw_calls += reduce_draws + 2 * blur_draws;
-                stats.blur_slots += active_slots;
-                stats.blur_texels += reduce_texels + 2 * blur_texels;
-                stats.render_passes += passes + 1;
-                stats.blur_passes += passes;
-                blurred = Some((plan, slots));
-||||||| d919995ea
-                let blur = blur_atlas.as_ref().expect("planned");
-                pass.blur(frame, &target, [&blur[0], &blur[1]], &records, rects);
-                pass.resume(&target);
-                pass.texture(&atlas);
-                sampled = (None, None);
-                stats.draw_calls += 3 * rects.iter().filter(|r| r.2 > 0 && r.3 > 0).count();
-                stats.render_passes += 4;
-                stats.blur_passes += 3;
-                blurred = Some((plan, slots, rects));
-=======
                 if !kept_blur {
                     let blur = blur_atlas.as_ref().expect("planned");
                     let halves = (blur_halves.as_ref())
@@ -16516,14 +16334,20 @@ impl GpuRenderer {
                     pass.resume(&target);
                     pass.texture(&atlas);
                     sampled = TextureSource::Atlas;
-                    stats.draw_calls += 3 * rects.iter().filter(|r| r.2 > 0 && r.3 > 0).count();
+                    stats.draw_calls += 3 * rects.len();
+                    stats.blur_slots += (plan.slots.iter())
+                        .filter(|(_, (w, h), _)| *w > 0 && *h > 0)
+                        .count();
+                    stats.blur_texels += 3 * rects
+                        .iter()
+                        .map(|(_, r)| u64::from(r.2) * u64::from(r.3))
+                        .sum::<u64>();
                     stats.render_passes += 4 + usize::from(halves.is_some());
                     stats.draw_calls += halved.iter().flatten().count();
                     stats.blur_passes += 3;
                     blurs_written += 1;
                 }
                 blurred = Some((plan, slots, rects, halved));
->>>>>>> v0.4.1
                 from = end;
             }
             let _span = zgx::profile::span(zgx::profile::Phase::Submit);
@@ -16563,17 +16387,9 @@ impl GpuRenderer {
                 gpu_nanos,
             )
         };
-        if let Some(mapped) = self.mapped.as_mut() {
-            mapped.get_mut().submitted_metal(&committed);
-        }
         *self.metal_inflight.get_mut() = Some(committed);
-<<<<<<< HEAD #100
-        #[cfg(target_os = "macos")]
         present_log::log(|| "gpu committed".into());
-||||||| d919995ea
-=======
         self.blur_writes += blurs_written;
->>>>>>> v0.4.1
         self.metal_frames += 1;
         stats.render_passes += 1;
         self.fresh = false;
@@ -16587,37 +16403,6 @@ impl GpuRenderer {
         self.frame_draws = draws;
         stats
     }
-<<<<<<< HEAD #101
-    /// Harvest GPU timings and release completed direct Metal frames without
-    /// blocking the main thread.
-    #[cfg(target_os = "macos")]
-    fn poll_direct_completed(&self) {
-        use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
-        let mut submitted = self.metal_submitted.borrow_mut();
-        while let Some(front) = submitted.front() {
-            if !matches!(
-                front.status(),
-                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-            ) {
-                break;
-            }
-            let cmd = submitted.pop_front().expect("front checked");
-            let ran = cmd.GPUEndTime() - cmd.GPUStartTime();
-            if ran > 0. {
-                self.gpu_time
-                    .set(Some(std::time::Duration::from_secs_f64(ran)));
-            }
-        }
-        drop(submitted);
-        if let Some(mapped) = &self.mapped {
-            mapped.borrow_mut().poll_metal();
-        }
-    }
-    /// Wait for an unpresented directly encoded frame (`render_direct`) to
-    /// complete, and harvest any already-completed presented frames.
-||||||| d919995ea
-    /// Wait for a directly encoded frame (`render_direct`) to complete.
-=======
     /// Shader fills and layer shaders (those not reading the backdrop)
     /// drawn with Direct3D 11's pixel shaders for them
     /// (`d3d11_frame::Device::app_shader`): one still compiling draws as
@@ -17339,8 +17124,29 @@ impl GpuRenderer {
         self.frame_draws = draws;
         Ok(stats)
     }
-    /// Wait for a directly encoded frame (`render_direct`) to complete.
->>>>>>> v0.4.1
+    /// GPU times of the tiles' frames handed on before they were done
+    /// (`metal_submitted`), once they are, without waiting for any.
+    #[cfg(target_os = "macos")]
+    fn poll_direct_completed(&self) {
+        use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
+        let mut submitted = self.metal_submitted.borrow_mut();
+        while let Some(front) = submitted.front() {
+            if !matches!(
+                front.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            ) {
+                break;
+            }
+            let done = submitted.pop_front().expect("front checked");
+            let ran = done.GPUEndTime() - done.GPUStartTime();
+            if ran > 0. {
+                self.gpu_time
+                    .set(Some(std::time::Duration::from_secs_f64(ran)));
+            }
+        }
+    }
+    /// Wait for a directly encoded frame (`render_direct`) no present has
+    /// taken yet to complete.
     #[cfg(target_os = "macos")]
     fn finish_direct(&self) -> bool {
         use objc2_metal::MTLCommandBuffer;
@@ -17388,6 +17194,9 @@ impl GpuRenderer {
             }
         }
         drop(submitted);
+        for flag in self.metal_inflight_ready.borrow_mut().drain(..) {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(mapped) = &self.mapped {
             mapped.borrow_mut().completed();
         }
@@ -17413,25 +17222,14 @@ impl GpuRenderer {
     }
     /// Split the last flush's scroll moves into pixel copies this frame can
     /// apply and clips it must repaint instead. A copy is exact only when the
-    /// retained target holds the previous flush, the shift lands on whole
-    /// pixels, and within the clip nothing but the content
+    /// retained target holds the previous flush, both the clip and the shift
+    /// land on whole pixels, and within the clip nothing but the content
     /// changes position: whatever lies under it is hidden by one opaque
     /// rectangle, and anything over it is repainted anyway.
-<<<<<<< HEAD #103
-    fn scroll_copies(
-        &self,
-        scene: &Scene,
-        damage: &[Rect],
-        edges: &mut Vec<Scissor>,
-    ) -> (Vec<ScrollCopy>, Vec<Rect>) {
-||||||| d919995ea
-    fn scroll_copies(&self, scene: &Scene, damage: &[Rect]) -> (Vec<ScrollCopy>, Vec<Rect>) {
-=======
     #[inline]
     fn scroll_copies(&self, scene: &Scene, damage: &[Rect]) -> (Vec<ScrollCopy>, Vec<Rect>) {
         // A frame with no scroll moved, nearly every one that isn't scrolling,
         // doesn't reach the work below, which is a call and a big frame.
->>>>>>> v0.4.1
         let serial = scene.flush_serial();
         self.copy_next.set(false);
         if scene.scroll_moves().iter().all(|m| m.serial != serial) {
@@ -17479,18 +17277,6 @@ impl GpuRenderer {
                     self.width as f32 / self.scale,
                     self.height as f32 / self.scale,
                 ))?;
-<<<<<<< HEAD #104
-                // Only pixels fully inside the view are safe at BOTH
-                // positions. The exposed strip is already rounded outwards.
-                let x = (clip.x * self.scale).ceil() as i32;
-                let y = (clip.y * self.scale).ceil() as i32;
-                let right = ((clip.x + clip.width) * self.scale).floor() as i32;
-                let bottom = ((clip.y + clip.height) * self.scale).floor() as i32;
-||||||| d919995ea
-                let (x, y) = (whole(clip.x)?, whole(clip.y)?);
-                let (right, bottom) = (whole(clip.x + clip.width)?, whole(clip.y + clip.height)?);
-=======
->>>>>>> v0.4.1
                 let (dx, dy) = (whole(scroll.dx)?, whole(scroll.dy)?);
                 // On the pixel grid (most views), its own edges; between
                 // device pixels (a zoomed window), the whole pixels inside
@@ -17512,7 +17298,6 @@ impl GpuRenderer {
                     (
                         (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32),
                         (-dx, -dy),
-                        (x as u32, y as u32, (right - x) as u32, (bottom - y) as u32),
                     )
                 })
             };
@@ -17537,21 +17322,14 @@ impl GpuRenderer {
                 self.copy_next.set(clear);
             }
             // Why it repaints, for devtools (`zgx inspect frames`).
-            let mut over = Vec::new();
             let refused: Result<_, fn(&Scene) -> String> = match pixels {
                 _ if !zgx::switches::SCROLL_COPY.on() => {
                     Err(|_| "switched off (zgx inspect switch scroll_copy on)".into())
                 }
-                None => Err(|_| "its move falls between device pixels or no whole pixels overlap".into()),
-                Some(_) if !copyable && cfg!(windows) => Err(|_| {
-                    "the shown buffer may not hold the last frame (not presented yet, or the swap \
-                     chain didn't flip)"
-                        .into()
-                }),
+                None => Err(|_| "its view or its move falls between device pixels".into()),
                 Some(_) if !copyable => Err(|_| {
                     "the window presents through the system's surface, whose first copy holds \
-                     100 MB of graphics memory (macOS), or its shown surface doesn't hold the last \
-                     frame"
+                     100 MB of graphics memory (macOS)"
                         .into()
                 }),
                 Some(_) if self.fresh => {
@@ -17582,36 +17360,6 @@ impl GpuRenderer {
                 }
             });
             match refused {
-<<<<<<< HEAD #105
-                Ok((dest, offset, inner)) => match copy_blocker(scene, scroll, damage, self.scale, &mut over) {
-                    None => match still_corners(scene, scroll, self.scale) {
-                        Some(corners) => {
-                            zgx::profile::note(|| {
-                                format!("scroll @{} copied its pixels", scroll.node.number())
-                            });
-                            copies.push((dest, offset));
-                            if let Some(outer) = scissor(scroll.clip, self.scale, self.width, self.height)
-                                && outer != inner
-                            {
-                                scissor_minus(outer, inner, edges);
-                            }
-                            repaint.extend(corners);
-                            repaint.append(&mut over);
-                        }
-                        None => {
-                            zgx::profile::note(|| {
-                                format!(
-                                    "scroll @{} repainted its view: a feathered clip fades \
-                                     around it",
-||||||| d919995ea
-                Ok(copy) => match copy_blocker(scene, scroll, damage, self.scale) {
-                    None => {
-                        zgx::profile::note(|| {
-                            format!("scroll @{} copied its pixels", scroll.node.number())
-                        });
-                        copies.push(copy);
-                    }
-=======
                 Ok((copy, blocker)) => match blocker {
                     None => match scene.scroll_corners(scroll.node) {
                         // Rounded clips around it that stay where they are:
@@ -17650,7 +17398,6 @@ impl GpuRenderer {
                                 format!(
                                     "scroll @{} repainted its view: a rounded clip around it \
                                      fades or is inset",
->>>>>>> v0.4.1
                                     scroll.node.number()
                                 )
                             });
@@ -18747,7 +18494,6 @@ impl GpuRenderer {
                         }
                     }
                 };
-<<<<<<< HEAD #106
                 level_regions.push(region);
             }
             let Some(first_used) = level_regions.iter().position(Option::is_some) else {
@@ -18766,45 +18512,25 @@ impl GpuRenderer {
                 // 2x display (sigma 32) runs at an eighth of the size (4
                 // texels), sigma 4 at half. Below sigma 3, the full size.
                 let factor = (level / 1.5).log2().floor().clamp(0., 3.).exp2();
-||||||| d919995ea
-=======
                 // Past the area too, its pixels mirrored there (`fs_reduce`):
                 // the blur mirrors at the area's edges, not at its slot's.
->>>>>>> v0.4.1
                 let reach = ((3. * level / factor).ceil() + 1.) * factor;
-<<<<<<< HEAD #107
+                // A directional fade's slots start whole squares from the
+                // area's corner: its strip moving a pixel then doesn't
+                // average its squares from another place.
                 let lo = |v: f32, base: f32| match plan_kind {
-                    FadePlan::From { .. } => base + ((v - base).max(0.) / factor).floor() * factor,
-                    _ => v.max(base).floor(),
+                    FadePlan::From { .. } => base + ((v - base) / factor).floor() * factor,
+                    _ => v.floor(),
                 };
                 let [x0, y0, x1, y1] =
                     region_info.map_or([area[0], area[1], area[0], area[1]], |(r, _)| {
                         [
                             lo(r[0] - reach, area[0]),
                             lo(r[1] - reach, area[1]),
-                            (r[2] + reach).min(area[2]).ceil(),
-                            (r[3] + reach).min(area[3]).ceil(),
+                            (r[2] + reach).ceil(),
+                            (r[3] + reach).ceil(),
                         ]
                     });
-||||||| d919995ea
-                let [x0, y0, x1, y1] = region.map_or([area[0], area[1], area[0], area[1]], |r| {
-                    [
-                        (r[0] - reach).max(area[0]).floor(),
-                        (r[1] - reach).max(area[1]).floor(),
-                        (r[2] + reach).min(area[2]).ceil(),
-                        (r[3] + reach).min(area[3]).ceil(),
-                    ]
-                });
-=======
-                let [x0, y0, x1, y1] = region.map_or([area[0], area[1], area[0], area[1]], |r| {
-                    [
-                        (r[0] - reach).floor(),
-                        (r[1] - reach).floor(),
-                        (r[2] + reach).ceil(),
-                        (r[3] + reach).ceil(),
-                    ]
-                });
->>>>>>> v0.4.1
                 let size = (
                     ((x1 - x0) / factor).ceil() as u32,
                     ((y1 - y0) / factor).ceil() as u32,
@@ -18869,18 +18595,12 @@ impl GpuRenderer {
                 effect: [filter.effects.opacity, levels[0], sigma, last_level_sigma],
                 area,
                 shape: filter.corners.map(|radius| radius * scale),
-<<<<<<< HEAD #108
                 ramp,
                 slots: [first, levels.len() as u32, original, mode],
-||||||| d919995ea
-                slots: [first, levels.len() as u32, original, 0],
-=======
-                slots: [first, levels.len() as u32, original, 0],
                 round0: round_box(filter.rounded[0], scale).0,
                 radii0: round_box(filter.rounded[0], scale).1,
                 round1: round_box(filter.rounded[1], scale).0,
                 radii1: round_box(filter.rounded[1], scale).1,
->>>>>>> v0.4.1
             });
         }
         if blurs.is_empty() {
@@ -18931,32 +18651,6 @@ impl GpuRenderer {
                 )
             }
         });
-<<<<<<< HEAD #109
-        let mut slot_draws = Vec::with_capacity(slots.len());
-        let mut pieces = Vec::new();
-        for (k, ((record, (w, h), blurred), hole)) in slots.iter().zip(&slot_holes).enumerate() {
-            if *w == 0 || *h == 0 {
-                continue;
-            }
-            let (ax, ay) = (record.atlas[0] as u32, record.atlas[1] as u32);
-            let rect = (ax, ay, *w, *h);
-            // Copy slots (!blurred) always need reduce; factor-1 blurred slots
-            // read the target directly in `fs_across` and skip reduce.
-            let reduce = !*blurred || record.region[2] > 1.5;
-            if let Some(&(dx0, dy0, dw, dh)) = hole.as_ref() {
-                pieces.clear();
-                scissor_minus(rect, (ax + dx0, ay + dy0, dw, dh), &mut pieces);
-                for &piece in &pieces {
-                    slot_draws.push((k as u32, piece, reduce, *blurred));
-                }
-            } else {
-                slot_draws.push((k as u32, rect, reduce, *blurred));
-            }
-        }
-        self.blur_scratch = Some(BlurScratch { atlas });
-||||||| d919995ea
-        self.blur_scratch = Some(BlurScratch { atlas });
-=======
         // Its views and groups kept while its atlas is.
         self.blur_scratch = Some(match kept {
             Some(kept) if kept.atlas == atlas => kept,
@@ -18965,7 +18659,21 @@ impl GpuRenderer {
                 BlurScratch::new(atlas)
             }
         });
->>>>>>> v0.4.1
+        let mut slot_draws = Vec::with_capacity(slots.len());
+        let mut pieces = Vec::new();
+        for (k, ((record, (w, h), blurred), hole)) in slots.iter().zip(&slot_holes).enumerate() {
+            if *w == 0 || *h == 0 {
+                continue;
+            }
+            let (ax, ay) = (record.atlas[0] as u32, record.atlas[1] as u32);
+            let rect = (ax, ay, *w, *h);
+            pieces.clear();
+            match *hole {
+                Some((x, y, w, h)) => scissor_minus(rect, (ax + x, ay + y, w, h), &mut pieces),
+                None => pieces.push(rect),
+            }
+            slot_draws.extend(pieces.iter().map(|&piece| (k as u32, piece, *blurred)));
+        }
         Some(BlurPlan {
             blurs,
             slots,
@@ -19050,18 +18758,12 @@ impl GpuRenderer {
         } = plan;
         let mixed = *mixed;
         if self.blur_pipelines.is_none() {
-<<<<<<< HEAD #110
-            #[cfg(windows)]
-            let ready = self.context.inner.blur.get().cloned();
-            #[cfg(not(windows))]
-            let ready = None;
-            self.blur_pipelines = Some(ready.unwrap_or_else(|| BlurPipelines::new(&self.device)));
-||||||| d919995ea
-            self.blur_pipelines = Some(BlurPipelines::new(&self.device));
-=======
             let warm = self.context.inner.warm_blur.take();
+            // Or made while the window drew its first frames
+            // (`prepare_in_background`).
+            #[cfg(windows)]
+            let warm = warm.or_else(|| self.context.inner.blur.get().cloned());
             self.blur_pipelines = Some(warm.unwrap_or_else(|| BlurPipelines::new(&self.device)));
->>>>>>> v0.4.1
         }
         // A popup blurs its window's frame (`set_backdrop`), but what it mixes
         // the blur over stays its own: past a rounded box's curve, its target
@@ -19077,54 +18779,9 @@ impl GpuRenderer {
         // so a partly damaged filter matches a fresh frame. Copies land in
         // the first atlas with the averages and stay there.
         let copies = slots.iter().any(|slot| !slot.2);
-<<<<<<< HEAD #111
-        let has_reduce = slot_draws.iter().any(|&(_, _, reduce, _)| reduce);
-        let mut blur_passes = 0usize;
-        if has_reduce {
-            let group = bind(&self.view, &views[1]);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("blur reduce"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &views[0],
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&pipelines.reduce);
-            pass.set_bind_group(0, &group, &[]);
-            for &(k, (x, y, w, h), reduce, _) in slot_draws {
-                if !reduce || w == 0 || h == 0 {
-                    continue;
-                }
-                pass.set_scissor_rect(x, y, w, h);
-                pass.draw(0..3, k..k + 1);
-                stats.draw_calls += 1;
-                stats.blur_texels += u64::from(w) * u64::from(h);
-            }
-            blur_passes += 1;
-        }
-||||||| d919995ea
-=======
         let halves = scratch.halves.as_ref().map(|(_, view)| view);
->>>>>>> v0.4.1
         let passes = [
             (
-<<<<<<< HEAD #112
-||||||| d919995ea
-                "blur reduce",
-                &pipelines.reduce,
-                bind(&self.view, &views[1]),
-                &views[0],
-                false,
-                false,
-            ),
-            (
-=======
                 "blur reduce",
                 &pipelines.reduce,
                 // After a factor-8 batch's halves pass, reading them.
@@ -19139,17 +18796,11 @@ impl GpuRenderer {
                 false,
             ),
             (
->>>>>>> v0.4.1
                 "blur across",
                 &pipelines.across,
-<<<<<<< HEAD #113
-                bind(&views[0], &self.view),
-||||||| d919995ea
-                bind(&views[0], &views[0]),
-=======
                 &groups.from_first,
->>>>>>> v0.4.1
                 &views[1],
+                true,
                 false,
             ),
             (
@@ -19157,14 +18808,10 @@ impl GpuRenderer {
                 &pipelines.down,
                 &groups.from_second,
                 &views[0],
+                true,
                 copies,
             ),
         ];
-<<<<<<< HEAD #114
-        for (label, pipeline, group, target, keep) in &passes {
-||||||| d919995ea
-        for (label, pipeline, group, target, blurred_only, keep) in &passes {
-=======
         // Kept from the last frame (`blur_kept`): what they would draw is
         // in the atlas.
         let passes = match kept {
@@ -19172,7 +18819,6 @@ impl GpuRenderer {
             false => &passes[..],
         };
         for (label, pipeline, group, target, blurred_only, keep) in passes {
->>>>>>> v0.4.1
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -19191,19 +18837,9 @@ impl GpuRenderer {
                 ..Default::default()
             });
             pass.set_pipeline(pipeline);
-<<<<<<< HEAD #115
-            pass.set_bind_group(0, group, &[]);
-            for &(k, (x, y, w, h), _, blurred) in slot_draws {
-                if !blurred || w == 0 || h == 0 {
-||||||| d919995ea
-            pass.set_bind_group(0, group, &[]);
-            for (k, (record, (w, h), blurred)) in slots.iter().enumerate() {
-                if *w == 0 || *h == 0 || (*blurred_only && !blurred) {
-=======
             pass.set_bind_group(0, *group, &offsets);
-            for (k, (record, (w, h), blurred)) in slots.iter().enumerate() {
-                if *w == 0 || *h == 0 || (*blurred_only && !blurred) {
->>>>>>> v0.4.1
+            for &(k, (x, y, w, h), blurred) in slot_draws {
+                if *blurred_only && !blurred {
                     continue;
                 }
                 pass.set_scissor_rect(x, y, w, h);
@@ -19211,16 +18847,10 @@ impl GpuRenderer {
                 stats.draw_calls += 1;
                 stats.blur_texels += u64::from(w) * u64::from(h);
             }
-            blur_passes += 1;
         }
-<<<<<<< HEAD #116
-        stats.blur_slots += slots.iter().filter(|(_, (w, h), _)| *w > 0 && *h > 0).count();
-        stats.render_passes += blur_passes;
-        stats.blur_passes += blur_passes;
-||||||| d919995ea
-        stats.render_passes += passes.len();
-        stats.blur_passes += passes.len();
-=======
+        if !kept {
+            stats.blur_slots += slots.iter().filter(|(_, (w, h), _)| *w > 0 && *h > 0).count();
+        }
         stats.render_passes += passes.len();
         stats.blur_passes += passes.len();
         self.blur_writes += u64::from(!kept);
@@ -19253,7 +18883,6 @@ impl GpuRenderer {
             stats.render_passes += 1;
             stats.blur_passes += 1;
         }
->>>>>>> v0.4.1
         Some(VerticalBlur {
             bind: groups.from_first.clone(),
             offsets,
@@ -20952,15 +20581,7 @@ impl GpuRenderer {
             }
             // As `glyph`, through another lookup: `glyph` keeps its one caller.
             let size = f32::from_bits(glyph.key.font_size_bits);
-            // Larger than the atlas rasters (text over 2048 device pixels):
-            // left out, as a glyph with no outline is, not the frame failed.
             if !size.is_finite() || size > MAX_ATLAS as f32 {
-<<<<<<< HEAD #121
-||||||| d919995ea
-                return Err(GpuError(
-                    "glyph font size exceeds atlas raster limit".into(),
-                ));
-=======
                 self.glyph_too_large(size);
                 continue;
             }
@@ -21009,27 +20630,11 @@ impl GpuRenderer {
         ahead: Ahead<'_>,
         stats: &mut GpuStats,
     ) -> Result<Option<AtlasEntry>, GpuError> {
-<<<<<<< HEAD #122
-        let size = f32::from_bits(key.font_size_bits);
-        if !size.is_finite() || size > MAX_ATLAS as f32 {
-            return Ok(None);
-        }
-        if let Some(entry) = get_in::<MODE, _, _>(&mut self.entries, &AtlasKey::from(key)) {
-||||||| d919995ea
-        let size = f32::from_bits(key.font_size_bits);
-        if !size.is_finite() || size > MAX_ATLAS as f32 {
-            return Err(GpuError(
-                "glyph font size exceeds atlas raster limit".into(),
-            ));
-        }
-        if let Some(entry) = get_in::<MODE, _, _>(&mut self.entries, &AtlasKey::from(key)) {
-=======
         // A resident entry passed the same check when it went in: a patch
         // takes it first. (A full frame keeps the old order.)
         if MODE == PATCH
             && let Some(entry) = get_in::<MODE, _, _>(&mut self.entries, &AtlasKey::from(key))
         {
->>>>>>> v0.4.1
             return Ok(*entry);
         }
         let size = f32::from_bits(key.font_size_bits);
@@ -21121,31 +20726,6 @@ impl GpuRenderer {
         if let Some(kept) = kept {
             self.swash.image_cache = kept;
         }
-<<<<<<< HEAD #123
-        // A colour glyph has one image wherever it falls between pixels: its
-        // cell, under the key with no subpixel offset, serves all four bins.
-        let whole = CacheKey {
-            x_bin: cosmic_text::SubpixelBin::Zero,
-            y_bin: cosmic_text::SubpixelBin::Zero,
-            ..key
-        };
-        if let Some(Some(entry)) = self.entries.get(&AtlasKey::from(whole))
-            && entry.color
-        {
-            let entry = *entry;
-            self.entries.insert(AtlasKey::from(key), Some(entry));
-            return Ok(Some(entry));
-        }
-        let Some(image) = self
-            .swash
-            .get_image_uncached(&mut self.fonts.borrow_mut(), key)
-        else {
-||||||| d919995ea
-        let Some(image) = self
-            .swash
-            .get_image_uncached(&mut self.fonts.borrow_mut(), key)
-        else {
-=======
         entry
     }
     /// `raster_glyph` with its kept coverage.
@@ -21164,8 +20744,22 @@ impl GpuRenderer {
         >,
     ) -> Result<Option<AtlasEntry>, GpuError> {
         if self.entries.len() >= 8192 {
-            self.warn("more than 8192 glyphs in a frame: the rest aren't drawn");
-            return Ok(None);
+        self.warn("more than 8192 glyphs in a frame: the rest aren't drawn");
+        return Ok(None);
+        }
+        // A colour glyph has one image wherever it falls between pixels: its
+        // cell, under the key with no subpixel offset, serves all four bins.
+        let whole = CacheKey {
+            x_bin: cosmic_text::SubpixelBin::Zero,
+            y_bin: cosmic_text::SubpixelBin::Zero,
+            ..key
+        };
+        if let Some(Some(entry)) = self.entries.get(&AtlasKey::from(whole))
+            && entry.color
+        {
+            let entry = *entry;
+            self.entries.insert(AtlasKey::from(key), Some(entry));
+            return Ok(Some(entry));
         }
         // Core Text's glyphs, on the system's threads; swash's would be
         // drawn one after another all the same.
@@ -21187,11 +20781,9 @@ impl GpuRenderer {
             ahead,
         );
         let Some((image, contrast)) = image else {
->>>>>>> v0.4.1
             self.entries.insert(AtlasKey::from(key), None);
             return Ok(None);
         };
-        let color = image.content == SwashContent::Color;
         let p = image.placement;
         if p.width == 0 || p.height == 0 {
             self.entries.insert(AtlasKey::from(key), None);
@@ -21203,30 +20795,9 @@ impl GpuRenderer {
         let cell = self.atlas_cell(p.width, p.height, |rgba| {
             let row_start = |row: u32| ((row + 1) * cell_width + 1) as usize * 4;
             match image.content {
-<<<<<<< HEAD #124
-                SwashContent::Mask => {
-                    let curve = mask_curve();
-                    for (row, alphas) in image.data.chunks_exact(p.width as usize).enumerate() {
-                        let start = row_start(row as u32);
-                        for (texel, alpha) in
-                            rgba[start..].as_chunks_mut::<4>().0.iter_mut().zip(alphas)
-                        {
-                            texel.copy_from_slice(&[255, 255, 255, curve[*alpha as usize]]);
-                        }
-||||||| d919995ea
-                SwashContent::Mask => {
-                    for (row, alphas) in image.data.chunks_exact(p.width as usize).enumerate() {
-                        let start = row_start(row as u32);
-                        for (texel, alpha) in
-                            rgba[start..].as_chunks_mut::<4>().0.iter_mut().zip(alphas)
-                        {
-                            texel.copy_from_slice(&[255, 255, 255, *alpha]);
-                        }
-=======
                 SwashContent::Mask => match contrast {
                     Some(table) => {
                         mask_texels(rgba, &image.data, p.width, |a| table[usize::from(a)]);
->>>>>>> v0.4.1
                     }
                     None => mask_texels(rgba, &image.data, p.width, |a| a),
                 },
@@ -21273,15 +20844,10 @@ impl GpuRenderer {
             height: p.height,
             left: p.left,
             top: p.top,
-<<<<<<< HEAD #125
-            color,
-||||||| d919995ea
-=======
             color: matches!(image.content, SwashContent::Color),
->>>>>>> v0.4.1
         };
         self.entries.insert(AtlasKey::from(key), Some(entry));
-        if color {
+        if entry.color {
             self.entries.insert(AtlasKey::from(whole), Some(entry));
         }
         stats.glyph_uploads += 1;
@@ -21879,81 +21445,9 @@ impl GpuRenderer {
         if kept.is_empty() && copies.is_empty() {
             return None;
         }
-<<<<<<< HEAD #126
-        let pipeline = self.copy_offset.get_or_insert_with(|| copy_offset_pipeline(&self.device));
-||||||| d919995ea
-        let pipeline = self.copy_offset.get_or_insert_with(|| {
-            let shader = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("shifted copy"),
-                    source: wgpu::ShaderSource::Wgsl(include_str!("copy_offset.wgsl").into()),
-                });
-            self.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("shifted copy"),
-                    layout: None,
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs"),
-                        compilation_options: Default::default(),
-                        // A quad's rect (device pixels) and uv (the shift).
-                        buffers: &[wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<Quad>() as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-                        }],
-                    },
-                    primitive: QUAD_STRIP,
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(FORMAT.into())],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-        });
-=======
-        let pipeline = self.copy_offset.get_or_insert_with(|| {
-            let shader = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("shifted copy"),
-                    source: wgpu::ShaderSource::Wgsl(wgsl!("copy_offset.wgsl").into()),
-                });
-            self.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("shifted copy"),
-                    layout: None,
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs"),
-                        compilation_options: Default::default(),
-                        // A quad's rect (device pixels) and uv (the shift).
-                        buffers: &[wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<Quad>() as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-                        }],
-                    },
-                    primitive: QUAD_STRIP,
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(FORMAT.into())],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-        });
->>>>>>> v0.4.1
+        let pipeline = self
+            .copy_offset
+            .get_or_insert_with(|| copy_offset_pipeline(&self.device));
         // Made once per surface: it is the source every other frame.
         let source = &self.layer_present.as_ref()?.buffers[shown].0;
         let bind = source
@@ -22008,54 +21502,6 @@ impl GpuRenderer {
             present.shown = None;
             present.history.clear();
         }
-<<<<<<< HEAD #127
-        // Certainly free: not the latest, no use beyond the layer's own
-        // record of it, and no direct Metal write still running on it. The
-        // most recent of them holds the frame nearest this one.
-        let idle = |present: &LayerPresent| -> Vec<usize> {
-            let mut idle: Vec<usize> = (0..present.buffers.len())
-                .filter(|&i| {
-                    Some(i) != present.shown
-                        && present.buffers[i].0.surface.use_count() <= 1
-                        && !present.buffers[i].0.gpu_busy()
-                })
-                .collect();
-            idle.sort_by_key(|&i| std::cmp::Reverse(present.buffers[i].1));
-            idle
-        };
-        let budget = if present.full_rate { LAYER_BUFFERS } else { 2 };
-        let mut free = idle(present);
-        // Slower again: the third surface goes once free.
-        if present.buffers.len() > budget
-            && free.len() > 1
-            && let Some(&spare) = free.last()
-        {
-            present.buffers.remove(spare);
-            if let Some(shown) = &mut present.shown
-                && *shown > spare
-||||||| d919995ea
-        // Certainly free: not the latest, and no use beyond the layer's own
-        // record of it (one on screen or queued has more). The most recent of
-        // them holds the frame nearest this one.
-        let idle = |present: &LayerPresent| -> Vec<usize> {
-            let mut idle: Vec<usize> = (0..present.buffers.len())
-                .filter(|&i| {
-                    Some(i) != present.shown && present.buffers[i].0.surface.use_count() <= 1
-                })
-                .collect();
-            idle.sort_by_key(|&i| std::cmp::Reverse(present.buffers[i].1));
-            idle
-        };
-        let budget = if present.full_rate { LAYER_BUFFERS } else { 2 };
-        let mut free = idle(present);
-        // Slower again: the third surface goes once free.
-        if present.buffers.len() > budget
-            && let Some(&spare) = free.last()
-        {
-            present.buffers.remove(spare);
-            if let Some(shown) = &mut present.shown
-                && *shown > spare
-=======
         // At full rate through drawables, the next drawable's surface is the
         // target; the renderer's own surfaces go but the one shown (it brings
         // the drawable up to date), and out of full rate, the drawables do.
@@ -22122,110 +21568,24 @@ impl GpuRenderer {
                     .shown
                     .is_none_or(|shown| !present.buffers[shown].0.drawable)
                 && let Some(layer) = present.layer.as_mut()
->>>>>>> v0.4.1
             {
                 layer.release_drawables();
             }
-<<<<<<< HEAD #128
-            free = idle(present);
-        }
-        // None: ask the layer which it no longer shows nor queues (it holds a
-        // surface a while after showing the next; that one is free).
-        let pick = |present: &LayerPresent| {
-            let busy = present.busy();
-            (0..present.buffers.len())
-                .filter(|&i| {
-                    Some(i) != present.shown && !busy[i] && !present.buffers[i].0.gpu_busy()
-                })
-                .max_by_key(|&i| present.buffers[i].1)
-||||||| d919995ea
-            free = idle(present);
-        }
-        // None: ask the layer which it no longer shows nor queues (it holds a
-        // surface a while after showing the next; that one is free).
-        let pick = |present: &LayerPresent| {
-            let busy = present.busy();
-            (0..present.buffers.len())
-                .filter(|&i| Some(i) != present.shown && !busy[i])
-                .max_by_key(|&i| present.buffers[i].1)
-=======
             None
->>>>>>> v0.4.1
         };
-<<<<<<< HEAD #129
-        let mut index = free.first().copied().or_else(|| pick(present));
-        // Input bursts can outpace a double-buffered overlay too. Borrow
-        // the third slot until two surfaces are idle again.
-        if index.is_none() && present.buffers.len() < LAYER_BUFFERS {
-            present.buffers.push((
-                layer_present::Buffer::new(&self.device, width, height)?,
-                None,
-            ));
-            index = Some(present.buffers.len() - 1);
-            present_log::log(|| {
-                format!(
-                    "new-surface count={} budget={budget}",
-                    present.buffers.len()
-                )
-            });
-        }
-        // Even the third surface is queued (video playback). As on
-        // resize, let the compositor retain the old surface and start with
-        // an empty one. Never sleep on the event thread or draw into a
-        // busy surface. Keep the shown slot as the catch-up source.
-        let index = match index {
-            Some(index) => index,
-            None => {
-                let oldest = (0..present.buffers.len())
-                    .filter(|&i| Some(i) != present.shown)
-                    .min_by_key(|&i| present.buffers[i].1)
-                    .expect("more than one surface");
-                present.buffers[oldest] = (
-                    layer_present::Buffer::new(&self.device, width, height)?,
-                    None,
-                );
-                // Drop the backed-up video queue at this handoff. The
-                // old displayed id no longer names a slot, so a following
-                // frame could otherwise mistake queued surfaces for idle.
-                present.plain_until = Some(std::time::Instant::now() + VIDEO_LINGER);
-                present_log::log(|| format!("{} replaced busy surface {oldest}", present.plane()));
-                oldest
-||||||| d919995ea
-        let mut index = free.first().copied().or_else(|| pick(present));
-        if index.is_none() && present.buffers.len() < budget {
-            present.buffers.push((
-                layer_present::Buffer::new(&self.device, width, height)?,
-                None,
-            ));
-            index = Some(present.buffers.len() - 1);
-            present_log::log(|| {
-                format!(
-                    "new-surface count={} budget={budget}",
-                    present.buffers.len()
-                )
-            });
-        }
-        // Still none: the layer moves on by its next refresh.
-        let started = std::time::Instant::now();
-        let mut asked = started;
-        while index.is_none() && started.elapsed() < std::time::Duration::from_millis(20) {
-            std::thread::sleep(std::time::Duration::from_micros(100));
-            index = idle(present).first().copied();
-            if index.is_none() && asked.elapsed() >= std::time::Duration::from_millis(2) {
-                asked = std::time::Instant::now();
-                index = pick(present);
-=======
         let index = match drawable {
             Some(index) => index,
             None => {
-                // Certainly free: not the latest, and no use beyond the layer's own
-                // record of it (one on screen or queued has more). The most recent of
+                // Certainly free: not the latest, no use beyond the layer's own
+                // record of it (one on screen or queued has more), and no
+                // direct Metal write still running on it. The most recent of
                 // them holds the frame nearest this one.
                 let idle = |present: &LayerPresent| -> Vec<usize> {
                     let mut idle: Vec<usize> = (0..present.buffers.len())
                         .filter(|&i| {
                             Some(i) != present.shown
                                 && present.buffers[i].0.surface.use_count() <= 1
+                                && !present.buffers[i].0.gpu_busy()
                         })
                         .collect();
                     idle.sort_by_key(|&i| std::cmp::Reverse(present.buffers[i].1));
@@ -22235,6 +21595,7 @@ impl GpuRenderer {
                 let mut free = idle(present);
                 // Slower again: the third surface goes once free.
                 if present.buffers.len() > budget
+                    && free.len() > 1
                     && let Some(&spare) = free.last()
                 {
                     present.buffers.remove(spare);
@@ -22250,11 +21611,17 @@ impl GpuRenderer {
                 let pick = |present: &LayerPresent| {
                     let busy = present.busy();
                     (0..present.buffers.len())
-                        .filter(|&i| Some(i) != present.shown && !busy[i])
+                        .filter(|&i| {
+                            Some(i) != present.shown
+                                && !busy[i]
+                                && !present.buffers[i].0.gpu_busy()
+                        })
                         .max_by_key(|&i| present.buffers[i].1)
                 };
                 let mut index = free.first().copied().or_else(|| pick(present));
-                if index.is_none() && present.buffers.len() < budget {
+                // Input bursts can outpace a double-buffered overlay too. Borrow
+                // the third slot until two surfaces are idle again.
+                if index.is_none() && present.buffers.len() < LAYER_BUFFERS {
                     present.buffers.push((
                         layer_present::Buffer::new(&self.device, width, height)?,
                         None,
@@ -22267,36 +21634,31 @@ impl GpuRenderer {
                         )
                     });
                 }
-                // Still none: the layer moves on by its next refresh.
-                let started = std::time::Instant::now();
-                let mut asked = started;
-                while index.is_none() && started.elapsed() < std::time::Duration::from_millis(20) {
-                    std::thread::sleep(std::time::Duration::from_micros(100));
-                    index = idle(present).first().copied();
-                    if index.is_none() && asked.elapsed() >= std::time::Duration::from_millis(2) {
-                        asked = std::time::Instant::now();
-                        index = pick(present);
+                // Even the third surface is queued (video playback). As on
+                // resize, let the compositor retain the old surface and start with
+                // an empty one. Never sleep on the event thread or draw into a
+                // busy surface. Keep the shown slot as the catch-up source.
+                match index {
+                    Some(index) => index,
+                    None => {
+                        let oldest = (0..present.buffers.len())
+                            .filter(|&i| Some(i) != present.shown)
+                            .min_by_key(|&i| present.buffers[i].1)
+                            .expect("more than one surface");
+                        present.buffers[oldest] = (
+                            layer_present::Buffer::new(&self.device, width, height)?,
+                            None,
+                        );
+                        // Drop the backed-up video queue at this handoff. The
+                        // old displayed id no longer names a slot, so a following
+                        // frame could otherwise mistake queued surfaces for idle.
+                        present.plain_until = Some(std::time::Instant::now() + VIDEO_LINGER);
+                        present_log::log(|| {
+                            format!("{} replaced busy surface {oldest}", present.plane())
+                        });
+                        oldest
                     }
                 }
-                let waited = started.elapsed();
-                let forced = index.is_none();
-                let index = index.unwrap_or_else(|| {
-                    (0..present.buffers.len())
-                        .find(|&i| Some(i) != present.shown)
-                        .expect("more than one surface")
-                });
-                if forced || waited.as_micros() > 500 {
-                    present_log::log(|| {
-                        format!(
-                            "{} acquire index={index} waited_us={} forced_busy={forced} buffers={}",
-                            present.plane(),
-                            waited.as_micros(),
-                            present.buffers.len()
-                        )
-                    });
-                }
-                index
->>>>>>> v0.4.1
             }
         };
         let held = present.buffers[index].1;
@@ -22324,11 +21686,12 @@ impl GpuRenderer {
     /// during `render`.
     #[cfg(target_os = "macos")]
     pub fn submit_layer_frame(&mut self) {
-        if self
-            .layer_present
-            .as_ref()
-            .is_none_or(|present| present.current.is_none())
-        {
+        // (A drawable's frame presents by its own command buffer: `present_layer`.)
+        if self.layer_present.as_ref().is_none_or(|present| {
+            present
+                .current
+                .is_none_or(|index| present.buffers[index].0.drawable)
+        }) {
             return;
         }
         if self.metal_inflight.borrow().is_some() || self.pending_submission.borrow().is_some() {
@@ -22368,23 +21731,6 @@ impl GpuRenderer {
             }
             return Ok(PresentationStatus::Presented);
         };
-<<<<<<< HEAD #130
-        // Direct Metal frames are already committed; wgpu frames may have been
-        // submitted ahead via `submit_layer_frame` (base + overlay concurrency).
-        let direct = self.metal_inflight.borrow().is_some();
-        let submission = if direct {
-            None
-        } else if let Some(submission) = self.pending_submission.get_mut().take() {
-            Some(submission)
-||||||| d919995ea
-        // The window server reads the surface from its next composite: the
-        // frame must be complete by then.
-        if self.finish_direct() {
-            // wgpu still frees what was dropped once its own work is done.
-            if present.frame.is_multiple_of(64) {
-                let _ = self.device.poll(wgpu::PollType::Poll);
-            }
-=======
         let wgpu_pending = self.pending.get_mut().is_some();
         let pending_drawable = present.buffers[index].0.drawable
             && present
@@ -22422,7 +21768,13 @@ impl GpuRenderer {
         // The window server reads the surface from its next composite: the
         // frame must be complete by then.
         // (A steady-state drawable frame is not waited for: Metal presents it once done.)
-        if presented || (!wgpu_pending && self.finish_direct()) {
+        // A tile's is handed over once it is scheduled (`sync_tile`).
+        let mut before_present = Some(before_present);
+        if !present.buffers[index].0.drawable {
+            if let Some(before_present) = before_present.take() {
+                self.sync_tile(&present, index, before_present);
+            }
+        } else if presented || (!wgpu_pending && self.finish_direct()) {
             *self.wgpu_inflight.get_mut() = None;
             // wgpu still frees what was dropped once its own work is done.
             if present.frame.is_multiple_of(64) {
@@ -22444,7 +21796,6 @@ impl GpuRenderer {
             if present.frame.is_multiple_of(8) {
                 let _ = self.device.poll(wgpu::PollType::Poll);
             }
->>>>>>> v0.4.1
         } else {
             self.finish_direct();
             *self.wgpu_inflight.get_mut() = None;
@@ -22459,43 +21810,14 @@ impl GpuRenderer {
             if let Some(mapped) = self.mapped.as_mut() {
                 mapped.get_mut().submitted();
             }
-            Some(submission)
-        };
-        // A window's first frame that no one sees (`first_frame_unseen`) is
-        // handed over without waiting for the GPU: the next frame's wait
-        // covers it.
-        let unwaited = present.frame < UNSEEN_FRAMES
-            && FRAMES_UNSEEN.load(std::sync::atomic::Ordering::Relaxed);
-        let scheduled_cmd = if !*WAIT_OVERLAPS_PACING && !unwaited {
-            self.wait_submission(submission.clone(), present.frame)
-        } else {
-            None
-        };
-        let paced_at = std::time::Instant::now();
-        before_present();
-        let gpu_waited_at = std::time::Instant::now();
-        let scheduled_cmd = if unwaited {
-            let cmd = self.metal_inflight.borrow_mut().take();
-            if let Some(buffer) = &cmd {
-                self.metal_submitted.borrow_mut().push_back(buffer.clone());
-            }
-            cmd
-        } else if *WAIT_OVERLAPS_PACING {
-            self.wait_submission(submission, present.frame)
-        } else {
-            scheduled_cmd
-        };
-        if let Some(cmd) = scheduled_cmd {
-            *present.buffers[index].0.inflight.borrow_mut() = Some(cmd);
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            });
         }
-        present_log::log(|| {
-            format!(
-                "present frame={} pacing {:.2} ms gpu-wait {:.2} ms",
-                present.frame + 1,
-                gpu_waited_at.duration_since(paced_at).as_secs_f64() * 1e3,
-                gpu_waited_at.elapsed().as_secs_f64() * 1e3
-            )
-        });
+        if let Some(before_present) = before_present {
+            before_present();
+        }
         let plane = present.plane();
         let opaque = self.background.3 == 255;
         let plain = present
@@ -22831,12 +22153,78 @@ impl GpuRenderer {
         self.layer_present = Some(present);
         Ok(PresentationStatus::Presented)
     }
+    /// Hand the frame in `present`'s tile `index` over to the layer: submit
+    /// what wgpu drew of it, pace (`before_present`), and make sure the
+    /// window server waits for the pixels, or wait for them here.
+    #[cfg(target_os = "macos")]
+    fn sync_tile(
+        &mut self,
+        present: &LayerPresent,
+        index: usize,
+        before_present: impl FnOnce(),
+    ) {
+        *self.wgpu_inflight.get_mut() = None;
+        // Direct Metal frames are already committed; wgpu frames may have been
+        // submitted ahead via `submit_layer_frame` (base + overlay concurrency).
+        let direct =
+            self.pending.get_mut().is_none() && self.metal_inflight.get_mut().is_some();
+        let submission = if let Some(submission) = self.pending_submission.get_mut().take() {
+            Some(submission)
+        } else if direct {
+            None
+        } else {
+            self.finish_direct();
+            let encoder = self
+                .pending
+                .get_mut()
+                .take()
+                .unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
+            let submission = self.queue.submit([encoder.finish()]);
+            self.belt.get_mut().recall();
+            self.submitted();
+            if let Some(mapped) = self.mapped.as_mut() {
+                mapped.get_mut().submitted();
+            }
+            Some(submission)
+        };
+        // A window's first frame that no one sees (`first_frame_unseen`) is
+        // handed over without waiting for the GPU: the next frame's wait
+        // covers it.
+        let unwaited = present.frame < UNSEEN_FRAMES
+            && FRAMES_UNSEEN.load(std::sync::atomic::Ordering::Relaxed);
+        let mut running = None;
+        if !*WAIT_OVERLAPS_PACING && !unwaited {
+            running = self.wait_submission(submission.clone(), present.frame);
+        }
+        let paced_at = std::time::Instant::now();
+        before_present();
+        let gpu_waited_at = std::time::Instant::now();
+        if unwaited {
+            running = self.metal_inflight.get_mut().take();
+            if let Some(buffer) = &running {
+                self.metal_submitted.get_mut().push_back(buffer.clone());
+            }
+        } else if *WAIT_OVERLAPS_PACING {
+            running = self.wait_submission(submission, present.frame);
+        }
+        if let Some(buffer) = running {
+            *present.buffers[index].0.inflight.borrow_mut() = Some(buffer);
+        }
+        present_log::log(|| {
+            format!(
+                "present frame={} pacing {:.2} ms gpu-wait {:.2} ms",
+                present.frame + 1,
+                gpu_waited_at.duration_since(paced_at).as_secs_f64() * 1e3,
+                gpu_waited_at.elapsed().as_secs_f64() * 1e3
+            )
+        });
+    }
     /// Synchronize the frame's submission ahead of handing its IOSurface to
     /// Core Animation. Direct Metal frames only need `waitUntilScheduled()` so
     /// the kernel attaches the IOSurface write fence before `CATransaction`
     /// commits — WindowServer waits on that fence in hardware without stalling
-    /// the main thread on `waitUntilCompleted()`. Per-slot `MappedRing` and
-    /// `LayerPresent::Buffer` tracking prevent premature buffer reuse, and
+    /// the main thread on `waitUntilCompleted()`. The upload ring's completion
+    /// handlers and `layer_present::Buffer::inflight` prevent premature reuse, and
     /// `metal_submitted` bounds in-flight depth to at most 2 frames.
     #[cfg(target_os = "macos")]
     fn wait_submission(
@@ -22870,9 +22258,6 @@ impl GpuRenderer {
                         if ran > 0. {
                             self.gpu_time
                                 .set(Some(std::time::Duration::from_secs_f64(ran)));
-                        }
-                        if let Some(mapped) = &self.mapped {
-                            mapped.borrow_mut().poll_metal();
                         }
                         submitted = self.metal_submitted.borrow_mut();
                     }
@@ -23091,33 +22476,23 @@ impl GpuRenderer {
     pub fn shown_frame(&self) -> Option<ShownFrame> {
         let present = self.layer_present.as_ref()?;
         let (buffer, _) = present.buffers.get(present.shown?)?;
-<<<<<<< HEAD #131
-        let inflight = if buffer.gpu_busy() {
-            buffer.inflight.borrow().clone()
-        } else {
-            None
-        };
-||||||| d919995ea
-=======
         let wgpu_pending = buffer
             .drawable
             .then(|| self.wgpu_inflight.borrow().clone())
             .flatten()
             .map(|submission| (self.device.clone(), submission));
->>>>>>> v0.4.1
         Some(ShownFrame {
             surface: buffer.surface.clone(),
-<<<<<<< HEAD #132
-            inflight,
-||||||| d919995ea
-=======
-            pending: buffer
-                .drawable
-                .then(|| self.metal_inflight.borrow().clone())
-                .flatten(),
+            // A tile's frame is handed over scheduled, not done (`sync_tile`).
+            pending: if buffer.drawable {
+                self.metal_inflight.borrow().clone()
+            } else if buffer.gpu_busy() {
+                buffer.inflight.borrow().clone()
+            } else {
+                None
+            },
             wgpu_pending,
             over: self.over_frames(),
->>>>>>> v0.4.1
         })
     }
     /// Diagnostics: split each frame drawn with Metal directly at its
@@ -23142,19 +22517,13 @@ impl GpuRenderer {
     /// held it up. Taken: `None` until another such frame presents.
     #[cfg(target_os = "macos")]
     pub fn take_gpu_time(&mut self) -> Option<std::time::Duration> {
-<<<<<<< HEAD #133
         self.poll_direct_completed();
-        self.gpu_time.take()
-||||||| d919995ea
-        self.gpu_time.take()
-=======
         let async_ns = self
             .metal_gpu_nanos
             .swap(0, std::sync::atomic::Ordering::AcqRel);
         self.gpu_time
             .take()
             .or_else(|| (async_ns > 0).then(|| std::time::Duration::from_nanos(async_ns)))
->>>>>>> v0.4.1
     }
     /// Whether frames come at the display's full rate (animating or
     /// scrolling). On macOS they may keep a third surface, when the window
@@ -24945,14 +24314,8 @@ fn batch_filters(draws: &[Draw], regions: &[(Rect, Scissor)], members: &[usize])
         .iter()
         .map(|&i| {
             let draw = &draws[i];
-<<<<<<< HEAD #142
-            let &(bounds, effects, corners, fade) = draw.blur.as_deref().expect("batched filter");
-||||||| d919995ea
-            let &(bounds, effects, corners) = draw.blur.as_deref().expect("batched filter");
-=======
-            let &(bounds, effects, corners, rounded) =
+            let &(bounds, effects, corners, rounded, fade) =
                 draw.blur.as_deref().expect("batched filter");
->>>>>>> v0.4.1
             Filter {
                 bounds,
                 clip: draw.clip,
@@ -24962,12 +24325,8 @@ fn batch_filters(draws: &[Draw], regions: &[(Rect, Scissor)], members: &[usize])
                     .collect(),
                 effects,
                 corners,
-<<<<<<< HEAD #143
-                fade,
-||||||| d919995ea
-=======
                 rounded,
->>>>>>> v0.4.1
+                fade,
             }
         })
         .collect()
@@ -25060,26 +24419,6 @@ fn band_sides(
         ]
     })?;
     Some((bbox, Some(hole)))
-}
-/// Repaint fractional scroll edges except where normal damage already
-/// paints them. Subtract in pixels so a shared edge cannot leave a gap.
-fn repaint_edges(
-    regions: &mut Vec<Rect>,
-    mut edges: Vec<Scissor>,
-    scale: f32,
-    width: u32,
-    height: u32,
-) {
-    let mut rest = Vec::new();
-    for cut in regions.iter().filter_map(|r| scissor(*r, scale, width, height)) {
-        for edge in edges.drain(..) {
-            scissor_minus(edge, cut, &mut rest);
-        }
-        std::mem::swap(&mut edges, &mut rest);
-    }
-    regions.extend(edges.into_iter().map(|(x, y, w, h)| {
-        Rect::new(x as f32 / scale, y as f32 / scale, w as f32 / scale, h as f32 / scale)
-    }));
 }
 
 fn scissor_minus(rect: Scissor, cut: Scissor, out: &mut Vec<Scissor>) {
@@ -28154,30 +27493,6 @@ fn scissor(r: Rect, scale: f32, width: u32, height: u32) -> Option<(u32, u32, u3
     let right = ((r.x + r.width) * scale).ceil().min(width as f32) as u32;
     let bottom = ((r.y + r.height) * scale).ceil().min(height as f32) as u32;
     (right > x && bottom > y).then(|| (x, y, right - x, bottom - y))
-}
-fn backdrop_damage(
-    scene: &Scene,
-    items: &[zgx::scene::PaintItem<'_>],
-    damage: &[Rect],
-    viewport: Rect,
-    scale: f32,
-) -> Option<Vec<Rect>> {
-    let dependencies: Vec<_> = items
-        .iter()
-        .filter_map(|item| {
-            if item.effects.opacity <= 0. || item.effects.blur_radius <= 0. {
-                return None;
-            }
-            let sampled = scene
-                .blur_fade(item.id)
-                .sample_bounds(item.bounds, item.effects.blur_radius, scale)?;
-            let output = sampled
-                .intersection(item.clip.unwrap_or(viewport))?
-                .intersection(viewport)?;
-            Some((output, item.effects.blur_radius))
-        })
-        .collect();
-    (!dependencies.is_empty()).then(|| blur_damage(damage, &dependencies, viewport, scale))
 }
 // Each activated filter contributes its complete clipped output and sampling
 // halo. Bounding merges may touch previously unrelated filters; rescan until
