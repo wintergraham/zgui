@@ -143,6 +143,8 @@ Seen there, **not changed**:
 | A box under a node not displayed gets a width of f32::MAX or infinity, and x = inf, when something in it changes | Lost in the join. What is hidden is measured under a mark, a forced width of infinity. Ours refused such a box as a layout boundary; upstream's rules for where a walk may stop (`is_layout_boundary`, `stops_alone`, `set_style_within`) don't ask, and only our `is_allotted_boundary` still did. So a box of a fixed size, as a scroll view's viewport is, was laid out by itself under that mark | Asked for again under that mark, a box is measured as hidden (`measure_uncached`). The stops stay upstream's, but for a box in its parent's flow, which isn't laid out alone while hidden. Refusing every stop, as ours did, left work for the next layout above, which `compose_remove_native` counts |
 | A tween or spring to a NaN never ends | It stops where the value equals its target, and a NaN equals nothing. The same in v0.4.1 and in ours, which never made the NaN | A target that isn't a number is passed over and the last one kept, as a sound's binding does (`audio.rs`). One with no end is landed on at once |
 
+The first fault also explains the icons missing from Ask's narrow settings rail at 56c0ed54e. A flush works out the inks of what a translucent node holds, hidden or not, so the rows' cached ink was at x = inf. Shown, `Scene::shift` moved it by minus infinity, to NaN, and kept it as valid: a whole repaint draws such a row, one cut to its damage doesn't. Reproduced in zgx by a copy of the rail (e777bea2a, merged at 3aa8c8a65: the test alone, no code). Not yet seen fixed in Ask itself.
+
 ## 3. Tests changed
 
 - `types/zgx.d.luau` is written again from its source: `Props_keep_focus`, `Props_secondary_passes` and `Props_inert` are defined, and every type, field and function of v0.4.1's file is there.
@@ -168,7 +170,7 @@ Seen there, **not changed**:
 - From 53700b4ec, as they were: zgx `tests/drag_drop.rs` `a_drag_outlives_the_keyboard_moving_within_its_window`, and zgx-gpu `tests/present_altered.rs`, **not run**: it needs Windows with a desktop.
 - New for 2d: zgx `tests/native_views.rs` `a_view_that_does_not_paint_keeps_its_mount`, and zgx-desktop `tests/native_mounts.rs` (macOS), with AppKit's own views: six ways of not painting, from the start and later, keep one superview and join the window once; a view at two nodes shows at the one that shows; a window whose only view is hidden mounts it, and lets go of it. With ac36e0044's filter put back in the macOS host, it fails at its first step. `a_page_registered_twice_is_shown_by_the_node_that_shows` also checks there is one mount.
 - New for 2e: zgx-gpu `src/emoji_tests.rs` edits lines of repeated and mixed emoji for 480 steps at 1x and 2x, moving between them, past what the atlas holds. With the old cells it panics as Ask did (`shelves.rs:213`, index 11 of 11). Its `field_places` (macOS) compares a field's caret, clicks and selection with the drawn glyphs at 1x, 1.5x and 2x, for emoji, skin tones and joiners, CJK and mixed lines, in one line, wrapped, and shown by lines. Also `shared_colour_cells_tests`, `tests/emoji_device_size.rs`, and two in `tests/canvas_text.rs`. **Sharing on Windows and Linux ran only as the old code on macOS, not there.**
-- New for 2f, each failing before its fix except where said: zgx `tests/layout_alone.rs` `a_change_under_a_box_not_displayed_is_given_no_box`; zgx-script `ui::a_hidden_rails_rows_change_without_a_box_or_a_frame`, a copy of Ask's settings rail and its highlight, and `ui::a_spring_or_tween_to_a_target_not_finite_ends`. `incremental_layout_matches_a_fresh_one_with_parts_hidden_and_shown` hides and shows parts between random changes; it passed before as well, having no absolute box.
+- New for 2f, each failing before its fix except where said: zgx `tests/layout_alone.rs` `a_change_under_a_box_not_displayed_is_given_no_box`; zgx-script `ui::a_hidden_rails_rows_change_without_a_box_or_a_frame`, a copy of Ask's settings rail and its highlight, and `ui::a_spring_or_tween_to_a_target_not_finite_ends`. `ui::rows_changed_while_hidden_draw_once_shown_and_scrolled` came after the fix; it fails with `scene.rs`, `scene_layout.rs` and `anim.rs` as they were before 2f. `incremental_layout_matches_a_fresh_one_with_parts_hidden_and_shown` hides and shows parts between random changes; it passed before as well, having no absolute box.
 
 ## 4. Open
 
@@ -204,7 +206,7 @@ It can't see types: a method called on the wrong type when another type has one 
 
 ## 6. What ran
 
-zgx, zgx-gpu, zgx-text, zgx-desktop, zgx-run and zgx-script (marked *) ran at 6bee7a98f, with sections 2c to 2f in. The others ran at ac36e0044, whose code they still are.
+zgx, zgx-gpu, zgx-text, zgx-desktop, zgx-run and zgx-script (marked *) ran at 6bee7a98f, with sections 2c to 2f in. After it, only that test was added: zgx-script's `ui` ran again with it, 737 passed and 1 ignored. The others ran at ac36e0044, whose code they still are.
 
 | Crate, on macOS | Passed | Failed | Ignored |
 | --- | --- | --- | --- |
