@@ -3016,6 +3016,12 @@ struct AtlasEntry {
     /// text's colour doesn't tint (`COLOR_GLYPH`).
     color: bool,
 }
+impl AtlasEntry {
+    /// The texels its cell takes, its gutter's too.
+    fn texels(&self) -> u64 {
+        u64::from(self.width + 2) * u64::from(self.height + 2)
+    }
+}
 /// `TextQuad::paint[2]` of a colour glyph's quad (`AtlasEntry::color`):
 /// placed white, with its text's alpha, so `basic`'s colour times texel
 /// leaves its colours as they are.
@@ -20217,13 +20223,27 @@ impl GpuRenderer {
     }
     /// The texels of the atlas's glyph cells no text the renderer holds.
     fn unheld_area(&self) -> u64 {
-        let held = self.held_glyphs();
-        self.entries
-            .iter()
-            .filter(|(key, _)| !held.contains(*key))
-            .filter_map(|(_, entry)| *entry)
-            .map(|e| u64::from(e.width + 2) * u64::from(e.height + 2))
+        self.unheld_cells(&self.held_glyphs())
+            .values()
+            .map(AtlasEntry::texels)
             .sum()
+    }
+    /// The atlas's glyph cells no glyph of `held` draws, each once, by its
+    /// corner. A colour glyph's cell may be listed under every subpixel
+    /// offset it was met at, and the one of none (`raster_glyph_from`): it
+    /// is held while any of them is.
+    fn unheld_cells(&self, held: &FxHashSet<AtlasKey>) -> FxHashMap<(u32, u32), AtlasEntry> {
+        let held: FxHashSet<(u32, u32)> = held
+            .iter()
+            .filter_map(|key| self.entries.get(key).copied().flatten())
+            .map(|e| (e.x, e.y))
+            .collect();
+        self.entries
+            .values()
+            .flatten()
+            .filter(|e| !held.contains(&(e.x, e.y)))
+            .map(|e| ((e.x, e.y), *e))
+            .collect()
     }
     /// macOS, Windows and Linux: whether most of the atlas's glyphs no text
     /// holds are those of glyphs it does hold at another smoothing level (a
@@ -20242,18 +20262,16 @@ impl GpuRenderer {
             };
             let held = self.held_glyphs();
             let held_unlevelled: FxHashSet<AtlasKey> = held.iter().map(level).collect();
-            let (mut unheld, mut replaced) = (0_u64, 0_u64);
-            for (key, entry) in &self.entries {
-                let Some(e) = entry else { continue };
-                if held.contains(key) {
-                    continue;
-                }
-                let texels = u64::from(e.width + 2) * u64::from(e.height + 2);
-                unheld += texels;
-                if held_unlevelled.contains(&level(key)) {
-                    replaced += texels;
-                }
-            }
+            let unheld = self.unheld_cells(&held);
+            let replaced: FxHashSet<(u32, u32)> = self
+                .entries
+                .iter()
+                .filter(|(key, _)| held_unlevelled.contains(&level(key)))
+                .filter_map(|(_, entry)| entry.map(|e| (e.x, e.y)))
+                .filter(|at| unheld.contains_key(at))
+                .collect();
+            let replaced: u64 = replaced.iter().map(|at| unheld[at].texels()).sum();
+            let unheld: u64 = unheld.values().map(AtlasEntry::texels).sum();
             replaced * 2 >= unheld && unheld > 0
         }
     }
@@ -20287,18 +20305,17 @@ impl GpuRenderer {
     /// `evict_glyphs`' giving back: whether any cell was.
     fn free_glyphs(&mut self) -> bool {
         let held = self.held_glyphs();
-        let mut freed = false;
-        let shelves = &mut self.shelves;
-        self.entries.retain(|key, entry| {
-            if held.contains(key) {
-                return true;
-            }
-            if let Some(e) = entry {
-                shelves.free((e.x - 1, e.y - 1), e.width + 2, e.height + 2);
-                freed = true;
-            }
-            false
+        // By cell, not by key: several share a colour glyph's.
+        let unheld = self.unheld_cells(&held);
+        for e in unheld.values() {
+            self.shelves
+                .free((e.x - 1, e.y - 1), e.width + 2, e.height + 2);
+        }
+        self.entries.retain(|key, entry| match entry {
+            Some(e) => !unheld.contains_key(&(e.x, e.y)),
+            None => held.contains(key),
         });
+        let freed = !unheld.is_empty();
         if freed {
             // A frame still on the GPU may sample a cell given back: none
             // is written over in the texture it reads.
@@ -20799,12 +20816,16 @@ impl GpuRenderer {
         }
         // A colour glyph has one image wherever it falls between pixels: its
         // cell, under the key with no subpixel offset, serves all four bins.
+        // Not on macOS, where Core Text draws an emoji at its offset, as
+        // Chrome does (`core_text_glyphs::emoji_image`): a cell each.
+        let shared = !cfg!(target_os = "macos");
         let whole = CacheKey {
             x_bin: cosmic_text::SubpixelBin::Zero,
             y_bin: cosmic_text::SubpixelBin::Zero,
             ..key
         };
-        if let Some(Some(entry)) = self.entries.get(&AtlasKey::from(whole))
+        if shared
+            && let Some(Some(entry)) = self.entries.get(&AtlasKey::from(whole))
             && entry.color
         {
             let entry = *entry;
@@ -20897,7 +20918,7 @@ impl GpuRenderer {
             color: matches!(image.content, SwashContent::Color),
         };
         self.entries.insert(AtlasKey::from(key), Some(entry));
-        if entry.color {
+        if shared && entry.color {
             self.entries.insert(AtlasKey::from(whole), Some(entry));
         }
         stats.glyph_uploads += 1;
@@ -30479,6 +30500,163 @@ mod atlas_glyph_errors_tests {
         );
         assert_eq!(stats.glyph_uploads, 0);
         assert_eq!(stats.geometry_rebuilds, 0);
+    }
+}
+
+#[cfg(test)]
+mod shared_colour_cells_tests {
+    use super::*;
+    use zgx::{compose::prelude::*, scene::Color, widgets::Ui};
+
+    /// One emoji at the offsets its line puts it at, and other glyphs.
+    const TEXTS: [&str; 5] = ["😀", "i😀", "ii😀", "iii😀", "Wam"];
+
+    /// The atlas's cells and what it counts as taken agree: each cell once.
+    fn agrees(gpu: &GpuRenderer) {
+        let cells: FxHashMap<(u32, u32), AtlasEntry> = gpu
+            .entries
+            .values()
+            .flatten()
+            .map(|e| ((e.x, e.y), *e))
+            .collect();
+        let texels: u64 = cells.values().map(AtlasEntry::texels).sum();
+        assert_eq!(gpu.shelves.area(), texels);
+    }
+    /// `texts` on a line each, drawn whole: the frame's pixels.
+    fn draw(gpu: &mut GpuRenderer, texts: &[&'static str]) -> Vec<u8> {
+        let mut ui = Ui::new(120., 200.);
+        gpu.install_text(&mut ui.scene.borrow_mut());
+        let mut page = div().size(120., 200.).bg(Color(255, 255, 255, 255));
+        for &t in texts {
+            let line = TEXTS.iter().position(|&other| other == t).unwrap();
+            page = page.child(
+                text(t)
+                    .absolute()
+                    .left(10.)
+                    .top(10. + 36. * line as f32)
+                    .text_size(26.),
+            );
+        }
+        ui.mount(page);
+        ui.prepare_frame();
+        gpu.kept = None;
+        let all = Rect::new(0., 0., 120., 200.);
+        gpu.render(&ui.scene.borrow(), &[all]).unwrap();
+        gpu.readback().unwrap()
+    }
+    /// The renderer having drawn `TEXTS`, or `None` where no font draws the
+    /// emoji in colour (a Linux without one).
+    fn drawn() -> Option<GpuRenderer> {
+        let mut gpu = GpuRenderer::new(120, 200).unwrap();
+        draw(&mut gpu, &TEXTS);
+        let colour: Vec<AtlasEntry> = (gpu.entries.values().flatten())
+            .filter(|e| e.color)
+            .copied()
+            .collect();
+        if colour.is_empty() && !cfg!(any(target_os = "macos", windows)) {
+            return None;
+        }
+        // Several keys: one cell, or on macOS a cell each.
+        let cells: FxHashSet<(u32, u32)> = colour.iter().map(|e| (e.x, e.y)).collect();
+        let expected = if cfg!(target_os = "macos") {
+            colour.len()
+        } else {
+            1
+        };
+        assert!(colour.len() > 1, "one offset only");
+        assert_eq!(cells.len(), expected, "{} keys", colour.len());
+        agrees(&gpu);
+        Some(gpu)
+    }
+
+    #[test]
+    fn a_colour_cell_at_several_offsets_is_given_back_once() {
+        let Some(mut gpu) = drawn() else { return };
+        gpu.shapes.clear();
+        assert_eq!(gpu.unheld_area(), gpu.shelves.area());
+        assert!(gpu.free_glyphs());
+        assert!(gpu.entries.is_empty());
+        assert_eq!((gpu.shelves.area(), gpu.shelves.rows()), (0, 0));
+        // Taken again as at first.
+        draw(&mut gpu, &TEXTS);
+        agrees(&gpu);
+    }
+
+    #[test]
+    fn a_colour_cell_is_kept_while_a_text_draws_it_at_any_offset() {
+        for kept in &TEXTS[..4] {
+            let Some(mut gpu) = drawn() else { return };
+            let Some(mut other) = drawn() else { return };
+            let before = draw(&mut other, &[kept]);
+            gpu.shapes.retain(|_, shaped| shaped.text.as_str() == *kept);
+            assert_eq!(gpu.shapes.len(), 1, "{kept}");
+            let held: u64 = gpu.shelves.area() - gpu.unheld_area();
+            assert!(gpu.free_glyphs(), "{kept}: the other glyphs' cells");
+            assert_eq!(gpu.shelves.area(), held, "{kept}");
+            agrees(&gpu);
+            // Others take the cells given back, and none of them its own.
+            draw(&mut gpu, &["Wam", kept]);
+            agrees(&gpu);
+            assert!(draw(&mut gpu, &[kept]) == before, "{kept} drawn as before");
+        }
+    }
+
+    /// A cell listed under several keys, whatever the platform's glyphs do.
+    #[test]
+    fn a_cell_under_several_keys_is_held_by_any_and_given_back_once() {
+        use cosmic_text::SubpixelBin;
+        let mut gpu = GpuRenderer::new(120, 200).unwrap();
+        draw(&mut gpu, &["Wam"]);
+        let all: Vec<(CacheKey, AtlasEntry)> = (gpu.shapes.values())
+            .flat_map(|shaped| shaped.glyphs.iter())
+            .filter_map(|g| Some((g.key, gpu.entries.get(&AtlasKey::from(g.key))?.as_ref()?)))
+            .map(|(key, entry)| (key, *entry))
+            .collect();
+        assert_eq!(all.len(), 3);
+        let bins = [
+            SubpixelBin::Zero,
+            SubpixelBin::One,
+            SubpixelBin::Two,
+            SubpixelBin::Three,
+        ];
+        gpu.entries.clear();
+        for (key, entry) in all {
+            for x_bin in bins {
+                let key = AtlasKey::from(CacheKey { x_bin, ..key });
+                gpu.entries.insert(key, Some(entry));
+            }
+        }
+        agrees(&gpu);
+        // One of its keys held, at every offset: nothing to give back.
+        let area = gpu.shelves.area();
+        for x_bin in bins {
+            for shaped in gpu.shapes.values_mut() {
+                for glyph in shaped.glyphs.iter_mut() {
+                    glyph.key.x_bin = x_bin;
+                }
+            }
+            assert_eq!(gpu.unheld_area(), 0);
+            assert!(!gpu.free_glyphs());
+            assert_eq!((gpu.shelves.area(), gpu.entries.len()), (area, 12));
+        }
+        // None held: each once.
+        gpu.shapes.clear();
+        assert_eq!(gpu.unheld_area(), area);
+        assert!(gpu.free_glyphs());
+        assert!(gpu.entries.is_empty());
+        assert_eq!((gpu.shelves.area(), gpu.shelves.rows()), (0, 0));
+    }
+
+    /// Core Text draws an emoji at its offset between pixels, whichever
+    /// offset was drawn first.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_emoji_is_drawn_at_its_offset_after_others() {
+        for t in &TEXTS[..4] {
+            let mut after = drawn().unwrap();
+            let alone = draw(&mut GpuRenderer::new(120, 200).unwrap(), &[t]);
+            assert!(draw(&mut after, &[t]) == alone, "{t} drawn as alone");
+        }
     }
 }
 
