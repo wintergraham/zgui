@@ -600,10 +600,7 @@ pub(crate) struct CodeOptions {
     caret_glide: Option<Box<dyn FnMut() -> Option<std::time::Duration>>>,
     indent: Option<String>,
     on_caret: Option<Box<dyn FnMut(crate::widgets::Caret)>>,
-<<<<<<< HEAD
     on_history: Option<Box<dyn FnMut(u64, crate::widgets::HistoryDirection)>>,
-||||||| d919995ea
-=======
     on_top_line: Option<Box<dyn FnMut(usize)>>,
     atom_wash: Option<crate::scene::Color>,
     on_atoms: Option<crate::widgets::AtomListener>,
@@ -616,7 +613,6 @@ pub(crate) struct CodeOptions {
     atom_codec: Option<crate::widgets::AtomCodec>,
     /// `group_scrollbar`: its scroll groups' scrollbar.
     group_scrollbar: bool,
->>>>>>> v0.4.1
 }
 /// `View`'s fields few views set (`View::rare`).
 #[derive(Default)]
@@ -639,27 +635,18 @@ pub(crate) struct Rare {
     pointer_events: Option<Box<dyn FnMut() -> bool>>,
     /// Whether the view and all it holds are absent for input (`inert`), followed.
     inert: Option<Box<dyn FnMut() -> bool>>,
-    /// Pressing the view leaves focus where it is (`keeps_focus`).
-    keeps_focus: bool,
-    /// The pointer passes through it while nothing it holds is displayed
-    /// (`hollow`).
-    hollow: bool,
     /// A secondary press passes through it (`secondary_passes`).
     secondary_passes: bool,
     scrollbar: Option<bool>,
     follow_end: Option<bool>,
-<<<<<<< HEAD
     /// `View::report_stretch`: where a scroll view reports its stretch.
     stretch: Option<Signal<f32>>,
-||||||| d919995ea
-=======
     /// `View::overscroll_contain`: a wheel over it stays with it.
     overscroll_contain: bool,
     /// `View::wheel_across`: a mouse wheel moves it sideways.
     wheel_across: bool,
     /// `View::paging`: it comes to rest on whole pages.
     paging: bool,
->>>>>>> v0.4.1
     animation: Option<animation::Animated>,
     keyboard_navigation: Option<bool>,
     /// `View::on_end`, `on_start`, `at_end`: a virtual list's edges.
@@ -954,11 +941,9 @@ impl Rare {
         if self.follow_end.is_some() {
             inner.follow_end = self.follow_end;
         }
-<<<<<<< HEAD
         if self.stretch.is_some() {
             inner.stretch = self.stretch;
-||||||| d919995ea
-=======
+        }
         if self.overscroll_contain {
             inner.overscroll_contain = true;
         }
@@ -967,7 +952,6 @@ impl Rare {
         }
         if self.paging {
             inner.paging = true;
->>>>>>> v0.4.1
         }
         if self.drag_preview.is_some() {
             inner.drag_preview = self.drag_preview;
@@ -995,8 +979,6 @@ impl Rare {
         if self.inert.is_some() {
             inner.inert = self.inert;
         }
-        inner.keeps_focus |= self.keeps_focus;
-        inner.hollow |= self.hollow;
         inner.secondary_passes |= self.secondary_passes;
         if self.read_only.is_some() {
             inner.read_only = self.read_only;
@@ -1339,7 +1321,6 @@ impl View {
         self.rare_mut().follow_end = Some(follow);
         self
     }
-<<<<<<< HEAD
     /// Report how far a trackpad stretches a scroll view past an edge
     /// (elastic scrolling) into `stretch`: negative before the start,
     /// positive past the end, zero at rest. The content shows at the offset
@@ -1347,8 +1328,7 @@ impl View {
     pub fn report_stretch(mut self, stretch: Signal<f32>) -> Self {
         self.rare_mut().stretch = Some(stretch);
         self
-||||||| d919995ea
-=======
+    }
     /// Call `reached` as a virtual list's end comes within `distance` points
     /// of the bottom of its viewport (an infinite scroll's next page): once
     /// each time, and again once its content has grown. Its content shorter
@@ -1392,7 +1372,6 @@ impl View {
     }
     fn edges_mut(&mut self) -> &mut ListEdges {
         self.rare_mut().edges.get_or_insert_default()
->>>>>>> v0.4.1
     }
     /// Enable bounded keyboard row navigation on a virtual list.
     pub fn keyboard_navigation(mut self, enabled: bool) -> Self {
@@ -2051,16 +2030,6 @@ impl View {
         self.rare_mut().pointer_events = Some(Box::new(enabled));
         self
     }
-<<<<<<< HEAD
-    /// A box laid out around content that may be put away: while nothing
-    /// it holds is displayed (`hidden` or `invisible`), the pointer passes
-    /// through it as `pointer_events(false)` lets it, to what is under it.
-    /// A presence's full-size box over a web page, holding a page kept
-    /// mounted but hidden, would otherwise take every press meant for it.
-    pub fn hollow(mut self) -> Self {
-        self.rare_mut().hollow = true;
-        self
-    }
     /// A secondary press (a control-click on macOS) passes through the view
     /// to what is under it, which a primary press doesn't: a scrim that
     /// closes an open menu, where a right-click on a row should open that
@@ -2086,11 +2055,10 @@ impl View {
     }
     /// Pressing this view leaves keyboard focus where it is (an editor's
     /// popup chrome keeps the caret), instead of moving it to the nearest
-    /// focusable ancestor or clearing it. Clicks still activate.
-    pub fn keeps_focus(mut self, keeps: bool) -> Self {
-        self.rare_mut().keeps_focus = keeps;
-||||||| d919995ea
-=======
+    /// focusable ancestor or clearing it: `focus_on_press(false)`.
+    pub fn keeps_focus(self, keeps: bool) -> Self {
+        self.focus_on_press(!keeps)
+    }
     /// `false`: a press on the view (or anything in it) leaves focus where
     /// it is, as the web's `mousedown` with `preventDefault()` does. Its
     /// clicks still come. A list hanging from a field: its rows and tabs
@@ -2106,7 +2074,6 @@ impl View {
     /// would otherwise take every press meant for what is under it.
     pub fn hollow(mut self) -> Self {
         self.rare_mut().mount_flags |= HOLLOW;
->>>>>>> v0.4.1
         self
     }
     /// Override whether this root accepts focus and participates in Tab traversal.
@@ -2398,21 +2365,19 @@ impl View {
         self.accessibility_mut().hidden = true;
         self
     }
-<<<<<<< HEAD
     /// `accessible_hidden` while `hidden` says so, followed: what may only
     /// be read at some times (a locked window's content under its cover).
     /// Followed whether or not assistive technology listens, so a client
     /// that starts asking never finds it shown.
     pub fn accessible_hidden_when(mut self, hidden: impl FnMut() -> bool + 'static) -> Self {
         self.accessibility_mut().hidden_when = Some(Box::new(hidden));
-||||||| d919995ea
-=======
+        self
+    }
     /// While this shows, assistive technology reads it alone, not what lies
     /// behind it (`aria-modal`): a sheet or dialog an app builds itself.
     /// `modal` views are so already.
     pub fn accessible_modal(mut self) -> Self {
         self.accessibility_mut().modal = true;
->>>>>>> v0.4.1
         self
     }
     /// One Tab stop for the focusable views inside, the arrows along
@@ -2819,7 +2784,6 @@ impl View {
         self.code_mut().on_caret = Some(Box::new(told));
         self
     }
-<<<<<<< HEAD
     /// Call `told` when a text input's undo or redo reaches a step the app
     /// recorded in its history (`EditorHandle::push_history`), with that
     /// step's token and which way it went: the app undoes or redoes its own
@@ -2829,8 +2793,8 @@ impl View {
         told: impl FnMut(u64, crate::widgets::HistoryDirection) + 'static,
     ) -> Self {
         self.code_mut().on_history = Some(Box::new(told));
-||||||| d919995ea
-=======
+        self
+    }
     /// The wash behind a text area's atoms that have none of their own.
     pub fn atom_wash(mut self, color: crate::scene::Color) -> Self {
         self.code_mut().atom_wash = Some(color);
@@ -2914,7 +2878,6 @@ impl View {
     /// it changes; see `EditorHandle::on_top_line`.
     pub fn on_top_line(mut self, told: impl FnMut(usize) + 'static) -> Self {
         self.code_mut().on_top_line = Some(Box::new(told));
->>>>>>> v0.4.1
         self
     }
     /// Make the view a window drag region, like CSS's
@@ -8148,8 +8111,8 @@ fn paragraph_effect<const LOCATING: bool>(
             // With an icon, or room after the text other than before it, the
             // room is kept apart from the text's run: `room_after` is then
             // what follows the text. Negative (no room is), otherwise.
-            let (hover, icon, rare, plain, room_after, boxed) = match span.extras.take() {
-                None => (None, None, None, false, -1., false),
+            let (hover, icon, rare, plain, room_after, boxed, active) = match span.extras.take() {
+                None => (None, None, None, false, -1., false, false),
                 Some(extras) => {
                     let extras = *extras;
                     let end = extras.padding_end.unwrap_or(span.padding[0]);
@@ -8167,6 +8130,7 @@ fn paragraph_effect<const LOCATING: bool>(
                         extras.plain,
                         if apart { end } else { -1. },
                         extras.boxed,
+                        extras.active,
                     )
                 }
             };
@@ -8211,6 +8175,7 @@ fn paragraph_effect<const LOCATING: bool>(
                     action: span.action,
                     href: span.href,
                     styled_hover,
+                    active,
                     rare,
                 });
             }
@@ -8877,18 +8842,14 @@ fn mount_element(
     );
     let scrollbar = rare.as_ref().and_then(|r| r.scrollbar).unwrap_or(false);
     let follow_end = rare.as_ref().and_then(|r| r.follow_end).unwrap_or(false);
-<<<<<<< HEAD
     assert!(
         rare.as_ref().is_none_or(|r| r.stretch.is_none()) || matches!(kind, Kind::Scroll { .. }),
         "report_stretch is only supported on scroll and scroll_x views"
     );
     let stretch = rare.as_deref_mut().and_then(|r| r.stretch.take());
-||||||| d919995ea
-=======
     if scrollbar {
         hold_scrollbar_style(ui, &mut rare);
     }
->>>>>>> v0.4.1
     let mut opened = open_element(
         ui,
         parent,
@@ -8915,7 +8876,7 @@ fn mount_element(
     }
     let root = close_element(ui, opened);
     if let Some(stretch) = stretch {
-        crate::elastic::report(ui, root, stretch);
+        crate::elastic::report_stretch(ui, root, stretch);
     }
     root
 }
@@ -8975,8 +8936,6 @@ struct Opened {
     row_text: Option<crate::selection::RowText>,
     pointer_events: Option<Box<dyn FnMut() -> bool>>,
     inert: Option<Box<dyn FnMut() -> bool>>,
-    keeps_focus: bool,
-    hollow: bool,
     secondary_passes: bool,
     accessible_label: Option<String>,
     accessibility: Option<Box<Accessibility>>,
@@ -9715,432 +9674,6 @@ fn open_element(
             &environment,
             rare.as_deref().is_some_and(|r| r.context_menu_spans),
         );
-<<<<<<< HEAD
-        crate::compose_rich::mount_icons(ui, root, paragraph, content_state.clone());
-        let weak = ui.downgrade();
-        let typography = environment.typography.clone();
-        let theme = environment.theme.clone();
-        ui.bind(root, move || {
-            let base = typography.get();
-            let spans = compute();
-            let hovered = hovered.get();
-            let mut content = String::new();
-            let mut runs = Vec::new();
-            let mut links = Vec::new();
-            let mut icons = Vec::new();
-            for mut span in spans {
-                if span.text.is_empty() {
-                    continue;
-                }
-                let link = span.action.is_some() || span.href.is_some();
-                if link && span.hover.is_none() {
-                    span.underline.get_or_insert_with(Default::default);
-                }
-                if let Some(hover) = span
-                    .hover
-                    .as_ref()
-                    .filter(|_| link && hovered == Some(links.len()))
-                {
-                    if let Some(underline) = hover.underline {
-                        span.underline = Some(underline);
-                    }
-                    if let Some(color) = hover.text_color {
-                        span.styles = std::mem::take(&mut span.styles).text_color(color);
-                    }
-                }
-                if span.styles.has_tokens() {
-                    crate::theme::resolve(&mut span.styles, &theme);
-                    span.background = span.background.or(span.styles.background);
-                }
-                if let (Some(color), Some(line)) = (span.underline_color, span.underline) {
-                    let color = match color {
-                        crate::theme::Themed::Value(color) => color,
-                        crate::theme::Themed::Token(id) => theme.color(crate::theme::ColorToken(id)),
-                    };
-                    span.underline = Some(line.color(color));
-                }
-                // An icon keeps its room before the text: a padded
-                // placeholder run of its own.
-                let icon_at = span.icon.is_some().then(|| {
-                    let at = content.len();
-                    content.push_str(crate::compose_rich::ICON_PLACEHOLDER);
-                    at..content.len()
-                });
-                let start = content.len();
-                content.push_str(&span.text);
-                if link {
-                    links.push(crate::compose_rich::Link {
-                        range: start..content.len(),
-                        action: span.action,
-                        href: span.href,
-                        styled_hover: span.hover.is_some(),
-                        active: span.active,
-                    });
-                }
-                let mut font = base.font_in(Some(&theme));
-                let rare = span.styles.rare();
-                let (fallbacks, features, spacing) = (
-                    rare.font_fallbacks.clone(),
-                    rare.font_features.clone(),
-                    rare.letter_spacing,
-                );
-                if let Some(value) = fallbacks {
-                    font.fallbacks = value;
-                }
-                if let Some(value) = features {
-                    font.features = value;
-                }
-                if let Some(value) = span.styles.font_family.clone() {
-                    font.family = value;
-                }
-                if let Some(value) = span.styles.font_weight {
-                    font.weight = value;
-                }
-                if let Some(value) = span.styles.overflow().italic {
-                    font.italic = value;
-                }
-                if let Some(value) = span.styles.line_height {
-                    font.line_height = value;
-                }
-                if let Some(value) = spacing {
-                    font.letter_spacing = value;
-                }
-                // An underlined paragraph underlines its runs (CSS's
-                // `text-decoration` reaches inline children).
-                let inherited = font.underline.map(|u| {
-                    let line = crate::rich_text::Decoration::default();
-                    u.offset().map_or(line, |offset| line.offset(offset))
-                });
-                let font_size = span
-                    .styles
-                    .text_size
-                    .get()
-                    .unwrap_or_else(|| base.size_in(Some(&theme)));
-                let color = span
-                    .styles
-                    .text_color
-                    .unwrap_or_else(|| base.color_in(Some(&theme)));
-                // With an icon, the span's padding goes around both: its
-                // room takes the padding before, a placeholder after the
-                // text the padding after.
-                let lead = if span.icon.is_some() {
-                    span.padding[0]
-                } else {
-                    0.
-                };
-                if let (Some(range), Some(icon)) = (icon_at, span.icon.take()) {
-                    runs.push(crate::rich_text::TextRun {
-                        background: span.background,
-                        underline: None,
-                        strikethrough: None,
-                        padding: [(lead + icon.size + icon.gap) / 2., span.padding[1]],
-                        radius: span.radius,
-                        range: range.clone(),
-                        font: font.clone(),
-                        font_size,
-                        color,
-                    });
-                    icons.push(crate::compose_rich::InlineIcon {
-                        range,
-                        svg: match icon.tint {
-                            Some(crate::theme::Themed::Value(tint)) => {
-                                std::sync::Arc::new(icon.svg.tinted(tint))
-                            }
-                            Some(crate::theme::Themed::Token(token)) => std::sync::Arc::new(
-                                icon.svg.tinted(
-                                    theme
-                                        .get(token)
-                                        .color()
-                                        .unwrap_or(crate::scene::Color(0, 0, 0, 0)),
-                                ),
-                            ),
-                            None if icon.svg.follows_text_color() => {
-                                std::sync::Arc::new(icon.svg.tinted(color))
-                            }
-                            None => icon.svg,
-                        },
-                        size: icon.size,
-                        inset: lead,
-                    });
-                }
-                let text_end = content.len();
-                runs.push(crate::rich_text::TextRun {
-                    background: span.background,
-                    underline: span.underline.or(inherited),
-                    strikethrough: span.strikethrough,
-                    padding: if lead > 0. {
-                        [0., span.padding[1]]
-                    } else {
-                        span.padding
-                    },
-                    radius: span.radius,
-                    range: start..text_end,
-                    font: font.clone(),
-                    font_size,
-                    color,
-                });
-                if lead > 0. {
-                    content.push_str(crate::compose_rich::ICON_PLACEHOLDER);
-                    runs.push(crate::rich_text::TextRun {
-                        background: span.background,
-                        underline: None,
-                        strikethrough: None,
-                        padding: [lead / 2., span.padding[1]],
-                        radius: span.radius,
-                        range: text_end..content.len(),
-                        font,
-                        font_size,
-                        color,
-                    });
-                }
-            }
-            let rich = crate::rich_text::RichText::new(content.as_str(), runs)
-                .expect("normalized inline spans")
-                .with_options(base.display);
-            // Recomputed but unchanged (its inputs animate for a sibling):
-            // nothing to lay out, paint, describe or relabel.
-            if content_state.with_untracked(|current| {
-                *current.rich == rich && current.links == links && current.icons == icons
-            }) {
-                return;
-            }
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            if !ui.scene.borrow().contains(root) {
-                return;
-            }
-            let rich = std::sync::Arc::new(rich);
-            {
-                let mut scene = ui.scene.borrow_mut();
-                let mut style = scene.style(paragraph);
-                style.text_wrap = base.wrap;
-                scene.set_style(paragraph, style);
-                scene.set_kind(paragraph, NodeKind::RichText { text: rich.clone() });
-            }
-            // Icons' placeholders aren't text to read out.
-            let content = if icons.is_empty() {
-                content
-            } else {
-                content.replace(crate::compose_rich::ICON_PLACEHOLDER, "")
-            };
-            content_state.set(crate::compose_rich::Content { rich, links, icons });
-            ui.semantics.borrow_mut().update(paragraph, |node| {
-                node.label = content.clone();
-                node.value = Some(content);
-            });
-            update_button_labels(&ui, root);
-        });
-||||||| d919995ea
-        crate::compose_rich::mount_icons(ui, root, paragraph, content_state.clone());
-        let weak = ui.downgrade();
-        let typography = environment.typography.clone();
-        let theme = environment.theme.clone();
-        ui.bind(root, move || {
-            let base = typography.get();
-            let spans = compute();
-            let hovered = hovered.get();
-            let mut content = String::new();
-            let mut runs = Vec::new();
-            let mut links = Vec::new();
-            let mut icons = Vec::new();
-            for mut span in spans {
-                if span.text.is_empty() {
-                    continue;
-                }
-                let link = span.action.is_some() || span.href.is_some();
-                if link && span.hover.is_none() {
-                    span.underline.get_or_insert_with(Default::default);
-                }
-                if let Some(hover) = span
-                    .hover
-                    .as_ref()
-                    .filter(|_| link && hovered == Some(links.len()))
-                {
-                    if let Some(underline) = hover.underline {
-                        span.underline = Some(underline);
-                    }
-                    if let Some(color) = hover.text_color {
-                        span.styles = std::mem::take(&mut span.styles).text_color(color);
-                    }
-                }
-                if span.styles.has_tokens() {
-                    crate::theme::resolve(&mut span.styles, &theme);
-                    span.background = span.background.or(span.styles.background);
-                }
-                // An icon keeps its room before the text: a padded
-                // placeholder run of its own.
-                let icon_at = span.icon.is_some().then(|| {
-                    let at = content.len();
-                    content.push_str(crate::compose_rich::ICON_PLACEHOLDER);
-                    at..content.len()
-                });
-                let start = content.len();
-                content.push_str(&span.text);
-                if link {
-                    links.push(crate::compose_rich::Link {
-                        range: start..content.len(),
-                        action: span.action,
-                        href: span.href,
-                        styled_hover: span.hover.is_some(),
-                    });
-                }
-                let mut font = base.font_in(Some(&theme));
-                let rare = span.styles.rare();
-                let (fallbacks, features, spacing) = (
-                    rare.font_fallbacks.clone(),
-                    rare.font_features.clone(),
-                    rare.letter_spacing,
-                );
-                if let Some(value) = fallbacks {
-                    font.fallbacks = value;
-                }
-                if let Some(value) = features {
-                    font.features = value;
-                }
-                if let Some(value) = span.styles.font_family.clone() {
-                    font.family = value;
-                }
-                if let Some(value) = span.styles.font_weight {
-                    font.weight = value;
-                }
-                if let Some(value) = span.styles.overflow().italic {
-                    font.italic = value;
-                }
-                if let Some(value) = span.styles.line_height {
-                    font.line_height = value;
-                }
-                if let Some(value) = spacing {
-                    font.letter_spacing = value;
-                }
-                // An underlined paragraph underlines its runs (CSS's
-                // `text-decoration` reaches inline children).
-                let inherited = font.underline.map(|u| {
-                    let line = crate::rich_text::Decoration::default();
-                    u.offset().map_or(line, |offset| line.offset(offset))
-                });
-                let font_size = span
-                    .styles
-                    .text_size
-                    .get()
-                    .unwrap_or_else(|| base.size_in(Some(&theme)));
-                let color = span
-                    .styles
-                    .text_color
-                    .unwrap_or_else(|| base.color_in(Some(&theme)));
-                // With an icon, the span's padding goes around both: its
-                // room takes the padding before, a placeholder after the
-                // text the padding after.
-                let lead = if span.icon.is_some() {
-                    span.padding[0]
-                } else {
-                    0.
-                };
-                if let (Some(range), Some(icon)) = (icon_at, span.icon.take()) {
-                    runs.push(crate::rich_text::TextRun {
-                        background: span.background,
-                        underline: None,
-                        strikethrough: None,
-                        padding: [(lead + icon.size + icon.gap) / 2., span.padding[1]],
-                        radius: span.radius,
-                        range: range.clone(),
-                        font: font.clone(),
-                        font_size,
-                        color,
-                    });
-                    icons.push(crate::compose_rich::InlineIcon {
-                        range,
-                        svg: match icon.tint {
-                            Some(crate::theme::Themed::Value(tint)) => {
-                                std::sync::Arc::new(icon.svg.tinted(tint))
-                            }
-                            Some(crate::theme::Themed::Token(token)) => std::sync::Arc::new(
-                                icon.svg.tinted(
-                                    theme
-                                        .get(token)
-                                        .color()
-                                        .unwrap_or(crate::scene::Color(0, 0, 0, 0)),
-                                ),
-                            ),
-                            None if icon.svg.follows_text_color() => {
-                                std::sync::Arc::new(icon.svg.tinted(color))
-                            }
-                            None => icon.svg,
-                        },
-                        size: icon.size,
-                        inset: lead,
-                    });
-                }
-                let text_end = content.len();
-                runs.push(crate::rich_text::TextRun {
-                    background: span.background,
-                    underline: span.underline.or(inherited),
-                    strikethrough: span.strikethrough,
-                    padding: if lead > 0. {
-                        [0., span.padding[1]]
-                    } else {
-                        span.padding
-                    },
-                    radius: span.radius,
-                    range: start..text_end,
-                    font: font.clone(),
-                    font_size,
-                    color,
-                });
-                if lead > 0. {
-                    content.push_str(crate::compose_rich::ICON_PLACEHOLDER);
-                    runs.push(crate::rich_text::TextRun {
-                        background: span.background,
-                        underline: None,
-                        strikethrough: None,
-                        padding: [lead / 2., span.padding[1]],
-                        radius: span.radius,
-                        range: text_end..content.len(),
-                        font,
-                        font_size,
-                        color,
-                    });
-                }
-            }
-            let rich = crate::rich_text::RichText::new(content.as_str(), runs)
-                .expect("normalized inline spans")
-                .with_options(base.display);
-            // Recomputed but unchanged (its inputs animate for a sibling):
-            // nothing to lay out, paint, describe or relabel.
-            if content_state.with_untracked(|current| {
-                *current.rich == rich && current.links == links && current.icons == icons
-            }) {
-                return;
-            }
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            if !ui.scene.borrow().contains(root) {
-                return;
-            }
-            let rich = std::sync::Arc::new(rich);
-            {
-                let mut scene = ui.scene.borrow_mut();
-                let mut style = scene.style(paragraph);
-                style.text_wrap = base.wrap;
-                scene.set_style(paragraph, style);
-                scene.set_kind(paragraph, NodeKind::RichText { text: rich.clone() });
-            }
-            // Icons' placeholders aren't text to read out.
-            let content = if icons.is_empty() {
-                content
-            } else {
-                content.replace(crate::compose_rich::ICON_PLACEHOLDER, "")
-            };
-            content_state.set(crate::compose_rich::Content { rich, links, icons });
-            ui.semantics.borrow_mut().update(paragraph, |node| {
-                node.label = content.clone();
-                node.value = Some(content);
-            });
-            update_button_labels(&ui, root);
-        });
-=======
->>>>>>> v0.4.1
     }
     if let Some(mut source) = svg_compute {
         // The artwork fills its box from the start, as a replaced box's
@@ -10307,10 +9840,7 @@ fn open_element(
                 caret_glide,
                 indent,
                 on_caret,
-<<<<<<< HEAD
                 on_history,
-||||||| d919995ea
-=======
                 on_top_line,
                 atom_wash,
                 on_atoms,
@@ -10319,7 +9849,6 @@ fn open_element(
                 atom_style,
                 atom_codec,
                 group_scrollbar,
->>>>>>> v0.4.1
             } = *code;
             if group_scrollbar {
                 editor.mount_group_scrollbar(ui);
@@ -10347,11 +9876,9 @@ fn open_element(
             if let Some(told) = on_caret {
                 editor.on_caret(told);
             }
-<<<<<<< HEAD
             if let Some(told) = on_history {
                 editor.on_history(told);
-||||||| d919995ea
-=======
+            }
             if let Some(told) = on_top_line {
                 editor.on_top_line(told);
             }
@@ -10376,7 +9903,6 @@ fn open_element(
                     let next = atoms(&mut editor.editor.borrow_mut());
                     editor.set_atoms(next)
                 });
->>>>>>> v0.4.1
             }
             editor.set_indent(indent.as_deref());
             if let Some(mut ranges) = decorations {
@@ -10482,8 +10008,6 @@ fn open_element(
         row_text: rare.as_deref_mut().and_then(|r| r.row_text.take()),
         pointer_events: rare.as_deref_mut().and_then(|r| r.pointer_events.take()),
         inert: rare.as_deref_mut().and_then(|r| r.inert.take()),
-        keeps_focus: rare.as_deref().is_some_and(|r| r.keeps_focus),
-        hollow: rare.as_deref().is_some_and(|r| r.hollow),
         secondary_passes: rare.as_deref().is_some_and(|r| r.secondary_passes),
         accessible_label: rare.as_deref_mut().and_then(|r| r.accessible_label.take()),
         accessibility: rare.and_then(|r| r.accessibility.take()),
@@ -10569,8 +10093,6 @@ fn close_element(ui: &mut Ui, opened: Opened) -> NodeId {
         mut row_text,
         pointer_events,
         inert,
-        keeps_focus,
-        hollow,
         secondary_passes,
         accessible_label,
         accessibility,
@@ -10643,10 +10165,8 @@ fn close_element(ui: &mut Ui, opened: Opened) -> NodeId {
     }
     let mut options = ui.input.options(root).unwrap_or_default();
     options.focusable = focusable;
-    options.keeps_focus |= keeps_focus;
-    options.hollow |= hollow;
     options.secondary_passes |= secondary_passes;
-    if focusable_set || keeps_focus || hollow || secondary_passes || ui.input.options(root).is_some() {
+    if focusable_set || secondary_passes || ui.input.options(root).is_some() {
         ui.input.set_options(root, options);
     }
     if let Some(mut inert) = inert {
@@ -11388,15 +10908,10 @@ fn mount_scroll(
             let limit =
                 (main_size(wheel_extent.get()) as f64 - main_size(wheel_size.get()) as f64).max(0.);
             let after = (before as f64 + delta as f64).clamp(0., limit) as f32;
-<<<<<<< HEAD
             // Down at the end, even with nowhere further to go: stay there.
             if delta > 0. && after as f64 >= limit - 0.5 {
                 wheel_pinned.set(true);
             }
-            if before != after {
-||||||| d919995ea
-            if before != after {
-=======
             if wheeled {
                 // The wheel's one axis is this view's now: nothing goes on,
                 // unless it's at its edge (and without Shift, says the wheel).
@@ -11410,7 +10925,6 @@ fn mount_scroll(
                     cx.scrolled(horizontal);
                 }
             } else if before != after {
->>>>>>> v0.4.1
                 wheel_offset.set(after);
                 cx.scrolled(horizontal);
             } else if contain && delta != 0. {
@@ -11421,7 +10935,6 @@ fn mount_scroll(
         }
     });
     let scene = ui.scene.clone();
-<<<<<<< HEAD
     // For `follow_end`, the position last applied. A pinned view stays at its
     // end as its content changes; a new offset (a wheel, a script) is taken as
     // it is and alone decides whether the view stays pinned. The content
@@ -11433,23 +10946,12 @@ fn mount_scroll(
     let applied = std::rc::Rc::new(std::cell::Cell::new(0_f32));
     let settling = std::rc::Rc::new(std::cell::Cell::new(false));
     let weak = ui.downgrade();
-||||||| d919995ea
-    // For `follow_end`: the position last applied, and whether it was the
-    // end. Only growth moves a pinned view; a new offset (a wheel, a script)
-    // is taken as it is and decides whether the view stays pinned.
-    let (applied, pinned) = (std::cell::Cell::new(0_f32), std::cell::Cell::new(true));
-=======
-    // For `follow_end`: the position last applied, and whether it was the
-    // end. Only growth moves a pinned view; a new offset (a wheel, a script)
-    // is taken as it is and decides whether the view stays pinned.
-    let (applied, pinned) = (std::cell::Cell::new(0_f32), std::cell::Cell::new(true));
     let sized_by_content = std::cell::Cell::new(false);
     // Whether a layout has sized it or what it holds: until one has, both
     // are nothing, and an offset it starts at (a page's `scrollTop` set
     // before it shows) waits for that layout to clamp it, not to nothing.
     let measured = std::cell::Cell::new(false);
     let pixel_scale = ui.pixel_scale();
->>>>>>> v0.4.1
     ui.bind(root, move || {
         // Placed again from where it was asked to be at a new scale.
         let _ = pixel_scale.get();
@@ -11484,8 +10986,7 @@ fn mount_scroll(
                 );
                 ui.after_settled(Box::new(move || {
                     settling.set(false);
-                    let limit =
-                        (main_size(extent.get()) - main_size(size.get())).max(0.);
+                    let limit = (main_size(extent.get()) - main_size(size.get())).max(0.);
                     let left = offset.get();
                     if left == applied.get() && left > limit {
                         applied.set(limit);
@@ -11880,8 +11381,6 @@ fn mount_progress(
     );
     let theme = ui.theme_scope();
     let scene = ui.scene.clone();
-    let scene_for_task = ui.scene.clone();
-    let presented = ui.observe_presentation();
     let semantics = ui.semantics.clone();
     // Where the sweep is, 0 to 1 across: a task moves it a frame at a time.
     let phase = ui.signal(0_f32);
@@ -11893,7 +11392,6 @@ fn mount_progress(
         if !indeterminate && raw != normalized {
             value.set(normalized);
         }
-        let is_presented = presented.get();
         let (width, height) = size.get();
         let mut scene = scene.borrow_mut();
         let geometry = Style {
@@ -11933,73 +11431,6 @@ fn mount_progress(
                     y: 0.,
                 },
             );
-<<<<<<< HEAD
-            if !is_presented {
-                sweeping.borrow_mut().take();
-            } else if sweeping.borrow().is_none()
-                && let Some(runner) = &runner
-            {
-                let (phase, start) = (phase.clone(), std::time::Instant::now());
-                let (scene_task, frames_task, presented_task) = (
-                    scene_for_task.clone(),
-                    frames.clone(),
-                    presented.clone(),
-                );
-                *sweeping.borrow_mut() = Some(runner.spawn(Box::pin(async move {
-                    loop {
-                        loop {
-                            let state = {
-                                let scene = scene_task.borrow();
-                                if !scene.contains(root) {
-                                    None
-                                } else {
-                                    Some(
-                                        !presented_task.with_untracked(|p| *p)
-                                            || !scene.layout_visible(root)
-                                            || scene.visible_bounds(root).is_none(),
-                                    )
-                                }
-                            };
-                            match state {
-                                None => return,
-                                Some(false) => break,
-                                Some(true) => {
-                                    let since = crate::scene::changes();
-                                    crate::scene::changed_since(since).await;
-                                }
-                            }
-                        }
-                        let t = match &frames_task {
-                            Some(frames) => {
-                                let frame = frames.next().max_rate(30.).await;
-                                (frame.time.saturating_duration_since(start).as_secs_f32()
-                                    / SWEEP.as_secs_f32())
-                                .fract()
-                            }
-                            None => {
-                                crate::timer::sleep(std::time::Duration::from_millis(33)).await;
-                                (start.elapsed().as_secs_f32() / SWEEP.as_secs_f32()).fract()
-                            }
-                        };
-                        phase.set(t);
-                    }
-                })));
-            }
-||||||| d919995ea
-            if sweeping.borrow().is_none()
-                && let Some(runner) = &runner
-            {
-                let (phase, start) = (phase.clone(), std::time::Instant::now());
-                *sweeping.borrow_mut() = Some(runner.spawn(Box::pin(async move {
-                    loop {
-                        crate::timer::sleep(std::time::Duration::from_millis(16)).await;
-                        let t = (start.elapsed().as_secs_f32() / SWEEP.as_secs_f32()).fract();
-                        phase.set(t);
-                    }
-                })));
-            }
-=======
->>>>>>> v0.4.1
         } else {
             scene.set_style(fill, geometry);
             // A translated full-size fill stays clipped to the content
@@ -12385,13 +11816,9 @@ pub(crate) struct Accessibility {
     description_when: Option<Box<dyn FnMut() -> String>>,
     error: Option<Box<dyn FnMut() -> Option<String>>>,
     hidden: bool,
-<<<<<<< HEAD
     hidden_when: Option<Box<dyn FnMut() -> bool>>,
-||||||| d919995ea
-=======
     /// `View::accessible_modal`: while it shows, nothing else is read.
     modal: bool,
->>>>>>> v0.4.1
     focus_group: Option<crate::input::FocusGroup>,
     label: Option<Box<dyn FnMut() -> String>>,
     /// `View::filter_label`: `label` names it only while it says something.
@@ -12512,12 +11939,8 @@ fn apply_accessibility(ui: &mut Ui, root: NodeId, accessibility: Accessibility, 
         description_when,
         error,
         hidden,
-<<<<<<< HEAD
         hidden_when,
-||||||| d919995ea
-=======
         modal,
->>>>>>> v0.4.1
         focus_group,
         label,
         label_optional,
@@ -12579,9 +12002,6 @@ fn apply_accessibility(ui: &mut Ui, root: NodeId, accessibility: Accessibility, 
             node.modal |= modal;
         });
     }
-    // A name or value worked out from state is read by assistive technology
-    // alone: worked out while one listens, its effect following nothing but
-    // that while none does (`Ui::set_assistive_technology`).
     if let Some(mut hidden_when) = hidden_when {
         let tree = ui.semantics.clone();
         ui.bind(root, move || {
@@ -12589,6 +12009,9 @@ fn apply_accessibility(ui: &mut Ui, root: NodeId, accessibility: Accessibility, 
             tree.borrow_mut().update(root, |node| node.hidden = now);
         });
     }
+    // A name or value worked out from state is read by assistive technology
+    // alone: worked out while one listens, its effect following nothing but
+    // that while none does (`Ui::set_assistive_technology`).
     let assistive = ui.assistive();
     if let Some(mut label) = label {
         let assistive = assistive.clone();
@@ -12737,31 +12160,12 @@ fn update_button_labels(ui: &Ui, node: NodeId) {
         }
         #[cfg(test)]
         LABEL_STEPS.with(|steps| steps.set(steps.get() + 1));
-<<<<<<< HEAD
-        // One holding more than a row or so (a clickable panel around a
-        // list) would be read whole for every change in it: later, once.
         if named_by_content(&semantics, id) && !semantics.name_due(id) {
-            drop(semantics);
-            if id != node && holds_more_than(&scene, id, NAMED_AT_ONCE) {
-                ui.semantics.borrow_mut().defer_name(id);
-            } else {
-                name_content(ui, &scene, id);
-            }
-            semantics = ui.semantics.borrow();
-||||||| d919995ea
-        if named_by_content(&semantics, id) {
-            drop(semantics);
-            name_content(ui, &scene, id);
-            semantics = ui.semantics.borrow();
-=======
-        if named_by_content(&semantics, id) {
-            semantics = name_ancestor(ui, &scene, id, semantics);
->>>>>>> v0.4.1
+            semantics = name_ancestor(ui, &scene, id, id != node, semantics);
         }
         current = scene.parent(id);
     }
 }
-<<<<<<< HEAD
 /// The most nodes an element holds for its name to follow each change in it
 /// at once (`update_button_labels`).
 const NAMED_AT_ONCE: usize = 32;
@@ -12794,24 +12198,25 @@ pub(crate) fn name_deferred(ui: &Ui) {
         }
     }
 }
-/// Whether `id`'s content names it, as ARIA names a button, heading, tab or
-/// option from its text.
-||||||| d919995ea
-/// Whether `id`'s content names it, as ARIA names a button, heading, tab or
-/// option from its text.
-=======
 /// `update_button_labels`'s rare step, out of its loop: lets go of the
-/// semantics to name `id` from its content, and borrows them again.
+/// semantics to name `id` from its content, and borrows them again. One
+/// `holding` what changed and more than a row or so (a clickable panel
+/// around a list) would be read whole for every change in it: later, once.
 #[cold]
 #[inline(never)]
 fn name_ancestor<'a>(
     ui: &'a Ui,
     scene: &crate::scene::Scene,
     id: NodeId,
+    holding: bool,
     semantics: std::cell::Ref<'a, crate::semantics::Semantics>,
 ) -> std::cell::Ref<'a, crate::semantics::Semantics> {
     drop(semantics);
-    name_content(ui, scene, id);
+    if holding && holds_more_than(scene, id, NAMED_AT_ONCE) {
+        ui.semantics.borrow_mut().defer_name(id);
+    } else {
+        name_content(ui, scene, id);
+    }
     ui.semantics.borrow()
 }
 /// Text node `id`'s label from its text, and the buttons it names, as its
@@ -12835,7 +12240,6 @@ pub(crate) fn label_from_text(ui: &Ui, id: NodeId) {
 /// option, radio, check box, switch or link from its text (a button given
 /// one of those roles is still named by what it holds). Menu items are
 /// named by their menus, past their arrows and shortcuts.
->>>>>>> v0.4.1
 fn named_by_content(semantics: &crate::semantics::Semantics, id: NodeId) -> bool {
     semantics.get(id).is_some_and(|n| {
         !n.named
@@ -13402,7 +12806,6 @@ impl NodeHandle {
         }
         false
     }
-<<<<<<< HEAD
     /// Whether keyboard focus is on the node or inside it.
     pub fn has_focus_within(&self) -> bool {
         let Some(ui) = self.ui.upgrade() else {
@@ -13419,8 +12822,7 @@ impl NodeHandle {
         self.ui
             .upgrade()
             .is_some_and(|ui| ui.input.focused() == Some(self.node))
-||||||| d919995ea
-=======
+    }
     /// The node is leaving (a row playing its exit, gone from the data it
     /// showed): until it unmounts it takes no input. The pointer reaches
     /// what is under it (`Scene::set_inert`), focus inside it moves to the
@@ -13435,7 +12837,6 @@ impl NodeHandle {
         }
         ui.scene.borrow_mut().set_inert(self.node, true);
         ui.input.leave_inert(&ui.scene);
->>>>>>> v0.4.1
     }
     /// Clear keyboard focus when it is on the node or inside it.
     pub fn blur(&self) {
@@ -13753,7 +13154,6 @@ mod button_label_tests {
             "Save deep"
         );
     }
-<<<<<<< HEAD
     #[test]
     fn a_button_around_a_long_list_is_named_once_a_frame_and_only_while_read() {
         let mut ui = Ui::new(400., 300.);
@@ -13781,8 +13181,7 @@ mod button_label_tests {
         name.set("fourth".to_owned());
         ui.set_assistive_technology(true);
         assert_eq!(label(&ui), "fourth");
-||||||| d919995ea
-=======
+    }
 
     /// A label that says nothing (a filter passing none on) leaves a
     /// button named by its content, as one without a label is; one that
@@ -14029,7 +13428,6 @@ mod environment_tests {
         // Cloned for every component and region mounted: growing it costs
         // every mount (a flag beside its portal took 8 bytes).
         assert_eq!(std::mem::size_of::<super::Environment>(), 72);
->>>>>>> v0.4.1
     }
 }
 #[cfg(test)]
