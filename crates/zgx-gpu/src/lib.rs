@@ -48,6 +48,8 @@ mod dxgi;
 #[cfg(windows)]
 mod dxgi_present;
 mod effects;
+#[cfg(test)]
+mod emoji_tests;
 #[cfg(windows)]
 mod fxc_child;
 #[cfg(target_os = "macos")]
@@ -20333,8 +20335,14 @@ impl GpuRenderer {
             // A frame still on the GPU may sample a cell given back: none
             // is written over in the texture it reads.
             self.release_atlas_cells();
-            // A kept frame's quads may lie in them.
+            // A kept frame's quads may lie in them, and sharp shadows' at
+            // offsets no text's glyphs hold (`BlurredText::phased`).
             self.kept = None;
+            if let Some(blurred) = &mut self.blurred {
+                for text in blurred.texts.values_mut() {
+                    text.phased.clear();
+                }
+            }
         }
         freed
     }

@@ -9406,6 +9406,30 @@ impl Scene {
             self.measure_text(text, size, width)
         }
     }
+    /// `measure_text_with_font` for a font no node holds yet (a canvas's
+    /// text): as a node given it is drawn. On macOS that is at the scene's
+    /// scale (`set_font_adjusted`): an emoji's advance and Han's face go by
+    /// the size on the device.
+    pub(crate) fn measure_text_on_device(
+        &self,
+        text: &str,
+        size: f32,
+        width: Option<f32>,
+        font: &crate::text_layout::FontStyle,
+    ) -> (f32, f32) {
+        #[cfg(target_os = "macos")]
+        {
+            let device_scale = crate::text_layout::DeviceScale::of(self.pixel_scale);
+            if font.device_scale != device_scale {
+                let font = crate::text_layout::FontStyle {
+                    device_scale,
+                    ..font.clone()
+                };
+                return self.measure_text_with_font(text, size, width, &font);
+            }
+        }
+        self.measure_text_with_font(text, size, width, font)
+    }
     /// `measure_text_with_font` with no font shaper and explicit metrics,
     /// apart as `shape_text_with_metrics` is.
     #[inline(never)]

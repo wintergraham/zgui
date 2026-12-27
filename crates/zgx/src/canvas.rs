@@ -805,6 +805,9 @@ thread_local! {
     /// The scene a canvas is drawing for: what `measure_text` measures in.
     static DRAWING_FOR: RefCell<Option<Rc<RefCell<crate::scene::Scene>>>> =
         const { RefCell::new(None) };
+    /// Whether that canvas's text is drawn into its raster (one that pans
+    /// and zooms), laid out in points once for every scale, not in nodes.
+    static DRAWING_RASTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 /// How a DOM host measures text (`TextMeasure`'s width and height).
 #[cfg(feature = "dom")]
@@ -851,8 +854,19 @@ pub fn measure_text_outside(
 /// Runs `draw` with `scene` as what `measure_text` measures in: a canvas's
 /// drawing, or one drawn with no window (`ui.render_canvas`).
 pub fn drawing_for<R>(scene: &Rc<RefCell<crate::scene::Scene>>, draw: impl FnOnce() -> R) -> R {
+    drawing_in(scene, false, draw)
+}
+/// `drawing_for` a canvas whose text is drawn into its raster where `raster`:
+/// measured as it is laid out there, in points and not at the scene's scale.
+pub(crate) fn drawing_in<R>(
+    scene: &Rc<RefCell<crate::scene::Scene>>,
+    raster: bool,
+    draw: impl FnOnce() -> R,
+) -> R {
     let previous = DRAWING_FOR.with(|slot| slot.replace(Some(scene.clone())));
+    let previous_raster = DRAWING_RASTER.replace(raster);
     let drawn = draw();
+    DRAWING_RASTER.set(previous_raster);
     DRAWING_FOR.with(|slot| *slot.borrow_mut() = previous);
     drawn
 }
@@ -885,7 +899,10 @@ pub fn measure_text_in(
         let scene = slot.borrow();
         let scene = scene.as_ref()?;
         let scene = scene.try_borrow().ok()?;
-        Some(scene.measure_text_with_font(text, size, width, font))
+        Some(match DRAWING_RASTER.get() {
+            true => scene.measure_text_with_font(text, size, width, font),
+            false => scene.measure_text_on_device(text, size, width, font),
+        })
     })
 }
 
