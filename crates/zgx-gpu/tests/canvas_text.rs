@@ -188,3 +188,94 @@ fn a_clip_cuts_the_text_drawn_while_it_is_open() {
     let (dark, _) = ink(&pixels, Rect::new(40., 30., 40., 40.), WHITE);
     assert!(dark > 200, "inside it: {dark}");
 }
+
+/// A canvas that pans and zooms lays its text out in points once, for every
+/// scale: `measure_text` in its drawing gives the width it has there.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_emoji_drawn_into_a_canvas_measures_as_laid_out_there() {
+    for scale in [1., 2.] {
+        let (gpu, mut ui) = (GpuRenderer::new(16, 16).unwrap(), Ui::new(W, H));
+        ui.scene.borrow_mut().set_pixel_scale(scale);
+        gpu.install_text(&mut ui.scene.borrow_mut());
+        let widths = ui.signal(Vec::new());
+        let measured = widths.clone();
+        let board = canvas(move |_| {
+            let (width, _) =
+                zgx::canvas::measure_text("\u{1F600}", 16., &Default::default()).unwrap();
+            measured.set(vec![width]);
+            Canvas::new()
+        });
+        let handle = ui.mount(board.w(W).h(H).canvas_view(|| CanvasView {
+            x: 0.,
+            y: 0.,
+            scale: 1.,
+        }));
+        ui.prepare_frame();
+        std::mem::forget(handle);
+        assert_eq!(widths.get(), [20.], "at {scale}x");
+    }
+}
+
+/// A label anchored by its middle or its end lies by the width it is drawn
+/// at, and `measure_text` gives that width: on macOS an emoji's is its size's
+/// on the device (16 px at 2x, 20 at 1x).
+#[cfg(target_os = "macos")]
+#[test]
+fn an_anchored_emoji_lies_by_its_width_on_the_device() {
+    let line = "\u{1F600}\u{1F600}\u{1F600}\u{1F600}";
+    for (scale, width) in [(1., 80.), (1.5, 64.), (2., 64.)] {
+        for (anchor, x) in [
+            (TextAnchor::Start, 20.),
+            (TextAnchor::Center, 80.),
+            (TextAnchor::End, 150.),
+        ] {
+            let (w, h) = ((W * scale) as u32, (H * scale) as u32);
+            let mut gpu = GpuRenderer::new(w, h).unwrap();
+            gpu.set_scale_factor(scale);
+            let mut ui = Ui::new(W, H);
+            ui.scene.borrow_mut().set_pixel_scale(scale);
+            gpu.install_text(&mut ui.scene.borrow_mut());
+            let board = canvas(move |_| {
+                let mut c = Canvas::new();
+                let text = CanvasText {
+                    anchor,
+                    ..label(line, x, 30., 16.)
+                };
+                let (measured, _) = zgx::canvas::measure_text(line, 16., &text.font).unwrap();
+                assert!(
+                    (measured - width).abs() < 0.1,
+                    "{measured} wide at {scale}x"
+                );
+                c.fill(Path::rectangle(Rect::new(0., 0., W, H)), WHITE);
+                c.text(text);
+                c
+            });
+            let handle = ui.mount(div().w(W).h(H).child(board.w(W).h(H)));
+            ui.prepare_frame();
+            let damage = ui.scene.borrow_mut().flush().damage;
+            gpu.render(&ui.scene.borrow(), &damage).unwrap();
+            std::mem::forget(handle);
+            let pixels = gpu.readback().unwrap();
+            let inked: Vec<u32> = (0..w)
+                .filter(|x| {
+                    (0..h).any(|y| {
+                        pixels[((y * w + x) * 4) as usize..][..3]
+                            .iter()
+                            .any(|c| *c < 200)
+                    })
+                })
+                .collect();
+            let middle = (inked[0] + inked[inked.len() - 1] + 1) as f32 / 2. / scale;
+            let expected = match anchor {
+                TextAnchor::Start => x + width / 2.,
+                TextAnchor::Center => x,
+                TextAnchor::End => x - width / 2.,
+            };
+            assert!(
+                (middle - expected).abs() <= 1.5,
+                "{anchor:?} at {scale}x: its middle at {middle}, not {expected}"
+            );
+        }
+    }
+}

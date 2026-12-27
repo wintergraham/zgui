@@ -3507,7 +3507,7 @@ impl CanvasLabels {
         let size = match (text.anchor, text.baseline, text.known_size.get()) {
             (crate::canvas::TextAnchor::Start, crate::canvas::TextBaseline::Top, _) => (0., 0.),
             (_, _, Some(size)) => size,
-            _ => scene.measure_text_with_font(&text.text, text.size, None, &text.font),
+            _ => scene.measure_text_on_device(&text.text, text.size, None, &text.font),
         };
         let (x, y) = text.origin(size);
         scene.set_transform(node, crate::scene::Transform { x, y });
@@ -3678,7 +3678,7 @@ impl CanvasLabels {
             _ if known.is_some() => known.unwrap_or_default(),
             _ => {
                 let (width, height) =
-                    scene.measure_text_with_font(&text.text, text.size, wrap, &text.font);
+                    scene.measure_text_on_device(&text.text, text.size, wrap, &text.font);
                 (wrap.unwrap_or(width), height)
             }
         };
@@ -3889,7 +3889,7 @@ impl CanvasLayers {
         let layers = match covered {
             false => Vec::new(),
             true => content.layers(|text| {
-                scene.measure_text_with_font(&text.text, text.size, None, &text.font)
+                scene.measure_text_on_device(&text.text, text.size, None, &text.font)
             }),
         };
         if layers.len() <= 1 {
@@ -9723,8 +9723,9 @@ fn open_element(
             },
         );
         let scene = ui.scene.clone();
+        let raster_text = canvas_view.is_some();
         let labels = Rc::new(RefCell::new(CanvasLayers {
-            raster_text: canvas_view.is_some(),
+            raster_text,
             ..Default::default()
         }));
         let shown = labels.clone();
@@ -9734,7 +9735,7 @@ fn open_element(
                 return;
             }
             let content = std::sync::Arc::new(if width > 0. && height > 0. {
-                crate::canvas::drawing_for(&scene, || draw((width, height)))
+                crate::canvas::drawing_in(&scene, raster_text, || draw((width, height)))
             } else {
                 crate::canvas::Canvas::new()
             });
