@@ -150,7 +150,6 @@ pub(crate) struct Buffer {
 
 /// The window's swap chain and the composition visual showing it.
 pub(crate) struct Chain {
-    device: wgpu::Device,
     /// wgpu's queue, which the swap chain presents on, and its device.
     queue: ID3D12CommandQueue,
     raw: ID3D12Device,
@@ -177,6 +176,10 @@ pub(crate) struct Chain {
     _visual: IDCompositionVisual,
     _target: IDCompositionTarget,
     _dcomp: IDCompositionDevice,
+    /// Last, so it goes after the raw objects above: when it is the last of
+    /// its device, wgpu unloads Direct3D with it, and releasing them after
+    /// that calls code that is no longer there.
+    device: wgpu::Device,
 }
 
 impl Chain {
