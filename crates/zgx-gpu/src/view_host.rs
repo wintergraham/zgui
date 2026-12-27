@@ -98,7 +98,10 @@ impl ViewHost {
             None
         };
         let adapter = own
-            .or_else(|| crate::preferred_dx12_adapter(&instance).filter(&mut matches))
+            .or_else(|| {
+                crate::preferred_dx12_adapter(&instance, wgpu::PowerPreference::LowPower)
+                    .filter(&mut matches)
+            })
             .or_else(|| {
                 pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
                     .into_iter()

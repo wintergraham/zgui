@@ -1005,8 +1005,8 @@ impl Device {
     }
 }
 
-/// The adapter DXGI lists first for low power, as the Direct3D 12 path
-/// takes it (`crate::POWER`, `preferred_dx12_adapter`); WARP where the
+/// The adapter DXGI lists first for low power, which GPU views look for
+/// first too (`view_host`, `preferred_dx12_adapter`); WARP where the
 /// software adapter is asked for (`crate::fallback_adapter_forced`).
 fn first_adapter() -> Option<IDXGIAdapter> {
     adapter_for(crate::fallback_adapter_forced())
