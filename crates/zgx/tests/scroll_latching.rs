@@ -48,14 +48,16 @@ fn a_wheel_moved_onto_another_view_scrolls_that_one_at_once() {
     ui.mount(
         row()
             .child(
-                scroll(sidebar.clone()).w(100.).h(300.).child(
-                    column().children((0..40).map(|i| text(format!("Side {i}")).h(20.))),
-                ),
+                scroll(sidebar.clone())
+                    .w(100.)
+                    .h(300.)
+                    .child(column().children((0..40).map(|i| text(format!("Side {i}")).h(20.)))),
             )
             .child(
-                scroll(content.clone()).w(200.).h(300.).child(
-                    column().children((0..40).map(|i| text(format!("Main {i}")).h(20.))),
-                ),
+                scroll(content.clone())
+                    .w(200.)
+                    .h(300.)
+                    .child(column().children((0..40).map(|i| text(format!("Main {i}")).h(20.)))),
             ),
     );
     ui.prepare_frame();
@@ -88,12 +90,20 @@ fn a_trackpad_gesture_latches_afresh_without_a_pause() {
     ui.dispatch(InputEvent::ScrollGesture(ScrollGesture::Ended));
     ui.dispatch(InputEvent::ScrollGesture(ScrollGesture::MomentumBegan));
     wheel(&mut ui, 50., 50., 0., 5.);
-    assert_eq!((outer.get(), inner.get()), (15., 0.), "momentum stays latched");
+    assert_eq!(
+        (outer.get(), inner.get()),
+        (15., 0.),
+        "momentum stays latched"
+    );
     ui.dispatch(InputEvent::ScrollGesture(ScrollGesture::MomentumEnded));
     // The fingers touching again start a gesture of its own: the view under the pointer takes it at once.
     ui.dispatch(InputEvent::ScrollGesture(ScrollGesture::Began));
     wheel(&mut ui, 50., 50., 0., 25.);
-    assert_eq!((outer.get(), inner.get()), (15., 25.), "a new gesture goes to the view under the pointer");
+    assert_eq!(
+        (outer.get(), inner.get()),
+        (15., 25.),
+        "a new gesture goes to the view under the pointer"
+    );
 }
 
 #[test]
@@ -121,10 +131,22 @@ fn a_click_ends_the_latch_of_a_flick_still_coasting() {
     wheel(&mut ui, 50., 250., 0., 5.);
     assert_eq!(outer.get(), 15.);
     // A click over the inner view: the rest of the momentum goes where the pointer is, not to the outer view.
-    ui.dispatch(InputEvent::PointerDown { x: 50., y: 50., button: PointerButton::Primary });
-    ui.dispatch(InputEvent::PointerUp { x: 50., y: 50., button: PointerButton::Primary });
+    ui.dispatch(InputEvent::PointerDown {
+        x: 50.,
+        y: 50.,
+        button: PointerButton::Primary,
+    });
+    ui.dispatch(InputEvent::PointerUp {
+        x: 50.,
+        y: 50.,
+        button: PointerButton::Primary,
+    });
     wheel(&mut ui, 50., 50., 0., 5.);
-    assert_eq!((outer.get(), inner.get()), (15., 5.), "the click let go of the coasting view");
+    assert_eq!(
+        (outer.get(), inner.get()),
+        (15., 5.),
+        "the click let go of the coasting view"
+    );
 }
 
 #[test]
@@ -146,7 +168,6 @@ fn a_diagonal_swipe_over_a_horizontal_view_still_scrolls_the_page() {
     assert_eq!(page.get(), 15., "the page the other");
 }
 
-<<<<<<< HEAD
 #[test]
 fn sideways_jitter_on_a_swipe_over_an_inner_view_stays_with_it() {
     let mut ui = Ui::new(400., 400.);
@@ -175,8 +196,8 @@ fn sideways_jitter_on_a_swipe_over_an_inner_view_stays_with_it() {
     }
     assert_eq!(inner.get(), 100.);
     assert_eq!(outer.get(), 0., "latched to the list");
-||||||| d919995ea
-=======
+}
+
 // A gesture's latch holds for it and its momentum, never past them: each of
 // these is what a person did right after scrolling one view, and each
 // scroll must reach the view now under the pointer, as AppKit's would.
@@ -366,5 +387,4 @@ fn a_swipe_over_a_nested_view_during_the_pages_coast_goes_to_it() {
     phase(&mut ui, ScrollGesture::Began);
     wheel(&mut ui, over.0, over.1, 0., 20.);
     assert_eq!((page.get(), inner.get()), (25., 20.));
->>>>>>> v0.4.1
 }

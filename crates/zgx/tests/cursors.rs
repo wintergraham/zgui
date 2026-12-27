@@ -48,7 +48,6 @@ fn cursor_cascade_changes_without_layout_or_paint_and_disabled_regions_keep_expl
     assert_eq!(ui.scene.borrow().cursor_at(20., 20.), None);
 }
 
-<<<<<<< HEAD
 #[test]
 fn a_press_keeps_the_hover_cursor_dragged_off_let_go_and_through_re_renders() {
     let mut ui = Ui::new(300., 200.);
@@ -180,8 +179,8 @@ fn a_press_shows_the_cursor_of_what_hovering_resolved_not_the_capturing_ancestor
         "dragged off it"
     );
     view.unmount();
-||||||| d919995ea
-=======
+}
+
 /// The cursor comes from what a press would reach: past a layer the pointer
 /// passes through and a region around one, unless the layer says its own.
 #[test]
@@ -221,5 +220,4 @@ fn the_cursor_is_what_is_under_what_the_pointer_passes_through() {
         None,
         "a box that lets nothing through hides it"
     );
->>>>>>> v0.4.1
 }
