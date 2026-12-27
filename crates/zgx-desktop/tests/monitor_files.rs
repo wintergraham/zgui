@@ -33,6 +33,13 @@ fn names(list: &[(i32, Rc<str>)]) -> Vec<(i32, &str)> {
 }
 
 #[test]
+fn labels_parse_the_tabs_a_process_draws() {
+    let said = parse("12\t2 tabs\n@\t12\tDocs\n@\t12\tMail\n@\tx\tNot a pid\n@\t12\n");
+    assert_eq!(names(&said.names), [(12, "2 tabs")]);
+    assert_eq!(names(&said.tabs), [(12, "Docs"), (12, "Mail")]);
+}
+
+#[test]
 fn labels_parse_names_and_counts_and_skip_the_rest() {
     let said = parse(
         "12\tRenderer: Docs\n\
@@ -166,6 +173,9 @@ fn scripts_come_from_the_flag_a_bundle_or_the_checkout() {
     );
     std::fs::write(&shipped, "").unwrap();
     assert_eq!(script(&none, Some(&exe), checkout), shipped);
+    // Or named `monitor`, whatever the executable's name.
+    let other = contents.join("MacOS/any-monitor");
+    assert_eq!(script(&none, Some(&other), checkout), shipped);
     // Only a bundle's: not any directory two up from the executable.
     let loose = scratch.0.join("target/release/monitor");
     std::fs::create_dir_all(scratch.0.join("target/Resources/monitor")).unwrap();

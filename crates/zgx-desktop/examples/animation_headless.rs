@@ -140,21 +140,13 @@ fn main() {
             render += done - laid;
         }
     }
-<<<<<<< HEAD
     let cpu_end = cpu_time();
     // The run ends with its submitted frames done.
     if let Some(gpu) = &gpu {
         gpu.readback().unwrap();
     }
-    let measured = (frames - warmup).max(1) as f64;
-    let cpu = (cpu_end - cpu_start).as_secs_f64() * 1e6 / measured;
-||||||| d919995ea
-    let measured = (frames - warmup).max(1) as f64;
-    let cpu = (cpu_time() - cpu_start).as_secs_f64() * 1e6 / measured;
-=======
     let measured = frames.saturating_sub(warmup).max(1) as f64;
-    let cpu = (cpu_time() - cpu_start).as_secs_f64() * 1e6 / measured;
->>>>>>> v0.4.1
+    let cpu = (cpu_end - cpu_start).as_secs_f64() * 1e6 / measured;
     let us = |d: Duration| d.as_secs_f64() * 1e6 / measured;
     println!(
         "animate: update {:.1} + flush {:.1} + render {:.1} = {:.1} us/frame wall, {:.1} us/frame CPU ({} dots, {} characters)",
