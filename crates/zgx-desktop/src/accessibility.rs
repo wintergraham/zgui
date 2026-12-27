@@ -5,7 +5,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use unicode_segmentation::UnicodeSegmentation;
 use zgx::{
     scene::{NodeId, Scene},
-    semantics::{Live, Role, ScrollAxis, SemanticRevision, Semantics},
+    semantics::{Live, Role, ScrollAxis, SemanticNode, SemanticRevision, Semantics},
 };
 
 /// How often assistive technology hears of geometry alone changing (things
@@ -31,23 +31,11 @@ pub(crate) fn urgent(
     focused || revealed || (semantics && screen_reader())
 }
 
-<<<<<<< HEAD
-/// Whether a screen reader runs (Narrator, NVDA, JAWS set Windows'
-/// `SPI_GETSCREENREADER`; macOS exposes `NSWorkspace.isVoiceOverEnabled`,
-/// cached briefly so assistive utilities like Raycast/1Password/Magnet don't
-/// disable `GeometryPacer` and force per-frame tree rebuilds). Elsewhere,
-/// where no such flag is read, as if one always ran.
-||||||| d919995ea
-/// Whether a screen reader runs (Narrator, NVDA, JAWS set the system's flag,
-/// `SPI_GETSCREENREADER`): what it speaks goes out at once. Elsewhere,
-/// where no such flag is read, as if one always ran.
-=======
 /// Whether a screen reader runs (Narrator, NVDA, JAWS set the system's flag,
 /// `SPI_GETSCREENREADER`; on macOS VoiceOver or Switch Control, which
 /// `NSWorkspace` says live): what it speaks goes out at once. A launcher or
 /// window manager reading the tree isn't one. Elsewhere, where no such flag
 /// is read, as if one always ran.
->>>>>>> v0.4.1
 pub(crate) fn screen_reader() -> bool {
     #[cfg(windows)]
     {
@@ -71,28 +59,8 @@ pub(crate) fn screen_reader() -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-<<<<<<< HEAD
-        use std::cell::Cell;
-        use std::time::{Duration, Instant};
-        const TTL: Duration = Duration::from_secs(1);
-        thread_local! {
-            static CACHED: Cell<Option<(Instant, bool)>> = const { Cell::new(None) };
-        }
-        let now = Instant::now();
-        if let Some((at, enabled)) = CACHED.with(Cell::get)
-            && now.saturating_duration_since(at) < TTL
-        {
-            return enabled;
-        }
-        let enabled = objc2_app_kit::NSWorkspace::sharedWorkspace().isVoiceOverEnabled();
-        CACHED.with(|cell| cell.set(Some((now, enabled))));
-        enabled
-||||||| d919995ea
-    #[cfg(not(windows))]
-=======
         let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
         workspace.isVoiceOverEnabled() || workspace.isSwitchControlEnabled()
->>>>>>> v0.4.1
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -174,19 +142,6 @@ impl GeometryPacer {
     }
 }
 
-/// Scratch collections reused across `AccessibilityTree::update` calls to
-/// avoid reallocating temporary maps/sets/vecs every update.
-#[derive(Default)]
-struct UpdateScratch {
-    ordered: Vec<NodeId>,
-    hidden: Vec<NodeId>,
-    visible: HashSet<NodeId>,
-    parents: HashMap<NodeId, NodeId>,
-    children: HashMap<NodeId, Vec<AccessibleId>>,
-    documents: Vec<(usize, ((NodeId, usize), (NodeId, usize)))>,
-    live: HashSet<AccessibleId>,
-}
-
 /// Projects a scene's semantics into AccessKit tree updates, keeping each
 /// node's accessible ID for as long as the node lives.
 #[derive(Default)]
@@ -206,11 +161,6 @@ pub struct AccessibilityTree {
     /// Where the text node showing a node's runs was when they were placed
     /// (`Scene::text_lines`): moved (scrolled in its field), they are again.
     run_boxes: HashMap<NodeId, zgx::scene::Rect>,
-<<<<<<< HEAD
-    /// Reusable scratch buffers for `update()`.
-    scratch: UpdateScratch,
-||||||| d919995ea
-=======
     /// The atoms a field's runs took as one character each (`fold_units`),
     /// for the fields that have any.
     run_units: HashMap<NodeId, std::sync::Arc<[zgx::semantics::TextUnit]>>,
@@ -232,7 +182,6 @@ pub struct AccessibilityTree {
     /// The last update looked only at what changed: checked in debug builds.
     #[cfg(debug_assertions)]
     looked_at_changes: bool,
->>>>>>> v0.4.1
 }
 /// What a whole walk of the scene found: which nodes are in the accessible
 /// tree and how they hang together. Nothing here changes unless a flush says
@@ -876,20 +825,6 @@ impl AccessibilityTree {
         geometry: bool,
     ) -> TreeUpdate {
         let root = self.id(scene.root());
-<<<<<<< HEAD
-        let mut scratch = std::mem::take(&mut self.scratch);
-        scratch.ordered.clear();
-        scratch.hidden.clear();
-        scratch.visible.clear();
-        scratch.parents.clear();
-        scratch.documents.clear();
-        scratch.live.clear();
-        for list in scratch.children.values_mut() {
-            list.clear();
-        }
-||||||| d919995ea
-        let mut children: HashMap<NodeId, Vec<AccessibleId>> = HashMap::new();
-=======
         if scene.language_revision() != self.language_revision {
             self.language_revision = scene.language_revision();
             self.projection_revisions.clear();
@@ -1747,22 +1682,7 @@ impl AccessibilityTree {
     ) -> (Vec<(NodeId, &'a SemanticNode)>, Walk) {
         let mut faded_out = HashSet::default();
         let mut children: HashMap<NodeId, Vec<AccessibleId>> = HashMap::default();
->>>>>>> v0.4.1
         // Scene order, not hash-map iteration order, determines accessible traversal.
-<<<<<<< HEAD
-        for p in scene.paint_items() {
-            if p.effects.opacity <= 0.0 {
-                continue;
-            }
-            let Some(s) = semantics.get(p.id) else {
-                continue;
-            };
-||||||| d919995ea
-        let mut ordered: Vec<_> = scene
-            .paint_items()
-            .filter(|p| p.effects.opacity > 0.0)
-            .filter_map(|p| semantics.get(p.id).map(|s| (p.id, s)))
-=======
         let mut ordered: Vec<_> = scene
             .paint_items()
             .filter(|p| {
@@ -1773,35 +1693,13 @@ impl AccessibilityTree {
                 shown
             })
             .filter_map(|p| semantics.get(p.id).map(|s| (p.id, s)))
->>>>>>> v0.4.1
             // Text with nothing in it (a count at zero) says nothing: it
             // joins the tree when it has something to say.
-            if s.role == Role::Label && s.value.as_deref().unwrap_or(&s.label).is_empty() {
-                continue;
-            }
-            if s.hidden {
-                scratch.hidden.push(p.id);
-            }
-            scratch.ordered.push(p.id);
-        }
-        // What is hidden from assistive technology (`aria-hidden`) goes with
-<<<<<<< HEAD
-        // its subtree; only a tree that hides something looks.
-        if !scratch.hidden.is_empty() {
-            let hidden = &scratch.hidden;
-            scratch
-                .ordered
-                .retain(|id| !hidden.iter().any(|h| scene.is_within(*id, *h)));
-||||||| d919995ea
-        // its subtree; only a tree that hides something looks.
-        let hidden: Vec<_> = ordered
-            .iter()
-            .filter(|(_, s)| s.hidden)
-            .map(|(id, _)| *id)
+            .filter(|(_, s)| {
+                s.role != Role::Label || !s.value.as_deref().unwrap_or(&s.label).is_empty()
+            })
             .collect();
-        if !hidden.is_empty() {
-            ordered.retain(|(id, _)| !hidden.iter().any(|h| scene.is_within(*id, *h)));
-=======
+        // What is hidden from assistive technology (`aria-hidden`) goes with
         // its subtree, and a control's unnamed images are its own (ARIA's
         // presentational children: its name says what it is, and a reader
         // hears no bare "image" inside a button). Only a tree with either
@@ -1816,19 +1714,7 @@ impl AccessibilityTree {
         }
         if !hidden.is_empty() {
             ordered.retain(|(id, _)| !hidden.iter().any(|h| scene.is_within(*id, *h)));
->>>>>>> v0.4.1
         }
-<<<<<<< HEAD
-        scratch.visible.extend(scratch.ordered.iter().copied());
-        scratch.visible.insert(scene.root());
-        let visible = &scratch.visible;
-||||||| d919995ea
-        let visible: HashSet<_> = ordered
-            .iter()
-            .map(|(id, _)| *id)
-            .chain(std::iter::once(scene.root()))
-            .collect();
-=======
         // Inert content (a row playing its exit, gone from its data) is not
         // there to act on: a reader doesn't offer it.
         if scene.has_inert() {
@@ -1846,88 +1732,55 @@ impl AccessibilityTree {
             .map(|(id, _)| *id)
             .chain(std::iter::once(scene.root()))
             .collect();
->>>>>>> v0.4.1
         self.ids.retain(|id, _| visible.contains(id));
         self.projection_revisions
             .retain(|id, _| visible.contains(id));
-<<<<<<< HEAD
-        if scratch.children.len() > visible.len().saturating_mul(2).max(64) {
-            scratch.children.retain(|id, _| visible.contains(id));
-        }
-        for &id in &scratch.ordered {
-            if id == scene.root() {
-||||||| d919995ea
-        let mut parents = HashMap::new();
-        for (id, _) in &ordered {
-            if *id == scene.root() {
-=======
         let mut parents = HashMap::default();
         for (id, _) in &ordered {
             if *id == scene.root() {
->>>>>>> v0.4.1
                 continue;
             }
-            let mut parent = scene.parent(id);
+            let mut parent = scene.parent(*id);
             while let Some(p) = parent {
                 if visible.contains(&p) {
                     break;
                 }
                 parent = scene.parent(p);
             }
-            scratch.parents.insert(id, parent.unwrap_or(scene.root()));
+            parents.insert(*id, parent.unwrap_or(scene.root()));
         }
         // Apply logical ownership without changing physical clipping or bounds.
         // Each accepted edge keeps the graph acyclic; invalid overrides retain
         // their physical parent and never introduce duplicate native children.
-        for &id in &scratch.ordered {
-            if id == scene.root() {
+        for (id, semantic) in &ordered {
+            if *id == scene.root() {
                 continue;
             }
-            let semantic = semantics.get(id).expect("ordered node has semantics");
             let Some(parent) = semantic.logical_parent.filter(|p| visible.contains(p)) else {
                 continue;
             };
             let mut ancestor = parent;
             let valid = loop {
-                if ancestor == id {
+                if ancestor == *id {
                     break false;
                 }
                 if ancestor == scene.root() {
                     break true;
                 }
-                let Some(next) = scratch.parents.get(&ancestor) else {
+                let Some(next) = parents.get(&ancestor) else {
                     break false;
                 };
                 ancestor = *next;
             };
             if valid {
-                scratch.parents.insert(id, parent);
+                parents.insert(*id, parent);
             }
         }
-<<<<<<< HEAD
-        for &id in &scratch.ordered {
-            if id == scene.root() {
-||||||| d919995ea
-        for (id, _) in &ordered {
-            if *id == scene.root() {
-=======
         let mut inline: HashMap<NodeId, Vec<(NodeId, AccessibleId)>> = HashMap::default();
         for (id, semantic) in &ordered {
             if *id == scene.root() {
->>>>>>> v0.4.1
                 continue;
             }
-<<<<<<< HEAD
-            let child = self.id(id);
-            scratch
-                .children
-                .entry(scratch.parents[&id])
-                .or_default()
-                .push(child);
-||||||| d919995ea
-            let child = self.id(*id);
-            children.entry(parents[id]).or_default().push(child);
-=======
             let child = self.id(*id);
             let parent = parents[id];
             children.entry(parent).or_default().push(child);
@@ -1957,7 +1810,6 @@ impl AccessibilityTree {
             for (item, list, position) in lists {
                 list_items.insert(item, (position, counts[&list]));
             }
->>>>>>> v0.4.1
         }
         self.text_runs.retain(|owner, _| visible.contains(owner));
         self.run_boxes.retain(|owner, _| visible.contains(owner));
@@ -1965,1004 +1817,6 @@ impl AccessibilityTree {
         self.rich_looks.retain(|owner, _| visible.contains(owner));
         self.blocks.retain(|owner| visible.contains(owner));
         self.long_runs.retain(|owner, _| visible.contains(owner));
-<<<<<<< HEAD
-        // Fields saying what is wrong with them, and the text that shows it
-        // (most trees have none: no node is looked up for one).
-        let any_errors = semantics.has_errors();
-        let error_shown = if any_errors {
-            error_texts(scene, semantics, &scratch.ordered)
-        } else {
-            HashMap::new()
-        };
-        let mut nodes = Vec::with_capacity(scratch.ordered.len() + 1);
-        let mut window = Node::new(accesskit::Role::Window);
-        window.set_label(title);
-        window.set_children(
-            scratch
-                .children
-                .get(&scene.root())
-                .cloned()
-                .unwrap_or_default(),
-        );
-        let bounds = scene.bounds(scene.root());
-        window.set_bounds(accesskit::Rect::new(
-            0.,
-            0.,
-            bounds.width as f64 * scale,
-            bounds.height as f64 * scale,
-        ));
-        nodes.push((root, window));
-        for &id in &scratch.ordered {
-            if id == scene.root() {
-                continue;
-            }
-            let semantic = semantics.get(id).expect("ordered node has semantics");
-            let native = self.id(id);
-            let disabled = semantic.disabled
-                || scene
-                    .ancestors(id)
-                    .any(|ancestor| semantics.get(ancestor).is_some_and(|s| s.disabled));
-            // Assistive bounds: the box around where it shows.
-            let r = scene.transformed_bounds(id);
-            let revision = semantics
-                .node_revision(id)
-                .expect("projected semantic node");
-            let bounds = accesskit::Rect::new(
-                r.x as f64 * scale,
-                r.y as f64 * scale,
-                (r.x + r.width) as f64 * scale,
-                (r.y + r.height) as f64 * scale,
-            );
-            let child_slice = scratch
-                .children
-                .get(&id)
-                .map_or(&[][..], Vec::as_slice);
-            let runs = self.text_runs.get(&id).map_or(&[][..], Vec::as_slice);
-            // Text read as text: a label, or a text node that is a heading
-            // (a label with a level). A heading holding text is named by
-            // it, and its text reads as its own.
-            let text = semantic.role == Role::Label
-                || (semantic.role == Role::Heading
-                    && matches!(
-                        scene.kind(id),
-                        zgx::scene::NodeKind::Text { .. } | zgx::scene::NodeKind::RichText { .. }
-                    ));
-            // A label in a selectable region is one of its blocks, which
-            // break its text as a browser's paragraphs do.
-            let block = text && scene.is_selectable(id);
-            // Reuse the existing cached node's geometry/children instead of
-            // retaining another copy in the revision cache. Text runs must still
-            // have live cached nodes/positions before omitting this projection.
-            let runs_at = semantics
-                .text_node(id)
-                .or(text.then_some(id))
-                .filter(|node| scene.contains(*node))
-                .map(|node| scene.bounds(node));
-            if self.projection_revisions.get(&id) == Some(&revision)
-                && self.run_boxes.get(&id).copied() == runs_at.filter(|_| !runs.is_empty())
-                && self.blocks.contains(&id) == block
-                && self.cache.get(&native).is_some_and(|cached| {
-                    cached.bounds() == Some(bounds)
-                        && cached.is_disabled() == disabled
-                        && cached
-                            .children()
-                            .iter()
-                            .eq(child_slice.iter().chain(runs))
-                })
-                && runs.iter().all(|run| {
-                    self.cache.contains_key(run) && self.text_positions.contains_key(run)
-                })
-            {
-                continue;
-            }
-            let mut native_children = child_slice.to_vec();
-            let mut n = Node::new(semantic_role(semantic));
-            // AccessKit Label content belongs in value; AT-SPI derives its
-            // accessible name from value, rather than the control-label field.
-            // A long field has none: its text is its runs, a page of it.
-            let value = semantic.value.as_deref();
-            let long = semantics.long_value(id).zip(semantics.long_lines(id));
-            let text_value = if text {
-                // A heading is also named by its text, as a browser's is.
-                if semantic.role == Role::Heading {
-                    n.set_label(semantic.label.clone());
-                }
-                Some(value.unwrap_or(&semantic.label))
-            } else if semantic.role == Role::Heading {
-                n.set_label(semantic.label.clone());
-                None
-            } else {
-                n.set_label(semantic.label.clone());
-                value
-            };
-            if let Some(active) = semantic.active_descendant.filter(|a| visible.contains(a)) {
-                n.set_active_descendant(self.id(active));
-            }
-            if let Some(shortcut) = &semantic.shortcut {
-                n.set_keyboard_shortcut(shortcut.clone());
-            }
-            if let Some(expanded) = semantic.expanded {
-                n.set_expanded(expanded);
-            }
-            if let Some(popup) = semantic.has_popup {
-                n.set_has_popup(match popup {
-                    zgx::semantics::PopupKind::Menu => accesskit::HasPopup::Menu,
-                    zgx::semantics::PopupKind::Dialog => accesskit::HasPopup::Dialog,
-                });
-            }
-            if semantic.modal {
-                n.set_modal();
-            }
-            if let Some(level) = semantic.level {
-                n.set_level(level);
-            }
-            if let Some(selected) = semantic.selected {
-                n.set_selected(selected);
-            }
-            // A status is politely live unless it says otherwise, as ARIA's is.
-            match semantic
-                .live
-                .or((semantic.role == Role::Status).then_some(Live::Polite))
-            {
-                Some(Live::Polite) => n.set_live(accesskit::Live::Polite),
-                Some(Live::Assertive) => n.set_live(accesskit::Live::Assertive),
-                None => {}
-            }
-            // An invalid field's error: flagged, and pointing at the text
-            // that shows it (`aria-errormessage`), which the repository's
-            // adapters give the platform as the field's. Otherwise (no such
-            // text, or crates.io's adapters, which read neither) it is said
-            // after the description, so it is heard as the field is reached.
-            let error = if any_errors {
-                semantics.error(id)
-            } else {
-                None
-            };
-            let shown = error.and_then(|_| error_shown.get(&id).copied());
-            if error.is_some() {
-                n.set_invalid(accesskit::Invalid::True);
-                if let Some(target) = shown {
-                    let target = self.id(target);
-                    n.set_error_message(target);
-                    n.push_described_by(target);
-                }
-            }
-            let error = error.filter(|_| !cfg!(zgx_accesskit_patched) || shown.is_none());
-            match (&semantic.description, error) {
-                (Some(description), Some(error)) => {
-                    n.set_description(format!("{description}. {error}"))
-                }
-                (Some(description), None) => n.set_description(description.clone()),
-                (None, Some(error)) => n.set_description(error.to_owned()),
-                (None, None) => {}
-            }
-
-            // A heading's text is its name and its runs; its value is left
-            // to the platform (its level, on macOS), or the document would
-            // read it twice.
-            let heading = semantic.role == Role::Heading;
-            if let Some(v) = text_value.filter(|_| !heading) {
-                n.set_value(v);
-            }
-            if let Some(placeholder) = &semantic.placeholder {
-                n.set_placeholder(placeholder.clone());
-            }
-            if let Some(v) = semantic.checked {
-                n.set_toggled(if semantic.mixed {
-                    accesskit::Toggled::Mixed
-                } else if v {
-                    accesskit::Toggled::True
-                } else {
-                    accesskit::Toggled::False
-                });
-            }
-
-            if disabled {
-                n.set_disabled();
-            }
-            if semantic.read_only {
-                n.set_read_only();
-            }
-            if let Some(v) = semantic.numeric_value {
-                n.set_numeric_value(v);
-            }
-            if let Some(v) = semantic.min {
-                n.set_min_numeric_value(v);
-            }
-            if let Some(v) = semantic.max {
-                n.set_max_numeric_value(v);
-            }
-            if matches!(
-                semantic.role,
-                Role::Button
-                    | Role::Link
-                    | Role::CheckBox
-                    | Role::MenuItem
-                    | Role::ListBoxOption
-                    | Role::Tab
-                    | Role::RadioButton
-                    | Role::Switch
-                    | Role::TreeItem
-                    | Role::ColumnHeader
-            ) {
-                n.add_action(Action::Click);
-            }
-            if matches!(
-                semantic.role,
-                Role::TextInput
-                    | Role::MultilineTextInput
-                    | Role::Slider
-                    | Role::ScrollBar
-                    | Role::SpinButton
-                    | Role::ComboBox
-                    | Role::Splitter
-            ) && !semantic.read_only
-            {
-                n.add_action(Action::SetValue);
-            }
-            if matches!(
-                semantic.role,
-                Role::Button
-                    | Role::Link
-                    | Role::CheckBox
-                    | Role::MenuItem
-                    | Role::TextInput
-                    | Role::MultilineTextInput
-                    | Role::Slider
-                    | Role::ScrollBar
-                    | Role::Splitter
-                    | Role::RadioButton
-                    | Role::Switch
-                    | Role::SpinButton
-                    | Role::ComboBox
-                    | Role::TreeItem
-                    | Role::Cell
-                    | Role::ColumnHeader
-                    | Role::ListItem
-                    | Role::ListBoxOption
-                    | Role::Tab
-                    | Role::Dialog
-                    | Role::Menu
-                    | Role::Tree
-                    | Role::Grid
-            ) {
-                n.add_action(Action::Focus);
-            }
-            if let Some(position) = semantic.position_in_set {
-                n.set_position_in_set(position);
-            }
-            if let Some(size) = semantic.size_of_set {
-                n.set_size_of_set(size);
-            }
-            if let Some(table) = &semantic.table {
-                if let Some(row) = table.row {
-                    n.set_row_index(row);
-                }
-                if let Some(column) = table.column {
-                    n.set_column_index(column);
-                }
-                if let Some(rows) = table.rows {
-                    n.set_row_count(rows);
-                }
-                if let Some(columns) = table.columns {
-                    n.set_column_count(columns);
-                }
-                if table.multiselectable {
-                    n.set_multiselectable();
-                }
-                match table.sort {
-                    Some(zgx::semantics::SortOrder::Ascending) => {
-                        n.set_sort_direction(accesskit::SortDirection::Ascending)
-                    }
-                    Some(zgx::semantics::SortOrder::Descending) => {
-                        n.set_sort_direction(accesskit::SortDirection::Descending)
-                    }
-                    None => {}
-                }
-            }
-            if semantic.role == Role::ScrollView && semantic.size_of_set.is_some() {
-                n.add_action(Action::Focus);
-            }
-            if semantic.role == Role::ScrollView {
-                match semantic.scroll_axis.unwrap_or(ScrollAxis::Vertical) {
-                    ScrollAxis::Vertical => {
-                        n.add_action(Action::ScrollUp);
-                        n.add_action(Action::ScrollDown);
-                    }
-                    ScrollAxis::Horizontal => {
-                        n.add_action(Action::ScrollLeft);
-                        n.add_action(Action::ScrollRight);
-                    }
-                }
-            }
-            if matches!(
-                semantic.role,
-                Role::Slider | Role::ScrollBar | Role::Splitter
-            ) {
-                n.add_action(Action::Increment);
-                n.add_action(Action::Decrement);
-            }
-            if semantic.role == Role::ScrollBar {
-                n.set_orientation(match semantic.scroll_axis.unwrap_or(ScrollAxis::Vertical) {
-                    ScrollAxis::Horizontal => accesskit::Orientation::Horizontal,
-                    ScrollAxis::Vertical => accesskit::Orientation::Vertical,
-                });
-            }
-            n.set_bounds(bounds);
-            if text || matches!(semantic.role, Role::TextInput | Role::MultilineTextInput) {
-                // The node its text shows in, while it shows that text (a
-                // field composing shows other): its lines' geometry.
-                let shown_in = semantics
-                    .text_node(id)
-                    .or(text.then_some(id))
-                    .filter(|node| {
-                        scene.contains(*node)
-                            && match scene.kind(*node) {
-                                zgx::scene::NodeKind::Text { text, .. } => {
-                                    Some(&**text) == text_value
-                                }
-                                zgx::scene::NodeKind::RichText { .. } => text,
-                                _ => false,
-                            }
-                    });
-                let shown_box = shown_in.map(|node| scene.bounds(node));
-                let was = self.run_boxes.get(&id).copied();
-                let moved = was != shown_box;
-                let unchanged = self
-                    .ids
-                    .get(&id)
-                    .and_then(|native| self.cache.get(native))
-                    .is_some_and(|cached| {
-                        cached.role() == semantic_role(semantic)
-                            && cached.value() == text_value.filter(|_| !heading)
-                    })
-                    && self.blocks.contains(&id) == block
-                    && self.text_runs.get(&id).is_none_or(|ids| {
-                        ids.iter().all(|run| {
-                            self.cache.contains_key(run) && self.text_positions.contains_key(run)
-                        })
-                    });
-                let reusable = !moved && unchanged;
-                // Only moved, its box the same size (scrolled): its runs keep
-                // their shape, their boxes going with it, nothing shaped again.
-                let shifted = match (was, shown_box) {
-                    (Some(was), Some(now))
-                        if moved
-                            && unchanged
-                            && long.is_none()
-                            && was.width == now.width
-                            && was.height == now.height
-                            && self.text_runs.contains_key(&id) =>
-                    {
-                        Some((
-                            (now.x - was.x) as f64 * scale,
-                            (now.y - was.y) as f64 * scale,
-                            now,
-                        ))
-                    }
-                    _ => None,
-                };
-                if let Some((dx, dy, now)) = shifted {
-                    self.run_boxes.insert(id, now);
-                    for run in &self.text_runs[&id] {
-                        let Some(cached) = self.cache.get(run) else {
-                            continue;
-                        };
-                        let mut moved_run = cached.clone();
-                        if let Some(b) = moved_run.bounds() {
-                            moved_run.set_bounds(accesskit::Rect::new(
-                                b.x0 + dx,
-                                b.y0 + dy,
-                                b.x1 + dx,
-                                b.y1 + dy,
-                            ));
-                        }
-                        nodes.push((*run, moved_run));
-                    }
-                } else if let Some((long, lines)) = &long {
-                    self.blocks.remove(&id);
-                    self.long_runs(id, long, lines.clone(), &mut nodes);
-                } else if !reusable {
-                    if block {
-                        self.blocks.insert(id);
-                    } else {
-                        self.blocks.remove(&id);
-                    }
-                    match shown_box {
-                        Some(shown) => self.run_boxes.insert(id, shown),
-                        None => self.run_boxes.remove(&id),
-                    };
-                    #[cfg(test)]
-                    SHAPED.with(|shaped| shaped.set(shaped.get() + 1));
-                    let lines = shown_in.and_then(|node| scene.text_lines(node));
-                    if let Some(runs) =
-                        text_run_data_on(text_value.unwrap_or(""), block, lines.as_deref(), scale)
-                    {
-                        let ids = self.text_runs.entry(id).or_default();
-                        ids.truncate(runs.len());
-                        while ids.len() < runs.len() {
-                            self.next += 1;
-                            ids.push(AccessibleId(self.next));
-                        }
-                        // Whether each run's line goes on into the next.
-                        let joined: Vec<bool> = runs
-                            .iter()
-                            .map(|run| !run.wraps && !run.value.ends_with(['\n', '\r']))
-                            .collect();
-                        let count = runs.len();
-                        for (index, run) in runs.into_iter().enumerate() {
-                            let mut text = Node::new(accesskit::Role::TextRun);
-                            text.set_value(run.value);
-                            text.set_character_lengths(run.lengths);
-                            text.set_word_starts(run.words);
-                            if let Some(geometry) = run.geometry {
-                                text.set_bounds(geometry.bounds);
-                                text.set_character_positions(geometry.positions);
-                                text.set_character_widths(geometry.widths);
-                                text.set_text_direction(if geometry.rtl {
-                                    accesskit::TextDirection::RightToLeft
-                                } else {
-                                    accesskit::TextDirection::LeftToRight
-                                });
-                            }
-                            if index > 0 && joined[index - 1] {
-                                text.set_previous_on_line(ids[index - 1]);
-                            }
-                            if index + 1 < count && joined[index] {
-                                text.set_next_on_line(ids[index + 1]);
-                            }
-                            self.text_positions.insert(ids[index], (id, run.offsets));
-                            nodes.push((ids[index], text));
-                        }
-                    } else {
-                        self.text_runs.remove(&id);
-                    }
-                }
-                if let Some(ids) = self.text_runs.get(&id) {
-                    let selection_position =
-                        |byte: usize| run_position(ids, &self.text_positions, byte);
-                    if !text && let Some((anchor, focus)) = semantic.text_selection {
-                        n.set_text_selection(accesskit::TextSelection {
-                            anchor: selection_position(anchor),
-                            focus: selection_position(focus),
-                        });
-                    }
-                    if !text {
-                        n.add_action(Action::SetTextSelection);
-                    }
-                    native_children.extend(ids.iter().copied());
-                }
-            } else {
-                self.text_runs.remove(&id);
-                self.blocks.remove(&id);
-            }
-            if let Some(selection) = semantic.document_selection {
-                scratch.documents.push((nodes.len(), selection));
-            }
-            n.set_children(native_children);
-            nodes.push((native, n));
-            self.projection_revisions.insert(id, revision);
-        }
-        for &(index, (anchor, focus)) in &scratch.documents {
-            if let (Some(anchor), Some(focus)) = (
-                self.text_position(anchor.0, anchor.1),
-                self.text_position(focus.0, focus.1),
-            ) {
-                let node = &mut nodes[index].1;
-                node.set_text_selection(accesskit::TextSelection { anchor, focus });
-                node.add_action(Action::SetTextSelection);
-            }
-        }
-        scratch.live.extend(
-            self.ids
-                .values()
-                .copied()
-                .chain(self.text_runs.values().flatten().copied()),
-        );
-        let live = &scratch.live;
-        self.text_positions.retain(|run, _| live.contains(run));
-        self.cache.retain(|id, _| live.contains(id));
-        nodes.retain(|(id, node)| {
-            if self.cache.get(id) == Some(node) {
-                false
-            } else {
-                self.cache.insert(*id, node.clone());
-                true
-||||||| d919995ea
-        // Fields saying what is wrong with them, and the text that shows it
-        // (most trees have none: no node is looked up for one).
-        let any_errors = semantics.has_errors();
-        let error_shown = if any_errors {
-            error_texts(scene, semantics, &ordered)
-        } else {
-            HashMap::new()
-        };
-        let mut nodes = Vec::with_capacity(ordered.len() + 1);
-        // Selectable regions projected now, and their selections: set once
-        // their labels' runs are.
-        let mut documents = Vec::new();
-        let mut window = Node::new(accesskit::Role::Window);
-        window.set_label(title);
-        window.set_children(children.remove(&scene.root()).unwrap_or_default());
-        let bounds = scene.bounds(scene.root());
-        window.set_bounds(accesskit::Rect::new(
-            0.,
-            0.,
-            bounds.width as f64 * scale,
-            bounds.height as f64 * scale,
-        ));
-        nodes.push((root, window));
-        for (id, semantic) in ordered {
-            if id == scene.root() {
-                continue;
-            }
-            let native = self.id(id);
-            let disabled = semantic.disabled
-                || scene
-                    .ancestors(id)
-                    .any(|ancestor| semantics.get(ancestor).is_some_and(|s| s.disabled));
-            // Assistive bounds: the box around where it shows.
-            let r = scene.transformed_bounds(id);
-            let revision = semantics
-                .node_revision(id)
-                .expect("projected semantic node");
-            let bounds = accesskit::Rect::new(
-                r.x as f64 * scale,
-                r.y as f64 * scale,
-                (r.x + r.width) as f64 * scale,
-                (r.y + r.height) as f64 * scale,
-            );
-            let mut native_children = children.remove(&id).unwrap_or_default();
-            let runs = self.text_runs.get(&id).map_or(&[][..], Vec::as_slice);
-            // Text read as text: a label, or a text node that is a heading
-            // (a label with a level). A heading holding text is named by
-            // it, and its text reads as its own.
-            let text = semantic.role == Role::Label
-                || (semantic.role == Role::Heading
-                    && matches!(
-                        scene.kind(id),
-                        zgx::scene::NodeKind::Text { .. } | zgx::scene::NodeKind::RichText { .. }
-                    ));
-            // A label in a selectable region is one of its blocks, which
-            // break its text as a browser's paragraphs do.
-            let block = text && scene.is_selectable(id);
-            // Reuse the existing cached node's geometry/children instead of
-            // retaining another copy in the revision cache. Text runs must still
-            // have live cached nodes/positions before omitting this projection.
-            let runs_at = semantics
-                .text_node(id)
-                .or(text.then_some(id))
-                .filter(|node| scene.contains(*node))
-                .map(|node| scene.bounds(node));
-            if self.projection_revisions.get(&id) == Some(&revision)
-                && self.run_boxes.get(&id).copied() == runs_at.filter(|_| !runs.is_empty())
-                && self.blocks.contains(&id) == block
-                && self.cache.get(&native).is_some_and(|cached| {
-                    cached.bounds() == Some(bounds)
-                        && cached.is_disabled() == disabled
-                        && cached
-                            .children()
-                            .iter()
-                            .eq(native_children.iter().chain(runs))
-                })
-                && runs.iter().all(|run| {
-                    self.cache.contains_key(run) && self.text_positions.contains_key(run)
-                })
-            {
-                continue;
-            }
-            let mut n = Node::new(semantic_role(semantic));
-            // AccessKit Label content belongs in value; AT-SPI derives its
-            // accessible name from value, rather than the control-label field.
-            // A long field has none: its text is its runs, a page of it.
-            let value = semantic.value.as_deref();
-            let long = semantics.long_value(id).zip(semantics.long_lines(id));
-            let text_value = if text {
-                // A heading is also named by its text, as a browser's is.
-                if semantic.role == Role::Heading {
-                    n.set_label(semantic.label.clone());
-                }
-                Some(value.unwrap_or(&semantic.label))
-            } else if semantic.role == Role::Heading {
-                n.set_label(semantic.label.clone());
-                None
-            } else {
-                n.set_label(semantic.label.clone());
-                value
-            };
-            if let Some(active) = semantic.active_descendant.filter(|a| visible.contains(a)) {
-                n.set_active_descendant(self.id(active));
-            }
-            if let Some(shortcut) = &semantic.shortcut {
-                n.set_keyboard_shortcut(shortcut.clone());
-            }
-            if let Some(expanded) = semantic.expanded {
-                n.set_expanded(expanded);
-            }
-            if let Some(popup) = semantic.has_popup {
-                n.set_has_popup(match popup {
-                    zgx::semantics::PopupKind::Menu => accesskit::HasPopup::Menu,
-                    zgx::semantics::PopupKind::Dialog => accesskit::HasPopup::Dialog,
-                });
-            }
-            if semantic.modal {
-                n.set_modal();
-            }
-            if let Some(level) = semantic.level {
-                n.set_level(level);
-            }
-            if let Some(selected) = semantic.selected {
-                n.set_selected(selected);
-            }
-            // A status is politely live unless it says otherwise, as ARIA's is.
-            match semantic
-                .live
-                .or((semantic.role == Role::Status).then_some(Live::Polite))
-            {
-                Some(Live::Polite) => n.set_live(accesskit::Live::Polite),
-                Some(Live::Assertive) => n.set_live(accesskit::Live::Assertive),
-                None => {}
-            }
-            // An invalid field's error: flagged, and pointing at the text
-            // that shows it (`aria-errormessage`), which the repository's
-            // adapters give the platform as the field's. Otherwise (no such
-            // text, or crates.io's adapters, which read neither) it is said
-            // after the description, so it is heard as the field is reached.
-            let error = if any_errors {
-                semantics.error(id)
-            } else {
-                None
-            };
-            let shown = error.and_then(|_| error_shown.get(&id).copied());
-            if error.is_some() {
-                n.set_invalid(accesskit::Invalid::True);
-                if let Some(target) = shown {
-                    let target = self.id(target);
-                    n.set_error_message(target);
-                    n.push_described_by(target);
-                }
-            }
-            let error = error.filter(|_| !cfg!(zgx_accesskit_patched) || shown.is_none());
-            match (&semantic.description, error) {
-                (Some(description), Some(error)) => {
-                    n.set_description(format!("{description}. {error}"))
-                }
-                (Some(description), None) => n.set_description(description.clone()),
-                (None, Some(error)) => n.set_description(error.to_owned()),
-                (None, None) => {}
-            }
-
-            // A heading's text is its name and its runs; its value is left
-            // to the platform (its level, on macOS), or the document would
-            // read it twice.
-            let heading = semantic.role == Role::Heading;
-            if let Some(v) = text_value.filter(|_| !heading) {
-                n.set_value(v);
-            }
-            if let Some(placeholder) = &semantic.placeholder {
-                n.set_placeholder(placeholder.clone());
-            }
-            if let Some(v) = semantic.checked {
-                n.set_toggled(if semantic.mixed {
-                    accesskit::Toggled::Mixed
-                } else if v {
-                    accesskit::Toggled::True
-                } else {
-                    accesskit::Toggled::False
-                });
-            }
-
-            if disabled {
-                n.set_disabled();
-            }
-            if semantic.read_only {
-                n.set_read_only();
-            }
-            if let Some(v) = semantic.numeric_value {
-                n.set_numeric_value(v);
-            }
-            if let Some(v) = semantic.min {
-                n.set_min_numeric_value(v);
-            }
-            if let Some(v) = semantic.max {
-                n.set_max_numeric_value(v);
-            }
-            if matches!(
-                semantic.role,
-                Role::Button
-                    | Role::Link
-                    | Role::CheckBox
-                    | Role::MenuItem
-                    | Role::ListBoxOption
-                    | Role::Tab
-                    | Role::RadioButton
-                    | Role::Switch
-                    | Role::TreeItem
-                    | Role::ColumnHeader
-            ) {
-                n.add_action(Action::Click);
-            }
-            if matches!(
-                semantic.role,
-                Role::TextInput
-                    | Role::MultilineTextInput
-                    | Role::Slider
-                    | Role::ScrollBar
-                    | Role::SpinButton
-                    | Role::ComboBox
-                    | Role::Splitter
-            ) && !semantic.read_only
-            {
-                n.add_action(Action::SetValue);
-            }
-            if matches!(
-                semantic.role,
-                Role::Button
-                    | Role::Link
-                    | Role::CheckBox
-                    | Role::MenuItem
-                    | Role::TextInput
-                    | Role::MultilineTextInput
-                    | Role::Slider
-                    | Role::ScrollBar
-                    | Role::Splitter
-                    | Role::RadioButton
-                    | Role::Switch
-                    | Role::SpinButton
-                    | Role::ComboBox
-                    | Role::TreeItem
-                    | Role::Cell
-                    | Role::ColumnHeader
-                    | Role::ListItem
-                    | Role::ListBoxOption
-                    | Role::Tab
-                    | Role::Dialog
-                    | Role::Menu
-                    | Role::Tree
-                    | Role::Grid
-            ) {
-                n.add_action(Action::Focus);
-            }
-            if let Some(position) = semantic.position_in_set {
-                n.set_position_in_set(position);
-            }
-            if let Some(size) = semantic.size_of_set {
-                n.set_size_of_set(size);
-            }
-            if let Some(table) = &semantic.table {
-                if let Some(row) = table.row {
-                    n.set_row_index(row);
-                }
-                if let Some(column) = table.column {
-                    n.set_column_index(column);
-                }
-                if let Some(rows) = table.rows {
-                    n.set_row_count(rows);
-                }
-                if let Some(columns) = table.columns {
-                    n.set_column_count(columns);
-                }
-                if table.multiselectable {
-                    n.set_multiselectable();
-                }
-                match table.sort {
-                    Some(zgx::semantics::SortOrder::Ascending) => {
-                        n.set_sort_direction(accesskit::SortDirection::Ascending)
-                    }
-                    Some(zgx::semantics::SortOrder::Descending) => {
-                        n.set_sort_direction(accesskit::SortDirection::Descending)
-                    }
-                    None => {}
-                }
-            }
-            if semantic.role == Role::ScrollView && semantic.size_of_set.is_some() {
-                n.add_action(Action::Focus);
-            }
-            if semantic.role == Role::ScrollView {
-                match semantic.scroll_axis.unwrap_or(ScrollAxis::Vertical) {
-                    ScrollAxis::Vertical => {
-                        n.add_action(Action::ScrollUp);
-                        n.add_action(Action::ScrollDown);
-                    }
-                    ScrollAxis::Horizontal => {
-                        n.add_action(Action::ScrollLeft);
-                        n.add_action(Action::ScrollRight);
-                    }
-                }
-            }
-            if matches!(
-                semantic.role,
-                Role::Slider | Role::ScrollBar | Role::Splitter
-            ) {
-                n.add_action(Action::Increment);
-                n.add_action(Action::Decrement);
-            }
-            if semantic.role == Role::ScrollBar {
-                n.set_orientation(match semantic.scroll_axis.unwrap_or(ScrollAxis::Vertical) {
-                    ScrollAxis::Horizontal => accesskit::Orientation::Horizontal,
-                    ScrollAxis::Vertical => accesskit::Orientation::Vertical,
-                });
-            }
-            n.set_bounds(bounds);
-            if text || matches!(semantic.role, Role::TextInput | Role::MultilineTextInput) {
-                // The node its text shows in, while it shows that text (a
-                // field composing shows other): its lines' geometry.
-                let shown_in = semantics
-                    .text_node(id)
-                    .or(text.then_some(id))
-                    .filter(|node| {
-                        scene.contains(*node)
-                            && match scene.kind(*node) {
-                                zgx::scene::NodeKind::Text { text, .. } => {
-                                    Some(&**text) == text_value
-                                }
-                                zgx::scene::NodeKind::RichText { .. } => text,
-                                _ => false,
-                            }
-                    });
-                let shown_box = shown_in.map(|node| scene.bounds(node));
-                let was = self.run_boxes.get(&id).copied();
-                let moved = was != shown_box;
-                let unchanged = self
-                    .ids
-                    .get(&id)
-                    .and_then(|native| self.cache.get(native))
-                    .is_some_and(|cached| {
-                        cached.role() == semantic_role(semantic)
-                            && cached.value() == text_value.filter(|_| !heading)
-                    })
-                    && self.blocks.contains(&id) == block
-                    && self.text_runs.get(&id).is_none_or(|ids| {
-                        ids.iter().all(|run| {
-                            self.cache.contains_key(run) && self.text_positions.contains_key(run)
-                        })
-                    });
-                let reusable = !moved && unchanged;
-                // Only moved, its box the same size (scrolled): its runs keep
-                // their shape, their boxes going with it, nothing shaped again.
-                let shifted = match (was, shown_box) {
-                    (Some(was), Some(now))
-                        if moved
-                            && unchanged
-                            && long.is_none()
-                            && was.width == now.width
-                            && was.height == now.height
-                            && self.text_runs.contains_key(&id) =>
-                    {
-                        Some((
-                            (now.x - was.x) as f64 * scale,
-                            (now.y - was.y) as f64 * scale,
-                            now,
-                        ))
-                    }
-                    _ => None,
-                };
-                if let Some((dx, dy, now)) = shifted {
-                    self.run_boxes.insert(id, now);
-                    for run in &self.text_runs[&id] {
-                        let Some(cached) = self.cache.get(run) else {
-                            continue;
-                        };
-                        let mut moved_run = cached.clone();
-                        if let Some(b) = moved_run.bounds() {
-                            moved_run.set_bounds(accesskit::Rect::new(
-                                b.x0 + dx,
-                                b.y0 + dy,
-                                b.x1 + dx,
-                                b.y1 + dy,
-                            ));
-                        }
-                        nodes.push((*run, moved_run));
-                    }
-                } else if let Some((long, lines)) = &long {
-                    self.blocks.remove(&id);
-                    self.long_runs(id, long, lines.clone(), &mut nodes);
-                } else if !reusable {
-                    if block {
-                        self.blocks.insert(id);
-                    } else {
-                        self.blocks.remove(&id);
-                    }
-                    match shown_box {
-                        Some(shown) => self.run_boxes.insert(id, shown),
-                        None => self.run_boxes.remove(&id),
-                    };
-                    #[cfg(test)]
-                    SHAPED.with(|shaped| shaped.set(shaped.get() + 1));
-                    let lines = shown_in.and_then(|node| scene.text_lines(node));
-                    if let Some(runs) =
-                        text_run_data_on(text_value.unwrap_or(""), block, lines.as_deref(), scale)
-                    {
-                        let ids = self.text_runs.entry(id).or_default();
-                        ids.truncate(runs.len());
-                        while ids.len() < runs.len() {
-                            self.next += 1;
-                            ids.push(AccessibleId(self.next));
-                        }
-                        // Whether each run's line goes on into the next.
-                        let joined: Vec<bool> = runs
-                            .iter()
-                            .map(|run| !run.wraps && !run.value.ends_with(['\n', '\r']))
-                            .collect();
-                        let count = runs.len();
-                        for (index, run) in runs.into_iter().enumerate() {
-                            let mut text = Node::new(accesskit::Role::TextRun);
-                            text.set_value(run.value);
-                            text.set_character_lengths(run.lengths);
-                            text.set_word_starts(run.words);
-                            if let Some(geometry) = run.geometry {
-                                text.set_bounds(geometry.bounds);
-                                text.set_character_positions(geometry.positions);
-                                text.set_character_widths(geometry.widths);
-                                text.set_text_direction(if geometry.rtl {
-                                    accesskit::TextDirection::RightToLeft
-                                } else {
-                                    accesskit::TextDirection::LeftToRight
-                                });
-                            }
-                            if index > 0 && joined[index - 1] {
-                                text.set_previous_on_line(ids[index - 1]);
-                            }
-                            if index + 1 < count && joined[index] {
-                                text.set_next_on_line(ids[index + 1]);
-                            }
-                            self.text_positions.insert(ids[index], (id, run.offsets));
-                            nodes.push((ids[index], text));
-                        }
-                    } else {
-                        self.text_runs.remove(&id);
-                    }
-                }
-                if let Some(ids) = self.text_runs.get(&id) {
-                    let selection_position =
-                        |byte: usize| run_position(ids, &self.text_positions, byte);
-                    if !text && let Some((anchor, focus)) = semantic.text_selection {
-                        n.set_text_selection(accesskit::TextSelection {
-                            anchor: selection_position(anchor),
-                            focus: selection_position(focus),
-                        });
-                    }
-                    if !text {
-                        n.add_action(Action::SetTextSelection);
-                    }
-                    native_children.extend(ids.iter().copied());
-                }
-            } else {
-                self.text_runs.remove(&id);
-                self.blocks.remove(&id);
-            }
-            if let Some(selection) = semantic.document_selection {
-                documents.push((nodes.len(), selection));
-            }
-            n.set_children(native_children);
-            nodes.push((native, n));
-            self.projection_revisions.insert(id, revision);
-        }
-        for (index, (anchor, focus)) in documents {
-            if let (Some(anchor), Some(focus)) = (
-                self.text_position(anchor.0, anchor.1),
-                self.text_position(focus.0, focus.1),
-            ) {
-                let node = &mut nodes[index].1;
-                node.set_text_selection(accesskit::TextSelection { anchor, focus });
-                node.add_action(Action::SetTextSelection);
-            }
-        }
-        let live: HashSet<_> = self
-            .ids
-            .values()
-            .copied()
-            .chain(self.text_runs.values().flatten().copied())
-            .collect();
-        self.text_positions.retain(|run, _| live.contains(run));
-        self.cache.retain(|id, _| live.contains(id));
-        nodes.retain(|(id, node)| {
-            if self.cache.get(id) == Some(node) {
-                false
-            } else {
-                self.cache.insert(*id, node.clone());
-                true
-=======
         let (holders, contents, frames, moving, riding) =
             scroll_holders(scene, &ordered, &visible, &parents);
         let nodes = ordered
@@ -3015,35 +1869,7 @@ fn scroll_holders(
         for at in std::iter::once(*id).chain(scene.ancestors(*id)) {
             if scene.is_scroll_content(at) && !found.insert(at) {
                 break;
->>>>>>> v0.4.1
             }
-<<<<<<< HEAD
-        });
-        self.scratch = scratch;
-        let mut tree = Tree::new(root);
-        tree.toolkit_name = Some("zgx".into());
-        tree.toolkit_version = Some(env!("CARGO_PKG_VERSION").into());
-        TreeUpdate {
-            nodes,
-            tree: Some(tree),
-            tree_id: TreeId::ROOT,
-            focus: focused
-                .and_then(|n| self.ids.get(&n).copied())
-                .unwrap_or(root),
-||||||| d919995ea
-        });
-        let mut tree = Tree::new(root);
-        tree.toolkit_name = Some("zgx".into());
-        tree.toolkit_version = Some(env!("CARGO_PKG_VERSION").into());
-        TreeUpdate {
-            nodes,
-            tree: Some(tree),
-            tree_id: TreeId::ROOT,
-            focus: focused
-                .and_then(|n| self.ids.get(&n).copied())
-                .unwrap_or(root),
-=======
->>>>>>> v0.4.1
         }
     }
     if found.is_empty() {
@@ -4074,25 +2900,16 @@ pub(crate) fn scroll_action(ui: &zgx::widgets::Ui, node: NodeId, action: Action)
 fn error_texts(
     scene: &Scene,
     semantics: &Semantics,
-    ordered: &[NodeId],
+    ordered: &[(NodeId, &SemanticNode)],
 ) -> HashMap<NodeId, NodeId> {
-<<<<<<< HEAD
-    let mut out = HashMap::new();
-    for (i, field) in ordered.iter().enumerate() {
-||||||| d919995ea
-    let mut out = HashMap::new();
-    for (i, (field, _)) in ordered.iter().enumerate() {
-=======
     let mut out = HashMap::default();
     for (i, (field, _)) in ordered.iter().enumerate() {
->>>>>>> v0.4.1
         let Some(error) = semantics.error(*field) else {
             continue;
         };
         let after = &ordered[i + 1..];
         let found = scene.ancestors(*field).take(3).find_map(|holder| {
-            after.iter().find_map(|id| {
-                let s = semantics.get(*id)?;
+            after.iter().find_map(|(id, s)| {
                 (s.role == Role::Label
                     && s.value.as_deref().unwrap_or(&s.label) == error
                     && scene.is_within(*id, holder))
