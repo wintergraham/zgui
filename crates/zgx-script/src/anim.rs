@@ -48,6 +48,21 @@ fn scalar(value: &Value) -> f32 {
     value.as_f64().unwrap_or(0.) as f32
 }
 
+/// Whether `next`, what a source gives now, moves `target`, which it becomes.
+/// Not a number, it keeps the target it had: a NaN is never reached (it
+/// equals nothing), and a frame would be asked for after every other for good.
+fn moves(next: f32, target: &Cell<f32>) -> bool {
+    !next.is_nan() && next != target.replace(next)
+}
+
+/// Whether there is no way to ease from `current` to `goal`: one of them has
+/// no end, or is no number. It lands there, with no frame between. (`start`:
+/// a tween's, if it is on its way. An ease that overshoots may pass f32's
+/// range and come back.)
+fn no_way(current: f32, goal: f32, start: Option<(Instant, f32, f32)>) -> bool {
+    !goal.is_finite() || !current.is_finite() && start.is_none_or(|(_, _, to)| to != goal)
+}
+
 /// `out` named for traces by where the script made `anim`.
 fn named(out: &Signal<f32>, anim: &Anim) {
     #[cfg(feature = "inspect")]
@@ -101,7 +116,7 @@ pub(crate) fn drive(
         let (target, notify) = (target.clone(), notify.clone());
         cx.runtime().effect(move || {
             let next = scalar(&source.get());
-            if next != target.replace(next) {
+            if moves(next, &target) {
                 notify.notify();
             }
         })
@@ -122,6 +137,10 @@ pub(crate) fn drive(
                 let goal = target.get();
                 let current = value.with_untracked(|v| *v);
                 if current == goal {
+                    break;
+                }
+                if no_way(current, goal, start) {
+                    value.set(goal);
                     break;
                 }
                 let frame = frames.next().await;
@@ -322,7 +341,7 @@ pub(crate) fn drive_from<S: Fn() -> f32 + 'static>(
         let (target, notify) = (target.clone(), notify.clone());
         cx.runtime().effect(move || {
             let next = source();
-            if next != target.replace(next) {
+            if moves(next, &target) {
                 notify.notify();
             }
         })
@@ -364,6 +383,10 @@ async fn ease_on(
             let goal = target.get();
             let Some(current) = read() else { return };
             if current == goal {
+                break;
+            }
+            if no_way(current, goal, start) {
+                write(goal);
                 break;
             }
             let frame = frames.next().await;
@@ -455,7 +478,7 @@ pub(crate) fn eased(
         runtime.untracked(|| {
             runtime.effect(move || {
                 let next = source();
-                if next != target.replace(next) {
+                if moves(next, &target) {
                     notify.notify();
                 }
             })
@@ -499,7 +522,7 @@ fn followed<S: Fn() -> f32 + 'static>(cx: &mut Context, source: Option<S>) -> Si
     let value = out.clone();
     let effect = cx.runtime().effect(move || {
         let next = source();
-        if value.with_untracked(|v| *v) != next {
+        if !next.is_nan() && value.with_untracked(|v| *v) != next {
             value.set(next);
         }
     });

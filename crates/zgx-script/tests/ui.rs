@@ -6066,6 +6066,47 @@ fn a_spring_or_tween_between_far_values_settles() {
     }
 }
 
+/// A target that isn't a number, or has no end, is not eased to: it would
+/// never be reached, and every frame asked for would step towards it. The
+/// next one that is a number is.
+#[test]
+fn a_spring_or_tween_to_a_target_not_finite_ends() {
+    let num = zgx_script::Value::Num;
+    for curve in ["spring", "tween"] {
+        for target in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut h = Harness::inline(&format!(
+                r#"local x = ui.state("x", 0.2)
+                return ui.div {{ id = "dot", w = 20, h = 20, opacity = ui.{curve}(x) }}"#
+            ));
+            for from in [0.2, target] {
+                h.host.set_state("x", num(from)).unwrap();
+                h.settle();
+                h.frames(600);
+                assert!(!h.clock.wants_frame(), "{curve} from {from} rests");
+                // The same again: still nothing to ease to.
+                h.host.set_state("x", num(target)).unwrap();
+                h.settle();
+                h.frames(2);
+                assert!(!h.clock.wants_frame(), "{curve} to {target} ends");
+            }
+            // On its way somewhere, it ends too.
+            h.host.set_state("x", num(0.9)).unwrap();
+            h.settle();
+            h.frames(3);
+            h.host.set_state("x", num(target)).unwrap();
+            h.settle();
+            h.frames(600);
+            assert!(!h.clock.wants_frame(), "{curve} turned to {target} ends");
+
+            h.host.set_state("x", num(0.5)).unwrap();
+            h.settle();
+            h.frames(600);
+            assert!(!h.clock.wants_frame(), "{curve} settles after {target}");
+            assert_eq!(h.opacity("dot"), 0.5, "{curve} after {target}");
+        }
+    }
+}
+
 /// A rail in a card built before it is first opened: what is in its scroll
 /// view changes while nothing of it is displayed. Its boxes are given no
 /// size then (one was as wide as a number goes), so a highlight placed by
