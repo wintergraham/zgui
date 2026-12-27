@@ -601,20 +601,11 @@ fn image_cache_reclaims_removed_nodes_and_leaves_out_oversized_allocations() {
     assert_eq!(gpu.debug_cache_stats().image_bytes, 0);
     scene.set_effects(hidden, Effects::default());
     let d = scene.flush().damage;
-<<<<<<< HEAD
-    // Shown, it draws: one image never fails the frame.
-    assert_eq!(gpu.render(&scene, &d).unwrap().images_dropped, 0);
-||||||| d919995ea
-    let error = gpu.render(&scene, &d).unwrap_err();
-    assert!(error.0.contains("64 MiB"));
-    assert_eq!(gpu.debug_cache_stats().image_bytes, 0);
-=======
     gpu.render(&scene, &d).unwrap();
     // Shown in 8 by 8: held at 8 by 9 (its halving at least that), not
     // 4096 by 4097.
     assert!(gpu.take_issues().is_empty());
     assert_eq!(gpu.debug_cache_stats().image_bytes, 8 * 9 * 4);
->>>>>>> v0.4.1
 }
 
 #[test]
@@ -782,40 +773,7 @@ fn isolated_overflow_and_fractional_translation_reuse_content() {
 }
 
 #[test]
-<<<<<<< HEAD
-fn layer_over_the_texture_budget_renders_coarser_or_fails_and_recovers() {
-    let _gpu_fixture = gpu_fixture();
-    let mut gpu = GpuRenderer::new(8, 8).unwrap();
-    let mut scene = Scene::new(8., 8.);
-    scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
-    // About 36 MiB each: one fits the budget, two don't.
-    let huge = || Style {
-        flex_shrink: 0.,
-        ..fixed(3000., 3000.)
-    };
-    let first = scene.append(scene.root(), NodeKind::Container(Layout::Overlay), huge());
-    let second = scene.append(scene.root(), NodeKind::Container(Layout::Overlay), huge());
-    scene.set_isolated(first, true);
-    scene.set_isolated(second, true);
-    let d = scene.flush().damage;
-    assert!(gpu.render(&scene, &d).unwrap_err().0.contains("64 MiB"));
-    assert!(gpu.debug_cache_stats().layer_bytes < 64 * 1024 * 1024);
-    scene.remove(second);
-    scene.flush();
-    // As the app does after a failed frame: the whole window.
-    gpu.render(&scene, &[scene.bounds(scene.root())]).unwrap();
-    assert!(gpu.readback().unwrap().iter().all(|p| *p == 0));
-}
-
-/// One layer over the budget alone renders coarser, as one longer than a
-/// texture does, instead of failing every frame.
-#[test]
-fn layer_over_the_budget_alone_renders_coarser() {
-||||||| d919995ea
-fn layer_texture_budget_fails_before_allocation_and_recovers_after_removal() {
-=======
 fn layer_texture_budget_rasterizes_coarser_and_recovers_after_removal() {
->>>>>>> v0.4.1
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
     let mut scene = Scene::new(8., 8.);
@@ -830,13 +788,18 @@ fn layer_texture_budget_rasterizes_coarser_and_recovers_after_removal() {
     scene.set_isolated(huge, true);
     let d = scene.flush().damage;
     gpu.render(&scene, &d).unwrap();
-<<<<<<< HEAD
+    assert_eq!(gpu.take_issues(), Vec::<String>::new());
     let stats = gpu.debug_cache_stats();
+    assert_eq!(stats.layers_coarser, 1);
     assert_eq!(stats.layer_textures, 1);
-    assert!(stats.layer_bytes <= 64 * 1024 * 1024);
+    assert!(stats.layer_bytes > 0 && stats.layer_bytes <= 64 * 1024 * 1024);
     // (Inside its edge, which its coarser texels soften.)
     let at = (4 * 8 + 4) * 4;
     assert_eq!(gpu.readback().unwrap()[at..at + 4], [255, 0, 0, 255]);
+    scene.remove(huge);
+    let d = scene.flush().damage;
+    gpu.render(&scene, &d).unwrap();
+    assert_eq!(gpu.debug_cache_stats().layer_textures, 0);
 }
 
 /// A layer whose texel border and grid alignment take it a texel past the
@@ -904,17 +867,6 @@ fn layer_too_large_at_any_scale_draws_nothing_and_the_rest_draws() {
         },
     );
     scene.set_isolated(endless, true);
-||||||| d919995ea
-    assert!(gpu.render(&scene, &d).unwrap_err().0.contains("64 MiB"));
-    assert_eq!(gpu.debug_cache_stats().layer_bytes, 0);
-    scene.remove(huge);
-=======
-    assert_eq!(gpu.take_issues(), Vec::<String>::new());
-    assert_eq!(gpu.debug_cache_stats().layers_coarser, 1);
-    let bytes = gpu.debug_cache_stats().layer_bytes;
-    assert!(bytes > 0 && bytes <= 64 * 1024 * 1024, "{bytes}");
-    scene.remove(huge);
->>>>>>> v0.4.1
     let d = scene.flush().damage;
     gpu.render(&scene, &d).unwrap();
     assert_eq!(gpu.debug_cache_stats().layer_textures, 0);
@@ -955,7 +907,6 @@ fn layers_over_the_budget_together_still_draw() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn layer_longer_than_a_texture_renders_coarser() {
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
@@ -974,12 +925,7 @@ fn layer_longer_than_a_texture_renders_coarser() {
 }
 
 #[test]
-fn image_count_budget_drops_one_image_and_recovers_after_removal() {
-||||||| d919995ea
-fn image_count_budget_fails_the_frame_and_recovers_after_removal() {
-=======
 fn image_count_budget_leaves_images_out_and_recovers_after_removal() {
->>>>>>> v0.4.1
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
     // A budget of 64 does what 16,384 does (the next test holds that many).
@@ -1001,15 +947,8 @@ fn image_count_budget_leaves_images_out_and_recovers_after_removal() {
         })
         .collect();
     let d = scene.flush().damage;
-<<<<<<< HEAD
-    // The image past the count is left out; the frame draws the rest.
-    assert_eq!(gpu.render(&scene, &d).unwrap().images_dropped, 1);
-||||||| d919995ea
-    assert!(gpu.render(&scene, &d).unwrap_err().0.contains("16384"));
-=======
     gpu.render(&scene, &d).unwrap();
     assert!(gpu.take_issues()[0].contains("16,384"));
->>>>>>> v0.4.1
     scene.remove(images[0]);
     let d = scene.flush().damage;
     gpu.render(&scene, &d).unwrap();
@@ -1059,7 +998,7 @@ fn image_count_budget_lets_images_not_drawn_go_first() {
 }
 
 #[test]
-fn images_over_the_byte_budget_drop_only_the_image() {
+fn images_past_the_byte_budget_together_draw_at_the_size_they_show() {
     let _gpu_fixture = gpu_fixture();
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
     let mut scene = Scene::new(8., 8.);
@@ -1074,19 +1013,22 @@ fn images_over_the_byte_budget_drop_only_the_image() {
             zgx::image::ImageData::new(4096, 4096, pixels).unwrap(),
         ))
     };
-    // 64 MiB each: two fit the budget, three don't.
+    // 64 MiB each at their own size, which three once left one out over: held
+    // at the size they show, all three draw and nothing is said.
     let (_first, _second, third) = (
         scene.append(stack, large(), fixed(8., 8.)),
         scene.append(stack, large(), fixed(8., 8.)),
         scene.append(stack, large(), fixed(8., 8.)),
     );
     let d = scene.flush().damage;
-    // The third is left out of the frame, which draws the other two.
-    assert_eq!(gpu.render(&scene, &d).unwrap().images_dropped, 1);
+    gpu.render(&scene, &d).unwrap();
+    assert_eq!(gpu.take_issues(), Vec::<String>::new());
+    assert_eq!(gpu.debug_cache_stats().image_textures, 3);
+    assert!(gpu.debug_cache_stats().image_bytes < 1024 * 1024);
     assert_eq!(gpu.readback().unwrap()[..4], [255, 0, 0, 255]);
     scene.remove(third);
     let d = scene.flush().damage;
-    assert_eq!(gpu.render(&scene, &d).unwrap().images_dropped, 0);
+    gpu.render(&scene, &d).unwrap();
     assert_eq!(gpu.readback().unwrap()[..4], [255, 0, 0, 255]);
 }
 
@@ -1100,14 +1042,19 @@ fn an_image_past_the_texture_size_draws_downscaled() {
     for (width, height) in [(20_000u32, 400u32), (400, 20_000)] {
         let mut gpu = GpuRenderer::new(40, 40).unwrap();
         let limit = gpu.context().max_texture_dimension();
-        assert!(width.max(height) > limit, "the test needs an image past {limit}");
+        assert!(
+            width.max(height) > limit,
+            "the test needs an image past {limit}"
+        );
         let mut scene = Scene::new(40., 40.);
         scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
         // Red, its last column or row of pixels blue: the far end draws too.
         let mut pixels = [255, 0, 0, 255].repeat((width * height) as usize);
         for y in 0..height {
             for x in 0..width {
-                if (width > height && x >= width - width / 10) || (height > width && y >= height - height / 10) {
+                if (width > height && x >= width - width / 10)
+                    || (height > width && y >= height - height / 10)
+                {
                     let at = ((y * width + x) * 4) as usize;
                     pixels[at..at + 4].copy_from_slice(&[0, 0, 255, 255]);
                 }
@@ -1120,9 +1067,8 @@ fn an_image_past_the_texture_size_draws_downscaled() {
             fixed(40., 40.),
         );
         let d = scene.flush().damage;
-        let stats = gpu.render(&scene, &d).unwrap();
-        assert_eq!(stats.images_dropped, 0);
-        assert_eq!(gpu.debug_cache_stats().images_fitted, 1);
+        gpu.render(&scene, &d).unwrap();
+        assert_eq!(gpu.take_issues(), Vec::<String>::new());
         assert_eq!(gpu.debug_cache_stats().image_textures, 1);
         // Contain-fitted in the 40 by 40 box: the near end red, the far end blue.
         let shown = gpu.readback().unwrap();
@@ -1145,13 +1091,23 @@ fn an_image_larger_than_its_share_of_the_budget_draws_downscaled() {
     let mut gpu = GpuRenderer::new(8, 8).unwrap();
     let side = 8000u32;
     let mut scene = Scene::new(8., 8.);
-    let image = zgx::image::ImageData::new(side, side, [0, 255, 0, 255].repeat((side * side) as usize)).unwrap();
-    scene.append(scene.root(), NodeKind::Image(std::sync::Arc::new(image)), fixed(8., 8.));
+    let image =
+        zgx::image::ImageData::new(side, side, [0, 255, 0, 255].repeat((side * side) as usize))
+            .unwrap();
+    scene.append(
+        scene.root(),
+        NodeKind::Image(std::sync::Arc::new(image)),
+        fixed(8., 8.),
+    );
     let d = scene.flush().damage;
-    assert_eq!(gpu.render(&scene, &d).unwrap().images_dropped, 0);
+    gpu.render(&scene, &d).unwrap();
+    assert_eq!(gpu.take_issues(), Vec::<String>::new());
     let stats = gpu.debug_cache_stats();
-    assert_eq!(stats.images_fitted, 1);
-    assert!(stats.image_bytes <= 80 * 1024 * 1024 + 1024 * 1024, "{}", stats.image_bytes);
+    assert!(
+        stats.image_bytes <= 80 * 1024 * 1024 + 1024 * 1024,
+        "{}",
+        stats.image_bytes
+    );
     assert_eq!(gpu.readback().unwrap()[..4], [0, 255, 0, 255]);
 }
 
@@ -4730,37 +4686,18 @@ fn clean_blur_streaming_uses_one_pass_including_isolated_layer_accounting() {
         scene.set_transform(text, Transform { x: 130., y: 120. });
         let damage = scene.flush().damage;
         let initial = gpu.render(&scene, &damage).unwrap();
-        // radius 2 at scale 1 runs at factor 1, skipping the reduce pass (across + down).
-        assert_eq!(initial.blur_passes, 2);
+        assert_eq!(initial.blur_passes, 3);
         assert!(initial.render_passes > initial.blur_passes);
         for n in 1..5 {
             scene.set_kind(text, text_kind(n));
             let damage = scene.flush().damage;
             let stats = gpu.render(&scene, &damage).unwrap();
             if isolated {
-<<<<<<< HEAD
-                // Repainted isolated layers currently redraw their whole target.
-                assert_eq!(stats.layer_repaints, 1);
-                assert_eq!(
-                    stats.blur_passes, 2,
-                    "nested passes reach caller statistics"
-                );
-                assert!(stats.render_passes > stats.blur_passes + 1);
-||||||| d919995ea
-                // Repainted isolated layers currently redraw their whole target.
-                assert_eq!(stats.layer_repaints, 1);
-                assert_eq!(
-                    stats.blur_passes, 3,
-                    "nested passes reach caller statistics"
-                );
-                assert!(stats.render_passes > stats.blur_passes + 1);
-=======
                 // The layer repaints where the text changed alone: the blur,
                 // away from it, draws nothing again (`layer_partial_repaints`).
                 assert_eq!((stats.layer_repaints, stats.layer_partial_repaints), (1, 1));
                 assert_eq!(stats.blur_passes, 0);
                 assert_eq!(stats.render_passes, 2, "the layer's and the window's");
->>>>>>> v0.4.1
             } else {
                 assert_eq!(stats.blur_passes, 0);
                 assert_eq!(stats.render_passes, 1);
@@ -5303,11 +5240,10 @@ fn damaged_blur_batches_surrounding_draws_instead_of_one_pass_each() {
         );
         let d = s.flush().damage;
         let stats = gpu.render(&s, &d).unwrap();
-        let expected_blur_passes = if radius < 3. { 2 } else { 3 };
-        assert_eq!(stats.blur_passes, expected_blur_passes);
-        // Clear+draws, the blur passes, then the blur drawn back and the rest.
+        assert_eq!(stats.blur_passes, 3);
+        // Clear+draws, the three blur passes, then the blur drawn back and the rest.
         assert!(
-            stats.render_passes <= expected_blur_passes + 2,
+            stats.render_passes <= 5,
             "{} render passes for one filter",
             stats.render_passes
         );
@@ -5823,7 +5759,6 @@ fn fractional_scrolls_on_the_pixel_grid_copy_and_match_a_fresh_render() {
     assert_eq!(copies, expected);
 }
 
-<<<<<<< HEAD
 /// Content of a scroll view that moves on its own as the view scrolls: a
 /// header held still against the scroll (translated by the offset) over a
 /// backdrop held with it, a list of small marks rising at a different rate
@@ -5966,8 +5901,9 @@ fn scroll_content_moving_on_its_own_matches_a_full_repaint() {
         }
         // Plain moves: the scene still offers them as copies.
         assert!(moved > 0, "{marks} marks a row");
-||||||| d919995ea
-=======
+    }
+}
+
 /// A list whose view sits between device pixels (a zoomed window lays one out
 /// there) copies the whole pixels inside it and repaints its part-pixel
 /// edges: each frame matches a fresh render.
@@ -6196,7 +6132,6 @@ fn rounded_panel_scrolled_down_and_up_matches_a_fresh_render() {
             gpu.readback().unwrap() == fresh.readback().unwrap(),
             "scroll {scroll_to}: differs from a fresh render"
         );
->>>>>>> v0.4.1
     }
 }
 

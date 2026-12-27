@@ -1,20 +1,10 @@
 //! Windows: the shared device is on the adapter DXGI ranks first for low
 //! power, the one wgpu would rank first, found without opening a device on
-<<<<<<< HEAD
 //! the others; a GPU always before software (WARP). Unless no display hangs
 //! off that GPU and one does off DXGI's first for high performance (a
 //! desktop's processor graphics beside the card its monitors are on): then
 //! that one. With the repository's wgpu-hal, which exposes it
 //! (`zgx_wgpu_hal_patched`, see build.rs).
-#![cfg(all(windows, zgx_wgpu_hal_patched))]
-||||||| d919995ea
-//! the others; a GPU always before software (WARP). With the repository's
-//! wgpu-hal, which exposes it (`zgx_wgpu_hal_patched`, see build.rs).
-#![cfg(all(windows, zgx_wgpu_hal_patched))]
-=======
-//! the others; a GPU always before software (WARP). With the repository's
-//! wgpu-hal, which exposes it (`zgx_wgpu_hal_patched`, see build.rs).
->>>>>>> v0.4.1
 use windows::Win32::Graphics::Dxgi::*;
 
 /// DXGI's first adapter for `preference`, a GPU before software: its name,
@@ -72,7 +62,15 @@ fn the_device_is_on_dxgis_first_gpu_for_low_power_that_drives_a_display() {
     if info.backend != wgpu::Backend::Dx12 || forced() {
         return;
     }
-    assert_on(&info, first(DXGI_GPU_PREFERENCE_MINIMUM_POWER));
+    let low = first(DXGI_GPU_PREFERENCE_MINIMUM_POWER);
+    let high = first(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE);
+    let other = (low.1, low.2) != (high.1, high.2) || low.0 != high.0;
+    let expected = if other && !low.3 && !low.4 && high.4 {
+        high
+    } else {
+        low
+    };
+    assert_on(&info, expected);
 }
 
 /// `WGPU_FORCE_FALLBACK_ADAPTER=1` puts the device on WARP even beside a
@@ -82,7 +80,7 @@ fn the_device_is_on_dxgis_first_gpu_for_low_power_that_drives_a_display() {
 fn a_forced_fallback_takes_warp() {
     if !forced() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_forced_fallback_takes_warp"])
+            .args(["--exact", "adapter::a_forced_fallback_takes_warp"])
             .env("WGPU_FORCE_FALLBACK_ADAPTER", "1")
             .status()
             .unwrap();
@@ -93,22 +91,8 @@ fn a_forced_fallback_takes_warp() {
     if info.backend != wgpu::Backend::Dx12 {
         return;
     }
-<<<<<<< HEAD
-    let low = first(DXGI_GPU_PREFERENCE_MINIMUM_POWER);
-    let high = first(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE);
-    let other = (low.1, low.2) != (high.1, high.2) || low.0 != high.0;
-    let expected = if other && !low.3 && !low.4 && high.4 {
-        high
-    } else {
-        low
-    };
-    assert_on(&info, expected);
-||||||| d919995ea
-    assert_on(&info, first(DXGI_GPU_PREFERENCE_MINIMUM_POWER));
-=======
     assert_eq!(info.device_type, wgpu::DeviceType::Cpu, "{info:?}");
     assert_eq!(info.vendor, 0x1414, "{info:?}");
->>>>>>> v0.4.1
 }
 
 #[test]
