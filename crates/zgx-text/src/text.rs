@@ -4976,12 +4976,7 @@ impl RichDecoration {
         } else {
             run.and_then(|run| run.underline)
         };
-        // `Decoration::dashed` is `LineStyle::Dashed` by its older name.
-        line.map(|line| match line.is_dashed() {
-            true => zgx::rich_text::LineStyle::Dashed,
-            false => line.line_style(),
-        })
-        .unwrap_or_default()
+        line.map(|line| line.line_style()).unwrap_or_default()
     }
     /// This decoration's colour under `rich`, which has the same shape.
     pub fn color_in(&self, rich: &zgx::rich_text::RichText) -> zgx::scene::Color {
