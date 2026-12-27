@@ -3226,7 +3226,9 @@ fn place_caret(
 /// are placed from this layout), so the scene doesn't resolve it for them.
 /// A normal line is the scene's at its pixel scale (`LineHeight::normal_at`),
 /// as its text node's is: the caret and the line's centre in a field are
-/// placed from this layout.
+/// placed from this layout. On macOS it is shaped at the scene's scale too,
+/// whatever its line, as its text node is (`FontStyle::device_scale`): an
+/// emoji's advance and a fallback face's depend on it.
 fn editor_font<'a>(
     scene: &Scene,
     node: NodeId,
@@ -3235,20 +3237,24 @@ fn editor_font<'a>(
     use crate::text_layout::TextAlign;
     let rtl = || scene.contains(node) && scene.direction(node) == crate::scene::Direction::Rtl;
     let scale = scene.pixel_scale();
+    #[cfg(target_os = "macos")]
+    let rescaled = font.device_scale != crate::text_layout::DeviceScale::of(scale);
+    #[cfg(not(target_os = "macos"))]
+    let rescaled = false;
     let align = match font.align {
         TextAlign::Start if rtl() => TextAlign::Right,
         TextAlign::End if rtl() => TextAlign::Left,
         TextAlign::End => TextAlign::Right,
         // A normal line at 1x (or no scale) is the font's own.
-        _ if !(font.line_height.is_normal() && scale > 0. && scale != 1.) => {
+        _ if !rescaled && !(font.line_height.is_normal() && scale > 0. && scale != 1.) => {
             return std::borrow::Cow::Borrowed(font);
         }
         align => align,
     };
     std::borrow::Cow::Owned(editor_font_as(font, align, scale))
 }
-/// `font` aligned to `align`, a normal line at `scale` (`editor_font`): out
-/// of line, as most editors' fonts are their own.
+/// `font` aligned to `align`, at `scale` (`editor_font`): out of line, as at
+/// 1x most editors' fonts are their own.
 #[cold]
 #[inline(never)]
 fn editor_font_as(font: &FontStyle, align: crate::text_layout::TextAlign, scale: f32) -> FontStyle {
@@ -3259,6 +3265,8 @@ fn editor_font_as(font: &FontStyle, align: crate::text_layout::TextAlign, scale:
         } else {
             font.line_height
         },
+        #[cfg(target_os = "macos")]
+        device_scale: crate::text_layout::DeviceScale::of(scale),
         ..font.clone()
     }
 }
