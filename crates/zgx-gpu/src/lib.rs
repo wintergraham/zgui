@@ -10153,6 +10153,13 @@ impl GpuRenderer {
             && start.is_none()
             && self.plane.is_none()
             && !self.in_layer;
+        // (Switched off, to compare: no frame repainting under a filter that
+        // shows is kept or patched, as before frames under one were.)
+        let glass_off = keep_backdrop
+            && !zgx::switches::KEPT_GLASS.on()
+            && !self.fresh
+            && touches_glass(scene, damage, viewport, self.scale);
+        let keep_backdrop = keep_backdrop && !glass_off;
         let merged = (!self.fresh && (!has_backdrop || keep_backdrop)).then(|| {
             if keep_backdrop {
                 blur_damage(damage, &scene.backdrop_filters(), viewport, self.scale)
@@ -10164,7 +10171,7 @@ impl GpuRenderer {
         // instances patched in place, the rest drawn as they were.
         // Drawn whole anyway (a resize, another plane), the frame is kept
         // anew: the one kept before isn't what was drawn last.
-        if self.fresh {
+        if self.fresh || glass_off || !zgx::switches::KEPT_FRAMES.on() {
             self.kept = None;
         }
         let unpatched = self.kept.as_ref().is_some_and(|kept| !kept.patched);
@@ -10230,6 +10237,7 @@ impl GpuRenderer {
         let mut keep = !maintained
             && !blocked
             && !self.never_keep
+            && zgx::switches::KEPT_FRAMES.on()
             && !loops_baked
             && start.is_none()
             && !self.in_layer
@@ -10248,6 +10256,35 @@ impl GpuRenderer {
                             && d.x + d.width >= viewport.width
                             && d.y + d.height >= viewport.height
                     }));
+        if keep {
+            zgx::profile::note(|| {
+                let why: String = if self.fresh {
+                    "nothing drawn before is left (first frame, resize, a target made anew)".into()
+                } else if was_patched {
+                    "the frame before had a kept one, lost now".into()
+                } else if patchable >= KEEP_AGAIN {
+                    format!("{patchable} frames in a row would have patched a kept one")
+                } else {
+                    "all of it is damaged".into()
+                };
+                // (Read only where the frame read them itself: asking keeps the
+                // scene recording them.)
+                let repaints = match !self.fresh && (was_patched || patchable > 0) {
+                    true => describe_repaints(scene),
+                    false => "repaints not read".into(),
+                };
+                format!(
+                    "drawn whole to be kept: {why}; {}; {repaints}",
+                    match &merged {
+                        Some(regions) => format!(
+                            "{}% of the window needed drawing",
+                            share_of(regions, viewport)
+                        ),
+                        None => "no damage worked out".into(),
+                    }
+                )
+            });
+        }
         let mut inherited = Vec::new();
         scene.take_painted_fades();
         // A first glass frame with edge fades may need whole bands. Its
@@ -10311,6 +10348,9 @@ impl GpuRenderer {
         }
         let stacked = banding && keep && self.needs_bands(scene, &items, &[viewport], viewport);
         if stacked {
+            zgx::profile::note(|| {
+                "drawn whole and not kept: a fade's band holds items that stack".into()
+            });
             self.bands_seen = true;
         }
         // Around native views, only this plane's paint (planes.rs).
@@ -10406,6 +10446,21 @@ impl GpuRenderer {
             && items
                 .iter()
                 .all(|item| !item.isolated && !changes_unmarked(item.kind));
+        if wanted && !keep {
+            zgx::profile::note(|| {
+                let layered = items
+                    .iter()
+                    .find(|item| item.isolated || changes_unmarked(item.kind));
+                match layered {
+                    Some(item) => format!(
+                        "drawn whole and not kept: @{} ({}) draws in a layer of its own, or changes unmarked",
+                        item.id.number(),
+                        zgx::inspect::kind_name(scene, item.id)
+                    ),
+                    None => "drawn whole and not kept: effects to draw, or planes".into(),
+                }
+            });
+        }
         // Walked whole to be kept, and not kept for items in layers of
         // their own: frames after walk only their damage until one of them
         // goes or changes how it composites (a window scrolling over a
@@ -12446,6 +12501,13 @@ impl GpuRenderer {
                 )
             })
         {
+            zgx::profile::note(|| {
+                format!(
+                    "drawn whole and not kept: {} quads, {} polyline points, or a shader's draw",
+                    self.frame_quads.len(),
+                    self.frame_points.len()
+                )
+            });
             self.item_ranges = ranges;
             let mut drawn = self.render_flat::<FRAME>(scene, Vec::new(), damage, merged, false)?;
             drawn.add_made(&made);
@@ -12539,6 +12601,9 @@ impl GpuRenderer {
             || kept.fade_revision != scene.fade_revision()
             || self.atlas_filling()
         {
+            if zgx::profile::tracing() {
+                self.note_outdated(scene, &kept, viewport);
+            }
             return Ok(self.recycle_kept(*kept));
         }
         // (What this frame's patches write counts as one version of it.)
@@ -12701,6 +12766,45 @@ impl GpuRenderer {
             })
         {
             (self.box_quads, self.box_draws) = (box_quads, box_draws);
+            zgx::profile::note(|| {
+                let node = |id: NodeId| {
+                    format!("@{} ({})", id.number(), zgx::inspect::kind_name(scene, id))
+                };
+                let gone = leaving.iter().filter(|&&place| !spliced(place)).count();
+                let new = entering.iter().find(|&&id| {
+                    !splices
+                        .iter()
+                        .any(|&(_, _, root)| scene.is_within(id, root))
+                });
+                let mut why = Vec::new();
+                if let Some(&(first, end, root)) =
+                    splices.iter().max_by_key(|&&(first, end, _)| end - first)
+                {
+                    why.push(format!(
+                        "{} subtrees repaint, {walked} of its {} items, {}% of the window drawn (largest {}, {} items){}",
+                        splices.len(),
+                        kept.items.len(),
+                        share_of(regions, viewport),
+                        node(root),
+                        end - first,
+                        if splices_pay { "" } else { ": not worth splicing" }
+                    ));
+                }
+                if let Some(&id) = new {
+                    why.push(format!(
+                        "{} came into view outside them, of {} new",
+                        node(id),
+                        entering.len()
+                    ));
+                }
+                if self.divided() || self.plane_offset().is_some() {
+                    why.push("drawn on planes".into());
+                }
+                if gone > 0 {
+                    why.push(format!("{gone} items gone outside them"));
+                }
+                format!("the kept frame was lost: {}", why.join("; "))
+            });
             return Ok(self.recycle_kept(*kept));
         }
         if !splices.is_empty() {
@@ -12814,6 +12918,12 @@ impl GpuRenderer {
             // Drawn as usual, reporting what was made.
             stats.patched_items = 0;
             self.patch_stats = stats;
+            zgx::profile::note(|| {
+                format!(
+                    "the kept frame was lost: what changed no longer fits it \
+                     (boxes fit: {boxes_fit}, overgrown: {overflowed})"
+                )
+            });
             return Ok(self.recycle_kept(*kept));
         }
         // (A subtree's quads lie together only until a text moves: kept
@@ -12821,6 +12931,9 @@ impl GpuRenderer {
         if !splices.is_empty() && kept.quads.len() as u32 != kept.ordered {
             stats.patched_items = 0;
             self.patch_stats = stats;
+            zgx::profile::note(|| {
+                "the kept frame was lost: a text of it moved, before a splice".into()
+            });
             return Ok(self.recycle_kept(*kept));
         }
         if !splices.is_empty() {
@@ -12829,6 +12942,9 @@ impl GpuRenderer {
                     if kept_overgrown(kept.quads.len(), kept.wasted) {
                         stats.patched_items = 0;
                         self.patch_stats = stats;
+                        zgx::profile::note(|| {
+                            "the kept frame was lost: overgrown by a splice".into()
+                        });
                         return Ok(self.recycle_kept(*kept));
                     }
                     kept.ordered = kept.quads.len() as u32;
@@ -12838,6 +12954,9 @@ impl GpuRenderer {
                 None => {
                     stats.patched_items = 0;
                     self.patch_stats = stats;
+                    zgx::profile::note(|| {
+                        "the kept frame was lost: a subtree couldn't be spliced".into()
+                    });
                     return Ok(self.recycle_kept(*kept));
                 }
             }
@@ -12885,10 +13004,53 @@ impl GpuRenderer {
             kept.draws.truncate(draws);
         }
         let mut drawn = drawn?;
+        zgx::profile::note(|| {
+            format!(
+                "drew the kept frame: {} items patched, {} subtrees walked again ({walked} of {} items)",
+                stats.patched_items,
+                splices.len(),
+                kept.items.len()
+            )
+        });
         drawn.patched_items = stats.patched_items;
         drawn.add_made(&stats);
         self.kept = Some(kept);
         Ok(Some(drawn))
+    }
+    /// Why `kept` isn't this frame's to patch, noted while devtools trace
+    /// (`render_kept`'s first refusal).
+    #[cold]
+    #[inline(never)]
+    fn note_outdated(&self, scene: &Scene, kept: &Kept, viewport: Rect) {
+        zgx::profile::note(|| {
+            let covered = scene.repaints().0;
+            let unread = *covered.start() != kept.flushes + 1;
+            let why: Vec<&str> = [
+                (unread, "a flush went by it unread"),
+                (kept.identity != scene.identity(), "another scene"),
+                (
+                    kept.atlas_epoch != self.atlas_epoch,
+                    "the glyph atlas was recycled",
+                ),
+                (
+                    kept.viewport != viewport || kept.scale != self.scale,
+                    "another size",
+                ),
+                (kept.background != self.background, "another background"),
+                (kept.plane != self.plane, "another plane"),
+                (self.in_layer, "a layer's own frame"),
+                (!self.effect_jobs.is_empty(), "effects to draw"),
+                (
+                    kept.fade_revision != scene.fade_revision(),
+                    "an edge fade's reach changed",
+                ),
+                (self.atlas_filling(), "the glyph atlas is filling up"),
+            ]
+            .into_iter()
+            .filter_map(|(here, what)| here.then_some(what))
+            .collect();
+            format!("the kept frame was lost: {}", why.join(", "))
+        });
     }
     /// A kept frame given up: its quads' room goes back to the frame's,
     /// which keeping had taken (the next frame would grow it again from
@@ -15371,6 +15533,22 @@ impl GpuRenderer {
             stats.damaged_pixels += u64::from(*w) * u64::from(*h);
         }
         if !self.in_layer {
+            zgx::profile::note(|| {
+                let largest = regions
+                    .iter()
+                    .map(|(region, _)| *region)
+                    .max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)));
+                let largest = largest.unwrap_or_default();
+                format!(
+                    "drew {}% of the window in {} regions, the largest {:.0}x{:.0} at {:.0},{:.0}",
+                    share_of(&damage, viewport),
+                    regions.len(),
+                    largest.width,
+                    largest.height,
+                    largest.x,
+                    largest.y
+                )
+            });
             stats.regions = regions.len();
             if let Some(kept) = &mut self.debug_regions {
                 kept.clear();
@@ -27393,6 +27571,53 @@ fn scissor(r: Rect, scale: f32, width: u32, height: u32) -> Option<(u32, u32, u3
     let right = ((r.x + r.width) * scale).ceil().min(width as f32) as u32;
     let bottom = ((r.y + r.height) * scale).ceil().min(height as f32) as u32;
     (right > x && bottom > y).then(|| (x, y, right - x, bottom - y))
+}
+/// How much of `viewport` `regions` cover, in whole percent, for a note.
+#[cold]
+fn share_of(regions: &[Rect], viewport: Rect) -> u32 {
+    let covered: f32 = regions.iter().map(|r| r.width * r.height).sum();
+    (100. * covered / (viewport.width * viewport.height).max(1.)).round() as u32
+}
+/// What the scene's last flushes repainted, for a note: how many nodes, and
+/// the first few that aren't leaves, or composite otherwise.
+#[cold]
+fn describe_repaints(scene: &Scene) -> String {
+    let (_, repaints) = scene.repaints();
+    let gone = repaints
+        .iter()
+        .filter(|(id, _)| !scene.contains(*id))
+        .count();
+    let more: Vec<String> = repaints
+        .iter()
+        .filter(|&&(id, flags)| {
+            scene.contains(id)
+                && (flags & zgx::scene::repaint::COMPOSITE != 0 || !scene.children(id).is_empty())
+        })
+        .map(|&(id, flags)| {
+            format!(
+                "@{} ({}, flags {flags})",
+                id.number(),
+                zgx::inspect::kind_name(scene, id)
+            )
+        })
+        .collect();
+    format!(
+        "{} nodes repainted, {gone} of them gone, {} not plain leaves{}{}",
+        repaints.len(),
+        more.len(),
+        if more.is_empty() { "" } else { ": " },
+        more[..more.len().min(3)].join(", ")
+    )
+}
+/// Whether the regions `damage` draws, grown through the backdrop filters it
+/// touches, reach one that shows (`KEPT_GLASS`, switched off).
+#[cold]
+#[inline(never)]
+fn touches_glass(scene: &Scene, damage: &[Rect], viewport: Rect, scale: f32) -> bool {
+    let filters = scene.visible_blur_bounds();
+    blur_damage(damage, &filters, viewport, scale)
+        .iter()
+        .any(|region| filters.iter().any(|(shown, _)| region.intersects(*shown)))
 }
 // Each activated filter contributes its complete clipped output and sampling
 // halo. Bounding merges may touch previously unrelated filters; rescan until

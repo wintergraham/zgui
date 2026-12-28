@@ -108,6 +108,19 @@ pub static BAKED_LOOPS: Switch = Switch::new(
     "small declared loops play from frames drawn once (macOS); off, they draw each tick",
 );
 
+/// A window's paint is kept, and frames after patch what changed into it
+/// (`zgx-gpu`'s `render_kept`); off, each works out what it repaints anew.
+pub static KEPT_FRAMES: Switch = Switch::new(
+    "kept_frames",
+    "a window's paint is kept and patched where it changes; off, each frame works out what it repaints anew",
+);
+/// It is kept where what changed lies under a backdrop filter too; off, such
+/// a frame gives the kept one up and keeps none.
+pub static KEPT_GLASS: Switch = Switch::new(
+    "kept_glass",
+    "a window's paint is kept under a backdrop blur too; off, a frame repainting under one keeps none",
+);
+
 /// Whether declared loops play from frames drawn once (`BAKED_LOOPS`): not
 /// under a virtual or frozen clock (`crate::clock`), whose time they would
 /// not follow: they draw each tick, at that time.
@@ -117,7 +130,7 @@ pub fn baked_loops() -> bool {
 }
 
 /// Every switch.
-pub static ALL: [&Switch; 11] = [
+pub static ALL: [&Switch; 13] = [
     &SCROLL_COPY,
     &REFRESH_GRID,
     &PARTIAL_REPAINT,
@@ -129,6 +142,8 @@ pub static ALL: [&Switch; 11] = [
     &EXACT_GRID,
     &FAINT_NATIVES,
     &BAKED_LOOPS,
+    &KEPT_FRAMES,
+    &KEPT_GLASS,
 ];
 
 /// The switch named `name`.

@@ -238,16 +238,24 @@ A frame repainting more than four layers now waits for a buffer where it wrongly
 
 ## 2k. Scroll frames drawn whole to keep a frame that never patches
 
-**Not run yet, and not proven to be Ask's cause.** Ask's test of the port at 000b02ad1 has chat scroll frames that copy their pixels and still paint about as much as a whole frame: 2.7 M instructions against 0.6 M in today's Ask, the GPU 5.3 ms against 0.9. Slow frames, at a flick's start and end, cost 0.6 to 0.8 M.
+**Tested at 8b0182801: it fixes Ask's space swipe (2.28 ms), not its chat scroll (section 2l).** zgx-gpu's tests pass with it (930). Ask's test of the port at 000b02ad1 has chat scroll frames that copy their pixels and still paint about as much as a whole frame: 2.7 M instructions against 0.6 M in today's Ask, the GPU 5.3 ms against 0.9. Slow frames, at a flick's start and end, cost 0.6 to 0.8 M.
 
 Read from the code: `would_patch` counted any frame repainting over a tenth of the window as one a kept frame would patch, so that after two in a row the next is drawn whole and kept. But a scroll repaints a subtree, which `render_kept` splices only when half the window is damaged; below that no frame patches. Usually the first try sets `refused`, and it stops. It doesn't where the window can't be kept for something `keep_settled` has no item to block on (a plane, an effect), or whose item changes each frame (a fade): then every such frame is drawn whole. The port's flicks move further a frame than today's, so more frames pass the tenth.
 
 - `would_patch` now counts a frame that repaints more than leaves only from `SPLICE_DAMAGE`, as `render_kept` does. Leaves alone count from `KEPT_SHARE`, as before.
 - 53700b4ec and v0.4.1 have the same rule; neither is known to reach it in Ask.
 
+## 2l. Why a frame was drawn whole: notes and two switches
+
+**For finding the chat scroll's cause. Not compiled or run yet, and no fix.** At 8b0182801 a flick in Ask's chat still has two cheap frames, then frames that paint and draw about as much as a whole one (2.4 M instructions, the GPU 6.7 ms) until a refresh is skipped. That is the count `would_patch` keeps (`KEEP_AGAIN`), so the frames are likely drawn whole to be kept, and the kept one lost to the next frame. The data doesn't say so, nor what loses it.
+
+- While devtools trace, a frame notes: what share of the window it drew; that it was drawn whole to be kept, and why; that it was then not kept, and why; that it lost the kept frame, and why; or that it drew the kept frame, and how much of it was made again. Nothing is worked out for a note without tracing.
+- `zgx inspect switch kept_frames off`: no frame is kept. `kept_glass off`: none is while what repaints reaches a visible backdrop filter, and the one kept before goes. The second is 53700b4ec's rule (`blur_touched`), which v0.4.1 doesn't have. Built without `trace`, both are always on, so nothing changes.
+- Suspected, as Ask's chat scrolls under a glass composer: `kept_glass`. If the notes and the switch agree, the fix is that rule or a narrower one, with a test of the chat's case.
+
 ## 3. Tests changed
 
-- New with 2k, not run yet: zgx-gpu `tests/keep_refused.rs` `a_scroll_copying_its_pixels_is_not_drawn_whole_to_be_kept`.
+- New with 2k, passing: zgx-gpu `tests/keep_refused.rs` `a_scroll_copying_its_pixels_is_not_drawn_whole_to_be_kept`.
 - New with 2i, passing: zgx-gpu `upload.rs` `a_frame_let_go_twice_does_not_let_go_of_the_next`, and `every_frame_of_a_loop_is_drawn` in `tests/baked_loops.rs`. With 2j, upstream's: one in zgx-gpu `tests/core_text_glyphs.rs`, two in zgx-desktop `accessibility.rs`.
 - New with 2h, passing: zgx-gpu `upload.rs` `a_full_ring_waits_for_its_oldest_frame_alone` and `an_idle_buffer_too_small_is_replaced_without_a_wait`; zgx-text `prepared.rs` `a_scale_come_back_to_shapes_nothing` and `texts_put_aside_go_with_the_rest`.
 - `types/zgx.d.luau` is written again from its source: `Props_keep_focus`, `Props_secondary_passes` and `Props_inert` are defined, and every type, field and function of v0.4.1's file is there.
@@ -317,7 +325,7 @@ With 2i and 2j, at a9a8eea0c on the same Mac: zgx-gpu 929 passed, zgx-desktop 50
 
 zgx-script at 000b02ad1, on the same Mac: 1,780 passed, 2 failed. `luau_asserts_follow_debug_assertions` fails inside an Ask checkout, which sets `LUAU_CXXFLAGS`, and passes with it empty. `the_examples_types_files_are_what_zgx_types_writes` found the examples' type files stale; 0b2fede6b wrote them again, and the lib and tooling suites then passed 384 of 384.
 
-**Not run or checked since e82818e14**, which has none of 2h to 2j: the tests of the other crates that draw with zgx-gpu or shape with zgx-text, and Windows' and Linux's type checks. 2k hasn't been compiled. zgx's own tests can't be reached: it depends on none of the crates changed.
+**Not run or checked since e82818e14**, which has none of 2h to 2j: the tests of the other crates that draw with zgx-gpu or shape with zgx-text, and Windows' and Linux's type checks. 2l hasn't been compiled. zgx's own tests can't be reached: it depends on none of the crates changed.
 
 zgx, zgx-gpu, zgx-text, zgx-desktop, zgx-run and zgx-script (marked *) ran at e82818e14, with sections 2c to 2g in. The others ran at ac36e0044. `paste_bench`, there too in a debug build: a megabyte pasted as one paragraph takes 9 ms, its frame 3 ms, and the next key about 1 ms with its frame.
 
