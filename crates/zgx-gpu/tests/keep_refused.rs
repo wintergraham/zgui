@@ -179,3 +179,35 @@ fn a_layer_fading_each_frame_is_noted_once_not_each_frame() {
     );
     window.matches_afresh("scrolled after the fade");
 }
+
+/// Scrolled by copying its pixels, a window repaints a part of itself each
+/// frame (the rows let in, the status bar and the badge): over the share from
+/// which leaves alone patch, under the one from which a moved list does. No
+/// such frame patches, so none is drawn whole to be kept, whatever the badge
+/// does meanwhile.
+#[test]
+fn a_scroll_copying_its_pixels_is_not_drawn_whole_to_be_kept() {
+    let mut window = Window::new(0., 0.5, 0);
+    window.gpu.debug_allow_scroll_copies();
+    for step in 1..=3 {
+        window.offset.set(step as f32 * 20.);
+        window.draw();
+    }
+    let before = (
+        window.gpu.debug_keep_walks(),
+        window.gpu.debug_scroll_copies(),
+    );
+    for step in 4..=23 {
+        window.opacity.set(0.5 + step as f32 * 0.01);
+        window.offset.set(step as f32 * 20.);
+        window.draw();
+    }
+    let walks = window.gpu.debug_keep_walks() - before.0;
+    let copies = window.gpu.debug_scroll_copies() - before.1;
+    assert_eq!(copies, 20, "each scroll frame copied its pixels");
+    assert!(
+        walks <= 2,
+        "20 scroll frames under a fading badge were drawn whole {walks} times"
+    );
+    window.matches_afresh("scrolled under a fading badge");
+}

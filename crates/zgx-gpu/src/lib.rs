@@ -12365,14 +12365,19 @@ impl GpuRenderer {
         let area = |r: &Rect| r.width * r.height;
         // (Flushes unread since, while skipping: read again from the next.)
         let read = *covered.start() == last.flushes + 1;
-        // (Repainted subtrees and nodes mounted or removed are spliced;
-        // since a splice walked too much, only leaves alone, patched in
-        // place.)
+        let damaged = regions.iter().map(area).sum::<f32>();
+        // (Repainted subtrees and nodes mounted or removed are spliced, which
+        // `render_kept` refuses under `SPLICE_DAMAGE`: a scroll that copies
+        // its pixels repaints less, so its frames never patch. Counted as
+        // though they did, each was drawn whole to be kept, for nothing,
+        // where what refuses the window isn't there to block it (a layer
+        // fading, a plane: `keep_settled`). Since a splice walked too much,
+        // only leaves alone, patched in place.)
         let patches = read
             && !repaints.is_empty()
-            && regions.iter().map(area).sum::<f32>() >= KEPT_SHARE * area(&viewport)
-            && (!last.refused
-                || last.revision == scene.content_revision()
+            && damaged >= KEPT_SHARE * area(&viewport)
+            && (!last.refused && damaged >= SPLICE_DAMAGE * area(&viewport)
+                || (!last.refused || last.revision == scene.content_revision())
                     && repaints.iter().all(|&(id, flags)| {
                         flags & zgx::scene::repaint::COMPOSITE == 0
                             && scene.contains(id)
