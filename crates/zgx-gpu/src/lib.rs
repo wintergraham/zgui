@@ -3707,6 +3707,18 @@ fn changes_unmarked(kind: &NodeKind) -> bool {
     let _ = kind;
     false
 }
+/// Whether draws of `shading` keep a frame from being kept: their uniforms
+/// and points change without the scene marking their nodes.
+fn unkept(shading: Shading) -> bool {
+    matches!(
+        shading,
+        Shading::Fill(_)
+            | Shading::Filter(_)
+            | Shading::Blend
+            | Shading::FilterBlend(_)
+            | Shading::Polyline
+    )
+}
 /// The share of the window a frame's damage covers from which it is drawn
 /// from the window as kept (`render_kept`): sending every item's quads as
 /// they are costs about 30 instructions an item, making a damaged one again
@@ -4079,34 +4091,92 @@ struct Patchable {
     /// leaves don't count as frames that would patch until one does.
     refused: bool,
 }
-/// A frame walked whole to be kept that wasn't, for the items drawn in
-/// layers of their own among it (`ids`): frames after it keep none (nor
-/// walk to) while each is there with no composite change, in the flushes
-/// read since (up to `flushes`). One of them composited otherwise makes it
-/// `stale`: frames walk to keep again, and the next refused holds it again,
-/// with the same items (an item whose opacity moves each frame refuses
-/// each frame: noted once, not each frame).
+/// A frame walked whole to be kept that wasn't: frames after it keep none
+/// (nor walk to) until what refused it is gone. Asked of the scene as it is
+/// now, not of what repainted: an item whose opacity moves each frame, or one
+/// scrolling, refuses each frame alike.
 struct KeepBlock {
+    /// The scene it was, `Scene::identity`.
+    scene: u64,
+    /// The items that refused it (`refuses_keeping`), one still there first.
+    /// None: something no item answers for (its size), for `wait` frames.
     ids: Vec<NodeId>,
-    flushes: u64,
-    stale: bool,
+    wait: u8,
 }
+/// Frames that keep none after one refused for what no item answers for.
+const KEEP_WAIT: u8 = 120;
 impl KeepBlock {
-    /// Whether it blocks keeping in `scene`: `None` when a flush went
-    /// unread or one of its items is gone, stale (`false`) from the first
-    /// of its items composited otherwise (now drawn flat, perhaps).
-    fn holds(&mut self, scene: &Scene) -> Option<bool> {
-        let (covered, repaints) = scene.repaints();
-        let whole =
-            *covered.start() == self.flushes + 1 && self.ids.iter().all(|&id| scene.contains(id));
-        self.flushes = *covered.end();
-        if !whole {
-            return None;
+    fn new(scene: &Scene, mut ids: Vec<NodeId>) -> Self {
+        // (One the scene can't be asked about again blocks for a while too,
+        // rather than be refused each frame.)
+        if !ids.iter().any(|&id| refuses_keeping(scene, id)) {
+            ids.clear();
         }
-        self.stale |= repaints.iter().any(|&(id, flags)| {
-            flags & zgx::scene::repaint::COMPOSITE != 0 && self.ids.contains(&id)
-        });
-        Some(!self.stale)
+        Self {
+            scene: scene.identity(),
+            ids,
+            wait: KEEP_WAIT,
+        }
+    }
+    /// Whether it still blocks keeping in `scene`.
+    fn holds(&mut self, scene: &Scene) -> bool {
+        if self.scene != scene.identity() {
+            return false;
+        }
+        if self.ids.is_empty() {
+            self.wait = self.wait.saturating_sub(1);
+            return self.wait > 0;
+        }
+        match self.ids.iter().position(|&id| refuses_keeping(scene, id)) {
+            Some(first) => {
+                self.ids.swap(0, first);
+                true
+            }
+            None => false,
+        }
+    }
+}
+/// Whether `id` shows and draws what no kept frame can hold: in a layer of
+/// its own, with paint the scene doesn't mark, or with uniforms or points
+/// (`GpuRenderer::refusers`, which finds them by their draws).
+fn refuses_keeping(scene: &Scene, id: NodeId) -> bool {
+    if !scene.contains(id) || !scene.ink_may_show(id) {
+        return false;
+    }
+    let mut above = Some(id);
+    while let Some(at) = above {
+        if scene.effects(at).opacity <= 0. {
+            return false;
+        }
+        above = scene.parent(at);
+    }
+    let kind = scene.kind(id);
+    if scene.is_layer(id) || changes_unmarked(kind) {
+        return true;
+    }
+    match kind {
+        NodeKind::Canvas(_) => true,
+        NodeKind::Quad(style) | NodeKind::Panel { quad: style, .. } => {
+            use zgx::decoration::Background;
+            let Some(detail) = style.decoration.as_deref() else {
+                return false;
+            };
+            detail
+                .inset_shadows
+                .as_deref()
+                .is_some_and(|shadows| !shadows.is_empty())
+                || match &detail.background {
+                    Some(Background::Shader(_) | Background::ShadedImage { .. }) => true,
+                    // One along an axis draws as a fill (`axis_fill`).
+                    Some(_) => {
+                        let bounds = scene.bounds(id);
+                        axis_gradient(style, bounds).is_some()
+                            && axis_fill_params(style, bounds).is_some()
+                    }
+                    None => false,
+                }
+        }
+        _ => false,
     }
 }
 /// The items a frame loop leaves (`render_flat`, which may return early),
@@ -7119,7 +7189,7 @@ pub struct GpuRenderer {
     never_keep: bool,
     /// Frames that walked the window whole to keep it (`debug_keep_walks`).
     keep_walks: usize,
-    /// Kept frames refused by layered items still there (`KeepBlock`).
+    /// What refused the last frame walked whole to be kept (`KeepBlock`).
     keep_block: Option<Box<KeepBlock>>,
     /// `KeepBlock`s made (`debug_keep_blocks`).
     keep_blocks: usize,
@@ -9338,38 +9408,104 @@ impl GpuRenderer {
     pub fn debug_kept_items(&self) -> Option<usize> {
         self.kept.as_ref().map(|kept| kept.items.len())
     }
-    /// A frame walked whole to be kept was (`kept`), and frames after try
-    /// again as they would have; or wasn't: blocked while the layered items
-    /// among `items` that refused it stay as they are (`KeepBlock`), those
-    /// of a stale block again. Refused for none of them (effects, planes),
-    /// frames keep trying.
+    /// A frame walked whole to be kept wasn't, for the layered items among
+    /// `items`: blocked while one of them is there (`KeepBlock`). Refused for
+    /// none of them (effects, planes), frames keep trying.
     #[cold]
     #[inline(never)]
-    fn keep_settled(&mut self, scene: &Scene, items: &[zgx::scene::PaintItem<'_>], kept: bool) {
-        match (&mut self.keep_block, kept) {
-            (_, true) => {
-                self.keep_block = None;
-                return;
-            }
-            (Some(block), false) => {
-                block.stale = false;
-                return;
-            }
-            (None, false) => {}
-        }
+    fn keep_refused(&mut self, scene: &Scene, items: &[zgx::scene::PaintItem<'_>]) {
         let ids: Vec<NodeId> = items
             .iter()
             .filter(|item| item.isolated || changes_unmarked(item.kind))
             .map(|item| item.id)
             .collect();
-        self.keep_block = (!ids.is_empty()).then(|| {
-            Box::new(KeepBlock {
-                ids,
-                flushes: *scene.repaints().0.end(),
-                stale: false,
+        if !ids.is_empty() {
+            self.block_keeping(scene, ids);
+        }
+    }
+    fn block_keeping(&mut self, scene: &Scene, ids: Vec<NodeId>) {
+        self.keep_block = Some(Box::new(KeepBlock::new(scene, ids)));
+        self.keep_blocks += 1;
+    }
+    /// The items of a frame made to be kept (`ids`, with what each made in
+    /// `ranges`) whose draws can't be: a shader's, with uniforms, or a
+    /// polyline's, with points, which change without the scene marking their
+    /// nodes. Empty with `ranges` short: they belong to no item then.
+    #[cold]
+    #[inline(never)]
+    fn refusers(&self, ids: &[NodeId], ranges: &[(u32, u32, u32, u32, u32)]) -> Vec<NodeId> {
+        if ids.len() != ranges.len() {
+            return Vec::new();
+        }
+        ids.iter()
+            .zip(ranges)
+            .filter(|(_, range)| {
+                self.frame_draws
+                    .get(range.3 as usize..range.4 as usize)
+                    .is_some_and(|draws| draws.iter().any(|draw| unkept(draw.shading)))
             })
-        });
-        self.keep_blocks += usize::from(self.keep_block.is_some());
+            .map(|(&id, _)| id)
+            .collect()
+    }
+    /// Why the frame just made can't be kept, for the devtools' note.
+    #[cold]
+    #[inline(never)]
+    fn describe_refusal(&self, scene: &Scene, refusers: &[NodeId], counts: [usize; 3]) -> String {
+        let [items, ranges, inherited] = counts;
+        let mut why = Vec::new();
+        if ranges != items || inherited != items {
+            why.push(format!(
+                "{items} items, but {ranges} with their quads and {inherited} with what they inherit"
+            ));
+        }
+        if self.frame_quads.len() > KEPT_QUAD_LIMIT {
+            why.push(format!(
+                "{} quads, over the {KEPT_QUAD_LIMIT} a kept frame may hold",
+                self.frame_quads.len()
+            ));
+        }
+        let of = |what: &dyn Fn(Shading) -> bool| {
+            self.frame_draws
+                .iter()
+                .filter(|draw| what(draw.shading))
+                .count()
+        };
+        let gradient = linear_shader().id();
+        for (count, what) in [
+            (
+                of(&|s| s == Shading::Fill(gradient)),
+                "gradients drawn as shader fills",
+            ),
+            (
+                of(&|s| matches!(s, Shading::Fill(id) if id != gradient)),
+                "shader fills",
+            ),
+            (
+                of(&|s| matches!(s, Shading::Filter(_) | Shading::FilterBlend(_))),
+                "layer shaders",
+            ),
+            (of(&|s| s == Shading::Blend), "blend modes"),
+            (of(&|s| s == Shading::Polyline), "polylines"),
+        ] {
+            if count > 0 {
+                why.push(format!("{count} {what}"));
+            }
+        }
+        if !self.frame_points.is_empty() {
+            why.push(format!("{} polyline points", self.frame_points.len()));
+        }
+        let by: Vec<String> = refusers
+            .iter()
+            .take(3)
+            .map(|&id| format!("@{} ({})", id.number(), zgx::inspect::kind_name(scene, id)))
+            .collect();
+        format!(
+            "drawn whole and not kept: {}{}{}; {} quads",
+            why.join(", "),
+            if by.is_empty() { "" } else { "; by " },
+            by.join(", "),
+            self.frame_quads.len()
+        )
     }
     /// `KeepBlock`s made since the renderer was. For tests.
     #[doc(hidden)]
@@ -10226,14 +10362,13 @@ impl GpuRenderer {
         // first, a full repaint), one after a patched frame, so that
         // patching goes on after a change it can't patch, or one after
         // frames it would have patched.
-        let blocked = match self.keep_block.as_mut().map(|block| block.holds(scene)) {
-            Some(Some(blocks)) => blocks,
-            Some(None) => {
-                self.keep_block = None;
-                false
-            }
-            None => false,
-        };
+        let blocked = self
+            .keep_block
+            .as_mut()
+            .is_some_and(|block| block.holds(scene));
+        if !blocked {
+            self.keep_block = None;
+        }
         let mut keep = !maintained
             && !blocked
             && !self.never_keep
@@ -10285,6 +10420,12 @@ impl GpuRenderer {
                 )
             });
         }
+        // What a frame that turns out not to be kept draws: no more than one
+        // not meant to be.
+        let needed = match keep {
+            true => merged.clone(),
+            false => None,
+        };
         let mut inherited = Vec::new();
         scene.take_painted_fades();
         // A first glass frame with edge fades may need whole bands. Its
@@ -10462,15 +10603,22 @@ impl GpuRenderer {
             });
         }
         // Walked whole to be kept, and not kept for items in layers of
-        // their own: frames after walk only their damage until one of them
-        // goes or changes how it composites (a window scrolling over a
-        // layered item walked whole each frame for nothing).
-        if wanted && (!keep || self.keep_block.is_some()) {
-            self.keep_settled(scene, &items, keep);
-        }
+        // their own: frames after walk only their damage while one of them
+        // is there as it was (a window scrolling over a layered item walked
+        // whole each frame for nothing), and this one draws only its own.
+        let merged = match wanted && !keep {
+            true => {
+                self.keep_refused(scene, &items);
+                needed.clone()
+            }
+            false => merged,
+        };
         self.banding = banding;
         let mut stats = match keep {
-            true => self.render_keeping(scene, items, inherited, damage, merged, viewport)?,
+            true => {
+                let regions = [merged, needed];
+                self.render_keeping(scene, items, inherited, damage, regions, viewport)?
+            }
             false => self.render_flat::<FRAME>(scene, items, damage, merged, false)?,
         };
         stats.add_made(&std::mem::take(&mut self.patch_stats));
@@ -12426,7 +12574,7 @@ impl GpuRenderer {
         // its pixels repaints less, so its frames never patch. Counted as
         // though they did, each was drawn whole to be kept, for nothing,
         // where what refuses the window isn't there to block it (a layer
-        // fading, a plane: `keep_settled`). Since a splice walked too much,
+        // fading, a plane: `keep_refused`). Since a splice walked too much,
         // only leaves alone, patched in place.)
         let patches = read
             && !repaints.is_empty()
@@ -12460,14 +12608,14 @@ impl GpuRenderer {
     /// Draw `items`, the window's whole paint as the walk found them with
     /// what they `inherited`, and keep it to patch: their quads and draws
     /// made with where each item's lie (`render_flat::<PATCH>`), then drawn
-    /// as made.
+    /// as made: in the first of `regions` kept, in the second not.
     fn render_keeping(
         &mut self,
         scene: &Scene,
         items: Vec<zgx::scene::PaintItem<'_>>,
         inherited: Vec<zgx::scene::Inherited>,
         damage: &[Rect],
-        merged: Option<Vec<Rect>>,
+        [merged, needed]: [Option<Vec<Rect>>; 2],
         viewport: Rect,
     ) -> Result<GpuStats, GpuError> {
         let ids: Vec<NodeId> = items.iter().map(|item| item.id).collect();
@@ -12490,26 +12638,19 @@ impl GpuRenderer {
             || inherited.len() != ids.len()
             || self.frame_quads.len() > KEPT_QUAD_LIMIT
             || !self.frame_points.is_empty()
-            || self.frame_draws.iter().any(|draw| {
-                matches!(
-                    draw.shading,
-                    Shading::Fill(_)
-                        | Shading::Filter(_)
-                        | Shading::Blend
-                        | Shading::FilterBlend(_)
-                        | Shading::Polyline
-                )
-            })
+            || self.frame_draws.iter().any(|draw| unkept(draw.shading))
         {
+            // Known only now that it is made. The next frames don't make it
+            // again while what refused it is there, and this one draws no
+            // more than it needed to.
+            let refusers = self.refusers(&ids, &ranges);
             zgx::profile::note(|| {
-                format!(
-                    "drawn whole and not kept: {} quads, {} polyline points, or a shader's draw",
-                    self.frame_quads.len(),
-                    self.frame_points.len()
-                )
+                let counts = [ids.len(), ranges.len(), inherited.len()];
+                self.describe_refusal(scene, &refusers, counts)
             });
+            self.block_keeping(scene, refusers);
             self.item_ranges = ranges;
-            let mut drawn = self.render_flat::<FRAME>(scene, Vec::new(), damage, merged, false)?;
+            let mut drawn = self.render_flat::<FRAME>(scene, Vec::new(), damage, needed, false)?;
             drawn.add_made(&made);
             return Ok(drawn);
         }

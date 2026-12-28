@@ -3,17 +3,20 @@
 //! each frame, then drawing it as usual, did the frame's walk for nothing.
 //! Once refused, its scroll frames walk only their damage, while the items
 //! that refused it are there as they were; once the layer is gone, the
-//! window keeps again within as many frames as it would have.
-use zgx::{compose::prelude::*, reactive::Signal, scene::Color, widgets::Ui};
-use zgx_gpu::{GpuRenderer, text::FontData};
+//! window keeps again within as many frames as it would have. The same of an
+//! item whose draws alone refuse it (a gradient along one axis, drawn as a
+//! shader fill), known only once the frame is made.
+use zgx::{canvas::GradientStop, compose::prelude::*, reactive::Signal, scene::Color, widgets::Ui};
+use zgx_gpu::{GpuRenderer, GpuStats, text::FontData};
 
 const GEIST: &[u8] = include_bytes!("fonts/GeistVariable-subset.ttf");
 const SIZE: (f32, f32) = (320., 240.);
 
 /// Rows of text in a scroll at `offset`, a badge over them at `opacity`
 /// (below 1, in a layer of its own) and a status bar along the foot whose
-/// colour `blink` sets (a leaf, a sixth of the window).
-fn view(offset: Signal<f32>, opacity: Signal<f32>, blink: Signal<u32>) -> View {
+/// colour `blink` sets (a leaf, a sixth of the window). With `veil`, a
+/// gradient the rows fade into above the bar, as over the foot of a chat.
+fn view(offset: Signal<f32>, opacity: Signal<f32>, blink: Signal<u32>, veil: Signal<bool>) -> View {
     let rows = column().w_full().children((0..80).map(|i| {
         row()
             .w_full()
@@ -45,6 +48,26 @@ fn view(offset: Signal<f32>, opacity: Signal<f32>, blink: Signal<u32>) -> View {
             let on = blink.get().is_multiple_of(2);
             Styles::new().bg(Color(40, if on { 160 } else { 90 }, 120, 255))
         });
+    let veil = div()
+        .absolute()
+        .mt(SIZE.1 - 60.)
+        .size(SIZE.0, 20.)
+        .reactive_style(move || match veil.get() {
+            true => Styles::new().bg_gradient(
+                std::f32::consts::FRAC_PI_2,
+                [
+                    GradientStop {
+                        offset: 0.,
+                        color: Color(16, 20, 28, 0),
+                    },
+                    GradientStop {
+                        offset: 1.,
+                        color: Color(16, 20, 28, 255),
+                    },
+                ],
+            ),
+            false => Styles::new(),
+        });
     div()
         .size(SIZE.0, SIZE.1)
         .bg(Color(16, 20, 28, 255))
@@ -53,6 +76,7 @@ fn view(offset: Signal<f32>, opacity: Signal<f32>, blink: Signal<u32>) -> View {
         .child(scroll(offset).size(SIZE.0, SIZE.1).child(rows))
         .child(badge)
         .child(status)
+        .child(veil)
 }
 
 struct Window {
@@ -61,9 +85,13 @@ struct Window {
     offset: Signal<f32>,
     opacity: Signal<f32>,
     blink: Signal<u32>,
+    veil: Signal<bool>,
 }
 impl Window {
     fn new(offset: f32, opacity: f32, blink: u32) -> Self {
+        Self::veiled(offset, opacity, blink, false)
+    }
+    fn veiled(offset: f32, opacity: f32, blink: u32, veil: bool) -> Self {
         let mut gpu = GpuRenderer::new((SIZE.0 * 2.) as u32, (SIZE.1 * 2.) as u32).unwrap();
         gpu.set_scale_factor(2.);
         FontData::new(GEIST.to_vec())
@@ -72,23 +100,30 @@ impl Window {
         let mut ui = Ui::new(SIZE.0, SIZE.1);
         gpu.install_text(&mut ui.scene.borrow_mut());
         let (offset, opacity, blink) = (ui.signal(offset), ui.signal(opacity), ui.signal(blink));
-        ui.mount(view(offset.clone(), opacity.clone(), blink.clone()));
+        let veil = ui.signal(veil);
+        ui.mount(view(
+            offset.clone(),
+            opacity.clone(),
+            blink.clone(),
+            veil.clone(),
+        ));
         let mut window = Window {
             ui,
             gpu,
             offset,
             opacity,
             blink,
+            veil,
         };
         window.draw();
         window
     }
-    fn draw(&mut self) {
+    fn draw(&mut self) -> GpuStats {
         self.ui.prepare_frame();
         let report = self.ui.scene.borrow_mut().flush();
         self.gpu
             .render(&self.ui.scene.borrow(), &report.damage)
-            .unwrap();
+            .unwrap()
     }
     fn matches_afresh(&mut self, what: &str) {
         // Under Direct3D 11 on WARP a scrolled frame's glyphs differ from a
@@ -96,7 +131,12 @@ impl Window {
         if std::env::var_os("ZGX_D3D11").is_some() {
             return;
         }
-        let mut fresh = Window::new(self.offset.get(), self.opacity.get(), self.blink.get());
+        let mut fresh = Window::veiled(
+            self.offset.get(),
+            self.opacity.get(),
+            self.blink.get(),
+            self.veil.get(),
+        );
         fresh.draw();
         assert!(
             self.gpu.readback().unwrap() == fresh.gpu.readback().unwrap(),
@@ -153,9 +193,8 @@ fn a_layer_fading_each_frame_is_noted_once_not_each_frame() {
         blocks, 1,
         "scrolling over the badge refused the window once"
     );
-    // The badge's opacity moving each frame: each frame tries to keep (it
-    // might now draw flat) and is refused by the same badge, noted again
-    // without being made again.
+    // The badge's opacity moving each frame: the same badge still refuses
+    // the window, which isn't noted again.
     for step in 4..=20 {
         window.opacity.set(0.5 + step as f32 * 0.01);
         window.offset.set(step as f32 * 6.);
@@ -210,4 +249,91 @@ fn a_scroll_copying_its_pixels_is_not_drawn_whole_to_be_kept() {
         "20 scroll frames under a fading badge were drawn whole {walks} times"
     );
     window.matches_afresh("scrolled under a fading badge");
+}
+
+/// A badge fading as the window scrolls is as much in the way each frame as
+/// one at rest: none of them is walked whole to find that out (Ask's chat,
+/// a column fading in over it: 141 of its scroll's frames were).
+#[test]
+fn a_scroll_under_a_fading_layer_is_not_walked_whole_to_be_kept() {
+    let mut window = Window::new(0., 0.4, 0);
+    let before = window.gpu.debug_keep_walks();
+    for step in 1..=30 {
+        window.opacity.set(0.4 + step as f32 * 0.01);
+        window.offset.set(step as f32 * 6.);
+        window.draw();
+    }
+    let walks = window.gpu.debug_keep_walks() - before;
+    assert!(
+        walks <= 1,
+        "30 scroll frames under a fading badge walked the window whole {walks} times"
+    );
+    window.matches_afresh("scrolled under a fading badge");
+}
+
+/// Ask's chat: a scroll over most of the window, its rows fading into a
+/// gradient at its foot. The gradient draws as a shader fill, which no kept
+/// frame holds, and that shows only in the frame's draws, once it is made.
+/// Its scroll frames were drawn whole to be kept one after another (up to
+/// seven and more in a row, four times the work), and none ever was.
+#[test]
+fn a_scroll_under_a_gradient_is_not_drawn_whole_again_and_again() {
+    let mut window = Window::veiled(0., 1., 0, true);
+    let before = window.gpu.debug_keep_walks();
+    for step in 1..=30 {
+        window.offset.set(step as f32 * 6.);
+        window.draw();
+        assert_eq!(
+            window.gpu.debug_kept_items(),
+            None,
+            "a frame with a shader fill was kept: this test's case is gone"
+        );
+    }
+    let walks = window.gpu.debug_keep_walks() - before;
+    assert!(
+        walks <= 1,
+        "30 scroll frames were drawn whole to be kept {walks} times, none kept"
+    );
+    window.matches_afresh("scrolled under the gradient");
+    // The gradient gone, nothing is in the way: the window keeps again.
+    window.veil.set(false);
+    window.draw();
+    let kept = (1..=3).any(|blink| {
+        window.blink.set(blink);
+        window.draw();
+        window.gpu.debug_kept_items().is_some()
+    });
+    assert!(
+        kept,
+        "the window keeps no frame 3 frames after its gradient went"
+    );
+    for blink in 4..=6 {
+        window.blink.set(blink);
+        window.draw();
+    }
+    window.matches_afresh("blinking with the gradient gone");
+}
+
+/// A frame meant to be kept and refused draws what it needed to, not the
+/// whole window: the gradient, coming into a window kept until then.
+#[test]
+fn a_frame_refused_draws_only_its_damage() {
+    let mut window = Window::new(0., 1., 0);
+    for blink in 1..=4 {
+        window.blink.set(blink);
+        window.draw();
+    }
+    assert!(
+        window.gpu.debug_kept_items().is_some(),
+        "nothing was kept to lose"
+    );
+    window.veil.set(true);
+    let stats = window.draw();
+    let whole = (SIZE.0 * 2. * SIZE.1 * 2.) as u64;
+    assert!(
+        stats.damaged_pixels * 4 <= whole,
+        "a gradient over a twelfth of the window drew {} of its {whole} pixels",
+        stats.damaged_pixels
+    );
+    window.matches_afresh("the gradient over a window kept until then");
 }

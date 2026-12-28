@@ -247,11 +247,21 @@ Read from the code: `would_patch` counted any frame repainting over a tenth of t
 
 ## 2l. Why a frame was drawn whole: notes and two switches
 
-**For finding the chat scroll's cause. Not compiled or run yet, and no fix.** At 8b0182801 a flick in Ask's chat still has two cheap frames, then frames that paint and draw about as much as a whole one (2.4 M instructions, the GPU 6.7 ms) until a refresh is skipped. That is the count `would_patch` keeps (`KEEP_AGAIN`), so the frames are likely drawn whole to be kept, and the kept one lost to the next frame. The data doesn't say so, nor what loses it.
+**For finding the chat scroll's cause, which it did (section 2m). No fix. zgx-gpu's tests pass with it (f9becb47b: 930).** At 8b0182801 a flick in Ask's chat still has two cheap frames, then frames that paint and draw about as much as a whole one (2.4 M instructions, the GPU 6.7 ms) until a refresh is skipped. That is the count `would_patch` keeps (`KEEP_AGAIN`), so the frames are likely drawn whole to be kept, and the kept one lost to the next frame. The data doesn't say so, nor what loses it.
 
 - While devtools trace, a frame notes: what share of the window it drew; that it was drawn whole to be kept, and why; that it was then not kept, and why; that it lost the kept frame, and why; or that it drew the kept frame, and how much of it was made again. Nothing is worked out for a note without tracing.
 - `zgx inspect switch kept_frames off`: no frame is kept. `kept_glass off`: none is while what repaints reaches a visible backdrop filter, and the one kept before goes. The second is 53700b4ec's rule (`blur_touched`), which v0.4.1 doesn't have. Built without `trace`, both are always on, so nothing changes.
-- Suspected, as Ask's chat scrolls under a glass composer: `kept_glass`. If the notes and the switch agree, the fix is that rule or a narrower one, with a test of the chat's case.
+- Suspected at first, as Ask's chat scrolls under a glass composer: `kept_glass`. Wrong: with it off nothing changes.
+
+## 2m. A frame refused for its draws was made whole again each frame
+
+**Not compiled or run yet.** Ask's chat scroll (`perf.scroll_rate3`, f9becb47b, three rounds): 913 frames were drawn whole to be kept and then not, for "1098 quads, 0 polyline points, or a shader's draw", seven and more in a row; 141 more for a fading column in a layer of its own. With `kept_frames` off a frame that copies its pixels paints 0.65 M instructions, not 2.68, and the CPU's p95 is 2.1 to 2.7 ms, not 3.0 to 3.5.
+
+- Which draw: not the quads (the limit is 229,376, seven eighths of the 32 MiB vertex buffer, there to leave room for the effects' quads: not raised), nor polylines (none). So a shader fill, or items that don't match their ranges. By reading, the fill is the 24 point gradient over the chat's foot: v0.4.1 draws a gradient of two or three stops along one axis as one (`axis_fill`), where 53700b4ec drew a texture, which can be kept. The note now names the reason and the item, so the next run says.
+- What refuses a frame is remembered until it is gone. That was so for items in layers of their own alone, and only until one repainted: a fade does each frame. `KeepBlock` now asks the scene whether one of the items is still there, shows, and is still what refuses (`refuses_keeping`). For a refusal no item answers for (the size), frames wait 120 before trying again.
+- A frame refused draws what it needed to, not the whole window.
+- Not changed: frames refused for effects or planes still try again. None was seen to loop. And `axis_fill`'s uniforms come from the box's style and size alone, so a kept frame could hold it; it isn't needed for this, and would be a change of its own.
+- Tests, `keep_refused.rs`: a scroll under a gradient, one under a fading layer, and a refused frame's drawn pixels.
 
 ## 3. Tests changed
 
