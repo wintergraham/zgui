@@ -121,6 +121,15 @@ pub static KEPT_GLASS: Switch = Switch::new(
     "a window's paint is kept under a backdrop blur too; off, a frame repainting under one keeps none",
 );
 
+/// A translucent node over content that overlaps paints as a group, in a
+/// layer of its own (`Scene`'s `regroup`); off, each part takes the opacity
+/// itself, so parts under others show through, and there is no layer. One
+/// that is a group already stays one until it is opaque or invisible.
+pub static OPACITY_GROUPS: Switch = Switch::new(
+    "opacity_groups",
+    "a translucent box over overlapping content fades as one, in a layer; off, each part fades alone, from the next fade on",
+);
+
 /// Whether declared loops play from frames drawn once (`BAKED_LOOPS`): not
 /// under a virtual or frozen clock (`crate::clock`), whose time they would
 /// not follow: they draw each tick, at that time.
@@ -130,7 +139,7 @@ pub fn baked_loops() -> bool {
 }
 
 /// Every switch.
-pub static ALL: [&Switch; 13] = [
+pub static ALL: [&Switch; 14] = [
     &SCROLL_COPY,
     &REFRESH_GRID,
     &PARTIAL_REPAINT,
@@ -144,6 +153,7 @@ pub static ALL: [&Switch; 13] = [
     &BAKED_LOOPS,
     &KEPT_FRAMES,
     &KEPT_GLASS,
+    &OPACITY_GROUPS,
 ];
 
 /// The switch named `name`.

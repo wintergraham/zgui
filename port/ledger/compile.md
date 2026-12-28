@@ -255,7 +255,9 @@ Read from the code: `would_patch` counted any frame repainting over a tenth of t
 
 ## 2m. A frame refused for its draws was made whole again each frame
 
-**Not compiled or run yet.** Ask's chat scroll (`perf.scroll_rate3`, f9becb47b, three rounds): 913 frames were drawn whole to be kept and then not, for "1098 quads, 0 polyline points, or a shader's draw", seven and more in a row; 141 more for a fading column in a layer of its own. With `kept_frames` off a frame that copies its pixels paints 0.65 M instructions, not 2.68, and the CPU's p95 is 2.1 to 2.7 ms, not 3.0 to 3.5.
+**Measured in Ask at 27f41bb22 (7e2627e21), three rounds: it works.** Of 1,506 chat frames, one was drawn whole and not kept. Its note confirms the guess below: "2 gradients drawn as shader fills, 5 shader fills", by a panel overlay and two panel columns. Median paint is 0.34 M instructions (2.66 M before, 0.62 M today).
+
+Before: Ask's chat scroll (`perf.scroll_rate3`, f9becb47b, three rounds): 913 frames were drawn whole to be kept and then not, for "1098 quads, 0 polyline points, or a shader's draw", seven and more in a row; 141 more for a fading column in a layer of its own. With `kept_frames` off a frame that copies its pixels paints 0.65 M instructions, not 2.68, and the CPU's p95 is 2.1 to 2.7 ms, not 3.0 to 3.5.
 
 - Which draw: not the quads (the limit is 229,376, seven eighths of the 32 MiB vertex buffer, there to leave room for the effects' quads: not raised), nor polylines (none). So a shader fill, or items that don't match their ranges. By reading, the fill is the 24 point gradient over the chat's foot: v0.4.1 draws a gradient of two or three stops along one axis as one (`axis_fill`), where 53700b4ec drew a texture, which can be kept. The note now names the reason and the item, so the next run says.
 - What refuses a frame is remembered until it is gone. That was so for items in layers of their own alone, and only until one repainted: a fade does each frame. `KeepBlock` now asks the scene whether one of the items is still there, shows, and is still what refuses (`refuses_keeping`). For a refusal no item answers for (the size), frames wait 120 before trying again.
@@ -265,7 +267,9 @@ Read from the code: `would_patch` counted any frame repainting over a tenth of t
 
 ## 2n. A clear box over a scroll made its copy draw the whole view again
 
-**Not compiled or run yet.** Ask's chat scroll, with `kept_frames` off too: frames that copied their pixels still drew 61% of the window, one region of 1042x682, the whole chat. The GPU's p95 is 6.2 ms, today's 1.1.
+**Measured in Ask at 27f41bb22, three rounds: it works.** The chat scroll's GPU p95 is 1.86, 1.81 and 1.79 ms (6.69, 6.91 and 6.68 before; today 1.10, 1.11 and 1.13), its CPU p95 2.33, 2.40 and 2.50 (3.25, 3.29 and 3.63; today 1.73, 1.72 and 1.88). The new note never appeared. The tester saw no stale pixels: dark, light and see-through.
+
+Before: Ask's chat scroll, with `kept_frames` off too: frames that copied their pixels still drew 61% of the window, one region of 1042x682, the whole chat. The GPU's p95 is 6.2 ms, today's 1.1.
 
 - What decides the region: the frame's damage, and what `copy_blocker` says the copy must repaint. That is each item painted over the view, where it is and where the copy put it. (`flags 4` in the note of repainted nodes is what every scroll sets; it widens nothing.)
 - The cause, by reading: `paints` took any clear box with a `decoration` to paint all of its box. 53700b4ec looked at what the decoration holds (`native_view::paints`). Corners alone make a decoration, square ones too, and Ask keeps such a box over the whole page, for the popups of its fields (`Split.activeBox` in `ui/shell.luau`, corners of 0 without a split). So each copy repainted the whole view.
@@ -288,7 +292,25 @@ Read from the code: `would_patch` counted any frame repainting over a tenth of t
 
 - As it is, the extra is in paint: about 1.3 ms against 0.5 in the slowest tenth, in frames drawn whole and not kept (341), or not walked to be kept for a column in a layer of its own (230). 2m should remove most of it.
 - With `kept_frames` off, the ordinary frame is faster than today's. The slow ones are the ten a round that wait for the GPU ("every upload buffer in flight"): median 6.1 ms, 5.0 of it counted as paint.
-- Both versions have four upload buffers and wait when all are in flight. 53700b4ec writes no note of it, so whether today's Ask waits as well isn't known, nor why the port would fill them more often. A guess: the GPU's time per frame, which 2n lowers for scrolls only.
+- Both versions have four upload buffers and wait when all are in flight. 53700b4ec writes no note of it, so whether today's Ask waits as well isn't known, nor why the port would fill them more often (2p has the likely reason).
+
+## 2p. The sidebar's fade draws in a layer of its own
+
+**Notes and a switch only; not compiled or run yet.** `perf.gpu_frames`' sidebar at 27f41bb22, three rounds, CPU without `present`. It is still over its limit: p95 3.45, 3.28 and 4.72 ms, the limit 3.09.
+
+| | today | port, frames with a layer | port, frames without |
+| --- | --- | --- | --- |
+| Drawn frames a round noting "a layer's own frame" | 0 | 58, 59, 60 | |
+| Median ms | 1.42, 1.47, 1.51 | 1.47, 1.64, 2.01 | 0.99, 1.19, 1.02 |
+| p95 ms | 2.64, 3.24, 2.70 | 5.99, 3.81, 7.46 | 3.43, 3.46, 3.64 |
+| Paint, median instructions | 2.6 M | 2.5 M | 0.36 M |
+
+- Seen: the port draws a layer in about 59 frames a round, today's Ask in none. Its note is the same and does appear in today's tab and zoom drives. Of the frames that waited for an upload buffer, 8 of 12, none, and 16 of 16 had a layer.
+- By reading: a layer's frame takes an upload buffer and the window's takes another, so the four last for two refreshes, not four. That answers 2o's open question.
+- A guess: the layer is an opacity group. Upstream's ccf24743c (#2641), in v0.4.1 and not in 53700b4ec, draws a translucent box whose content overlaps into a layer, then fades that, as CSS does. 53700b4ec fades each part alone, so parts under others show through.
+- To prove it: `zgx inspect switch opacity_groups off` fades each part alone again. A box that is a group already stays one until it is opaque or invisible, so switch before the drive. Two notes name the box: "@N (kind) fades as a group" once as a fade starts, and "a layer's own frame, @N (kind, a group)" each frame. With the switch off, a blend inside a fading box isn't kept to that box either, as in 53700b4ec.
+- It isn't all of it: frames without a layer have a p95 above today's as well.
+- Not decided: what to do if it is proven. The group is the correct look, and without it a fade looks as today's Ask does. Built without `trace`, the switch is always on and nothing changes.
 
 ## 3. Tests changed
 

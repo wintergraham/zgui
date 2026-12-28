@@ -12578,7 +12578,20 @@ impl Scene {
             if never_held(self.node(id)) {
                 // It holds nothing, as it never has: a first child queues it.
                 self.node_mut(id).set_isolation(Isolation::None);
-            } else if self.overlaps_within(id, &mut stack, &mut inks) {
+            } else if crate::switches::OPACITY_GROUPS.on()
+                && self.overlaps_within(id, &mut stack, &mut inks)
+            {
+                crate::profile::note(|| {
+                    let node = self.node(id);
+                    format!(
+                        "@{} ({}) fades as a group, in a layer of its own: its content overlaps; {:.0}x{:.0} at opacity {:.2}",
+                        id.number(),
+                        crate::inspect::kind_name(self, id),
+                        node.bounds.width,
+                        node.bounds.height,
+                        node.effects.opacity,
+                    )
+                });
                 self.damage_subtree(id);
                 self.node_mut(id).set_isolation(Isolation::Grouped);
                 self.grouped.push(id);

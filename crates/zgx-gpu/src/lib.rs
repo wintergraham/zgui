@@ -16039,9 +16039,24 @@ impl GpuRenderer {
         }
         #[cfg(target_os = "macos")]
         zgx::profile::note(|| {
+            // Whose layer: a group (`Scene::is_grouped`) is one for its
+            // opacity, or its colour filter over a blend.
+            let layer = match self.layer_root {
+                Some(id) => format!(
+                    "a layer's own frame, @{} ({}{})",
+                    id.number(),
+                    zgx::inspect::kind_name(scene, id),
+                    if scene.is_grouped(id) {
+                        ", a group"
+                    } else {
+                        ""
+                    }
+                ),
+                None => "a layer's own frame".to_string(),
+            };
             let mut why = Vec::new();
             let mut say = |here: bool, what: &str| here.then(|| why.push(what.to_string()));
-            say(self.in_layer, "a layer's own frame");
+            say(self.in_layer, &layer);
             say(self.mapped.is_none(), "no mapped buffers");
             say(!self.texture_uploads.is_empty(), "textures to upload");
             say(self.pending.get_mut().is_some(), "wgpu work pending");
