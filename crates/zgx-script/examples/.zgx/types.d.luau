@@ -680,6 +680,18 @@ export type Pair = number | { number }
 export type Corners = { number } | { tl: number?, tr: number?, br: number?, bl: number? }
 -- `{ top, right, bottom, left }`, in CSS's order.
 export type Sides = { number }
+export type BlurSide = "top" | "right" | "bottom" | "left"
+-- How a backdrop blur ramps across its box: a number fades in from every edge
+-- (and fades the node's own paint), a side (`"top"`, `"bottom"`, `"left"`,
+-- `"right"`) or `{ from, start?, to? }` puts full blur at that edge clearing
+-- to sharp inward, and `{ top, right, bottom, left }` (list or keyed) fades
+-- inward per edge.
+export type BlurFade =
+	Num
+	| BlurSide
+	| Sides
+	| { from: BlurSide, start: Length?, to: Length? }
+	| { top: number?, right: number?, bottom: number?, left: number? }
 export type ShadowSpec = { x: number?, y: number?, blur: number?, spread: number?, color: Color? }
 -- Or a shadow token (`"$shadow.md"`, an app's own too).
 export type Shadow = string | ShadowSpec | { ShadowSpec } | false
@@ -1340,7 +1352,7 @@ export type EditName =
 	| "delete_to_line_end"
 	| "transpose"
 
--- A mounted node a script reaches: through `on_mount`, `on_resize`, a ref
+-- A mounted node a script reaches: through `on_mount`, `on_resize`, a ref (two handles on one node compare `==`)
 -- or an animation's function values.
 declare extern type Element with
 	id: string?
@@ -1353,6 +1365,8 @@ declare extern type Element with
 	height: number?
 	x: number?
 	y: number?
+	-- Whether keyboard focus is on the element itself.
+	focused: boolean
 	-- Keyboard focus to the element or its first focusable descendant
 	-- (shown ones only), scrolled into view in the scroll views and lists
 	-- holding it (`{ scroll = false }`: left where it is); whether it took.
@@ -1385,9 +1399,18 @@ declare extern type Element with
 	-- scrolls into view, focused or not.
 	function set_selection_bytes(self, a: number, b: number?): boolean
 	function selection_bytes(self): (number?, number?)
+	-- Whether an input method is composing in it (a Korean syllable, Japanese
+	-- before conversion): text it shows that the value does not hold yet.
+	-- Leave its text and selection alone meanwhile.
+	function composing(self): boolean
 	-- The selection replaced by `text`, as typing it would (one step of
 	-- undo): a search's Replace.
 	function replace_selection(self, text: string): boolean
+	-- A step of the script's own in an input's undo history, between the
+	-- edits of its text (an attachment added beside a message): undo and
+	-- redo reaching it call the input's `on_history(token, how)`. `token`
+	-- is a whole number from 0 the script maps to its change.
+	function push_history(self, token: number): boolean
 	-- A caret move or a deletion, as its key does it, a move extending the
 	-- selection with `extend`: whether the selection or the text changed.
 	function edit(self, edit: EditName, extend: boolean?): boolean
@@ -1433,6 +1456,11 @@ declare extern type Element with
 	function lock_pointer(self): boolean
 	-- Let the pointer go, if the element holds its lock.
 	function unlock_pointer(self): ()
+	-- Composite its subtree through a layer shader from now on, or as it is
+	-- again with nil, without restyling or remounting it (an effect only
+	-- while something runs); its `layer_params` and `layerParam` animations
+	-- carry on. For an element whose props set no `layer_shader` of their own.
+	function set_layer_shader(self, shader: LayerShader?): ()
 end
 
 -- `ref = r` on a node. Reading it in an effect or computed follows it: the
@@ -2236,6 +2264,10 @@ export type Handler = () -> ...unknown
 -- mouse's own motion, `x` and `y` staying where it locked.
 -- `shift`, `ctrl`, `alt`, `meta`: the keys held; `cmd`: the platform's
 -- command key (Command on macOS, Ctrl elsewhere), as `cmd` in keys.
+-- `cancelled` (on_release): the platform took the press away (its release
+-- went to another window); it ends all the same, at the pointer's last place.
+-- `pressed` (on_pointer_move): a press the node heard still holds; without
+-- one the move only hovers.
 export type PointerEvent = {
 	x: number,
 	y: number,
@@ -2245,6 +2277,8 @@ export type PointerEvent = {
 	dx: number?,
 	dy: number?,
 	locked: boolean?,
+	cancelled: boolean?,
+	pressed: boolean?,
 	shift: boolean,
 	ctrl: boolean,
 	alt: boolean,
@@ -2253,6 +2287,16 @@ export type PointerEvent = {
 }
 -- What `on_click` is told: the keys held as it was clicked (a ⌘-click).
 export type ClickEvent = { shift: boolean, ctrl: boolean, alt: boolean, meta: boolean, cmd: boolean }
+-- What a run's `on_click` is told: the keys held and, where they are known,
+-- its words' box in the window (a menu opens under them).
+export type SpanClickEvent = {
+	shift: boolean,
+	ctrl: boolean,
+	alt: boolean,
+	meta: boolean,
+	cmd: boolean,
+	at: { x: number, y: number, w: number, h: number }?,
+}
 -- A node's click: told the keys held, which it may ignore.
 export type ClickHandler = (e: ClickEvent) -> ...unknown
 -- `code`: the physical key, as the DOM's `KeyboardEvent.code` (`"KeyA"`,
@@ -2273,6 +2317,8 @@ export type KeyEvent = {
 }
 -- Points scrolled (`dy` positive: content moves up), where the pointer is,
 -- and the keys held: ⌘ or Ctrl with the wheel zooms, by convention.
+-- `age_ms`: how long ago the fingers made the movement, where a trackpad's was
+-- held to be told in step with frames (macOS); nil otherwise.
 export type WheelEvent = {
 	x: number,
 	y: number,
@@ -2280,6 +2326,8 @@ export type WheelEvent = {
 	local_y: number,
 	clicks: number?,
 	locked: boolean?,
+	cancelled: boolean?,
+	pressed: boolean?,
 	shift: boolean,
 	ctrl: boolean,
 	alt: boolean,
@@ -2287,6 +2335,7 @@ export type WheelEvent = {
 	cmd: boolean,
 	dx: number,
 	dy: number,
+	age_ms: number?,
 }
 -- A middle (or other extra) button's click, as the DOM's `auxclick`:
 -- `button` is "middle", or the platform's number for another button.
@@ -2299,6 +2348,8 @@ export type AuxClickEvent = {
 	dx: number?,
 	dy: number?,
 	locked: boolean?,
+	cancelled: boolean?,
+	pressed: boolean?,
 	shift: boolean,
 	ctrl: boolean,
 	alt: boolean,
@@ -2317,6 +2368,8 @@ export type PinchEvent = {
 	dx: number?,
 	dy: number?,
 	locked: boolean?,
+	cancelled: boolean?,
+	pressed: boolean?,
 	shift: boolean,
 	ctrl: boolean,
 	alt: boolean,
@@ -2541,6 +2594,7 @@ export type Styles = {
 	isolation: Isolation?,
 	blur: number?,
 	backdrop_blur: Num?,
+	backdrop_fade: BlurFade?,
 	fade: Pair?,
 	fade_x: Pair?,
 	fade_sides: Sides?,
@@ -2758,7 +2812,9 @@ export type StyleProps = {
 	text_gradient: Reactive<Gradient>?,
 	text_radial: Reactive<RadialGradient>?,
 	color: Reactive<Color>?,
-	bg_image: Reactive<string>?,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
+	bg_image: Reactive<string | Bitmap>?,
 	bg_fit: Reactive<Fit>?,
 	rounded: Reactive<Num>?,
 	corners: Reactive<Corners>?,
@@ -2797,6 +2853,7 @@ export type StyleProps = {
 	isolation: Reactive<Isolation>?,
 	blur: Reactive<number>?,
 	backdrop_blur: Reactive<Num>?,
+	backdrop_fade: Reactive<BlurFade>?,
 	fade: Reactive<Pair>?,
 	fade_x: Reactive<Pair>?,
 	fade_sides: Reactive<Sides>?,
@@ -2931,6 +2988,14 @@ export type NodeProps = {
 	variants: (Variants | ((choice: any) -> Variants))?,
 	ref: (Ref | { Ref })?,
 	focusable: boolean?,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: boolean?,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: boolean?,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -2975,8 +3040,9 @@ export type NodeProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: (string | Readable<string?> | (() -> string?))?,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
-	aria_hidden: boolean?,
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
+	aria_hidden: (boolean | Readable<boolean> | (() -> boolean))?,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
 	aria_modal: boolean?,
@@ -2991,6 +3057,11 @@ export type NodeProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: (PointerEvents | Readable<PointerEvents> | (() -> PointerEvents))?,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Reactive<boolean>?,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -3075,10 +3146,6 @@ export type NodeProps = {
 	layer_on: Reactive<boolean>?,
 	-- Events.
 	on_click: (ClickHandler | Handler | Action)?,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: SoundProp?,
 	-- Primary pointer down and up.
 	on_press: (((e: PointerEvent) -> ...unknown) | Action)?,
 	on_release: (((e: PointerEvent) -> ...unknown) | Action)?,
@@ -3106,6 +3173,10 @@ export type NodeProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: ((over: boolean) -> ...unknown)?,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: ((path: string?) -> ...unknown)?,
+	on_files_drop: ((paths: { string }) -> ...unknown)?,
 	on_hover: (((inside: boolean) -> ...unknown) | Action)?,
 	on_pointer_move: (((e: PointerEvent) -> ...unknown) | Action)?,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -3114,6 +3185,9 @@ export type NodeProps = {
 	-- Return true to consume the key.
 	on_key: (((e: KeyEvent) -> ...boolean?) | Action)?,
 	on_key_up: (((key: string) -> ...unknown) | Action)?,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: (((composing: boolean) -> ...unknown) | Action)?,
 	on_focus: (Handler | Action)?,
 	on_blur: (Handler | Action)?,
 	-- Return true to take the gesture from the scroll views around it.
@@ -3124,6 +3198,8 @@ export type NodeProps = {
 	on_mount: ((element: Element) -> ...unknown)?,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: ((size: Size, element: Element) -> ...unknown)?,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: ((bounds: { x: number, y: number, w: number, h: number }, element: Element) -> ...unknown)?,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -3140,6 +3216,9 @@ export type NodeProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: (() -> any)?,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: ((at: { dx: number, dy: number }) -> boolean)?,
 	drag_preview: ((payload: any) -> Node)?,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -3280,6 +3359,8 @@ export type Props = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -3319,6 +3400,7 @@ export type Props = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -3413,6 +3495,14 @@ export type Props = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -3457,7 +3547,8 @@ export type Props = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -3473,6 +3564,11 @@ export type Props = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -3557,10 +3653,6 @@ export type Props = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -3588,6 +3680,10 @@ export type Props = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -3596,6 +3692,9 @@ export type Props = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -3606,6 +3705,8 @@ export type Props = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -3622,6 +3723,9 @@ export type Props = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -3747,7 +3851,7 @@ export type Props_mask_radial = Reactive<RadialGradient>?
 export type Props_text_gradient = Reactive<Gradient>?
 export type Props_text_radial = Reactive<RadialGradient>?
 export type Props_color = Reactive<Color>?
-export type Props_bg_image = Reactive<string>?
+export type Props_bg_image = Reactive<string | Bitmap>?
 export type Props_bg_fit = Reactive<Fit>?
 export type Props_rounded = Reactive<Num>?
 export type Props_corners = Reactive<Corners>?
@@ -3785,6 +3889,7 @@ export type Props_blend = Reactive<BlendMode>?
 export type Props_isolation = Reactive<Isolation>?
 export type Props_blur = Reactive<number>?
 export type Props_backdrop_blur = Reactive<Num>?
+export type Props_backdrop_fade = Reactive<BlurFade>?
 export type Props_fade = Reactive<Pair>?
 export type Props_fade_x = Reactive<Pair>?
 export type Props_fade_sides = Reactive<Sides>?
@@ -3856,6 +3961,8 @@ export type Props_class = string?
 export type Props_variants = (Variants | ((choice: any) -> Variants))?
 export type Props_ref = (Ref | { Ref })?
 export type Props_focusable = boolean?
+export type Props_keep_focus = boolean?
+export type Props_secondary_passes = boolean?
 export type Props_focus_on_press = boolean?
 export type Props_capture_keys = boolean?
 export type Props_role = AriaRole?
@@ -3869,10 +3976,11 @@ export type Props_live = ("polite" | "assertive" | "off")?
 export type Props_description = (string | ReadOnlyState<string> | (() -> string))?
 export type Props_value_text = Reactive<string>?
 export type Props_error = (string | Readable<string?> | (() -> string?))?
-export type Props_aria_hidden = boolean?
+export type Props_aria_hidden = (boolean | Readable<boolean> | (() -> boolean))?
 export type Props_aria_modal = boolean?
 export type Props_focus_group = ("vertical" | "horizontal" | "both")?
 export type Props_pointer_events = (PointerEvents | Readable<PointerEvents> | (() -> PointerEvents))?
+export type Props_inert = Reactive<boolean>?
 export type Props_hit = ("target" | "shown")?
 export type Props_window_drag = boolean?
 export type Props_hook = string?
@@ -3908,7 +4016,6 @@ export type Props_layer_clock = boolean?
 export type Props_shader_clock = boolean?
 export type Props_layer_on = Reactive<boolean>?
 export type Props_on_click = (ClickHandler | Handler | Action)?
-export type Props_sound = SoundProp?
 export type Props_on_press = (((e: PointerEvent) -> ...unknown) | Action)?
 export type Props_on_release = (((e: PointerEvent) -> ...unknown) | Action)?
 export type Props_on_aux_click = (((e: AuxClickEvent) -> ...unknown) | Action)?
@@ -3918,11 +4025,14 @@ export type Props_on_copy = ((request: SelectionCopy) -> ...ClipboardContent?)?
 export type Props_on_link_open = ((url: string) -> boolean?)?
 export type Props_on_file_drop = ((files: { File }, e: PointerEvent) -> ...unknown)?
 export type Props_on_file_hover = ((over: boolean) -> ...unknown)?
+export type Props_on_files_hover = ((path: string?) -> ...unknown)?
+export type Props_on_files_drop = ((paths: { string }) -> ...unknown)?
 export type Props_on_hover = (((inside: boolean) -> ...unknown) | Action)?
 export type Props_on_pointer_move = (((e: PointerEvent) -> ...unknown) | Action)?
 export type Props_on_pointer_lock = ((locked: boolean) -> ...unknown)?
 export type Props_on_key = (((e: KeyEvent) -> ...boolean?) | Action)?
 export type Props_on_key_up = (((key: string) -> ...unknown) | Action)?
+export type Props_on_composing = (((composing: boolean) -> ...unknown) | Action)?
 export type Props_on_focus = (Handler | Action)?
 export type Props_on_blur = (Handler | Action)?
 export type Props_on_wheel = (((e: WheelEvent) -> ...boolean?) | Action)?
@@ -3930,9 +4040,11 @@ export type Props_on_pinch = (((e: PinchEvent) -> ...boolean?) | Action)?
 export type Props_zoomable = State<number>?
 export type Props_on_mount = ((element: Element) -> ...unknown)?
 export type Props_on_resize = ((size: Size, element: Element) -> ...unknown)?
+export type Props_on_bounds = ((bounds: { x: number, y: number, w: number, h: number }, element: Element) -> ...unknown)?
 export type Props_on_visible = ((visible: boolean, element: Element) -> ...unknown)?
 export type Props_visible_margin = number?
 export type Props_on_drag = (() -> any)?
+export type Props_drag_when = ((at: { dx: number, dy: number }) -> boolean)?
 export type Props_drag_preview = ((payload: any) -> Node)?
 export type Props_drag_preview_anchor = { number }?
 export type Props_drag_preview_offset = { number }?
@@ -4037,6 +4149,8 @@ export type ContainerProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -4076,6 +4190,7 @@ export type ContainerProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -4170,6 +4285,14 @@ export type ContainerProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -4214,7 +4337,8 @@ export type ContainerProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -4230,6 +4354,11 @@ export type ContainerProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -4314,10 +4443,6 @@ export type ContainerProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -4345,6 +4470,10 @@ export type ContainerProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -4353,6 +4482,9 @@ export type ContainerProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -4363,6 +4495,8 @@ export type ContainerProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -4379,6 +4513,9 @@ export type ContainerProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -4535,6 +4672,8 @@ export type GlassProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -4573,6 +4712,7 @@ export type GlassProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -4666,6 +4806,14 @@ export type GlassProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -4710,7 +4858,8 @@ export type GlassProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -4726,6 +4875,11 @@ export type GlassProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -4810,10 +4964,6 @@ export type GlassProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -4841,6 +4991,10 @@ export type GlassProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -4849,6 +5003,9 @@ export type GlassProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -4859,6 +5016,8 @@ export type GlassProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -4875,6 +5034,9 @@ export type GlassProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -5038,6 +5200,8 @@ export type ScrollProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -5077,6 +5241,7 @@ export type ScrollProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -5171,6 +5336,14 @@ export type ScrollProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -5215,7 +5388,8 @@ export type ScrollProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -5231,6 +5405,11 @@ export type ScrollProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -5315,10 +5494,6 @@ export type ScrollProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -5346,6 +5521,10 @@ export type ScrollProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -5354,6 +5533,9 @@ export type ScrollProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -5364,6 +5546,8 @@ export type ScrollProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -5380,6 +5564,9 @@ export type ScrollProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -5448,6 +5635,9 @@ export type ScrollProps = {
 	keyboard: boolean?,
 	-- The scroll position in points, both ways.
 	offset: State<number>?,
+	-- Told, in points, how far a trackpad stretches it past an edge (below 0
+	-- past the start); setting it moves nothing.
+	stretch: State<number>?,
 	-- Stays at the end while the content grows, until scrolled away.
 	-- An interactive scrollbar over the trailing edge (none by default):
 	-- the platform's (`true`), or drawn and timed as `Scrollbar` says.
@@ -5560,6 +5750,8 @@ export type TextProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -5599,6 +5791,7 @@ export type TextProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -5693,6 +5886,14 @@ export type TextProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -5737,7 +5938,8 @@ export type TextProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -5753,6 +5955,11 @@ export type TextProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -5837,10 +6044,6 @@ export type TextProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -5868,6 +6071,10 @@ export type TextProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -5876,6 +6083,9 @@ export type TextProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -5886,6 +6096,8 @@ export type TextProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -5902,6 +6114,9 @@ export type TextProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -6041,6 +6256,8 @@ export type MarkdownViewProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -6080,6 +6297,7 @@ export type MarkdownViewProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -6174,6 +6392,14 @@ export type MarkdownViewProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -6218,7 +6444,8 @@ export type MarkdownViewProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -6234,6 +6461,11 @@ export type MarkdownViewProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -6318,10 +6550,6 @@ export type MarkdownViewProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -6349,6 +6577,10 @@ export type MarkdownViewProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -6357,6 +6589,9 @@ export type MarkdownViewProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -6367,6 +6602,8 @@ export type MarkdownViewProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -6383,6 +6620,9 @@ export type MarkdownViewProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -6453,8 +6693,9 @@ export type SpanProps = {
 	bold: Reactive<boolean>?,
 	italic: Reactive<boolean>?,
 	-- `false` leaves even a link (`on_click`, `href`) not underlined at
-	-- rest: a chip that is clicked.
-	underline: Reactive<boolean>?,
+	-- rest: a chip that is clicked. `"dashed"`: `true` and
+	-- `underline_style = "dashed"` at once.
+	underline: (Reactive<boolean> | "dashed")?,
 	strike: Reactive<boolean>?,
 	-- As `ui.text`'s: "mono", "sans", "serif" or a family's name.
 	font: Reactive<string>?,
@@ -6505,9 +6746,12 @@ export type SpanProps = {
 		pad: number?,
 	}?,
 	-- A click (and a middle click, which passes as a ⌘-click) on the run,
-	-- a link: told the keys held. Returning `true` handled it: its `href`
-	-- doesn't open.
-	on_click: (ClickHandler | Handler | Action)?,
+	-- a link: told the keys held and where its words are (`at`). Returning
+	-- `true` handled it: its `href` doesn't open.
+	on_click: (((e: SpanClickEvent) -> ...unknown) | Handler | Action)?,
+	-- A link shown as chosen (the menu it opens is open): the rounded fill
+	-- it has under the pointer, deeper, kept there.
+	active: boolean?,
 	-- Where it links (`"https://…"`): a link, underlined, whose click opens
 	-- it with the system's handler (after `on_click`'s), and whose context
 	-- menu opens or copies it.
@@ -6624,6 +6868,8 @@ export type RichProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -6663,6 +6909,7 @@ export type RichProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -6757,6 +7004,14 @@ export type RichProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -6801,7 +7056,8 @@ export type RichProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -6817,6 +7073,11 @@ export type RichProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -6901,10 +7162,6 @@ export type RichProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -6932,6 +7189,10 @@ export type RichProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -6940,6 +7201,9 @@ export type RichProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -6950,6 +7214,8 @@ export type RichProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -6966,6 +7232,9 @@ export type RichProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -7099,6 +7368,8 @@ export type ImageProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -7138,6 +7409,7 @@ export type ImageProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -7232,6 +7504,14 @@ export type ImageProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -7276,7 +7556,8 @@ export type ImageProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -7292,6 +7573,11 @@ export type ImageProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -7376,10 +7662,6 @@ export type ImageProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -7407,6 +7689,10 @@ export type ImageProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -7415,6 +7701,9 @@ export type ImageProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -7425,6 +7714,8 @@ export type ImageProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -7441,6 +7732,9 @@ export type ImageProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -7591,6 +7885,8 @@ export type SvgProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -7630,6 +7926,7 @@ export type SvgProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -7724,6 +8021,14 @@ export type SvgProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -7768,7 +8073,8 @@ export type SvgProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -7784,6 +8090,11 @@ export type SvgProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -7868,10 +8179,6 @@ export type SvgProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -7899,6 +8206,10 @@ export type SvgProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -7907,6 +8218,9 @@ export type SvgProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -7917,6 +8231,8 @@ export type SvgProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -7933,6 +8249,9 @@ export type SvgProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -8194,6 +8513,8 @@ export type Scene3DProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -8233,6 +8554,7 @@ export type Scene3DProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -8327,6 +8649,14 @@ export type Scene3DProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -8371,7 +8701,8 @@ export type Scene3DProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -8387,6 +8718,11 @@ export type Scene3DProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -8471,10 +8807,6 @@ export type Scene3DProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -8502,6 +8834,10 @@ export type Scene3DProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -8510,6 +8846,9 @@ export type Scene3DProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -8520,6 +8859,8 @@ export type Scene3DProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -8536,6 +8877,9 @@ export type Scene3DProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -8692,6 +9036,8 @@ export type CanvasProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -8731,6 +9077,7 @@ export type CanvasProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -8825,6 +9172,14 @@ export type CanvasProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -8869,7 +9224,8 @@ export type CanvasProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -8885,6 +9241,11 @@ export type CanvasProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -8969,10 +9330,6 @@ export type CanvasProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -9000,6 +9357,10 @@ export type CanvasProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -9008,6 +9369,9 @@ export type CanvasProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -9018,6 +9382,8 @@ export type CanvasProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -9034,6 +9400,9 @@ export type CanvasProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -9199,6 +9568,8 @@ export type CheckboxProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -9238,6 +9609,7 @@ export type CheckboxProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -9332,6 +9704,14 @@ export type CheckboxProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -9376,7 +9756,8 @@ export type CheckboxProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -9392,6 +9773,11 @@ export type CheckboxProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -9476,10 +9862,6 @@ export type CheckboxProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -9507,6 +9889,10 @@ export type CheckboxProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -9515,6 +9901,9 @@ export type CheckboxProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -9525,6 +9914,8 @@ export type CheckboxProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -9541,6 +9932,9 @@ export type CheckboxProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -9684,6 +10078,8 @@ export type InputProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -9723,6 +10119,7 @@ export type InputProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -9817,6 +10214,14 @@ export type InputProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -9861,7 +10266,8 @@ export type InputProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -9877,6 +10283,11 @@ export type InputProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -9961,10 +10372,6 @@ export type InputProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -9992,6 +10399,10 @@ export type InputProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -10000,6 +10411,9 @@ export type InputProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -10010,6 +10424,8 @@ export type InputProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -10026,6 +10442,9 @@ export type InputProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -10195,6 +10614,10 @@ export type InputProps = {
 	}?,
 	-- Several lines only: the colour behind the caret's row.
 	current_line: Reactive<Color>?,
+	-- Milliseconds the caret glides to where an edit puts it (text streaming
+	-- in) instead of jumping: along its line, or onto another from that
+	-- line's start. Clicks and keys still place it at once. 0 or nil jumps.
+	caret_glide: Reactive<number>?,
 	-- Several lines only: what Tab inserts (`"    "`), instead of moving
 	-- focus; with lines selected it indents each, Shift+Tab outdents.
 	tab: string?,
@@ -10202,6 +10625,10 @@ export type InputProps = {
 	-- column in characters) and the selection's anchor and focus in bytes
 	-- from 0 (as `selection_bytes`).
 	on_caret: ((line: number, column: number, anchor: number, focus: number) -> ())?,
+	-- Undo or redo reached a step recorded with `el:push_history(token)`:
+	-- the script undoes (`how` is "undo") or redoes ("redo") its change;
+	-- the text is left as it is.
+	on_history: ((token: number, how: "undo" | "redo") -> ())?,
 	-- The first line in view, from 1, whenever it changes: an outline following
 	-- the text.
 	on_top_line: ((line: number) -> ())?,
@@ -10378,6 +10805,8 @@ export type ProgressProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -10417,6 +10846,7 @@ export type ProgressProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -10511,6 +10941,14 @@ export type ProgressProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -10555,7 +10993,8 @@ export type ProgressProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -10571,6 +11010,11 @@ export type ProgressProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -10655,10 +11099,6 @@ export type ProgressProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -10686,6 +11126,10 @@ export type ProgressProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -10694,6 +11138,9 @@ export type ProgressProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -10704,6 +11151,8 @@ export type ProgressProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -10720,6 +11169,9 @@ export type ProgressProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -10854,6 +11306,8 @@ export type SliderProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -10893,6 +11347,7 @@ export type SliderProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -10987,6 +11442,14 @@ export type SliderProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -11028,7 +11491,8 @@ export type SliderProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -11044,6 +11508,11 @@ export type SliderProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -11128,10 +11597,6 @@ export type SliderProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -11159,6 +11624,10 @@ export type SliderProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -11167,6 +11636,9 @@ export type SliderProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -11177,6 +11649,8 @@ export type SliderProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -11193,6 +11667,9 @@ export type SliderProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -11345,6 +11822,8 @@ export type SegmentedProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -11384,6 +11863,7 @@ export type SegmentedProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -11478,6 +11958,14 @@ export type SegmentedProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -11522,7 +12010,8 @@ export type SegmentedProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -11538,6 +12027,11 @@ export type SegmentedProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -11622,10 +12116,6 @@ export type SegmentedProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -11653,6 +12143,10 @@ export type SegmentedProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -11661,6 +12155,9 @@ export type SegmentedProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -11671,6 +12168,8 @@ export type SegmentedProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -11687,6 +12186,9 @@ export type SegmentedProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -11832,6 +12334,8 @@ export type StepperProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -11871,6 +12375,7 @@ export type StepperProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -11965,6 +12470,14 @@ export type StepperProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -12009,7 +12522,8 @@ export type StepperProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -12025,6 +12539,11 @@ export type StepperProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -12109,10 +12628,6 @@ export type StepperProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -12140,6 +12655,10 @@ export type StepperProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -12148,6 +12667,9 @@ export type StepperProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -12158,6 +12680,8 @@ export type StepperProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -12174,6 +12698,9 @@ export type StepperProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -12320,6 +12847,8 @@ export type DisclosureProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -12359,6 +12888,7 @@ export type DisclosureProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -12453,6 +12983,14 @@ export type DisclosureProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -12497,7 +13035,8 @@ export type DisclosureProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -12513,6 +13052,11 @@ export type DisclosureProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -12597,10 +13141,6 @@ export type DisclosureProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -12628,6 +13168,10 @@ export type DisclosureProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -12636,6 +13180,9 @@ export type DisclosureProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -12646,6 +13193,8 @@ export type DisclosureProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -12662,6 +13211,9 @@ export type DisclosureProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -12819,6 +13371,8 @@ export type AccordionProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -12858,6 +13412,7 @@ export type AccordionProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -12952,6 +13507,14 @@ export type AccordionProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -12996,7 +13559,8 @@ export type AccordionProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -13012,6 +13576,11 @@ export type AccordionProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -13096,10 +13665,6 @@ export type AccordionProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -13127,6 +13692,10 @@ export type AccordionProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -13135,6 +13704,9 @@ export type AccordionProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -13145,6 +13717,8 @@ export type AccordionProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -13161,6 +13735,9 @@ export type AccordionProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -13294,6 +13871,8 @@ export type SectionProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -13333,6 +13912,7 @@ export type SectionProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -13425,6 +14005,14 @@ export type SectionProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -13469,7 +14057,8 @@ export type SectionProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -13485,6 +14074,11 @@ export type SectionProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -13569,10 +14163,6 @@ export type SectionProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -13600,6 +14190,10 @@ export type SectionProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -13608,6 +14202,9 @@ export type SectionProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -13618,6 +14215,8 @@ export type SectionProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -13634,6 +14233,9 @@ export type SectionProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -13790,6 +14392,8 @@ export type SeparatorProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -13829,6 +14433,7 @@ export type SeparatorProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -13923,6 +14528,14 @@ export type SeparatorProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -13967,7 +14580,8 @@ export type SeparatorProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -13983,6 +14597,11 @@ export type SeparatorProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -14067,10 +14686,6 @@ export type SeparatorProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -14098,6 +14713,10 @@ export type SeparatorProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -14106,6 +14725,9 @@ export type SeparatorProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -14116,6 +14738,8 @@ export type SeparatorProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -14132,6 +14756,9 @@ export type SeparatorProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -14271,6 +14898,8 @@ export type TabsProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -14310,6 +14939,7 @@ export type TabsProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -14404,6 +15034,14 @@ export type TabsProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -14448,7 +15086,8 @@ export type TabsProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -14464,6 +15103,11 @@ export type TabsProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -14548,10 +15192,6 @@ export type TabsProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -14579,6 +15219,10 @@ export type TabsProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -14587,6 +15231,9 @@ export type TabsProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -14597,6 +15244,8 @@ export type TabsProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -14613,6 +15262,9 @@ export type TabsProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -14774,6 +15426,8 @@ export type TreeProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -14813,6 +15467,7 @@ export type TreeProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -14907,6 +15562,14 @@ export type TreeProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -14951,7 +15614,8 @@ export type TreeProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -14967,6 +15631,11 @@ export type TreeProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -15051,10 +15720,6 @@ export type TreeProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -15082,6 +15747,10 @@ export type TreeProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -15090,6 +15759,9 @@ export type TreeProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -15100,6 +15772,8 @@ export type TreeProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -15116,6 +15790,9 @@ export type TreeProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -15273,6 +15950,8 @@ export type DataGridProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -15312,6 +15991,7 @@ export type DataGridProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -15406,6 +16086,14 @@ export type DataGridProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -15450,7 +16138,8 @@ export type DataGridProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -15466,6 +16155,11 @@ export type DataGridProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -15550,10 +16244,6 @@ export type DataGridProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -15581,6 +16271,10 @@ export type DataGridProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -15589,6 +16283,9 @@ export type DataGridProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -15599,6 +16296,8 @@ export type DataGridProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -15615,6 +16314,9 @@ export type DataGridProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -15768,6 +16470,8 @@ export type CalendarProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -15807,6 +16511,7 @@ export type CalendarProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -15901,6 +16606,14 @@ export type CalendarProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -15945,7 +16658,8 @@ export type CalendarProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -15961,6 +16675,11 @@ export type CalendarProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -16045,10 +16764,6 @@ export type CalendarProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -16076,6 +16791,10 @@ export type CalendarProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -16084,6 +16803,9 @@ export type CalendarProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -16094,6 +16816,8 @@ export type CalendarProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -16110,6 +16834,9 @@ export type CalendarProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -16256,6 +16983,8 @@ export type DatePickerProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -16295,6 +17024,7 @@ export type DatePickerProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -16389,6 +17119,14 @@ export type DatePickerProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -16433,7 +17171,8 @@ export type DatePickerProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -16449,6 +17188,11 @@ export type DatePickerProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -16533,10 +17277,6 @@ export type DatePickerProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -16564,6 +17304,10 @@ export type DatePickerProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -16572,6 +17316,9 @@ export type DatePickerProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -16582,6 +17329,8 @@ export type DatePickerProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -16598,6 +17347,9 @@ export type DatePickerProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -16742,6 +17494,8 @@ export type TimeFieldProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -16781,6 +17535,7 @@ export type TimeFieldProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -16875,6 +17630,14 @@ export type TimeFieldProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -16919,7 +17682,8 @@ export type TimeFieldProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -16935,6 +17699,11 @@ export type TimeFieldProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -17019,10 +17788,6 @@ export type TimeFieldProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -17050,6 +17815,10 @@ export type TimeFieldProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -17058,6 +17827,9 @@ export type TimeFieldProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -17068,6 +17840,8 @@ export type TimeFieldProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -17084,6 +17858,9 @@ export type TimeFieldProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -17227,6 +18004,8 @@ export type ComboboxProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -17266,6 +18045,7 @@ export type ComboboxProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -17360,6 +18140,14 @@ export type ComboboxProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -17404,7 +18192,8 @@ export type ComboboxProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -17420,6 +18209,11 @@ export type ComboboxProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -17504,10 +18298,6 @@ export type ComboboxProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -17535,6 +18325,10 @@ export type ComboboxProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -17543,6 +18337,9 @@ export type ComboboxProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -17553,6 +18350,8 @@ export type ComboboxProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -17569,6 +18368,9 @@ export type ComboboxProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -17720,6 +18522,8 @@ export type CommandPaletteProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -17759,6 +18563,7 @@ export type CommandPaletteProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -17853,6 +18658,14 @@ export type CommandPaletteProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -17897,7 +18710,8 @@ export type CommandPaletteProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -17913,6 +18727,11 @@ export type CommandPaletteProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -17997,10 +18816,6 @@ export type CommandPaletteProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -18028,6 +18843,10 @@ export type CommandPaletteProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -18036,6 +18855,9 @@ export type CommandPaletteProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -18046,6 +18868,8 @@ export type CommandPaletteProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -18062,6 +18886,9 @@ export type CommandPaletteProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -18201,6 +19028,8 @@ export type SelectProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -18240,6 +19069,7 @@ export type SelectProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -18334,6 +19164,14 @@ export type SelectProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -18378,7 +19216,8 @@ export type SelectProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -18394,6 +19233,11 @@ export type SelectProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -18478,10 +19322,6 @@ export type SelectProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -18509,6 +19349,10 @@ export type SelectProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -18517,6 +19361,9 @@ export type SelectProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -18527,6 +19374,8 @@ export type SelectProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -18543,6 +19392,9 @@ export type SelectProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -18689,6 +19541,8 @@ export type SplitProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -18728,6 +19582,7 @@ export type SplitProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -18822,6 +19677,14 @@ export type SplitProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -18866,7 +19729,8 @@ export type SplitProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -18882,6 +19746,11 @@ export type SplitProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -18966,10 +19835,6 @@ export type SplitProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -18997,6 +19862,10 @@ export type SplitProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -19005,6 +19874,9 @@ export type SplitProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -19015,6 +19887,8 @@ export type SplitProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -19031,6 +19905,9 @@ export type SplitProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -19233,6 +20110,8 @@ export type ListProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -19272,6 +20151,7 @@ export type ListProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -19366,6 +20246,14 @@ export type ListProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -19410,7 +20298,8 @@ export type ListProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -19426,6 +20315,11 @@ export type ListProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -19510,10 +20404,6 @@ export type ListProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -19541,6 +20431,10 @@ export type ListProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -19549,6 +20443,9 @@ export type ListProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -19559,6 +20456,8 @@ export type ListProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -19575,6 +20474,9 @@ export type ListProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -19808,6 +20710,8 @@ export type LayerProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -19847,6 +20751,7 @@ export type LayerProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -19941,6 +20846,14 @@ export type LayerProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -19985,7 +20898,8 @@ export type LayerProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -20001,6 +20915,11 @@ export type LayerProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -20085,10 +21004,6 @@ export type LayerProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -20116,6 +21031,10 @@ export type LayerProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -20124,6 +21043,9 @@ export type LayerProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -20134,6 +21056,8 @@ export type LayerProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -20150,6 +21074,9 @@ export type LayerProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -20303,6 +21230,8 @@ export type ModalProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -20342,6 +21271,7 @@ export type ModalProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -20436,6 +21366,14 @@ export type ModalProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -20480,7 +21418,8 @@ export type ModalProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -20496,6 +21435,11 @@ export type ModalProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -20580,10 +21524,6 @@ export type ModalProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -20611,6 +21551,10 @@ export type ModalProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -20619,6 +21563,9 @@ export type ModalProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -20629,6 +21576,8 @@ export type ModalProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -20645,6 +21594,9 @@ export type ModalProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -20816,6 +21768,8 @@ export type PopoverProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -20855,6 +21809,7 @@ export type PopoverProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -20949,6 +21904,14 @@ export type PopoverProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -20993,7 +21956,8 @@ export type PopoverProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -21009,6 +21973,11 @@ export type PopoverProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -21093,10 +22062,6 @@ export type PopoverProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -21124,6 +22089,10 @@ export type PopoverProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -21132,6 +22101,9 @@ export type PopoverProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -21142,6 +22114,8 @@ export type PopoverProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -21158,6 +22132,9 @@ export type PopoverProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -21339,6 +22316,8 @@ export type MenuItemProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -21378,6 +22357,7 @@ export type MenuItemProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -21472,6 +22452,14 @@ export type MenuItemProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -21512,7 +22500,8 @@ export type MenuItemProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -21528,6 +22517,11 @@ export type MenuItemProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -21612,10 +22606,6 @@ export type MenuItemProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -21643,6 +22633,10 @@ export type MenuItemProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -21651,6 +22645,9 @@ export type MenuItemProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -21661,6 +22658,8 @@ export type MenuItemProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -21677,6 +22676,9 @@ export type MenuItemProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -21819,6 +22821,8 @@ export type SubmenuProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -21858,6 +22862,7 @@ export type SubmenuProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -21952,6 +22957,14 @@ export type SubmenuProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -21996,7 +23009,8 @@ export type SubmenuProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -22012,6 +23026,11 @@ export type SubmenuProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -22096,10 +23115,6 @@ export type SubmenuProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -22127,6 +23142,10 @@ export type SubmenuProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -22135,6 +23154,9 @@ export type SubmenuProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -22145,6 +23167,8 @@ export type SubmenuProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -22161,6 +23185,9 @@ export type SubmenuProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -22236,6 +23263,509 @@ export type SubmenuProps = {
 	-- one, it opens beside the trigger with the default submenu offset.
 	placement: Placement?,
 }
+-- `ui.native { key = "page" }`: the native view the host provides under
+-- `key` (`ScriptHost::native`); state or a function swaps it in place.
+export type NativeProps = {
+	-- Size and position.
+	w: Props_w,
+	h: Props_h,
+	size: Props_size,
+	min_w: Props_min_w,
+	max_w: Props_max_w,
+	min_h: Props_min_h,
+	max_h: Props_max_h,
+	w_full: Props_w_full,
+	h_full: Props_h_full,
+	aspect: Props_aspect,
+	absolute: Props_absolute,
+	relative: Props_relative,
+	top: Props_top,
+	left: Props_left,
+	inset_start: Props_inset_start,
+	inset_end: Props_inset_end,
+	right: Props_right,
+	bottom: Props_bottom,
+	-- Spacing.
+	p: Props_p,
+	px: Props_px,
+	py: Props_py,
+	pt: Props_pt,
+	pr: Props_pr,
+	pb: Props_pb,
+	pl: Props_pl,
+	ps: Props_ps,
+	pe: Props_pe,
+	m: Props_m,
+	mx: Props_mx,
+	my: Props_my,
+	mt: Props_mt,
+	mr: Props_mr,
+	mb: Props_mb,
+	ml: Props_ml,
+	ms: Props_ms,
+	me: Props_me,
+	gap: Props_gap,
+	gap_x: Props_gap_x,
+	gap_y: Props_gap_y,
+	-- Flex and grid.
+	direction: Props_direction,
+	dir: Props_dir,
+	grow: Props_grow,
+	shrink: Props_shrink,
+	basis: Props_basis,
+	flex_wrap: Props_flex_wrap,
+	wrap_reverse: Props_wrap_reverse,
+	items: Props_items,
+	justify: Props_justify,
+	self: Props_self,
+	content: Props_content,
+	grid: Props_grid,
+	display: Props_display,
+	cols: Props_cols,
+	rows: Props_rows,
+	areas: Props_areas,
+	flow: Props_flow,
+	area: Props_area,
+	grid_column: Props_grid_column,
+	grid_row: Props_grid_row,
+	col_start: Props_col_start,
+	row_start: Props_row_start,
+	col_span: Props_col_span,
+	row_span: Props_row_span,
+	col_span_full: Props_col_span_full,
+	row_span_full: Props_row_span_full,
+	overflow: Props_overflow,
+	overflow_x: Props_overflow_x,
+	overflow_y: Props_overflow_y,
+	z: Props_z,
+	-- Inside a scroll view, hold this far below its top as it scrolls past,
+	-- inside the parent (CSS's `position: sticky` with `top`).
+	sticky_top: Props_sticky_top,
+	hidden: Props_hidden,
+	invisible: Props_invisible,
+	-- Paint.
+	bg: Props_bg,
+	gradient: Props_gradient,
+	radial: Props_radial,
+	mask_gradient: Props_mask_gradient,
+	mask_radial: Props_mask_radial,
+	text_gradient: Props_text_gradient,
+	text_radial: Props_text_radial,
+	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
+	bg_image: Props_bg_image,
+	bg_fit: Props_bg_fit,
+	rounded: Props_rounded,
+	corners: Props_corners,
+	rounded_tl: Props_rounded_tl,
+	rounded_tr: Props_rounded_tr,
+	rounded_br: Props_rounded_br,
+	rounded_bl: Props_rounded_bl,
+	border: Props_border,
+	border_sides: Props_border_sides,
+	border_color: Props_border_color,
+	border_over: Props_border_over,
+	-- A function may return nil: a solid border.
+	border_dash: Props_border_dash,
+	border_style: Props_border_style,
+	outline: Props_outline,
+	outline_color: Props_outline_color,
+	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
+	outline_style: Props_outline_style,
+	outline_dash: Props_outline_dash,
+	shadow: Props_shadow,
+	text_shadow: Props_text_shadow,
+	drop_shadow: Props_drop_shadow,
+	inset_shadow: Props_inset_shadow,
+	opacity: Props_opacity,
+	brightness: Props_brightness,
+	contrast: Props_contrast,
+	saturate: Props_saturate,
+	hue_rotate: Props_hue_rotate,
+	sepia: Props_sepia,
+	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
+	blend: Props_blend,
+	isolation: Props_isolation,
+	blur: Props_blur,
+	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
+	fade: Props_fade,
+	fade_x: Props_fade_x,
+	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
+	fade_overflow: Props_fade_overflow,
+	snap: Props_snap,
+	zoom: Props_zoom,
+	zoom_fixed: Props_zoom_fixed,
+	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
+	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
+	layer: Props_layer,
+	object_position: Props_object_position,
+	fit: Props_fit,
+	image_rendering: Props_image_rendering,
+	slice: Props_slice,
+	tint: Props_tint,
+	decode: Props_decode,
+	dither: Props_dither,
+	characters: Props_characters,
+	cursor: Props_cursor,
+	-- Text.
+	text_size: Props_text_size,
+	weight: Props_weight,
+	bold: Props_bold,
+	italic: Props_italic,
+	align: Props_align,
+	font: Props_font,
+	wrap: Props_wrap,
+	truncate: Props_truncate,
+	lines: Props_lines,
+	line_height: Props_line_height,
+	letter_spacing: Props_letter_spacing,
+	-- Tabular figures: every digit the same width.
+	tabular: Props_tabular,
+	-- OpenType features (CSS's `font-feature-settings`): "ss01 cv02=3 liga=0",
+	-- a tag on, or `tag=value` (0 off). Replaces `tabular`: give "tnum" here too.
+	font_features: Props_font_features,
+	-- Underlined text (inherited, as CSS's `text-decoration`), and how far
+	-- below the baseline the line sits.
+	underline: Props_underline,
+	underline_offset: Props_underline_offset,
+	-- The language its text is in (HTML's `lang`, a BCP 47 tag: "ja",
+	-- "zh-TW"), inherited: Han characters take its fonts (a Chinese quote's
+	-- in a Japanese app), over the app's locale and a line's kana, and
+	-- assistive technology reads it in that language.
+	lang: Props_lang,
+	-- Its rounded box, where it is each frame, read by layer shaders asking
+	-- for this tag (`ui.layer_shader(src, { geometry = "tag" })`).
+	geometry: Props_geometry,
+	-- Transforms: after layout, about `origin` (fractions of the node).
+	x: Props_x,
+	y: Props_y,
+	scale: Props_scale,
+	scale_x: Props_scale_x,
+	scale_y: Props_scale_y,
+	rotate: Props_rotate,
+	skew: Props_skew,
+	skew_x: Props_skew_x,
+	skew_y: Props_skew_y,
+	rotate_x: Props_rotate_x,
+	rotate_y: Props_rotate_y,
+	perspective: Props_perspective,
+	origin: Props_origin,
+	-- The subtree's theme: a theme's name (`"zgx-light"`), or tokens to
+	-- override (`{ accent = "#e5484d" }`, with `theme = name` to start from).
+	theme: Props_theme,
+	-- Values the components and rows built in this subtree read with
+	-- `ui.use_context(name)`, as React's context gives them: a state, a
+	-- table, a function. Nearer ones win.
+	provide: Props_provide,
+	-- Identity, for selectors, refs and animations.
+	id: Props_id,
+	-- Space-separated class names.
+	class: Props_class,
+	-- Styles chosen from a `ui.variants` definition: `button { tone =
+	-- "ghost" }`, or the recipe itself for its defaults. The element's own
+	-- properties win over them.
+	variants: Props_variants,
+	ref: Props_ref,
+	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
+	-- `false`: a press on it (or anything inside it) leaves focus where it
+	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
+	-- come. A list hanging from a field: its rows and tabs take clicks, the
+	-- field keeping the keys and its caret.
+	focus_on_press: Props_focus_on_press,
+	-- While focus is in it, every key goes to what is focused: no shortcut
+	-- or menu item takes one (a field recording a shortcut). As focus
+	-- leaves, shortcuts work again.
+	capture_keys: Props_capture_keys,
+	-- What assistive technology takes it for (ARIA's `role`), instead of
+	-- what it is: a clickable row as an "option", a row of buttons as a
+	-- "toolbar". It keeps what it does.
+	role: Props_role,
+	-- A section title of this level, 1 to 6 (`h1`…`h6`): screen readers
+	-- list headings and move between them.
+	heading: Props_heading,
+	-- Internal, subject to change: a tree item's depth, 1 for the top
+	-- (`aria-level`), as virtualised rows are flat siblings a reader can't
+	-- infer it from. A state or function is followed: a row moved into
+	-- another branch is read at its new depth without a rebuild.
+	level: Props_level,
+	-- Whether this option, tab or item is the chosen one (`aria-selected`).
+	selected: Props_selected,
+	-- Whether a switch, checkbox or radio of the app's own is on
+	-- (`aria-checked`), and whether what a control opens shows
+	-- (`aria-expanded`): a custom disclosure's.
+	checked: Props_checked,
+	expanded: Props_expanded,
+	-- Whether a toggle button of the app's own is pressed (`aria-pressed`):
+	-- a toolbar's bold. It reads as a toggle button with its state.
+	pressed: Props_pressed,
+	-- Announce changes to the text in it (`aria-live`): a count, a "Sent"
+	-- note, a message arriving.
+	live: Props_live,
+	-- Read after its name, as a hint (`aria-description`); a state or a
+	-- function follows what it says (a sheet grabber's "expand" or "collapse").
+	description: Props_description,
+	-- What it reads as besides its name (`aria-valuetext`): a slider's value
+	-- in words, or any element's, as a Settings row's detail.
+	value_text: Props_value_text,
+	-- What is wrong with its value (`aria-invalid`), followed: nil while it
+	-- is fine. Assistive technology hears it with the field.
+	error: Props_error,
+	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
+	aria_hidden: Props_aria_hidden,
+	-- While it shows, assistive technology reads it alone, not what lies behind
+	-- it (aria-modal): a sheet or dialog the app builds itself.
+	aria_modal: Props_aria_modal,
+	-- One Tab stop for the focusable things inside; the arrows along this
+	-- axis (and Home, End) move among them, as ARIA's composite widgets
+	-- behave. `role = "listbox"` is vertical, "toolbar" and "tablist"
+	-- horizontal, without asking.
+	focus_group: Props_focus_group,
+	-- A press on it (or on what inside takes no input) moves the window; a
+	-- double click zooms it. Buttons and inputs inside keep their clicks.
+	-- CSS pointer-events: "none" (or false) lets the pointer through to what
+	-- is under the node (presses, hover, the wheel, drops, a native view);
+	-- descendants with handlers still take it. A state or function follows.
+	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
+	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
+	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
+	-- it holds take clicks and hover where they're going, not where they
+	-- show. "shown" (the default) hits where it shows.
+	hit: Props_hit,
+	window_drag: Props_window_drag,
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
+	hook: Props_hook,
+	-- The pointer selects the text in it and everything it holds, as on a
+	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
+	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
+	selectable: Props_selectable,
+	-- A selectable node's highlight and selected-text colours (CSS
+	-- `::selection`), over the theme's `$selection` and `$selection.text`
+	-- tokens; a state or function follows.
+	selection_color: Props_selection_color,
+	selected_text_color: Props_selected_text_color,
+	selection_radius: Props_selection_radius,
+	-- Shown over it while the pointer rests on it (after 300 ms; at once
+	-- within a second of another): text in the theme's look, or a node of
+	-- the app's own. Above it, centred, unless `tooltip_placement` says.
+	tooltip: Props_tooltip,
+	tooltip_placement: Props_tooltip_placement,
+	-- A hover card the pointer can move into and click in: it stays while
+	-- the pointer is over the node or the card.
+	tooltip_interactive: Props_tooltip_interactive,
+	-- Milliseconds the pointer rests before it shows (300; once one
+	-- shows, the next shows at once). Keyboard focus shows it too.
+	tooltip_delay: Props_tooltip_delay,
+	-- A condition (true disables), or the styles it shows while disabled.
+	disabled: Props_disabled,
+	-- Internal, subject to change: whether it looks disabled (a control is
+	-- dimmed while disabled unless it styles itself). `false` keeps it as it
+	-- is; a state or function decides as it changes (a sending button stays
+	-- disabled but keeps its ink). It stays disabled to input and assistive
+	-- technology either way.
+	dim: Props_dim,
+	hover: Props_hover,
+	active: Props_active,
+	focus: Props_focus,
+	-- Its descendants' `queries` read its size, as CSS's `container-type`.
+	-- Its content doesn't size its width: give it one, a percentage or
+	-- `grow`, or let its parent stretch it.
+	container: Props_container,
+	-- Styles while the container above is within bounds, as CSS
+	-- `@container` rules, in order (the last that holds wins): `{ {
+	-- min_width = 900, style = { hidden = false } } }`. They follow its size
+	-- as layout changes it, in that frame, without running the script.
+	queries: Props_queries,
+	-- Size animation ("height", "width", "size"; `true` is "height") or
+	-- position animation ("position"). A `layout_id` node mounting as
+	-- another with the same id unmounts (or while it is mounted) moves and
+	-- scales from that one's box.
+	layout: Props_layout,
+	layout_id: Props_layout_id,
+	layout_ease: Props_layout_ease,
+	-- Milliseconds.
+	layout_duration: Props_layout_duration,
+	layout_enter: Props_layout_enter,
+	layout_clip: Props_layout_clip,
+	-- The content shows through the bitmap's alpha: `mask = bitmap`, or
+	-- `{ bitmap, w = …, h = …, x = …, y = …, sweep = … }`.
+	mask: Props_mask,
+	bg_shader: Props_bg_shader,
+	-- Up to four vec4s: lists of numbers, or colors (0 to 1).
+	shader_params: Props_shader_params,
+	-- The subtree, cached as a layer, composites through it: each pixel of
+	-- the box passes through its `layer` function.
+	layer_shader: Props_layer_shader,
+	-- Up to four vec4s: lists of numbers, or colors (0 to 1).
+	layer_params: Props_layer_params,
+	-- How many points past the box the layer shader paints (a glow, a ripple): cut by the clips around the node, not its own.
+	layer_bleed: Props_layer_bleed,
+	-- How many points past the box and bleed its `zgx_backdrop(p)` reads.
+	layer_reach: Props_layer_reach,
+	-- The engine steps the layer shader's time on the frame clock while the node shows and it's not reduced motion: no script per step.
+	layer_clock: Props_layer_clock,
+	-- The same for a `bg_shader`'s time.
+	shader_clock: Props_shader_clock,
+	-- While false: no layer shader, no layer, no clock.
+	layer_on: Props_layer_on,
+	-- Events.
+	on_click: Props_on_click,
+	-- Primary pointer down and up.
+	on_press: Props_on_press,
+	on_release: Props_on_release,
+	-- The middle (or another extra) button pressed and released on it: a
+	-- browser tab closes on it, a link opens in the background.
+	on_aux_click: Props_on_aux_click,
+	-- The primary button clicked twice on one spot, as the DOM's `dblclick`.
+	on_double_click: Props_on_double_click,
+	-- Back or forward on the platform's gesture over it (a trackpad's swipe
+	-- between pages, where nothing under the fingers scrolls that way).
+	on_navigate: Props_on_navigate,
+	-- On a `selectable` region: what a copy out of it (⌘C, the Edit menu,
+	-- its context menu) puts on the clipboard. Handed the selection's text
+	-- and HTML and, for each text node it spans in order, the id of the
+	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
+	-- for the selection's own.
+	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
+	-- Files dropped on it from outside the window (Finder, Explorer): the
+	-- innermost node with one takes them.
+	on_file_drop: Props_on_file_drop,
+	-- Files dragged from outside the window come over it (true), then
+	-- leave, are dropped or the drag ends (false).
+	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
+	on_hover: Props_on_hover,
+	on_pointer_move: Props_on_pointer_move,
+	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
+	-- (false): let go, Escape, the window losing focus, or another took it.
+	on_pointer_lock: Props_on_pointer_lock,
+	-- Return true to consume the key.
+	on_key: Props_on_key,
+	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
+	on_focus: Props_on_focus,
+	on_blur: Props_on_blur,
+	-- Return true to take the gesture from the scroll views around it.
+	on_wheel: Props_on_wheel,
+	on_pinch: Props_on_pinch,
+	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
+	zoomable: Props_zoomable,
+	on_mount: Props_on_mount,
+	-- When layout gives it a new size, and at its first layout.
+	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
+	-- When any of it comes into view or all of it leaves (inside every
+	-- clip and scroll viewport above it), and at its first layout: for
+	-- building what only matters on screen. Told once a frame, before
+	-- paint, as an IntersectionObserver: a handler in the same frame reads
+	-- the frame before's; an element's `x`, `y`, `width` and `height` are
+	-- read fresh.
+	on_visible: Props_on_visible,
+	-- With `on_visible`: in view once any of it comes within this many
+	-- points of showing (an IntersectionObserver's `rootMargin`), to build
+	-- what is about to scroll in before it does.
+	visible_margin: Props_visible_margin,
+	-- Drag and drop within the window. Payloads are what `on_drag`
+	-- returns: the script's own plain values, so they are `any` here.
+	-- A source: `on_drag` returns the payload once the pointer moves 4
+	-- points; `drag_preview` builds what follows the pointer.
+	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
+	drag_preview: Props_drag_preview,
+	-- Where the preview goes: its point `drag_preview_anchor` (fractions
+	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
+	-- points from the pointer. `{ 0.5, 0 }` and `{ 0, 16 }` hang it below
+	-- the pointer, leaving what the drag is over in view; without either,
+	-- it keeps the grab point under the pointer.
+	drag_preview_anchor: Props_drag_preview_anchor,
+	drag_preview_offset: Props_drag_preview_offset,
+	on_drag_end: Props_on_drag_end,
+	-- What the drag carries to other apps as it leaves the window (macOS):
+	-- Finder takes files, Mail text, a browser links.
+	drag_export: Props_drag_export,
+	-- Released outside every window of the app (macOS): a tab torn off its
+	-- window. `grab_x`/`grab_y` are where the source was held.
+	on_drag_outside: Props_on_drag_outside,
+	-- The drag moves its window instead, with no preview (macOS): a
+	-- window's only tab. Dropped on another window's destination it drops
+	-- there; elsewhere the window stays where it was let go.
+	drag_moves_window: Props_drag_moves_window,
+	-- A destination: `drop_when` filters payloads (default: all).
+	drop_when: Props_drop_when,
+	on_drag_over: Props_on_drag_over,
+	on_drag_leave: Props_on_drag_leave,
+	on_drop: Props_on_drop,
+	-- Spring-loading: an accepted drag has rested on it for the system's
+	-- delay (0.5 s by default), or Space was pressed. Open what it stands
+	-- for (show a tab); return `false` to decline. Once per stay.
+	on_drag_spring: Props_on_drag_spring,
+	-- A secondary click (control-click on macOS) shows the returned
+	-- `menu_item`s, `submenu`s and separators as a menu at the pointer;
+	-- returning nil (or nothing) shows none.
+	context_menu: Props_context_menu,
+	-- The context menu panel's look: bg, rounded, p, gap, backdrop_blur,
+	-- border, shadow, w, …
+	context_menu_style: Props_context_menu_style,
+	-- Open the context menu under the node, from its left edge (a tab's),
+	-- rather than at the pointer.
+	context_menu_below: Props_context_menu_below,
+	-- Internal, subject to change: kept saying whether its context menu
+	-- shows (true as it opens; false as it closes, however it does: Escape,
+	-- a pick, a click outside, Tab, the window losing focus). Written false,
+	-- the menu closes: a floating panel hides while the menu shows.
+	context_menu_open: Props_context_menu_open,
+	[number]: never,
+	key: Reactive<string>,
+}
+
 export type WebViewProps = {
 	-- Size and position.
 	w: Props_w,
@@ -22323,6 +23853,8 @@ export type WebViewProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -22362,6 +23894,7 @@ export type WebViewProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -22456,6 +23989,14 @@ export type WebViewProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -22500,7 +24041,8 @@ export type WebViewProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -22516,6 +24058,11 @@ export type WebViewProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -22600,10 +24147,6 @@ export type WebViewProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -22628,6 +24171,10 @@ export type WebViewProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -22636,6 +24183,9 @@ export type WebViewProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -22646,6 +24196,8 @@ export type WebViewProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -22662,6 +24214,9 @@ export type WebViewProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -22840,6 +24395,8 @@ export type TerminalProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -22879,6 +24436,7 @@ export type TerminalProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -22973,6 +24531,14 @@ export type TerminalProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -23017,7 +24583,8 @@ export type TerminalProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -23033,6 +24600,11 @@ export type TerminalProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -23117,10 +24689,6 @@ export type TerminalProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -23148,6 +24716,10 @@ export type TerminalProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -23156,6 +24728,9 @@ export type TerminalProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -23166,6 +24741,8 @@ export type TerminalProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -23182,6 +24759,9 @@ export type TerminalProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -23316,6 +24896,8 @@ export type HostViewProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -23355,6 +24937,7 @@ export type HostViewProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -23449,6 +25032,14 @@ export type HostViewProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -23493,7 +25084,8 @@ export type HostViewProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -23509,6 +25101,11 @@ export type HostViewProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -23593,10 +25190,6 @@ export type HostViewProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -23624,6 +25217,10 @@ export type HostViewProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -23632,6 +25229,9 @@ export type HostViewProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -23642,6 +25242,8 @@ export type HostViewProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -23658,6 +25260,9 @@ export type HostViewProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -23792,6 +25397,8 @@ export type SlotProps = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -23831,6 +25438,7 @@ export type SlotProps = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -23925,6 +25533,14 @@ export type SlotProps = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -23969,7 +25585,8 @@ export type SlotProps = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -23985,6 +25602,11 @@ export type SlotProps = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -24069,10 +25691,6 @@ export type SlotProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -24100,6 +25718,10 @@ export type SlotProps = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -24108,6 +25730,9 @@ export type SlotProps = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -24118,6 +25743,8 @@ export type SlotProps = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -24134,6 +25761,9 @@ export type SlotProps = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -24187,7 +25817,7 @@ export type SlotProps = {
 -- offer.
 -- The hooks this app declares (`hook = "…"`).
 export type HookName = "toolbar.add"
-export type HookTarget = "#add" | "#all-clear" | "#api" | "#app" | "#appearance" | "#area_" | "#attach" | "#back" | "#ball" | "#banner" | "#bar" | "#board" | "#body" | "#budget" | "#buffer_menu" | "#busy" | "#button" | "#c1" | "#cancel" | "#card" | "#card-title" | "#cargo" | "#catalog" | "#chime" | "#chunk" | "#city" | "#clear" | "#close-settings" | "#components" | "#compose" | "#composer" | "#confirm-remove" | "#copies" | "#copy_env" | "#count" | "#ctx" | "#customer" | "#dark" | "#day" | "#delete" | "#docs" | "#documents" | "#done" | "#double" | "#draft" | "#drawing" | "#drop-hint" | "#dropdown_catcher" | "#due" | "#duplicate" | "#editor" | "#ellipse" | "#emoji" | "#empty" | "#export_menu" | "#failure" | "#field-fill" | "#field-name" | "#file" | "#files" | "#filters" | "#find" | "#find-bar" | "#find-case" | "#find-close" | "#find-count" | "#find-next" | "#find-previous" | "#fit_frame" | "#focus" | "#folders" | "#forward" | "#frame_card" | "#frame_title" | "#frame_trace" | "#fruit" | "#g" | "#glyphs" | "#groceries" | "#guide" | "#highlight_" | "#id" | "#inbox" | "#inspector" | "#keep" | "#knob" | "#latest" | "#live" | "#load-error" | "#loading" | "#logs_menu" | "#m1" | "#m2" | "#main" | "#media" | "#menu_catcher" | "#menu_dim" | "#menu_layer" | "#messages" | "#model" | "#more" | "#more_menu" | "#muffle" | "#mute" | "#n" | "#new" | "#new-tab" | "#next" | "#next_frame" | "#notes" | "#notifications" | "#o" | "#open" | "#open-dialog" | "#open-palette" | "#open-settings" | "#orbs" | "#orders" | "#other" | "#overlay_" | "#overlays_button" | "#overlays_hide_all" | "#overlays_menu" | "#pad" | "#palette" | "#panes" | "#pay" | "#plot" | "#prev_frame" | "#previous" | "#profiler" | "#range" | "#readme" | "#receive" | "#reconnect" | "#record" | "#record_start" | "#record_toggle" | "#rect" | "#redo" | "#refresh" | "#reload" | "#remove-error" | "#replace" | "#replace-all" | "#replace-one" | "#reply" | "#result_" | "#retry" | "#return" | "#revert" | "#role" | "#rows" | "#rtl" | "#runner" | "#runtime_menu" | "#s" | "#save" | "#save-error" | "#scene" | "#scroller" | "#search" | "#search_input" | "#search_menu" | "#select" | "#send" | "#settings" | "#ship" | "#sidebar" | "#sketch" | "#sliders" | "#snapping" | "#soft" | "#span_" | "#span_tooltip" | "#spans" | "#spins" | "#src" | "#stamp" | "#start" | "#state-" | "#status" | "#status-bar" | "#status-caret" | "#status-language" | "#status-message" | "#status-wrap" | "#status_bar" | "#status_buffer" | "#status_logs" | "#stop" | "#subject" | "#tab_placeholder" | "#target_button" | "#task" | "#tasks" | "#team" | "#tempo" | "#theme" | "#thinking" | "#thread-body" | "#thread-subject" | "#timeline" | "#title" | "#title_bar" | "#toast" | "#toast-error" | "#toasts" | "#toggle-dark" | "#toggle-rtl" | "#toolbar" | "#tooltip_" | "#total" | "#track" | "#transcript" | "#typing" | "#undo" | "#view-menu" | "#volume" | "#welcome" | "#zoom" | "#zoom-in" | "#zoom-out" | "hook:toolbar.add" | ".bar" | ".dot" | ".row" | ".scoped" | ".sq" | ".word"
+export type HookTarget = "#actions" | "#add" | "#address" | "#all-clear" | "#alternate" | "#api" | "#app" | "#appearance" | "#area_" | "#attach" | "#back" | "#ball" | "#banner" | "#bar" | "#board" | "#body" | "#budget" | "#buffer_menu" | "#busy" | "#button" | "#c1" | "#cancel" | "#cap_" | "#card" | "#card-title" | "#card_" | "#cargo" | "#catalog" | "#chat_" | "#chat_page" | "#chats" | "#chime" | "#chrome" | "#chunk" | "#city" | "#clear" | "#clear_search" | "#close-settings" | "#code" | "#component_grid" | "#components" | "#compose" | "#composer" | "#confirm-remove" | "#content" | "#controls_lab" | "#copies" | "#copy_env" | "#count" | "#ctx" | "#customer" | "#dark" | "#darkreader" | "#day" | "#delete" | "#delete_links" | "#destination" | "#dinner" | "#docs" | "#documents" | "#done" | "#double" | "#draft" | "#drawing" | "#drop-hint" | "#dropdown_catcher" | "#due" | "#duplicate" | "#editor" | "#ellipse" | "#emoji" | "#empty" | "#engine_name" | "#engine_url" | "#export_menu" | "#failure" | "#field-fill" | "#field-name" | "#file" | "#files" | "#filters" | "#find" | "#find-bar" | "#find-case" | "#find-close" | "#find-count" | "#find-next" | "#find-previous" | "#finder" | "#finder_file_" | "#fit_frame" | "#flights" | "#focus" | "#focus_address" | "#folders" | "#forward" | "#frame_card" | "#frame_title" | "#frame_trace" | "#fruit" | "#g" | "#g_ask" | "#g_conf" | "#g_daily" | "#g_phones" | "#g_reading" | "#g_shaders" | "#glyphs" | "#groceries" | "#group_" | "#group_header_" | "#guide" | "#highlight_" | "#id" | "#inbox" | "#inspector" | "#kagi" | "#keep" | "#keymap" | "#keymap_button" | "#knob" | "#lab_header" | "#lab_reduce" | "#latest" | "#live" | "#load-error" | "#loading" | "#logs_menu" | "#m1" | "#m2" | "#mail" | "#main" | "#media" | "#menu_catcher" | "#menu_dim" | "#menu_layer" | "#menu_space_" | "#messages" | "#model" | "#model_" | "#model_select" | "#model_value" | "#more" | "#more_menu" | "#move_group" | "#muffle" | "#mute" | "#n" | "#nav_" | "#nav_pill" | "#navbar_lab" | "#nb_agent_stop" | "#nb_agent_take" | "#nb_agentbar" | "#nb_aura" | "#nb_backdrop" | "#nb_bm_name" | "#nb_bm_remove" | "#nb_bookmark" | "#nb_choice_" | "#nb_cmp_in" | "#nb_composer" | "#nb_doc" | "#nb_ext" | "#nb_ext_tb_" | "#nb_extrow_" | "#nb_fc" | "#nb_field" | "#nb_folder_btn" | "#nb_full" | "#nb_identity" | "#nb_input" | "#nb_logo" | "#nb_manage_ext" | "#nb_nav" | "#nb_pill" | "#nb_pin_" | "#nb_pop" | "#nb_prompt" | "#nb_read_pages" | "#nb_reload" | "#nb_reset_perms" | "#nb_row_" | "#nb_scope" | "#nb_send" | "#nb_set_" | "#nb_sheet" | "#nb_sheet_content" | "#nb_site_" | "#nb_site_data" | "#nb_site_settings" | "#nb_slot" | "#nb_state" | "#nb_toast" | "#nb_wash" | "#nb_win" | "#nb_win_frame" | "#new" | "#new-tab" | "#new_tab" | "#next" | "#next_frame" | "#notes" | "#notifications" | "#o" | "#open" | "#open-dialog" | "#open-palette" | "#open-settings" | "#orbs" | "#orders" | "#other" | "#overlay_" | "#overlays_button" | "#overlays_hide_all" | "#overlays_menu" | "#pad" | "#page" | "#page_scroll" | "#page_title" | "#palette" | "#palette_query" | "#palette_result_" | "#palette_scope_" | "#panes" | "#passport" | "#pay" | "#personal" | "#pin_" | "#pinned" | "#pip" | "#pip_action" | "#pip_agent_" | "#pip_front" | "#pip_others" | "#pip_review_" | "#pip_stack_header" | "#plot" | "#prev_frame" | "#previous" | "#profiler" | "#protonpass" | "#qa_input" | "#quick_ask" | "#quick_ask_lab" | "#rail_" | "#rail_group_" | "#rail_search" | "#rail_space_" | "#raindrop" | "#range" | "#readme" | "#receive" | "#reconnect" | "#record" | "#record_shortcut" | "#record_start" | "#record_toggle" | "#rect" | "#redo" | "#refresh" | "#reload" | "#remove-error" | "#remove_" | "#replace" | "#replace-all" | "#replace-one" | "#reply" | "#research" | "#result_" | "#retry" | "#return" | "#revert" | "#role" | "#row_" | "#rows" | "#rtl" | "#runner" | "#runtime_menu" | "#s" | "#save" | "#save-error" | "#scene" | "#scene_" | "#scroller" | "#search" | "#search_input" | "#search_menu" | "#select" | "#send" | "#settings" | "#ship" | "#shortcut_keys" | "#sidebar" | "#sidebar_expanded" | "#sidebar_pip" | "#sidebar_rail" | "#sketch" | "#sliders" | "#slow_motion" | "#snapping" | "#soft" | "#space_" | "#space_name" | "#span_" | "#span_tooltip" | "#spans" | "#spins" | "#src" | "#stamp" | "#start" | "#state-" | "#status" | "#status-bar" | "#status-caret" | "#status-language" | "#status-message" | "#status-wrap" | "#status_bar" | "#status_buffer" | "#status_item" | "#status_logs" | "#stop" | "#subject" | "#tab_" | "#tab_placeholder" | "#tabs" | "#target_button" | "#task" | "#tasks" | "#team" | "#tempo" | "#theme" | "#thinking" | "#thread" | "#thread-body" | "#thread-subject" | "#timeline" | "#tint_" | "#title" | "#title_bar" | "#toast" | "#toast-error" | "#toast_stack" | "#toasts" | "#toggle-dark" | "#toggle-rtl" | "#toolbar" | "#tooltip_" | "#topbar" | "#total" | "#track" | "#transcript" | "#typing" | "#ublock" | "#undo" | "#view-menu" | "#volume" | "#welcome" | "#work" | "#workspaces" | "#zoom" | "#zoom-in" | "#zoom-out" | "hook:toolbar.add" | ".bar" | ".dot" | ".nb-res" | ".row" | ".scoped" | ".sq" | ".word"
 -- A target inside others (`"#sidebar >> .session-row"`): any text, since a
 -- chain's parts combine freely; `zgx lint` checks each `#id` and `hook:`.
 export type HookChain = string
@@ -24368,6 +25998,8 @@ export type EachOptions = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -24407,6 +26039,7 @@ export type EachOptions = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -24501,6 +26134,14 @@ export type EachOptions = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -24545,7 +26186,8 @@ export type EachOptions = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -24561,6 +26203,11 @@ export type EachOptions = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -24645,10 +26292,6 @@ export type EachOptions = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -24676,6 +26319,10 @@ export type EachOptions = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -24684,6 +26331,9 @@ export type EachOptions = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -24694,6 +26344,8 @@ export type EachOptions = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -24710,6 +26362,9 @@ export type EachOptions = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -24859,6 +26514,8 @@ export type PresenceOptions = {
 	text_gradient: Props_text_gradient,
 	text_radial: Props_text_radial,
 	color: Props_color,
+	-- A path; or a `Bitmap` (a state or function holding one), which a
+	-- `bg_shader` samples with `zgx_image(uv)` rather than showing it.
 	bg_image: Props_bg_image,
 	bg_fit: Props_bg_fit,
 	rounded: Props_rounded,
@@ -24898,6 +26555,7 @@ export type PresenceOptions = {
 	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
+	backdrop_fade: Props_backdrop_fade,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
@@ -24992,6 +26650,14 @@ export type PresenceOptions = {
 	variants: Props_variants,
 	ref: Props_ref,
 	focusable: Props_focusable,
+	-- Pressing it (or what inside takes no focus) leaves keyboard focus
+	-- where it is, as a web page's `mousedown` with `preventDefault`: a
+	-- suggestion row under a search field keeps the caret in the field.
+	keep_focus: Props_keep_focus,
+	-- A right-click (a control-click on macOS) passes through it to what is
+	-- under it: a scrim that closes an open menu, so a right-click on a row
+	-- opens that row's menu instead.
+	secondary_passes: Props_secondary_passes,
 	-- `false`: a press on it (or anything inside it) leaves focus where it
 	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
 	-- come. A list hanging from a field: its rows and tabs take clicks, the
@@ -25036,7 +26702,8 @@ export type PresenceOptions = {
 	-- is fine. Assistive technology hears it with the field.
 	error: Props_error,
 	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
-	-- decoration, or what is said elsewhere.
+	-- decoration, or what is said elsewhere. A state or function is followed:
+	-- what may only be read at some times.
 	aria_hidden: Props_aria_hidden,
 	-- While it shows, assistive technology reads it alone, not what lies behind
 	-- it (aria-modal): a sheet or dialog the app builds itself.
@@ -25052,6 +26719,11 @@ export type PresenceOptions = {
 	-- is under the node (presses, hover, the wheel, drops, a native view);
 	-- descendants with handlers still take it. A state or function follows.
 	pointer_events: Props_pointer_events,
+	-- HTML's inert: the node and everything in it, handlers included, are
+	-- absent for input. The pointer reaches what is under it and nothing in
+	-- it takes focus: a closed panel left mounted while it fades out. A state
+	-- or function follows.
+	inert: Props_inert,
 	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
 	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
 	-- it holds take clicks and hover where they're going, not where they
@@ -25136,10 +26808,6 @@ export type PresenceOptions = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or
-	-- Space, assistive technology's), before `on_click` (zgx-script's
-	-- `audio` feature).
-	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,
@@ -25167,6 +26835,10 @@ export type PresenceOptions = {
 	-- Files dragged from outside the window come over it (true), then
 	-- leave, are dropped or the drag ends (false).
 	on_file_hover: Props_on_file_hover,
+	-- The same by path: the path of a file held over it (or over what it
+	-- holds), nil as the drag leaves or is cancelled, and every path dropped.
+	on_files_hover: Props_on_files_hover,
+	on_files_drop: Props_on_files_drop,
 	on_hover: Props_on_hover,
 	on_pointer_move: Props_on_pointer_move,
 	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
@@ -25175,6 +26847,9 @@ export type PresenceOptions = {
 	-- Return true to consume the key.
 	on_key: Props_on_key,
 	on_key_up: Props_on_key_up,
+	-- An input: an input method starts (true) or stops (false) composing in
+	-- it, text its value doesn't hold yet.
+	on_composing: Props_on_composing,
 	on_focus: Props_on_focus,
 	on_blur: Props_on_blur,
 	-- Return true to take the gesture from the scroll views around it.
@@ -25185,6 +26860,8 @@ export type PresenceOptions = {
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
+	-- When layout moves or resizes the node in the window, and at first layout.
+	on_bounds: Props_on_bounds,
 	-- When any of it comes into view or all of it leaves (inside every
 	-- clip and scroll viewport above it), and at its first layout: for
 	-- building what only matters on screen. Told once a frame, before
@@ -25201,6 +26878,9 @@ export type PresenceOptions = {
 	-- A source: `on_drag` returns the payload once the pointer moves 4
 	-- points; `drag_preview` builds what follows the pointer.
 	on_drag: Props_on_drag,
+	-- The drag starts only once this says so ({ dx, dy } from the press);
+	-- until then the press keeps the pointer (`on_pointer_move` sees it).
+	drag_when: Props_drag_when,
 	drag_preview: Props_drag_preview,
 	-- Where the preview goes: its point `drag_preview_anchor` (fractions
 	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
@@ -25326,7 +27006,9 @@ export type ThemeApi = {
 	-- The design lint: styles that hard-code a colour, spacing, radius,
 	-- type size, weight, font or shadow warn ("warn", true) or fail
 	-- ("error"), naming the token to use. `ZGX_DESIGN_LINT` overrides it.
-	strict: (mode: "warn" | "error" | "off" | boolean) -> (),
+	-- `skip` leaves kinds of value alone (an app whose spacing follows its
+	-- designs to the point): "colour", "spacing", "radius", "type", "font", "shadow".
+	strict: (mode: "warn" | "error" | "off" | boolean, options: { skip: { "colour" | "spacing" | "radius" | "type" | "font" | "shadow" }? }?) -> (),
 }
 
 declare ui: {
@@ -25396,6 +27078,7 @@ declare ui: {
 	group: (props: GroupProps) -> Object3D,
 	model: (props: ModelProps) -> Object3D,
 	webview: (props: WebViewProps) -> Node,
+	native: (props: NativeProps) -> Node,
 	-- `ui.web(opts)`: a page for this run. `ui.web(id, opts)`: the host's
 	-- page for `id`, made with `opts` the first time, kept across reloads.
 	web: ((opts: WebOptions?) -> Web) & ((id: string, opts: WebOptions?) -> Web),
@@ -25566,6 +27249,10 @@ declare ui: {
 	-- Milliseconds since the epoch, to the microsecond (`os.time` counts
 	-- whole seconds). Not tracked.
 	now: () -> number,
+	-- What a trackpad scroll gesture is doing (tracked): "fingers" while
+	-- they are on it, "momentum" while it coasts after they lift, else nil.
+	-- macOS's trackpads report it; a mouse wheel never does.
+	trackpad: () -> ("fingers" | "momentum")?,
 	-- `t` (or a new table) marked a JSON object: empty, it sends `{}`, not
 	-- `[]` (a Lua table can't tell). An empty object from the host comes
 	-- marked, so it goes back as one.
@@ -25746,6 +27433,12 @@ declare ui: {
 	-- A .zip into a file the user picked (`ui.save_file`), one entry at a
 	-- time, so the whole archive is never held: see `Zip`.
 	zip: (file: File | string) -> Zip,
+	-- The window as the user sees it, native views (web pages) included,
+	-- as a `Bitmap` in device pixels (nil where the platform can't take
+	-- one): a promise, as the window server composites it and its pixels
+	-- are read off the main thread (about 40 ms on macOS). Show it with a
+	-- shader fill (`bg_shader` with `bg_image` a state holding it).
+	window_snapshot: () -> Promise<Bitmap?>,
 	-- What the app was launched with after its script (`zgx-run app/
 	-- notes.txt` gives `{ "notes.txt" }`).
 	args: { string },
@@ -26555,207 +28248,6 @@ declare extern type Scope with
 	function revert(self): ()
 end
 export type EaseMaker = (...number) -> AnimeEase
-
----------------------------------------------------------------------------
--- Sound (`audio`, zgx-script's `audio` feature; docs/reference/audio.md).
-
-export type Curve = "linear" | "equal_power" | "exponential"
--- Seconds, in straight steps, or along a curve.
-export type Fade = number | { seconds: number, curve: Curve? }
-
--- `audio.sound`'s: decoded on a thread of its own.
-declare extern type Sound with
-	ready: ReadOnlyState<boolean>
-	-- Why it couldn't be loaded, or nil.
-	error: ReadOnlyState<string?>
-	-- Seconds, once ready (else 0).
-	duration: number
-	-- This sound for `sound =`, at its own level and pitch.
-	function with(self, opts: { gain: number?, pitch: number? }?): SoundWith
-end
-
--- `sound:with { … }`'s: a sound for `sound =`, at a level and pitch.
-declare extern type SoundWith with
-end
-
--- `audio.choose(f)`'s: for `sound =`, `f` called as its control is
--- activated, answering the sound to play, or none.
-declare extern type SoundChoice with
-end
-
-export type SoundOptions = {
-	-- false: it loads at its first play.
-	preload: boolean?,
-}
-
-export type PlayOptions = {
-	-- A bus's name or the bus: `"world"` for `audio.play`, `"music"` for
-	-- `audio.music`.
-	bus: (string | Bus)?,
-	gain: Reactive<number>?,
-	-- -1 left to 1 right, as a balance.
-	pan: Reactive<number>?,
-	-- Speed and pitch together: 2 is an octave up.
-	pitch: Reactive<number>?,
-	-- A time on `audio.now()`'s clock: it starts on that exact frame.
-	at: number?,
-	loop: boolean?,
-	-- Seconds into the sound: an intro, then the loop between them.
-	loop_start: number?,
-	loop_end: number?,
-	-- Kept over lower priorities when 64 voices play.
-	priority: number?,
-	fade_in: Fade?,
-}
-
-declare extern type Voice with
-	-- True until it has ended or been stopped.
-	playing: ReadOnlyState<boolean>
-	-- Fades out and stops (5 ms if not given).
-	function stop(self, seconds: number?): ()
-	function fade(self, gain: number, seconds: number, curve: Curve?): ()
-	function gain(self, value: Reactive<number>): ()
-	function pan(self, value: Reactive<number>): ()
-	function pitch(self, value: Reactive<number>): ()
-	-- The same voice, for the next call to land on that frame.
-	function at(self, time: number): Voice
-	-- Fades this voice out (and stops it) and `to`, started silent, up to
-	-- `gain` (1), along equal-power curves over `seconds`.
-	function crossfade(self, to: Voice, seconds: number, gain: number?): ()
-end
-
--- A stock effect described (`audio.low_pass { … }`), to put on a bus with
--- `bus:add_effect`. Every parameter is a number, a state, a function or a
--- binding, followed with no script per frame.
-declare extern type EffectSpec with
-end
-
-export type FilterOptions = {
-	-- Hz, 10 to 24000.
-	cutoff: Reactive<number>?,
-	-- Q, 0.1 to 20: 0.707 is flat.
-	resonance: Reactive<number>?,
-	-- dB an octave: 12 or 24.
-	slope: number?,
-}
-export type PeakingOptions = {
-	frequency: Reactive<number>?,
-	q: Reactive<number>?,
-	-- dB, -36 to 36.
-	gain: Reactive<number>?,
-}
-export type DelayOptions = {
-	-- Seconds, up to `longest`.
-	time: Reactive<number>?,
-	-- 0 to 0.98.
-	feedback: Reactive<number>?,
-	wet: Reactive<number>?,
-	dry: Reactive<number>?,
-	-- The longest time it will be given, in seconds (1, or `time` if
-	-- longer; 10 at most): what its line holds.
-	longest: number?,
-}
-export type ReverbOptions = {
-	-- 0.25 to 2.
-	size: Reactive<number>?,
-	-- Seconds to fall 60 dB, 0.1 to 20.
-	decay: Reactive<number>?,
-	-- 0 to 1: how much the highs fade first.
-	damping: Reactive<number>?,
-	-- Seconds, up to 0.25.
-	pre_delay: Reactive<number>?,
-	wet: Reactive<number>?,
-	dry: Reactive<number>?,
-}
-export type CompressorOptions = {
-	-- dB, -60 to 0.
-	threshold: Reactive<number>?,
-	ratio: Reactive<number>?,
-	-- Seconds.
-	attack: Reactive<number>?,
-	release: Reactive<number>?,
-	-- dB.
-	knee: Reactive<number>?,
-	makeup: Reactive<number>?,
-}
-export type DuckOptions = {
-	-- dB the bus goes down by, -60 to 0.
-	depth: Reactive<number>?,
-	-- dB the other bus's level must pass.
-	threshold: Reactive<number>?,
-	attack: Reactive<number>?,
-	release: Reactive<number>?,
-}
-
--- An effect on a bus (`bus:add_effect`, `bus:duck`).
-declare extern type AudioEffect with
-	-- A parameter by its name: a number, or a state, function or binding
-	-- it follows.
-	function set(self, name: string, value: Reactive<number>): ()
-	function fade(self, name: string, value: number, seconds: number, curve: Curve?): ()
-	-- Takes it off its bus (its tail cut).
-	function remove(self): ()
-	function at(self, time: number): AudioEffect
-end
-
-declare extern type Bus with
-	-- Read by the mixer each block, gliding over 10 ms: no message, even
-	-- for a binding.
-	function gain(self, value: Reactive<number>): ()
-	function fade(self, gain: number, seconds: number, curve: Curve?): ()
-	function mute(self, value: Reactive<boolean>): ()
-	function solo(self, value: Reactive<boolean>): ()
-	function at(self, time: number): Bus
-	-- After the bus's other effects, before its gain: 8 at most.
-	function add_effect(self, effect: EffectSpec): AudioEffect
-	-- Ducks this bus under `side` (music under dialogue).
-	function duck(self, side: Bus, opts: DuckOptions?): AudioEffect
-end
-
-export type AudioStats = {
-	voices: number,
-	stolen: number,
-	dropped: number,
-	late: number,
-	dry: number,
-	streams: number,
-	underruns: number,
-	running: boolean,
-	starts: number,
-	stops: number,
-	peak: number,
-}
-
--- `sound =` on a control: a sound, `sound:with`'s, `audio.choose`'s, or
--- none. Extern types and false alone: a table or a function among them, in
--- a property every element has, made props built a field at a time too
--- complex for luau-lsp 1.70.1 to check.
-export type SoundProp = Sound | SoundWith | SoundChoice | false
-
-declare audio: {
-	sound: (src: string, opts: SoundOptions?) -> Sound,
-	music: (src: string, opts: PlayOptions?) -> Voice,
-	play: (sound: Sound, opts: PlayOptions?) -> Voice,
-	-- For `sound =`: `f` chooses the sound as the control is activated.
-	choose: (f: () -> Sound | SoundWith | false | nil) -> SoundChoice,
-	-- A bus by name: "master", "ui", "music", "world" or one added.
-	bus: (name: string?) -> Bus?,
-	-- Under `master` unless `parent` says.
-	add_bus: (name: string, opts: { parent: string? }?) -> Bus,
-	-- The mixer's clock, in seconds: still while nothing plays.
-	now: () -> number,
-	prewarm: () -> (),
-	stats: () -> AudioStats,
-	low_pass: (opts: FilterOptions?) -> EffectSpec,
-	high_pass: (opts: FilterOptions?) -> EffectSpec,
-	-- A band of EQ.
-	peaking: (opts: PeakingOptions?) -> EffectSpec,
-	delay: (opts: DelayOptions?) -> EffectSpec,
-	reverb: (opts: ReverbOptions?) -> EffectSpec,
-	compressor: (opts: CompressorOptions?) -> EffectSpec,
-	-- The user's interface-sound setting, which the `ui` bus follows.
-	ui_sounds_enabled: ReadOnlyState<boolean>,
-}
 
 -- Besides elements, animations and utils target a state's or a plain
 -- table's fields: the script's own data, so `{ [string]: any }`.
