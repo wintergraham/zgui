@@ -235,6 +235,51 @@ fn drawn_alike_on(
 
 const SCALES: [f32; 3] = [1., 1.5, 2.];
 
+/// A clear box over the whole list, with corners to clip to that are all
+/// square (what Ask keeps over every page, for the popups of its fields): it
+/// shows nothing, so a small scroll draws the strip let in, not the list.
+#[test]
+fn a_scroll_under_a_clear_box_draws_only_what_came_into_view() {
+    let _gpu = gpu_fixture();
+    for scale in SCALES {
+        let mut ui = Ui::new(W, H);
+        let offset = ui.signal(0_f32);
+        ui.mount(
+            overlay()
+                .w(W)
+                .h(H)
+                .bg(rgb(0x000000))
+                .child(list(offset.clone(), Some(0x101820)).w(W).h(H))
+                .child(
+                    div()
+                        .absolute()
+                        .left(0.)
+                        .top(0.)
+                        .size(W, H)
+                        .rounded_corners(zgx::decoration::Corners::all(0.))
+                        .overflow_hidden(),
+                ),
+        );
+        let mut gpu = renderer((W * scale) as u32, (H * scale) as u32).unwrap();
+        gpu.debug_keep_regions();
+        let name = "clear box";
+        let copies = drawn_alike_on(&mut gpu, name, scale, &mut ui, &offset, 6, 8., 0, |_| {});
+        assert!(copies > 0, "{name} at {scale}x: no scroll was copied");
+        // (The last frame's: 8 points of 180 came into view.)
+        let regions = gpu.debug_regions();
+        let drawn: f32 = regions.iter().map(|r| r.width * r.height).sum();
+        assert!(
+            drawn > 0.,
+            "{name} at {scale}x: the last frame drew nothing"
+        );
+        assert!(
+            drawn * 4. < W * H,
+            "{name} at {scale}x: a scroll by 8 points drew {drawn} of {} square points: {regions:?}",
+            W * H
+        );
+    }
+}
+
 /// A square over the list slides across it as the list scrolls (a pill
 /// easing in over a transcript).
 #[test]

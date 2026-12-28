@@ -1672,11 +1672,7 @@ fn copy_blocker_of(
             // the pointer, over every list it scrolls, or a clear box.
             NodeKind::Rect(zgx::scene::Color(_, _, _, 0)) => return None,
             NodeKind::Quad(quad) | NodeKind::Panel { quad, .. }
-                if quad.fill.3 == 0
-                    && !quad.has_border()
-                    && quad.shadows().is_empty()
-                    && quad.decoration.is_none()
-                    && quad.outline.is_none() =>
+                if item.effects.blur_radius <= 0. && !shows(quad) =>
             {
                 return None;
             }
@@ -1836,6 +1832,57 @@ fn copy_blocker_of(
         carried.extend(carry(rect));
     }
     Some(None)
+}
+/// Whether a box puts anything on screen: a fill, a border, a shadow or an
+/// outline. One that only has corners to clip to, a feather, widths for a
+/// clear border or an outline of no width has a decoration too, and shows
+/// nothing: what holds a page's popups, over the whole of it.
+fn shows(quad: &zgx::scene::QuadStyle) -> bool {
+    quad.fill.3 > 0
+        || quad.has_border()
+        || !quad.shadows().is_empty()
+        || quad.outline.is_some_and(|outline| outline.visible())
+        || quad.decoration.as_deref().is_some_and(|detail| {
+            detail.background.is_some()
+                || detail
+                    .inset_shadows
+                    .as_deref()
+                    .is_some_and(|shadows| !shadows.is_empty())
+        })
+}
+/// For devtools: what `rect`, repainted in `scroll`'s view after a copy, is
+/// there for. The first item painted after the content and as large, as
+/// `zgx inspect tree` numbers it.
+#[cold]
+#[inline(never)]
+fn repainted_for(scene: &Scene, scroll: &zgx::scene::ScrollMove, rect: Rect) -> String {
+    let items = scene.layer_items_within(None, Some(&[scroll.clip]));
+    let after = items
+        .iter()
+        .rposition(|item| scene.is_within(item.id, scroll.node))
+        .map_or(0, |last| last + 1);
+    let as_large = |item: &&zgx::scene::PaintItem<'_>| {
+        let shown = match item.kind {
+            NodeKind::Container(_) if !item.isolated && item.effects.blur_radius <= 0. => None,
+            _ if item.isolated => scene.layer_ink(item),
+            NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } if shows(quad) => {
+                Some(quad.paint_bounds(item.bounds))
+            }
+            NodeKind::Quad(_) | NodeKind::Panel { .. } if item.effects.blur_radius <= 0. => None,
+            _ => Some(item.bounds),
+        };
+        shown
+            .and_then(|shown| shown.intersection(scroll.clip))
+            .is_some_and(|shown| shown.width * shown.height >= rect.width * rect.height * 0.99)
+    };
+    match items[after..].iter().find(as_large) {
+        Some(item) => format!(
+            "@{} ({}) over it",
+            item.id.number(),
+            zgx::inspect::kind_name(scene, item.id)
+        ),
+        None => "nothing that large over it: its fades, corners or a loop".into(),
+    }
 }
 /// Whether layer `id` draws from outside itself: a blend, or anywhere in it a
 /// backdrop filter or a shader reading the backdrop or the window, or whose
@@ -17743,6 +17790,30 @@ impl GpuRenderer {
                             zgx::profile::note(|| {
                                 format!("scroll @{} copied its pixels", scroll.node.number())
                             });
+                            // A copy that repaints much of its view all the
+                            // same saves the GPU little: say what for.
+                            let area = |rect: &Rect| rect.width * rect.height;
+                            if let Some(most) = carried
+                                .iter()
+                                .copied()
+                                .max_by(|a, b| area(a).total_cmp(&area(b)))
+                                .filter(|most| area(most) * 4. > area(&scroll.clip))
+                            {
+                                zgx::profile::note(|| {
+                                    format!(
+                                        "scroll @{} repaints {:.0}x{:.0} at {:.0},{:.0} of the \
+                                         {:.0}x{:.0} it copied, for {}",
+                                        scroll.node.number(),
+                                        most.width,
+                                        most.height,
+                                        most.x,
+                                        most.y,
+                                        scroll.clip.width,
+                                        scroll.clip.height,
+                                        repainted_for(scene, scroll, most)
+                                    )
+                                });
+                            }
                             for corner in corners {
                                 let moved = Rect::new(
                                     corner.x + scroll.dx,
@@ -30071,6 +30142,82 @@ mod copy_blocker_tests {
                 "a clear {} paints nothing",
                 if rect { "rect" } else { "square" }
             );
+        }
+    }
+
+    /// A box the size of the view over it, clear but for what a style sets
+    /// without drawing (corners to clip to, a feather, an outline of no
+    /// width), leaves the copy nothing to repaint: Ask keeps one over every
+    /// page, for what sits on its fields. One that shows (an outline, a shadow
+    /// inside) repaints.
+    #[test]
+    fn a_clear_box_with_a_decoration_over_a_scroll_view_repaints_nothing() {
+        use zgx::decoration::Corners;
+        let clear = Color(0, 0, 0, 0);
+        let white = Color(255, 255, 255, 255);
+        let covers: [(&str, bool, View); 7] = [
+            ("no corners", false, div().rounded_corners(Corners::all(0.))),
+            ("corners", false, div().rounded_corners(Corners::all(9.))),
+            ("a feather", false, div().rounded(9.).clip_feather(4.)),
+            ("an outline of no width", false, div().outline(0., white)),
+            ("a clear outline", false, div().outline(2., clear)),
+            ("an outline", true, div().outline(2., white)),
+            (
+                "a shadow inside",
+                true,
+                div().inset_shadows(vec![zgx::scene::BoxShadow {
+                    offset: zgx::scene::Transform { x: 0., y: 1. },
+                    blur_radius: 0.,
+                    spread: 0.,
+                    color: white,
+                }]),
+            ),
+        ];
+        for (name, shown, cover) in covers {
+            let mut ui = Ui::new(160., 120.);
+            let offset = ui.signal(0_f32);
+            let rows = virtual_list(
+                offset.clone(),
+                24.,
+                2,
+                || 1000,
+                |i| i,
+                |_, _, _| div().size(144., 24.).bg(rgb(0x223344)),
+            )
+            .w(160.)
+            .h(100.)
+            .bg(rgb(0x101820));
+            ui.mount(
+                overlay()
+                    .w(160.)
+                    .h(120.)
+                    .bg(rgb(0x000000))
+                    .child(rows)
+                    .child(
+                        cover
+                            .absolute()
+                            .left(0.)
+                            .top(0.)
+                            .size(160., 120.)
+                            .overflow_hidden(),
+                    ),
+            );
+            ui.prepare_frame();
+            ui.scene.borrow_mut().flush();
+            offset.set(14.);
+            ui.prepare_frame();
+            let damage = ui.scene.borrow_mut().flush().damage;
+            let scene = ui.scene.borrow();
+            let cover = *scene.children(scene.root()).last().unwrap();
+            assert!(
+                !matches!(scene.kind(cover), NodeKind::Container(_)),
+                "{name}: a box with a style of its own"
+            );
+            let scroll = scene.scroll_moves().last().expect("it moved").clone();
+            let mut carried = Vec::new();
+            let blocker = copy_blocker(&scene, &scroll, &damage, 1., &mut carried, &mut None);
+            assert_eq!(blocker, None, "{name}: the list copies");
+            assert_eq!(!carried.is_empty(), shown, "{name}: {carried:?}");
         }
     }
 

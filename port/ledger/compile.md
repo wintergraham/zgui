@@ -263,8 +263,36 @@ Read from the code: `would_patch` counted any frame repainting over a tenth of t
 - Not changed: frames refused for effects or planes still try again. None was seen to loop. And `axis_fill`'s uniforms come from the box's style and size alone, so a kept frame could hold it; it isn't needed for this, and would be a change of its own.
 - Tests, `keep_refused.rs`: a scroll under a gradient, one under a fading layer, and a refused frame's drawn pixels.
 
+## 2n. A clear box over a scroll made its copy draw the whole view again
+
+**Not compiled or run yet.** Ask's chat scroll, with `kept_frames` off too: frames that copied their pixels still drew 61% of the window, one region of 1042x682, the whole chat. The GPU's p95 is 6.2 ms, today's 1.1.
+
+- What decides the region: the frame's damage, and what `copy_blocker` says the copy must repaint. That is each item painted over the view, where it is and where the copy put it. (`flags 4` in the note of repainted nodes is what every scroll sets; it widens nothing.)
+- The cause, by reading: `paints` took any clear box with a `decoration` to paint all of its box. 53700b4ec looked at what the decoration holds (`native_view::paints`). Corners alone make a decoration, square ones too, and Ask keeps such a box over the whole page, for the popups of its fields (`Split.activeBox` in `ui/shell.luau`, corners of 0 without a split). So each copy repainted the whole view.
+- `shows` now asks for a fill, a border, a shadow outside or inside, a background or an outline that is visible. Corners, a feather, an outline of no width and a clear one show nothing. A clear box with a backdrop blur always counts, as in 53700b4ec.
+- New note, when a copy repaints more than a quarter of its view: "scroll @N repaints WxH at x,y of the WxH it copied, for @M (kind) over it". If something else in Ask widens the region as well, it names it.
+- Not changed: `QuadStyle::paints_nothing` and the fade bands (`bands.rs`) have the same careful test of `decoration`. There it costs a quad, not a region.
+- Tests: `a_clear_box_with_a_decoration_over_a_scroll_view_repaints_nothing` (`copy_blocker_tests`), and `a_scroll_under_a_clear_box_draws_only_what_came_into_view` (`scroll_copy_over.rs`), on the size of the drawn regions.
+
+## 2o. The sidebar's hide and show: where the time goes
+
+**Nothing changed.** From the frames of `perf.gpu_frames` (f9becb47b, three rounds; today's Ask once): CPU without `present`, frames over 0.3 ms.
+
+| | today | port | port, `kept_frames` off |
+| --- | --- | --- | --- |
+| Ordinary frames, median ms | 1.40 | 1.50 | 1.27 |
+| Ordinary frames, p95 ms | 2.76 | 3.62 | 3.81 |
+| Paint in ordinary frames, instructions | 2.55 M | 4.01 M | 0.99 M |
+| Layout in ordinary frames, instructions | 4.84 M | 2.91 M | |
+| Frames a round noted waiting for an upload buffer | no such note | 3 | 10 |
+
+- As it is, the extra is in paint: about 1.3 ms against 0.5 in the slowest tenth, in frames drawn whole and not kept (341), or not walked to be kept for a column in a layer of its own (230). 2m should remove most of it.
+- With `kept_frames` off, the ordinary frame is faster than today's. The slow ones are the ten a round that wait for the GPU ("every upload buffer in flight"): median 6.1 ms, 5.0 of it counted as paint.
+- Both versions have four upload buffers and wait when all are in flight. 53700b4ec writes no note of it, so whether today's Ask waits as well isn't known, nor why the port would fill them more often. A guess: the GPU's time per frame, which 2n lowers for scrolls only.
+
 ## 3. Tests changed
 
+- New with 2m and 2n, **not run**: zgx-gpu `tests/keep_refused.rs` `a_scroll_under_a_fading_layer_is_not_walked_whole_to_be_kept`, `a_scroll_under_a_gradient_is_not_drawn_whole_again_and_again` and `a_frame_refused_draws_only_its_damage`; `copy_blocker_tests` `a_clear_box_with_a_decoration_over_a_scroll_view_repaints_nothing`; `tests/scroll_copy_over.rs` `a_scroll_under_a_clear_box_draws_only_what_came_into_view`.
 - New with 2k, passing: zgx-gpu `tests/keep_refused.rs` `a_scroll_copying_its_pixels_is_not_drawn_whole_to_be_kept`.
 - New with 2i, passing: zgx-gpu `upload.rs` `a_frame_let_go_twice_does_not_let_go_of_the_next`, and `every_frame_of_a_loop_is_drawn` in `tests/baked_loops.rs`. With 2j, upstream's: one in zgx-gpu `tests/core_text_glyphs.rs`, two in zgx-desktop `accessibility.rs`.
 - New with 2h, passing: zgx-gpu `upload.rs` `a_full_ring_waits_for_its_oldest_frame_alone` and `an_idle_buffer_too_small_is_replaced_without_a_wait`; zgx-text `prepared.rs` `a_scale_come_back_to_shapes_nothing` and `texts_put_aside_go_with_the_rest`.
