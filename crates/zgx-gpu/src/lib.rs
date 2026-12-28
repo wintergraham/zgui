@@ -2389,6 +2389,24 @@ fn switch(name: &str) -> Option<bool> {
 fn software_only() -> bool {
     switch("ZGX_GPU_SOFTWARE").unwrap_or(false)
 }
+#[cfg(windows)]
+thread_local! {
+    static GPU_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Run `make` with contexts it makes on this thread failing where only
+/// software would draw (Windows' WARP), unless `ZGX_GPU_SOFTWARE` asks for it:
+/// for a host that would rather try again than draw on the processor.
+#[cfg(windows)]
+pub fn requiring_gpu<T>(make: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GPU_REQUIRED.set(self.0);
+        }
+    }
+    let _restore = Restore(GPU_REQUIRED.replace(true));
+    make()
+}
 /// The adapter DXGI ranks first for `power`, a GPU before software, with a
 /// device opened on it alone (none when Direct3D 12 isn't the instance's
 /// backend). wgpu's
@@ -2409,7 +2427,7 @@ fn preferred_dx12_adapter(
     // SAFETY: the hal instance is only read (DXGI's adapters listed, one
     // exposed), never destroyed or changed.
     let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }?;
-    let exposed = if software_only() {
+    let exposed = if software_only() || inject::gpu_closed() {
         hal.expose_software_adapter()?
     } else {
         hal.expose_preferred_adapter(power)?
@@ -2832,6 +2850,10 @@ impl GpuContext {
         }
         let (instance, adapter) = found?;
         let info = adapter.get_info();
+        #[cfg(windows)]
+        if GPU_REQUIRED.get() && !software_only() && system::on_processor(&info) {
+            return Err(GpuError("only software opened".into()));
+        }
         diagnostics::opened(&info);
         // CPU-written vertex buffers avoid a GPU copy per frame; only worth it
         // where CPU and GPU share memory.
@@ -3159,6 +3181,23 @@ pub mod inject {
         if cfg!(debug_assertions) {
             DEVICE_LOSSES.store(1, Ordering::Relaxed);
         }
+    }
+    static GPU_CLOSED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    /// Windows: for `time`, a new context finds no GPU that opens, only WARP,
+    /// though the system lists one, as while a driver resets.
+    pub fn close_gpu(time: std::time::Duration) {
+        if cfg!(debug_assertions) {
+            *GPU_CLOSED.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::time::Instant::now() + time);
+        }
+    }
+    #[cfg(all(windows, zgx_wgpu_hal_patched))]
+    pub(crate) fn gpu_closed() -> bool {
+        cfg!(debug_assertions)
+            && GPU_CLOSED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|until| std::time::Instant::now() < until)
     }
     #[cfg(debug_assertions)]
     pub(crate) fn take(renderer: &super::GpuRenderer) -> Option<super::GpuError> {
