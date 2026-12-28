@@ -2639,6 +2639,10 @@ struct Host {
     /// (`return_to_gpu`).
     #[cfg(windows)]
     gpu_return: Option<(std::time::Instant, u32)>,
+    /// Windows: after its GPU device was lost, until when only a GPU will do
+    /// for the new renderer (`recover_renderer`).
+    #[cfg(windows)]
+    gpu_wait: Option<std::time::Instant>,
     /// Windows: when next to ask whether the compositor has shown any of the
     /// window's presents (`GpuRenderer::presents_never_shown`); None once it has.
     #[cfg(windows)]
@@ -3293,6 +3297,8 @@ impl Host {
             renderer_retry: None,
             #[cfg(windows)]
             gpu_return: None,
+            #[cfg(windows)]
+            gpu_wait: None,
             #[cfg(windows)]
             shown_check: Some(std::time::Instant::now() + SHOWN_CHECK_EVERY),
             #[cfg(windows)]
@@ -4039,6 +4045,14 @@ impl Host {
             {
                 eprintln!("zgx: {error}; making a new renderer");
                 recovered(Recovery::DeviceLost, &error.to_string());
+                #[cfg(windows)]
+                if self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|renderer| !renderer.context().is_software())
+                {
+                    self.gpu_wait = Some(std::time::Instant::now() + GPU_COMES_BACK);
+                }
                 self.recover_renderer();
                 Ok(())
             }
@@ -5864,11 +5878,10 @@ impl Host {
             window.request_redraw();
         }
     }
-    /// A device lost to a driver reset or update is replaced at once
-    /// (`recover_renderer`), often before the GPU can be opened again. DXGI's
-    /// software adapter then stood in, and the window drew on every core of
-    /// the processor until the app was restarted. Looked at as frames are
-    /// drawn, so a still window costs nothing.
+    /// A GPU that took longer than `GPU_COMES_BACK` to open again after its
+    /// device was lost, or one that opened no device as the app started,
+    /// leaves the window drawing on every core of the processor. Looked at as
+    /// frames are drawn, so a still window costs nothing.
     #[cfg(windows)]
     fn return_to_gpu(&mut self) {
         use std::time::{Duration, Instant};
@@ -5971,7 +5984,10 @@ impl Host {
     /// The GPU device was lost (a driver reset, a GPU removed): a renderer
     /// on a new context, its text and background set up again, and the
     /// window drawn in full. Until one can be made, the window keeps its
-    /// state and tries again a second later.
+    /// state and tries again a second later. On Windows a driver still
+    /// resetting (often as a game is left) opens no device while WARP does:
+    /// that isn't taken before `GPU_COMES_BACK`, as it draws on every core of
+    /// the processor.
     fn recover_renderer(&mut self) {
         self.renderer_retry = None;
         let Some(window) = self.window.clone() else {
@@ -5990,11 +6006,24 @@ impl Host {
         // A panic while making it (wgpu's, with memory still short after a
         // game held the GPU: ASK-821) is a renderer not made yet, not the end
         // of trying: unwound past here, the window would draw nothing again.
-        let made =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.make_renderer(&window)))
-                .unwrap_or_else(|_| Err("making it panicked".into()));
+        #[cfg(windows)]
+        let gpu_only = self
+            .gpu_wait
+            .is_some_and(|until| std::time::Instant::now() < until);
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(windows)]
+            if gpu_only {
+                return zgx_gpu::requiring_gpu(|| self.make_renderer(&window));
+            }
+            self.make_renderer(&window)
+        }))
+        .unwrap_or_else(|_| Err("making it panicked".into()));
         match made {
             Ok(mut renderer) => {
+                #[cfg(windows)]
+                {
+                    self.gpu_wait = None;
+                }
                 let size = window.inner_size();
                 let plan = plan_window_target(
                     size,
@@ -12216,6 +12245,10 @@ impl WindowManager {
 /// again, and how many times a minute that is done (`Host::frame_failed`).
 const FAILURES_BEFORE_REBUILD: usize = 3;
 const REBUILDS_A_MINUTE: usize = 3;
+/// How long a window waits for a GPU to open again after losing its device,
+/// keeping its last frame, before it draws on the processor.
+#[cfg(windows)]
+const GPU_COMES_BACK: std::time::Duration = std::time::Duration::from_secs(10);
 /// What zgx recovered from instead of ending the app, for the app to report
 /// (`on_recovery`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
