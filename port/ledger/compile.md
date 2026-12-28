@@ -296,25 +296,36 @@ Before: Ask's chat scroll, with `kept_frames` off too: frames that copied their 
 
 ## 2p. The sidebar's fade draws in a layer of its own
 
-**Notes and a switch only; not compiled or run yet.** `perf.gpu_frames`' sidebar at 27f41bb22, three rounds, CPU without `present`. It is still over its limit: p95 3.45, 3.28 and 4.72 ms, the limit 3.09.
+**Settled: groups stay on, and nothing more is changed.** The coordinator's decision: the picture is the more correct one, and without groups a tab switch takes the GPU longer.
 
-| | today | port, frames with a layer | port, frames without |
-| --- | --- | --- | --- |
-| Drawn frames a round noting "a layer's own frame" | 0 | 58, 59, 60 | |
-| Median ms | 1.42, 1.47, 1.51 | 1.47, 1.64, 2.01 | 0.99, 1.19, 1.02 |
-| p95 ms | 2.64, 3.24, 2.70 | 5.99, 3.81, 7.46 | 3.43, 3.46, 3.64 |
-| Paint, median instructions | 2.6 M | 2.5 M | 0.36 M |
+What Ask's tests measured at ac1160aaf (Ask 7e2627e21), three rounds each. CPU is p95 without `present`, ms.
 
-- Seen: the port draws a layer in about 59 frames a round, today's Ask in none. Its note is the same and does appear in today's tab and zoom drives. Of the frames that waited for an upload buffer, 8 of 12, none, and 16 of 16 had a layer.
-- By reading: a layer's frame takes an upload buffer and the window's takes another, so the four last for two refreshes, not four. That answers 2o's open question.
-- A guess: the layer is an opacity group. Upstream's ccf24743c (#2641), in v0.4.1 and not in 53700b4ec, draws a translucent box whose content overlaps into a layer, then fades that, as CSS does. 53700b4ec fades each part alone, so parts under others show through.
-- To prove it: `zgx inspect switch opacity_groups off` fades each part alone again. A box that is a group already stays one until it is opaque or invisible, so switch before the drive. Two notes name the box: "@N (kind) fades as a group" once as a fade starts, and "a layer's own frame, @N (kind, a group)" each frame. With the switch off, a blend inside a fading box isn't kept to that box either, as in 53700b4ec.
-- It isn't all of it: frames without a layer have a p95 above today's as well.
-- Not decided: what to do if it is proven. The group is the correct look, and without it a fade looks as today's Ask does. Built without `trace`, the switch is always on and nothing changes.
+| | today | port | port, `opacity_groups` off | limit |
+| --- | --- | --- | --- | --- |
+| Sidebar, CPU | 1.86, 2.45, 2.91 | 3.90, 3.63, 3.65 | 3.54, 3.85, 3.60 | 3.15 |
+| Sidebar, layer frames a round | 1, 1, 1 | 40, 40, 41 | 0, 0, 0 | |
+| Sidebar, paint | 0.43, 0.47, 0.47 | 1.06, 1.03, 1.04 | 0.50, 0.59, 0.57 | |
+| Space swipe, CPU | 2.28, 1.82, 2.10 | 2.59, 2.72, 2.56 | 2.40, 2.34, 2.25 | 2.50 |
+| Space swipe, layer frames | 30, 31, 28 | 110, 107, 109 | 41, 41, 39 | |
+| Tab switch, GPU | 8.5, 8.4, 8.3 | 10.5, 9.8, 8.4 | 17.6, 17.6, 17.2 | |
+
+- Proven: the layers are opacity groups (upstream's ccf24743c, #2641). In the sidebar it is `#sidebar_layer`, in the swipe a space's column. Where parts overlap, a fade with groups is right and one without is washed out, as in today's Ask.
+- Groups explain the paint and the swipe's miss. **They don't explain the sidebar's**: it misses its limit without them too.
+- Not explained: the tab switch's GPU time with groups off.
+
+**The sidebar's layout and update take longer for fewer instructions: no cause in the code.** Frames run at one of two speeds, about 5,000 instructions a microsecond or about 1,600, in every phase alike, and the slow ones follow each other. Of about 150 frames a round over 1 M instructions, 29, 31 and 44 are slow in the port, 2, 7 and 6 in today's Ask. The p95 of the others is 2.17, 2.07 and 2.01 ms in the port, 1.86, 2.20 and 2.36 today. So at the same speed they are equal. Memory or more nodes would slow one phase, not all of them by one factor. It looks like the main thread on an efficiency core; that is a guess, as the frames don't say which core they ran on. Neither version of zgx sets a thread's priority for it.
+
+**A group's layer: no small, safe fix.**
+
+- Opacity alone already doesn't draw it again: `write_effects` only composes, which `a_group_repaints_its_layer_for_what_it_holds_not_for_its_own_fade` pins. In Ask layout runs in the same frames (the sidebar's room, the list's height), and `mark_groups` counts a group as changed when it or anything under it was laid out or moved. Telling "laid out the same" from "changed" would be a new rule in the scene's invalidation. A mistake there shows as a stale picture.
+- Straight to Metal: a layer's texture is wgpu's, which tracks its state, and the window's frame reads it in the same refresh. Drawing it around wgpu needs the two put in order by hand, and the direct path assumes nothing of wgpu's is pending. By reading only.
+- Both drives stay well inside a 120 Hz frame (8.3 ms).
+
+`zgx inspect switch opacity_groups off` fades each part alone again. A box that is a group already stays one until it is opaque or invisible, so switch before the drive. Two notes name the box: "@N (kind) fades as a group" once as a fade starts, and "a layer's own frame, @N (kind, a group)" each frame. Built without `trace`, the switch is always on.
 
 ## 3. Tests changed
 
-- New with 2m and 2n, **not run**: zgx-gpu `tests/keep_refused.rs` `a_scroll_under_a_fading_layer_is_not_walked_whole_to_be_kept`, `a_scroll_under_a_gradient_is_not_drawn_whole_again_and_again` and `a_frame_refused_draws_only_its_damage`; `copy_blocker_tests` `a_clear_box_with_a_decoration_over_a_scroll_view_repaints_nothing`; `tests/scroll_copy_over.rs` `a_scroll_under_a_clear_box_draws_only_what_came_into_view`.
+- New with 2m and 2n, passing, and four of them fail without the fixes: zgx-gpu `tests/keep_refused.rs` `a_scroll_under_a_fading_layer_is_not_walked_whole_to_be_kept`, `a_scroll_under_a_gradient_is_not_drawn_whole_again_and_again` and `a_frame_refused_draws_only_its_damage`; `copy_blocker_tests` `a_clear_box_with_a_decoration_over_a_scroll_view_repaints_nothing`; `tests/scroll_copy_over.rs` `a_scroll_under_a_clear_box_draws_only_what_came_into_view`.
 - New with 2k, passing: zgx-gpu `tests/keep_refused.rs` `a_scroll_copying_its_pixels_is_not_drawn_whole_to_be_kept`.
 - New with 2i, passing: zgx-gpu `upload.rs` `a_frame_let_go_twice_does_not_let_go_of_the_next`, and `every_frame_of_a_loop_is_drawn` in `tests/baked_loops.rs`. With 2j, upstream's: one in zgx-gpu `tests/core_text_glyphs.rs`, two in zgx-desktop `accessibility.rs`.
 - New with 2h, passing: zgx-gpu `upload.rs` `a_full_ring_waits_for_its_oldest_frame_alone` and `an_idle_buffer_too_small_is_replaced_without_a_wait`; zgx-text `prepared.rs` `a_scale_come_back_to_shapes_nothing` and `texts_put_aside_go_with_the_rest`.
@@ -379,13 +390,15 @@ It can't see types: a method called on the wrong type when another type has one 
 
 ## 6. What ran
 
+**At ac1160aaf, by the coordinator on macOS: zgx 2,281 passed and zgx-gpu 935, none failed.** zgx-gpu, zgx-desktop and all of Ask type-check for x86_64 Windows and Linux; nothing was linked or run there. This is the newest run, and what follows is older.
+
 With 2h, at be3d00858 on an M5 Pro with macOS 27.3.1: zgx-text 134 passed; zgx-desktop 505, without its examples; zgx-gpu 927, and `tests/baked_loops.rs` and `tests/zoomed_layers.rs` failed, without 2h's fixes as well (2i has why). At ece3417ae everything compiled and the benches and `loop_read_probe` ran; the tests were not run again.
 
 With 2i and 2j, at a9a8eea0c on the same Mac: zgx-gpu 929 passed, zgx-desktop 507, zgx-text 134, none failed; `baked_loops` and `zoomed_layers` passed five more times. `upload_wait_bench 120 32` is as before 2i: a burst 25.13 ms (median), its fifth frame 17.60, its sixth 7.39, a lone frame after a rest 17.82.
 
 zgx-script at 000b02ad1, on the same Mac: 1,780 passed, 2 failed. `luau_asserts_follow_debug_assertions` fails inside an Ask checkout, which sets `LUAU_CXXFLAGS`, and passes with it empty. `the_examples_types_files_are_what_zgx_types_writes` found the examples' type files stale; 0b2fede6b wrote them again, and the lib and tooling suites then passed 384 of 384.
 
-**Not run or checked since e82818e14**, which has none of 2h to 2j: the tests of the other crates that draw with zgx-gpu or shape with zgx-text, and Windows' and Linux's type checks. 2l hasn't been compiled. zgx's own tests can't be reached: it depends on none of the crates changed.
+**Not run or checked since e82818e14**, which has none of 2h to 2j: the tests of the other crates that draw with zgx-gpu or shape with zgx-text, and Windows' and Linux's type checks. (Since done for Windows and Linux, above.) zgx's own tests can't be reached: it depends on none of the crates changed.
 
 zgx, zgx-gpu, zgx-text, zgx-desktop, zgx-run and zgx-script (marked *) ran at e82818e14, with sections 2c to 2g in. The others ran at ac36e0044. `paste_bench`, there too in a debug build: a megabyte pasted as one paragraph takes 9 ms, its frame 3 ms, and the next key about 1 ms with its frame.
 
