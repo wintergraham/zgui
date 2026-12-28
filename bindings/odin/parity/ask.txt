@@ -1,4 +1,4 @@
-# What Ask's fork adds to zgx (port/BRIEF.md) and the Odin bindings don't have.
+# What Ask's fork adds to zgx (docs/ask-checkout.md) and the Odin bindings don't have.
 # Ask's interface is written in Luau and Rust, so none of it was bound: give
 # an item its Odin proc and move its line to its area's file when it is.
 # One line per item, as in the other files
