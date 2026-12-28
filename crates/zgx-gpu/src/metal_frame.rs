@@ -11,7 +11,7 @@
 //! passes splitting the frame's pass, and so are layer effects' passes
 //! (effects.rs), ahead of it. Frames needing anything else take the wgpu
 //! path.
-use crate::{GpuError, Shading};
+use crate::{GpuError, Shading, compile::Compiled};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
@@ -24,8 +24,44 @@ use objc2_metal::{
 use wgpu::naga;
 
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+
+/// A Metal object handed to the shader compiling thread, or back.
+struct Threaded<T>(T);
+// SAFETY: Only devices and render pipeline states cross: Metal's devices
+// are thread-safe, and a pipeline state is immutable once made.
+unsafe impl Send for Threaded<Retained<ProtocolObject<dyn MTLDevice>>> {}
+unsafe impl Send for Threaded<Pipeline> {}
+unsafe impl Sync for Threaded<Pipeline> {}
 pub(crate) type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 pub(crate) type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+
+/// Diagnostics (`GpuRenderer::debug_time_passes`): a frame's backdrop blur
+/// passes each committed as a command buffer of their own, so the GPU's own
+/// start and end times split the frame's. Off, one load a blur batch.
+pub(crate) static TIME_PASSES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// The command buffers `TIME_PASSES` split off, with what each ran.
+    static TIMED: std::cell::RefCell<Vec<(&'static str, CommandBuffer)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+/// What `TIMED` holds, waited for: each part's GPU time in microseconds, from
+/// the previous part's end (or its own start) to its own end, so parts that
+/// overlap are not counted twice.
+pub(crate) fn take_pass_times() -> Vec<(&'static str, f64)> {
+    let parts: Vec<_> = TIMED.with(|timed| timed.borrow_mut().drain(..).collect());
+    let mut last: Option<f64> = None;
+    parts
+        .into_iter()
+        .map(|(label, buffer)| {
+            buffer.waitUntilCompleted();
+            let (start, end) = (buffer.GPUStartTime(), buffer.GPUEndTime());
+            let from = last.map_or(start, |last| last.max(start));
+            last = Some(end);
+            (label, (end - from) * 1e6)
+        })
+        .collect()
+}
 type Encoder = Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>;
 
 /// The vertex buffer's slot; slot 0 holds the viewport.
@@ -40,24 +76,39 @@ const REGION_SIZES: usize = 3;
 const POINTS: usize = 4;
 
 pub(crate) struct MetalFrame {
-    /// The wgpu device it draws on (`context_of`), whose pipelines it shares.
+    /// The context it draws on (`new_context`), whose pipelines it shares.
     context: u64,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
-    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    full: Pipeline,
-    full_clear: Pipeline,
+    /// (wgpu's, whose Metal queue is replaced as a window rests: `renew_queue`.)
+    queue: wgpu::Queue,
+    /// `Shading::Plain`'s (`fs_plain`), blending and replacing.
+    plain: Pipeline,
+    plain_clear: Pipeline,
     basic: Pipeline,
     opaque: Pipeline,
     copy_offset: Pipeline,
+    /// The quads' library (draw.metal), for `full`.
+    draw: Library,
+    /// `Shading::Full`'s pipeline (`fs`, a shadow's corner tiles too), made
+    /// with the first frame drawing one (`None`: it wasn't).
+    full: std::cell::OnceCell<Option<Pipeline>>,
     /// Compiled with the first filter (None: not here).
     blur: std::cell::OnceCell<Option<Blur>>,
     /// Layer effects' pipelines (effects.wgsl), with the first effect.
     effects: std::cell::OnceCell<Option<Effects>>,
-    /// Shader fills' pipelines by shader id (`None`: it did not compile).
-    fills: std::cell::RefCell<std::collections::HashMap<u64, Option<Pipeline>>>,
+    /// Shader fills' pipelines by shader id, compiling or compiled (`None`:
+    /// it did not compile).
+    fills: std::cell::RefCell<std::collections::HashMap<u64, Compiled<Threaded<Pipeline>>>>,
     /// The image effects' pipeline (image_effects.wgsl), with the first
     /// image drawn with one (`None`: it did not compile).
     image_effects: std::cell::OnceCell<Option<Pipeline>>,
+    /// The corners module's pipeline (`crate::continuous_source`: corners
+    /// past a box's middle, continuous corners), compiled with the first
+    /// frame drawing one (`None`: it did not compile).
+    corners: std::cell::OnceCell<Option<Pipeline>>,
+    /// Pixelated images' pipelines, their sampler nearest (`full`, `basic`,
+    /// `opaque`), compiled with the first (`None`: they did not compile).
+    nearest: std::cell::OnceCell<Option<[Pipeline; 3]>>,
     /// Polyline strokes' library and pipelines, compiled with the first
     /// (None: not here).
     polyline: std::cell::OnceCell<Option<Polylines>>,
@@ -72,7 +123,7 @@ struct Polylines {
     plain: Pipeline,
 }
 
-/// effects.wgsl's passes: optional reduce into the effect atlas, across into
+/// effects.wgsl's passes: a layer reduced into the effect atlas, across into
 /// the scratch atlas, down into the effect atlas.
 #[derive(Clone)]
 struct Effects {
@@ -81,15 +132,17 @@ struct Effects {
     down: Pipeline,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Which of effects.wgsl's passes an `EffectPass` is. `Reduce` and `Down`
+/// draw into the effect atlas, its other slots kept; `Across` into the
+/// scratch atlas, cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EffectStage {
     Reduce,
     Across,
     Down,
 }
 
-/// A pass of layer effects (`effects.rs`) into `target`: the effect atlas
-/// (`Reduce` / `Down`, its other slots kept) or the scratch atlas (`Across`).
+/// A pass of layer effects (`effects.rs`) into `target`.
 pub(crate) struct EffectPass {
     pub(crate) target: Texture,
     pub(crate) stage: EffectStage,
@@ -104,13 +157,46 @@ pub(crate) struct EffectDraw {
     pub(crate) instance: u32,
 }
 
+/// A batch's halves texture and each slot's place there (none but at
+/// factor 8), for a factor-8 reduce's first half.
+pub(crate) type Halves<'a> = (
+    &'a ProtocolObject<dyn MTLTexture>,
+    &'a [Option<(u32, u32, u32, u32)>],
+);
+
 /// The backdrop blur pipelines (blur.wgsl), as `BlurPipelines`' mixed ones.
 #[derive(Clone)]
 struct Blur {
     reduce: Pipeline,
+    /// A factor-8 reduce's first half (`fs_reduce4`), into the rgba16f halves.
+    halves: Pipeline,
     across: Pipeline,
     down: Pipeline,
     mix: Pipeline,
+}
+
+impl Blur {
+    /// blur.wgsl's passes, mixed by dual-source blending; `None` if Metal
+    /// refuses any of them.
+    fn make(device: &ProtocolObject<dyn MTLDevice>) -> Option<Self> {
+        let source = format!(
+            "enable dual_source_blending;\n{}\n{}",
+            wgsl!("blur.wgsl"),
+            crate::BLUR_MIX
+        );
+        let library = Library::new(device, &source, Kind::Blur).ok()?;
+        let pipeline = |fragment: &str, format, blend| {
+            library.pipeline(device, "vs", fragment, format, blend).ok()
+        };
+        let half = MTLPixelFormat::RGBA16Float;
+        Some(Self {
+            reduce: pipeline("fs_reduce", half, Blend::Replace)?,
+            halves: pipeline("fs_reduce4", half, Blend::Replace)?,
+            across: pipeline("fs_across", half, Blend::Replace)?,
+            down: pipeline("fs_down", half, Blend::Replace)?,
+            mix: pipeline("fs_mix", MTLPixelFormat::BGRA8Unorm, Blend::Mix)?,
+        })
+    }
 }
 
 /// The blur's slots: its source in texture 1 (2 holds the area's original
@@ -127,16 +213,67 @@ pub(crate) struct BlurRecords<'a> {
     pub(crate) slots: &'a [u8],
 }
 
-/// `device`'s Metal device.
-fn raw_device(device: &wgpu::Device) -> Result<Retained<ProtocolObject<dyn MTLDevice>>, GpuError> {
-    // SAFETY: The raw device is retained, never destroyed; the guard is
-    // dropped at once.
-    let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }
-        .ok_or_else(|| GpuError("not a Metal device".into()))?;
-    Ok(hal.raw_device().clone())
+/// What a frame draws with that any thread can make (warm.rs): the quads'
+/// and copies' pipelines, and the backdrop blur's.
+#[derive(Clone)]
+pub(crate) struct Parts {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    plain: Pipeline,
+    plain_clear: Pipeline,
+    basic: Pipeline,
+    opaque: Pipeline,
+    copy_offset: Pipeline,
+    draw: Library,
+    blur: Option<Blur>,
+}
+// SAFETY: A device, a library and render pipeline states (and the names
+// of the library's functions): Metal's devices and libraries are
+// thread-safe, and a pipeline state is immutable once made.
+unsafe impl Send for Parts {}
+
+impl Parts {
+    /// Made on this thread: what `MetalFrame::new` made itself, and its blur
+    /// (a launch's window has one on Zeron's glass).
+    pub(crate) fn make(device: &wgpu::Device) -> Result<Self, GpuError> {
+        // SAFETY: The raw device is retained, never destroyed; the guard is
+        // dropped at once.
+        let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }
+            .ok_or_else(|| GpuError("not a Metal device".into()))?;
+        let raw = hal.raw_device().clone();
+        drop(hal);
+        #[cfg(zgx_metallib)]
+        let (draw, copy) = (
+            BUILT_FRESH[0].then_some(built::DRAW),
+            BUILT_FRESH[1].then_some(built::COPY),
+        );
+        #[cfg(not(zgx_metallib))]
+        let (draw, copy) = (None, None);
+        let draw = Library::ahead(&raw, DRAW_MSL, Kind::Quads, draw)?;
+        let copy = Library::ahead(&raw, COPY_MSL, Kind::Copies, copy)?;
+        let pipeline = |library: &Library, vertex: &str, fragment: &str, blend: Blend| {
+            library.pipeline(&raw, vertex, fragment, MTLPixelFormat::BGRA8Unorm, blend)
+        };
+        Ok(Self {
+            plain: pipeline(&draw, "vs", "fs_plain", Blend::Over)?,
+            plain_clear: pipeline(&draw, "vs", "fs_plain", Blend::Replace)?,
+            basic: pipeline(&draw, "vs_basic", "fs_basic", Blend::Over)?,
+            opaque: pipeline(&draw, "vs_basic", "fs_basic", Blend::Replace)?,
+            copy_offset: pipeline(&copy, "vs", "fs", Blend::Replace)?,
+            draw,
+            blur: None,
+            device: raw,
+        })
+    }
+
+    /// `make`, with the backdrop blur's pipelines too.
+    pub(crate) fn make_with_blur(device: &wgpu::Device) -> Result<Self, GpuError> {
+        let mut parts = Self::make(device)?;
+        parts.blur = Blur::make(&parts.device);
+        Ok(parts)
+    }
 }
 
-/// The pipelines compiled on one wgpu device, by `warm` ahead or by the first
+/// The pipelines compiled on one context's device, ahead (warm.rs) or by the first
 /// frame that needed one, for every renderer on it: each window, popup and
 /// drag preview has a `MetalFrame` of its own, and made them all over again
 /// on the main thread, naga's translation included. They depend on nothing
@@ -145,31 +282,51 @@ fn raw_device(device: &wgpu::Device) -> Result<Retained<ProtocolObject<dyn MTLDe
 #[derive(Default)]
 struct Shared {
     context: u64,
-    draw: Option<Draw>,
-    copy_offset: Option<Pipeline>,
+    /// (Its `blur` is `None`: that is `blur` below.)
+    parts: Option<Parts>,
     blur: Option<Blur>,
+    full: Option<Pipeline>,
     effects: Option<Effects>,
     polylines: Option<Polylines>,
     image_effects: Option<Pipeline>,
+    corners: Option<Pipeline>,
+    nearest: Option<[Pipeline; 3]>,
     /// Shader fills', by the scripts' source.
     fills: std::collections::HashMap<std::sync::Arc<str>, Pipeline>,
 }
-// SAFETY: Metal pipeline states only, which Metal lets any thread use.
+// SAFETY: As `Parts`: a Metal device, its libraries and its render pipeline
+// states, all of which Metal lets any thread use.
 unsafe impl Send for Shared {}
-/// The newest devices' (`warm` starts one for each context), newest last: a
-/// context made in a lost device's place compiles its own, and the lost one's
-/// are let go as more are made.
+/// The newest devices', newest last: a context made in a lost device's place
+/// compiles its own, and the lost one's are let go as more are made.
 static SHARED: std::sync::Mutex<Vec<Shared>> = std::sync::Mutex::new(Vec::new());
 /// Contexts kept: an app has one, two where the one made early went unused.
 const SHARED_MOST: usize = 2;
+/// Shader fills kept for each: scripts that write new source as they run
+/// start over.
+const SHARED_FILLS: usize = 256;
 
-/// Which wgpu device `device` is: never another's in this process, even once
-/// it is gone (wgpu numbers them).
-fn context_of(device: &wgpu::Device) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::hash::DefaultHasher::new();
-    device.hash(&mut hasher);
-    hasher.finish()
+/// A number for a new `GpuContext`, never another's in this process, even once
+/// it is gone. (Not wgpu's own for its device: each context has an instance
+/// of its own, which numbers its devices from the start again.)
+pub(crate) fn new_context() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+/// Keep `context`'s pipelines from here on (a renderer was made on it),
+/// letting go of the oldest context's past `SHARED_MOST`.
+fn share(context: u64) {
+    let mut kept = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.iter().any(|shared| shared.context == context) {
+        return;
+    }
+    if kept.len() >= SHARED_MOST {
+        kept.remove(0);
+    }
+    kept.push(Shared {
+        context,
+        ..Default::default()
+    });
 }
 /// `with` the shared pipelines of `context`, if they are kept.
 fn with_shared<T>(context: u64, with: impl FnOnce(&mut Shared) -> T) -> Option<T> {
@@ -195,273 +352,71 @@ fn shared<T: Clone>(
     with_shared(context, |shared| *slot(shared) = Some(made.clone()));
     Some(made)
 }
-/// Shader fill `user`'s pipeline, shared as `shared`'s.
-fn shared_fill(
-    context: u64,
-    device: &ProtocolObject<dyn MTLDevice>,
-    user: &str,
-) -> Option<Pipeline> {
-    if let Some(found) = with_shared(context, |shared| shared.fills.get(user).cloned()).flatten() {
-        return Some(found);
-    }
-    let made = compile_fill(device, user)?;
-    with_shared(context, |shared| {
-        shared.fills.insert(user.into(), made.clone())
-    });
-    Some(made)
-}
-
-/// A Metal device to compile on from another thread.
-struct SendDevice(Retained<ProtocolObject<dyn MTLDevice>>);
-// SAFETY: Metal devices are thread-safe (Apple's Metal guide: "Metal
-// objects ... the device ... are thread-safe").
-unsafe impl Send for SendDevice {}
-
-/// Compile what a window's frames encoded here need (the quads' and copies'
-/// pipelines, and the filters', layer effects', polylines' and image
-/// effects', which its first frames often do) into `Shared`, each on a thread
-/// of its own (`crate::warm`): a cold launch otherwise compiles them one
-/// after another on the main thread, about 100 ms each with no shader cache
-/// yet.
-pub(crate) fn warm(device: &wgpu::Device, kept: &crate::warm::Kept) {
-    let Ok(raw) = raw_device(device) else { return };
-    let context = context_of(device);
-    {
-        let mut kept = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() >= SHARED_MOST {
-            kept.remove(0);
-        }
-        kept.push(Shared {
-            context,
-            ..Default::default()
-        });
-    }
-    type Job = fn(u64, &ProtocolObject<dyn MTLDevice>);
-    use crate::warm::Priority;
-    let jobs: [(Priority, Job); 6] = [
-        (Priority::Frame, |context, device| {
-            shared(context, |shared| &mut shared.draw, || compile_draw(device));
-        }),
-        (Priority::Frame, |context, device| {
-            shared(
-                context,
-                |shared| &mut shared.copy_offset,
-                || compile_copy_offset(device),
-            );
-        }),
-        (Priority::Later, |context, device| {
-            shared(context, |shared| &mut shared.blur, || compile_blur(device));
-        }),
-        (Priority::Later, |context, device| {
-            shared(
-                context,
-                |shared| &mut shared.effects,
-                || compile_effects(device),
-            );
-        }),
-        (Priority::Later, |context, device| {
-            shared(
-                context,
-                |shared| &mut shared.polylines,
-                || compile_polylines(device),
-            );
-        }),
-        (Priority::Later, |context, device| {
-            shared(
-                context,
-                |shared| &mut shared.image_effects,
-                || compile_image_effects(device),
-            );
-        }),
-    ];
-    for (priority, job) in jobs {
-        let device = SendDevice(raw.clone());
-        kept.spawn(priority, move || {
-            let device = device;
-            job(context, &device.0);
-            None::<()>
-        });
-    }
-}
-
-/// Compile shader fill `source` for windows' frames encoded here
-/// (`MetalFrame::fills`), queued in `kept` after the fills wgpu draws.
-pub(crate) fn warm_fill(
-    device: &wgpu::Device,
-    source: std::sync::Arc<str>,
-    kept: &crate::warm::Kept,
-) {
-    let Ok(raw) = raw_device(device) else { return };
-    let context = context_of(device);
-    let device = SendDevice(raw);
-    kept.spawn(crate::warm::Priority::DirectFills, move || {
-        let device = device;
-        shared_fill(context, &device.0, &source);
-        None::<()>
-    });
-}
-
-/// The quads' pipelines (draw.wgsl).
-#[derive(Clone)]
-struct Draw {
-    full: Pipeline,
-    full_clear: Pipeline,
-    basic: Pipeline,
-    opaque: Pipeline,
-}
-fn compile_draw(device: &ProtocolObject<dyn MTLDevice>) -> Option<Draw> {
-    let draw = Library::translated(device, DRAW_MSL, Kind::Quads).ok()?;
-    let pipeline = |vertex, fragment, blend| {
-        draw.pipeline(device, vertex, fragment, MTLPixelFormat::BGRA8Unorm, blend)
-            .ok()
-    };
-    Some(Draw {
-        full: pipeline("vs", "fs", Blend::Over)?,
-        full_clear: pipeline("vs", "fs", Blend::Replace)?,
-        basic: pipeline("vs_basic", "fs_basic", Blend::Over)?,
-        opaque: pipeline("vs_basic", "fs_basic", Blend::Replace)?,
-    })
-}
-/// The copies' pipeline (copy_offset.wgsl).
-fn compile_copy_offset(device: &ProtocolObject<dyn MTLDevice>) -> Option<Pipeline> {
-    Library::translated(device, COPY_MSL, Kind::Copies)
-        .ok()?
-        .pipeline(
-            device,
-            "vs",
-            "fs",
-            MTLPixelFormat::BGRA8Unorm,
-            Blend::Replace,
-        )
-        .ok()
-}
-
-/// The blur's pipelines (blur.wgsl).
-fn compile_blur(device: &ProtocolObject<dyn MTLDevice>) -> Option<Blur> {
-    let source = format!(
-        "enable dual_source_blending;\n{}\n{}",
-        include_str!("blur.wgsl"),
-        crate::BLUR_MIX
-    );
-    let library = Library::new(device, &source, Kind::Blur).ok()?;
-    let pipeline = |fragment: &str, format, blend| {
-        library.pipeline(device, "vs", fragment, format, blend).ok()
-    };
-    let half = MTLPixelFormat::RGBA16Float;
-    Some(Blur {
-        reduce: pipeline("fs_reduce", half, Blend::Replace)?,
-        across: pipeline("fs_across", half, Blend::Replace)?,
-        down: pipeline("fs_down", half, Blend::Replace)?,
-        mix: pipeline("fs_mix", MTLPixelFormat::BGRA8Unorm, Blend::Mix)?,
-    })
-}
-
-/// Layer effects' pipelines (effects.wgsl).
-fn compile_effects(device: &ProtocolObject<dyn MTLDevice>) -> Option<Effects> {
-    let library = Library::new(device, include_str!("effects.wgsl"), Kind::Effects).ok()?;
-    let pipeline = |fragment: &str| {
-        library
-            .pipeline(
-                device,
-                "vs",
-                fragment,
-                MTLPixelFormat::BGRA8Unorm,
-                Blend::Replace,
-            )
-            .ok()
-    };
-    Some(Effects {
-        reduce: pipeline("fs_reduce")?,
-        across: pipeline("fs_across")?,
-        down: pipeline("fs_down")?,
-    })
-}
-
-/// Polyline strokes' pipeline (`crate::polyline_source`).
-fn compile_polylines(device: &ProtocolObject<dyn MTLDevice>) -> Option<Polylines> {
-    let library = Library::new(device, &crate::polyline_source(), Kind::Quads).ok()?;
-    let plain = library
-        .pipeline(
-            device,
-            "vs",
-            "fs_polyline",
-            MTLPixelFormat::BGRA8Unorm,
-            Blend::Over,
-        )
-        .ok()?;
-    Some(Polylines { plain })
-}
-
-/// The image effects' pipeline (`crate::image_effect_source`).
-fn compile_image_effects(device: &ProtocolObject<dyn MTLDevice>) -> Option<Pipeline> {
-    Library::new(device, &crate::image_effect_source(), Kind::Quads)
-        .ok()?
-        .pipeline(
-            device,
-            "vs",
-            "zgx_image_effect",
-            MTLPixelFormat::BGRA8Unorm,
-            Blend::Over,
-        )
-        .ok()
-}
-
-/// Shader fill `user`'s pipeline (`crate::fill_source`), if it compiles.
-fn compile_fill(device: &ProtocolObject<dyn MTLDevice>, user: &str) -> Option<Pipeline> {
-    let source = crate::fill_source(user);
-    crate::fill_validates(&source)
-        .then(|| Library::new(device, &source, Kind::Quads).ok())
-        .flatten()
-        .and_then(|library| {
-            library
-                .pipeline(
-                    device,
-                    "vs",
-                    "zgx_fill",
-                    MTLPixelFormat::BGRA8Unorm,
-                    Blend::Over,
-                )
-                .ok()
-        })
+/// Shader fill `user`'s shared pipeline, if one compiled.
+fn shared_fill(context: u64, user: &str) -> Option<Pipeline> {
+    with_shared(context, |shared| shared.fills.get(user).cloned()).flatten()
 }
 
 impl MetalFrame {
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, GpuError> {
-        let raw = raw_device(device)?;
-        // SAFETY: The raw queue is retained, never destroyed. Command buffers
-        // committed to it (`Frame::commit`) retain what they reference
-        // (`commandBuffer`, not the unretained kind), so a wgpu resource
-        // dropped meanwhile stays alive for them.
-        let hal_queue = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }
-            .ok_or_else(|| GpuError("not a Metal queue".into()))?;
-        let queue = {
-            use objc2::Message;
-            hal_queue.as_raw().retain()
+    /// A command buffer on wgpu's queue as it is now. Command buffers committed
+    /// to it (`Frame::commit`) retain what they reference (`commandBuffer`, not
+    /// the unretained kind), so a wgpu resource dropped meanwhile stays alive
+    /// for them.
+    fn command_buffer(&self) -> Option<CommandBuffer> {
+        // SAFETY: The raw queue is only retained; the guard is dropped at once.
+        let hal = unsafe { self.queue.as_hal::<wgpu::hal::api::Metal>() }?;
+        hal.as_raw().commandBuffer()
+    }
+    /// Its pipelines `parts`, made ahead (warm.rs), else those another
+    /// renderer on `context` (`new_context`) drew with (`Shared`), or made now.
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        context: u64,
+        parts: Option<Parts>,
+    ) -> Result<Self, GpuError> {
+        share(context);
+        let kept = || with_shared(context, |shared| shared.parts.clone()).flatten();
+        let mut parts = match parts.or_else(kept) {
+            Some(parts) => parts,
+            None => Parts::make(device)?,
         };
-        drop(hal_queue);
-        let context = context_of(device);
-        let failed = || GpuError("direct Metal shaders: the frame's own did not compile".into());
-        let draw =
-            shared(context, |shared| &mut shared.draw, || compile_draw(&raw)).ok_or_else(failed)?;
-        let copy_offset = shared(
-            context,
-            |shared| &mut shared.copy_offset,
-            || compile_copy_offset(&raw),
-        )
-        .ok_or_else(failed)?;
+        let blur = parts.blur.take();
+        with_shared(context, |shared| {
+            shared.parts.get_or_insert_with(|| parts.clone());
+            if let Some(blur) = &blur {
+                shared.blur.get_or_insert_with(|| blur.clone());
+            }
+        });
+        let Parts {
+            device: raw,
+            plain,
+            plain_clear,
+            basic,
+            opaque,
+            copy_offset,
+            draw,
+            blur: _,
+        } = parts;
         Ok(Self {
             context,
-            full: draw.full,
-            full_clear: draw.full_clear,
-            basic: draw.basic,
-            opaque: draw.opaque,
+            plain,
+            plain_clear,
+            basic,
+            opaque,
             copy_offset,
+            draw,
+            full: std::cell::OnceCell::new(),
             device: raw,
-            queue,
-            blur: std::cell::OnceCell::new(),
+            queue: queue.clone(),
+            blur: blur.map_or_else(std::cell::OnceCell::new, |blur| {
+                std::cell::OnceCell::from(Some(blur))
+            }),
             effects: std::cell::OnceCell::new(),
             fills: Default::default(),
             image_effects: std::cell::OnceCell::new(),
+            corners: std::cell::OnceCell::new(),
+            nearest: std::cell::OnceCell::new(),
             polyline: std::cell::OnceCell::new(),
             warm: std::cell::OnceCell::new(),
         })
@@ -486,7 +441,7 @@ impl MetalFrame {
             descriptor.setStorageMode(MTLStorageMode::Private);
             self.device.newTextureWithDescriptor(&descriptor)
         });
-        let (Some(target), Some(buffer)) = (target, self.queue.commandBuffer()) else {
+        let (Some(target), Some(buffer)) = (target, self.command_buffer()) else {
             return;
         };
         let pass = MTLRenderPassDescriptor::new();
@@ -502,8 +457,9 @@ impl MetalFrame {
         buffer.commit();
     }
 
-    /// Whether polyline strokes can be drawn here: their pipeline, compiled
-    /// now from the same module as wgpu's (`crate::polyline_source`) if new.
+    /// Whether polyline strokes can be drawn here: their pipeline, made now
+    /// if new from the same module as wgpu's (`crate::polyline_source`),
+    /// translated ahead (`POLYLINE_MSL`) and loaded where it was built.
     pub(crate) fn polylines(&self) -> bool {
         self.polyline_pipelines().is_some()
     }
@@ -511,25 +467,90 @@ impl MetalFrame {
     fn polyline_pipelines(&self) -> Option<&Polylines> {
         self.polyline
             .get_or_init(|| {
-                shared(
-                    self.context,
-                    |shared| &mut shared.polylines,
-                    || compile_polylines(&self.device),
-                )
+                let make = || {
+                    #[cfg(zgx_metallib)]
+                    let built = BUILT_FRESH[2].then_some(built::POLYLINE);
+                    #[cfg(not(zgx_metallib))]
+                    let built = None;
+                    let library =
+                        Library::ahead(&self.device, POLYLINE_MSL, Kind::Quads, built).ok()?;
+                    let format = MTLPixelFormat::BGRA8Unorm;
+                    let plain = library
+                        .pipeline(&self.device, "vs", "fs_polyline", format, Blend::Over)
+                        .ok()?;
+                    Some(Polylines { plain })
+                };
+                shared(self.context, |shared| &mut shared.polylines, make)
             })
             .as_ref()
     }
 
     /// Whether `shader`'s fill can be drawn here: its pipeline, compiled
-    /// now from the same module as wgpu's (`crate::fill_source`) if new.
-    pub(crate) fn fills(&self, shader: &zgx::decoration::FillShader) -> bool {
-        if let Some(compiled) = self.fills.borrow().get(&shader.id()) {
-            return compiled.is_some();
+    /// from the same module as wgpu's (`crate::fill_source`). Not while it
+    /// compiles (started if new): the frame takes the wgpu path, which has
+    /// it by then (`GpuRenderer::prepare_fill`), unless it `wait`s for it
+    /// (offscreen).
+    pub(crate) fn fills(&self, shader: &zgx::decoration::FillShader, wait: bool) -> bool {
+        self.start_fill(shader, wait);
+        let mut fills = self.fills.borrow_mut();
+        let compiled = fills.get_mut(&shader.id()).expect("started");
+        compiled.ready(wait).unwrap_or(false)
+    }
+
+    /// Start compiling `shader`'s fill off the frame (`crate::compile`), if
+    /// not yet; `here`, on this thread, for a renderer that waits for it.
+    pub(crate) fn start_fill(&self, shader: &zgx::decoration::FillShader, here: bool) {
+        if self.fills.borrow().contains_key(&shader.id()) {
+            return;
         }
-        let pipeline = shared_fill(self.context, &self.device, shader.source());
-        let ready = pipeline.is_some();
-        self.fills.borrow_mut().insert(shader.id(), pipeline);
-        ready
+        // Another window's, or this one's before `retain_fills`.
+        if let Some(pipeline) = shared_fill(self.context, shader.source()) {
+            self.fills
+                .borrow_mut()
+                .insert(shader.id(), Compiled::Done(Some(Threaded(pipeline))));
+            return;
+        }
+        let device = Threaded(self.device.clone());
+        let context = self.context;
+        let user: std::sync::Arc<str> = shader.source().into();
+        let slot = crate::compile::start(here, move || {
+            let device = &device.0;
+            // Another window's compile of it, queued before this one.
+            if let Some(pipeline) = shared_fill(context, &user) {
+                return Some(Threaded(pipeline));
+            }
+            let source = crate::fill_source(&user);
+            let made = crate::validated_module(&source)
+                .is_some()
+                .then(|| Library::new(device, &source, Kind::Quads).ok())
+                .flatten()
+                .and_then(|library| {
+                    library
+                        .pipeline(
+                            device,
+                            "vs",
+                            "zgx_fill",
+                            MTLPixelFormat::BGRA8Unorm,
+                            Blend::Over,
+                        )
+                        .ok()
+                })?;
+            with_shared(context, |shared| {
+                if shared.fills.len() >= SHARED_FILLS {
+                    shared.fills.clear();
+                }
+                shared.fills.insert(user, made.clone());
+            });
+            Some(Threaded(made))
+        });
+        self.fills
+            .borrow_mut()
+            .insert(shader.id(), Compiled::Pending(slot));
+    }
+
+    /// Keep only the fills `keep` names (`GpuRenderer::trim`).
+    pub(crate) fn retain_fills(&self, keep: impl Fn(u64) -> bool) {
+        self.fills.borrow_mut().retain(|id, _| keep(*id));
     }
 
     /// Whether images can be drawn with effects here: their pipeline,
@@ -538,11 +559,42 @@ impl MetalFrame {
     pub(crate) fn image_effects(&self) -> bool {
         self.image_effects
             .get_or_init(|| {
-                shared(
-                    self.context,
-                    |shared| &mut shared.image_effects,
-                    || compile_image_effects(&self.device),
-                )
+                let make = || {
+                    Library::new(&self.device, &crate::image_effect_source(), Kind::Quads)
+                        .ok()?
+                        .pipeline(
+                            &self.device,
+                            "vs",
+                            "zgx_image_effect",
+                            MTLPixelFormat::BGRA8Unorm,
+                            Blend::Over,
+                        )
+                        .ok()
+                };
+                shared(self.context, |shared| &mut shared.image_effects, make)
+            })
+            .is_some()
+    }
+
+    /// Whether the corners module can draw here (`Shading::Continuous`):
+    /// its pipeline, compiled now from the same module as wgpu's if new, so
+    /// a frame holding such corners stays on this path.
+    pub(crate) fn corners(&self) -> bool {
+        self.corners
+            .get_or_init(|| {
+                let make = || {
+                    Library::new(&self.device, &crate::continuous_source(), Kind::Quads)
+                        .ok()?
+                        .pipeline(
+                            &self.device,
+                            "vs",
+                            "fs",
+                            MTLPixelFormat::BGRA8Unorm,
+                            Blend::Over,
+                        )
+                        .ok()
+                };
+                shared(self.context, |shared| &mut shared.corners, make)
             })
             .is_some()
     }
@@ -556,11 +608,27 @@ impl MetalFrame {
     fn effect_pipelines(&self) -> Option<&Effects> {
         self.effects
             .get_or_init(|| {
-                shared(
-                    self.context,
-                    |shared| &mut shared.effects,
-                    || compile_effects(&self.device),
-                )
+                let make = || {
+                    let library =
+                        Library::new(&self.device, wgsl!("effects.wgsl"), Kind::Effects).ok()?;
+                    let pipeline = |fragment: &str| {
+                        library
+                            .pipeline(
+                                &self.device,
+                                "vs",
+                                fragment,
+                                MTLPixelFormat::BGRA8Unorm,
+                                Blend::Replace,
+                            )
+                            .ok()
+                    };
+                    Some(Effects {
+                        reduce: pipeline("fs_reduce")?,
+                        across: pipeline("fs_across")?,
+                        down: pipeline("fs_down")?,
+                    })
+                };
+                shared(self.context, |shared| &mut shared.effects, make)
             })
             .as_ref()
     }
@@ -574,43 +642,43 @@ impl MetalFrame {
     fn blur(&self) -> Option<&Blur> {
         self.blur
             .get_or_init(|| {
-                shared(
-                    self.context,
-                    |shared| &mut shared.blur,
-                    || compile_blur(&self.device),
-                )
+                let make = || Blur::make(&self.device);
+                shared(self.context, |shared| &mut shared.blur, make)
             })
             .as_ref()
     }
 
     /// Open a frame drawing into `target`, its pixels kept (loaded), after
     /// `effects`' passes (`effects` checked first) drawing from `vertices`;
-    /// quads lie in `regions` (`crate::Region`s at `(offset, len)` inside
-    /// `vertices`, or `None` when empty), and polyline strokes' `points`
-    /// (`polylines` checked first) at a byte offset and length of `vertices`.
+    /// quads lie in `regions` (`crate::Region`s, as bytes), and polyline
+    /// strokes' `points` (`polylines` checked first) at a byte offset and
+    /// length of `vertices`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin(
         &self,
         target: &ProtocolObject<dyn MTLTexture>,
         vertices: &ProtocolObject<dyn objc2_metal::MTLBuffer>,
         viewport: [f32; 4],
-        regions: Option<(usize, usize)>,
+        regions: &[u8],
         points: Option<(usize, usize)>,
         effects: &[EffectPass],
+        first: Option<(&ProtocolObject<dyn MTLTexture>, [f32; 4])>,
     ) -> Frame {
-        let buffer = self.queue.commandBuffer().expect("a command buffer");
+        let buffer = self.command_buffer().expect("a command buffer");
         for effect in effects {
             let pipelines = self.effect_pipelines().expect("checked by `effects`");
-            let load = match effect.stage {
-                EffectStage::Across => MTLLoadAction::Clear,
-                EffectStage::Reduce | EffectStage::Down => MTLLoadAction::Load,
+            let (encoder, pipeline) = match effect.stage {
+                EffectStage::Reduce => (
+                    pass(&buffer, &effect.target, MTLLoadAction::Load),
+                    &pipelines.reduce,
+                ),
+                EffectStage::Across => (cleared(&buffer, &effect.target), &pipelines.across),
+                EffectStage::Down => (
+                    pass(&buffer, &effect.target, MTLLoadAction::Load),
+                    &pipelines.down,
+                ),
             };
-            let encoder = pass(&buffer, &effect.target, load);
-            encoder.setRenderPipelineState(match effect.stage {
-                EffectStage::Reduce => &pipelines.reduce,
-                EffectStage::Across => &pipelines.across,
-                EffectStage::Down => &pipelines.down,
-            });
+            encoder.setRenderPipelineState(pipeline);
             // SAFETY: The frame's live vertex buffer, live textures for both
             // of effects.wgsl's slots, and four-vertex strips of instances
             // the buffer holds (`metal_effect_passes` numbers them from the
@@ -631,17 +699,35 @@ impl MetalFrame {
             }
             encoder.endEncoding();
         }
-        let encoder = pass(&buffer, target, MTLLoadAction::Load);
-        // Regions ride inside the frame's persistent `MappedRing` buffer
-        // (`vertices`) at `(offset, len)` with zero per-frame allocations.
-        let regions = match regions {
-            Some((offset, len)) if len > 0 => Regions::Vertices { offset, len },
-            _ => Regions::Empty,
+        // A pass into another texture first (a fade's bands, bands.rs),
+        // cleared, at its own viewport; `switch` goes on into the target.
+        let (encoder, viewport) = match first {
+            Some((texture, viewport)) => (cleared(&buffer, texture), viewport),
+            None => (pass(&buffer, target, MTLLoadAction::Load), viewport),
+        };
+        // Small tables ride inline with each pass; larger ones in a buffer.
+        let regions = match regions.len() {
+            0 => Regions::Inline(vec![0; size_of::<crate::Region>()]),
+            len if len <= 4096 => Regions::Inline(regions.to_vec()),
+            len => Regions::Buffer(
+                // SAFETY: `len` bytes of `regions`, read by Metal during the
+                // call (it copies them into the new buffer).
+                unsafe {
+                    self.device.newBufferWithBytes_length_options(
+                        std::ptr::NonNull::from(regions).cast(),
+                        len,
+                        objc2_metal::MTLResourceOptions::StorageModeShared,
+                    )
+                }
+                .expect("a regions buffer"),
+                len,
+            ),
         };
         let mut frame = Frame {
             buffer,
             encoder,
             current: None,
+            nearest: false,
             scissor: None,
             vertices: {
                 use objc2::Message;
@@ -655,9 +741,64 @@ impl MetalFrame {
         frame
     }
 
+    /// `shading`'s pipeline sampling its texture's nearest texel, for a
+    /// pixelated image: `DRAW_MSL` with its inline sampler nearest, of its
+    /// own texels (never a mip level's), compiled with the first. `None` if
+    /// it doesn't compile (the image then draws smooth).
+    fn nearest_pipeline(&self, shading: Shading) -> Option<Pipeline> {
+        let pipelines = self.nearest.get_or_init(|| {
+            let make = || {
+                let source = DRAW_MSL
+                    .replace("mip_filter::nearest", "mip_filter::none")
+                    .replace("filter::linear", "filter::nearest");
+                let draw = Library::translated(&self.device, &source, Kind::Quads).ok()?;
+                let pipeline = |vertex: &str, fragment: &str, blend: Blend| {
+                    draw.pipeline(
+                        &self.device,
+                        vertex,
+                        fragment,
+                        MTLPixelFormat::BGRA8Unorm,
+                        blend,
+                    )
+                    .ok()
+                };
+                Some([
+                    pipeline("vs", "fs", Blend::Over)?,
+                    pipeline("vs_basic", "fs_basic", Blend::Over)?,
+                    pipeline("vs_basic", "fs_basic", Blend::Replace)?,
+                ])
+            };
+            shared(self.context, |shared| &mut shared.nearest, make)
+        });
+        let [full, basic, opaque] = pipelines.as_ref()?;
+        match shading {
+            Shading::Full | Shading::Plain => Some(full.clone()),
+            Shading::Basic => Some(basic.clone()),
+            Shading::Opaque => Some(opaque.clone()),
+            _ => None,
+        }
+    }
     fn pipeline(&self, shading: Shading) -> Pipeline {
         match shading {
-            Shading::Full => self.full.clone(),
+            Shading::Plain => self.plain.clone(),
+            Shading::Full => self
+                .full
+                .get_or_init(|| {
+                    let make = || {
+                        self.draw
+                            .pipeline(
+                                &self.device,
+                                "vs",
+                                "fs",
+                                MTLPixelFormat::BGRA8Unorm,
+                                Blend::Over,
+                            )
+                            .ok()
+                    };
+                    shared(self.context, |shared| &mut shared.full, make)
+                })
+                .clone()
+                .unwrap_or_else(|| self.plain.clone()),
             Shading::Basic => self.basic.clone(),
             Shading::Opaque => self.opaque.clone(),
             Shading::Polyline => self
@@ -669,17 +810,28 @@ impl MetalFrame {
                 .fills
                 .borrow()
                 .get(&id)
-                .cloned()
-                .flatten()
-                .unwrap_or_else(|| self.full.clone()),
+                .and_then(Compiled::get)
+                .map(|pipeline| pipeline.0.clone())
+                .unwrap_or_else(|| self.plain.clone()),
             Shading::ImageEffect => self
                 .image_effects
                 .get()
                 .cloned()
                 .flatten()
-                .unwrap_or_else(|| self.full.clone()),
-            // Frames with layer shaders or blend modes take the wgpu path.
-            Shading::Filter(_) | Shading::Blend | Shading::FilterBlend(_) => self.full.clone(),
+                .unwrap_or_else(|| self.plain.clone()),
+            Shading::Continuous => self
+                .corners
+                .get()
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| self.plain.clone()),
+            // Frames with layer shaders or blend modes take the wgpu path,
+            // as layers' own frames (gradient text's) do.
+            Shading::Filter(_)
+            | Shading::Blend
+            | Shading::FilterBlend(_)
+            | Shading::SourceIn
+            | Shading::Behind => self.plain.clone(),
         }
     }
 }
@@ -688,10 +840,35 @@ impl MetalFrame {
 #[derive(Clone, Copy, PartialEq)]
 enum Bound {
     Quads(Shading),
-    FullClear,
+    /// As `Quads`, sampling the nearest texel (`Pass::nearest`).
+    Nearest(Shading),
+    PlainClear,
     CopyOffset,
 }
 
+/// A render pass of `buffer` into `target`, cleared to transparent: a
+/// fade's bands (bands.rs), and atlases drawn only in part (the blur's, a
+/// layer effect's scratch).
+fn cleared(
+    buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    target: &ProtocolObject<dyn MTLTexture>,
+) -> Encoder {
+    let pass = MTLRenderPassDescriptor::new();
+    // SAFETY: Index 0 of a render pass descriptor's colour attachments.
+    let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+    color.setTexture(Some(target));
+    color.setLoadAction(MTLLoadAction::Clear);
+    color.setClearColor(objc2_metal::MTLClearColor {
+        red: 0.,
+        green: 0.,
+        blue: 0.,
+        alpha: 0.,
+    });
+    color.setStoreAction(MTLStoreAction::Store);
+    buffer
+        .renderCommandEncoderWithDescriptor(&pass)
+        .expect("a render encoder")
+}
 /// A render pass of `buffer` into `target`, stored.
 fn pass(
     buffer: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -715,6 +892,8 @@ pub(crate) struct Frame {
     buffer: CommandBuffer,
     encoder: Encoder,
     current: Option<Bound>,
+    /// Quads sample their texture's nearest texel (a pixelated image's).
+    nearest: bool,
     /// The scissor last set on `encoder`: setting it again costs the
     /// driver as much as a change (most batches share their region's).
     scissor: Option<(u32, u32, u32, u32)>,
@@ -726,21 +905,17 @@ pub(crate) struct Frame {
 
 /// A frame's clip regions, as Metal takes them.
 enum Regions {
-    Empty,
-    Vertices { offset: usize, len: usize },
+    Inline(Vec<u8>),
+    Buffer(Retained<ProtocolObject<dyn objc2_metal::MTLBuffer>>, usize),
 }
-
-/// Placeholder zeroed region bound inline when a frame has no clip regions.
-static EMPTY_REGION: [u8; size_of::<crate::Region>()] = [0; size_of::<crate::Region>()];
 
 impl Frame {
     /// The viewport, vertex buffer and clip regions quads draw with.
     fn quad_state(&mut self) {
         let bytes = std::ptr::NonNull::from(&self.viewport).cast();
         // SAFETY: Sixteen bytes of viewport for slot 0 of both stages, the
-        // frame's live vertex buffer, and its regions (either the static
-        // placeholder copied by Metal, or a slice of `self.vertices`) with
-        // their length.
+        // frame's live vertex buffer, and its regions (copied by Metal, or
+        // a buffer the encoder retains) with their length.
         unsafe {
             self.encoder
                 .setVertexBytes_length_atIndex(bytes, size_of_val(&self.viewport), 0);
@@ -748,20 +923,17 @@ impl Frame {
                 .setFragmentBytes_length_atIndex(bytes, size_of_val(&self.viewport), 0);
             self.encoder
                 .setVertexBuffer_offset_atIndex(Some(&self.vertices), 0, VERTICES);
-            let len = match self.regions {
-                Regions::Empty => {
-                    let pointer = std::ptr::NonNull::from(&EMPTY_REGION[..]).cast();
+            let len = match &self.regions {
+                Regions::Inline(bytes) => {
+                    let pointer = std::ptr::NonNull::from(&bytes[..]).cast();
                     self.encoder
-                        .setFragmentBytes_length_atIndex(pointer, EMPTY_REGION.len(), REGIONS);
-                    EMPTY_REGION.len()
+                        .setFragmentBytes_length_atIndex(pointer, bytes.len(), REGIONS);
+                    bytes.len()
                 }
-                Regions::Vertices { offset, len } => {
-                    self.encoder.setFragmentBuffer_offset_atIndex(
-                        Some(&self.vertices),
-                        offset,
-                        REGIONS,
-                    );
-                    len
+                Regions::Buffer(buffer, len) => {
+                    self.encoder
+                        .setFragmentBuffer_offset_atIndex(Some(buffer), 0, REGIONS);
+                    *len
                 }
             };
             let sizes = [len as u32, self.points.map_or(0, |(_, len)| len as u32)];
@@ -820,59 +992,76 @@ impl Frame {
         }
     }
     /// A batch of backdrop filters' blur passes (`GpuRenderer::plan_blur`):
-    /// downsampled slots averaged into `atlas[0]`, then every blurred slot
-    /// blurred across into `atlas[1]` (factor-1 slots reading `target`
-    /// directly) and down into `atlas[0]`. The pass into the target ends;
+    /// `target` averaged down into `atlas[0]`, blurred across into
+    /// `atlas[1]` and down into `atlas[0]`, each of `slots` (a slot's index in
+    /// the records, and an atlas x, y, width and height) drawn in each: a
+    /// slot whose middle nothing samples comes as the strips around it, so
+    /// the passes start cleared, as the wgpu path's do, for a sample at a
+    /// strip's edge to read the same there. Factor-8 slots reduce through `halves` first
+    /// (their places there, `fs_reduce4`). The pass into the target ends;
     /// `resume` opens the next.
     pub(crate) fn blur(
         &mut self,
         frame: &MetalFrame,
         target: &ProtocolObject<dyn MTLTexture>,
         atlas: [&ProtocolObject<dyn MTLTexture>; 2],
+        halves: Option<Halves<'_>>,
         records: &BlurRecords<'_>,
-        reduce_draws: &[(u32, crate::Scissor)],
-        blur_draws: &[(u32, crate::Scissor)],
+        slots: &[(u32, crate::Scissor)],
     ) {
         let blur = frame.blur().expect("checked by `blurs`");
-        if !reduce_draws.is_empty() {
+        let timing = TIME_PASSES.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some((texture, places)) = halves {
             self.encoder.endEncoding();
-            self.encoder = pass(&self.buffer, atlas[0], MTLLoadAction::Clear);
+            if timing {
+                self.split(frame, "frame before the blur");
+            }
+            self.encoder = cleared(&self.buffer, texture);
             self.scissor = None;
-            self.encoder.setRenderPipelineState(&blur.reduce);
-            // SAFETY: Live texture for the blur's source slot.
+            self.encoder.setRenderPipelineState(&blur.halves);
+            // SAFETY: Live textures for the blur's source slot.
             unsafe {
                 self.encoder
                     .setFragmentTexture_atIndex(Some(target), BLUR_SOURCE);
             }
             self.records(frame, records);
-            for &(index, (x, y, width, height)) in reduce_draws {
-                if width == 0 || height == 0 {
-                    continue;
+            for (index, place) in places.iter().enumerate() {
+                if let Some(place) = *place {
+                    self.scissor(place);
+                    self.triangle(index as u32);
                 }
-                self.scissor((x, y, width, height));
-                self.triangle(index);
             }
+            self.scissor = None;
         }
         let passes = [
-            (&blur.across, atlas[0], Some(target), atlas[1]),
-            (&blur.down, atlas[1], None, atlas[0]),
+            (&blur.reduce, target, atlas[0]),
+            (&blur.across, atlas[0], atlas[1]),
+            (&blur.down, atlas[1], atlas[0]),
         ];
-        for (pipeline, source, original, into) in passes {
+        let ran = ["frame before the blur", "blur reduce", "blur across"];
+        for (step, (pipeline, source, into)) in passes.into_iter().enumerate() {
             self.encoder.endEncoding();
-            self.encoder = pass(&self.buffer, into, MTLLoadAction::Clear);
+            // With halves, the frame before split off above; the reduce's
+            // time is both halves'.
+            if timing && (step > 0 || halves.is_none()) {
+                self.split(frame, ran[step]);
+            }
+            self.encoder = cleared(&self.buffer, into);
             self.scissor = None;
             self.encoder.setRenderPipelineState(pipeline);
-            // SAFETY: Live textures for the blur's source slots.
+            // SAFETY: Live textures for the blur's source slot.
             unsafe {
                 self.encoder
                     .setFragmentTexture_atIndex(Some(source), BLUR_SOURCE);
-                if let Some(original) = original {
+                if step == 0
+                    && let Some((texture, _)) = halves
+                {
                     self.encoder
-                        .setFragmentTexture_atIndex(Some(original), BLUR_SOURCE + 1);
+                        .setFragmentTexture_atIndex(Some(texture), BLUR_SOURCE + 1);
                 }
             }
             self.records(frame, records);
-            for &(index, (x, y, width, height)) in blur_draws {
+            for &(index, (x, y, width, height)) in slots {
                 if width == 0 || height == 0 {
                     continue;
                 }
@@ -880,7 +1069,41 @@ impl Frame {
                 self.triangle(index);
             }
         }
+        if timing {
+            self.encoder.endEncoding();
+            self.split(frame, "blur down");
+            // An empty pass for `resume` to end.
+            self.encoder = pass(&self.buffer, atlas[0], MTLLoadAction::Load);
+        }
         self.current = None;
+    }
+    /// `TIME_PASSES`: commit what the frame has encoded as `ran`, and go on
+    /// in a command buffer of its own.
+    #[cold]
+    fn split(&mut self, frame: &MetalFrame, ran: &'static str) {
+        let next = frame.command_buffer().expect("a command buffer");
+        let done = std::mem::replace(&mut self.buffer, next);
+        done.commit();
+        TIMED.with(|timed| timed.borrow_mut().push((ran, done)));
+    }
+    /// End this pass and open one into `target` (cleared if `clear`) at
+    /// `viewport`: from a fade's bands (bands.rs) to the next, or to the
+    /// frame's target.
+    pub(crate) fn switch(
+        &mut self,
+        target: &ProtocolObject<dyn MTLTexture>,
+        clear: bool,
+        viewport: [f32; 4],
+    ) {
+        self.encoder.endEncoding();
+        self.encoder = match clear {
+            true => cleared(&self.buffer, target),
+            false => pass(&self.buffer, target, MTLLoadAction::Load),
+        };
+        self.viewport = viewport;
+        self.current = None;
+        self.scissor = None;
+        self.quad_state();
     }
     /// Open the next pass into `target` after a batch's blur passes.
     pub(crate) fn resume(&mut self, target: &ProtocolObject<dyn MTLTexture>) {
@@ -939,10 +1162,18 @@ impl Frame {
         self.current = Some(bound);
         let pipeline = match bound {
             Bound::Quads(shading) => frame.pipeline(shading),
-            Bound::FullClear => frame.full_clear.clone(),
+            Bound::Nearest(shading) => frame
+                .nearest_pipeline(shading)
+                .unwrap_or_else(|| frame.pipeline(shading)),
+            Bound::PlainClear => frame.plain_clear.clone(),
             Bound::CopyOffset => frame.copy_offset.clone(),
         };
         self.encoder.setRenderPipelineState(&pipeline);
+    }
+    /// Whether quads sample their texture's nearest texel from here: a
+    /// pixelated image's (`TextureSource::Pixelated`).
+    pub(crate) fn nearest(&mut self, on: bool) {
+        self.nearest = on;
     }
     /// The texture fragments sample: the atlas, or for catch-up copies the
     /// shown surface.
@@ -979,15 +1210,20 @@ impl Frame {
         let bound = match (shading, clear) {
             (
                 Shading::Full
+                | Shading::Plain
                 | Shading::Fill(_)
                 | Shading::Filter(_)
                 | Shading::Blend
                 | Shading::FilterBlend(_)
                 | Shading::ImageEffect
-                | Shading::Polyline,
+                | Shading::Polyline
+                | Shading::SourceIn
+                | Shading::Behind
+                | Shading::Continuous,
                 true,
-            ) => Bound::FullClear,
+            ) => Bound::PlainClear,
             (Shading::Basic | Shading::Opaque, true) => Bound::Quads(Shading::Opaque),
+            (shading, false) if self.nearest => Bound::Nearest(shading),
             (shading, false) => Bound::Quads(shading),
         };
         self.bind(frame, bound);
@@ -1012,11 +1248,52 @@ impl Frame {
                 )
         };
     }
-    /// End the pass and commit: the frame then runs after everything already
-    /// submitted to wgpu's queue.
-    pub(crate) fn commit(self) -> CommandBuffer {
+    /// End the pass and commit (the frame then runs after everything already
+    /// submitted to wgpu's queue), presenting `drawable` once its work
+    /// completes: Metal hands it to the window server for the refresh after.
+    /// When the GPU finishes, `ready` marks the frame's upload ring slots
+    /// writable again and optional `gpu_nanos` records the command buffer's
+    /// GPU duration without blocking the main thread.
+    pub(crate) fn commit_presenting(
+        self,
+        drawable: Option<&ProtocolObject<dyn objc2_metal::MTLDrawable>>,
+        ready: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        gpu_nanos: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> CommandBuffer {
         self.encoder.endEncoding();
+        if let Some(drawable) = drawable {
+            self.buffer.presentDrawable(drawable);
+        }
+        if !ready.is_empty() || gpu_nanos.is_some() {
+            let handler = block2::RcBlock::new(
+                move |buffer: std::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    // SAFETY: Metal passes the completed command buffer, alive for the call.
+                    let completed = unsafe { buffer.as_ref() };
+                    if let Some(nanos) = &gpu_nanos {
+                        let ran = completed.GPUEndTime() - completed.GPUStartTime();
+                        if ran > 0. && ran.is_finite() {
+                            nanos.store((ran * 1e9) as u64, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    for flag in &ready {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                },
+            );
+            // SAFETY: A live block matching `MTLCommandBufferHandler`; Metal copies it.
+            unsafe {
+                self.buffer
+                    .addCompletedHandler(block2::RcBlock::as_ptr(&handler))
+            };
+        }
         self.buffer.commit();
+        if TIME_PASSES.load(std::sync::atomic::Ordering::Relaxed) {
+            TIMED.with(|timed| {
+                timed
+                    .borrow_mut()
+                    .push(("frame after", self.buffer.clone()))
+            });
+        }
         self.buffer
     }
 }
@@ -1048,6 +1325,7 @@ enum Blend {
 
 /// A WGSL module compiled for Metal with zgx's fixed slots (`Kind`), any
 /// sampler inline (linear and clamped, as `GpuRenderer::texture_bind`'s).
+#[derive(Clone)]
 struct Library {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     names: std::collections::HashMap<String, String>,
@@ -1064,22 +1342,41 @@ impl Library {
         Self::compile(device, &msl, names, kind)
     }
 
+    /// The library of a module translated ahead, from `built` (its
+    /// library compiled when zgx was, `built`) if given and Metal loads it,
+    /// else compiled now (`translated`).
+    fn ahead(
+        device: &ProtocolObject<dyn MTLDevice>,
+        translated: &str,
+        kind: Kind,
+        built: Option<&'static [u8]>,
+    ) -> Result<Self, GpuError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let loaded = built
+            .filter(|_| !COMPILE_AT_START.load(Relaxed))
+            .and_then(|bytes| {
+                let data = dispatch2::DispatchData::from_static_bytes(bytes);
+                device.newLibraryWithData_error(&data).ok()
+            });
+        if let Some(library) = loaded {
+            LOADED.fetch_add(1, Relaxed);
+            return Ok(Self {
+                library,
+                names: entry_points(translated),
+                kind,
+            });
+        }
+        COMPILED.fetch_add(1, Relaxed);
+        Self::translated(device, translated, kind)
+    }
+
     /// The library of a module translated ahead (`translated`).
     fn translated(
         device: &ProtocolObject<dyn MTLDevice>,
         translated: &str,
         kind: Kind,
     ) -> Result<Self, GpuError> {
-        let names = translated
-            .lines()
-            .next()
-            .and_then(|line| line.strip_prefix(ENTRY_POINTS))
-            .unwrap_or_default()
-            .split_whitespace()
-            .filter_map(|pair| pair.split_once('='))
-            .map(|(entry, name)| (entry.to_owned(), name.to_owned()))
-            .collect();
-        Self::compile(device, translated, names, kind)
+        Self::compile(device, translated, entry_points(translated), kind)
     }
 
     fn compile(
@@ -1091,12 +1388,12 @@ impl Library {
         // Compiled as wgpu compiles the same module, so both paths draw the
         // same bytes.
         let compile = MTLCompileOptions::new();
-        compile.setLanguageVersion(msl_version().0);
+        compile.setLanguageVersion(msl_version());
         if objc2::available!(macos = 11.0) {
             compile.setPreserveInvariance(true);
         }
-        // Shared with wgpu's (one compile of a source, whichever thread
-        // asks first).
+        // Shared with wgpu's (one compile of a source, whichever thread asks
+        // first), and loaded where the app shipped it (vendor/wgpu-hal).
         let library = wgpu::hal::metal::shared_library(device, msl, &compile)
             .map_err(|e| GpuError(format!("direct Metal shaders: {e}")))?;
         Ok(Self {
@@ -1111,6 +1408,19 @@ impl Library {
 /// MSL (`entry=name`, separated by spaces).
 const ENTRY_POINTS: &str = "// zgx entry points:";
 
+/// The entry points' names a module translated ahead lists (`ENTRY_POINTS`).
+fn entry_points(translated: &str) -> std::collections::HashMap<String, String> {
+    translated
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(ENTRY_POINTS))
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(entry, name)| (entry.to_owned(), name.to_owned()))
+        .collect()
+}
+
 /// `draw.wgsl` and `copy_offset.wgsl` as `translate` writes them, behind
 /// their entry points' names (`ENTRY_POINTS`): every window's first frame
 /// needs both, and naga's translation was about 10 M of its instructions.
@@ -1118,11 +1428,66 @@ const ENTRY_POINTS: &str = "// zgx entry points:";
 /// (`ZGX_BLESS=1 cargo test -p zgx-gpu --lib translated_shaders`).
 const DRAW_MSL: &str = include_str!("draw.metal");
 const COPY_MSL: &str = include_str!("copy_offset.metal");
+/// The polyline strokes' module (`crate::polyline_source`, with areas) so:
+/// a window's first canvas stroke parsed and translated it.
+const POLYLINE_MSL: &str = include_str!("polyline.metal");
+
+/// `DRAW_MSL`, `COPY_MSL` and `POLYLINE_MSL` compiled when zgx was built (build.rs, with
+/// Xcode's Metal toolchain), and the hashes of the sources they were built
+/// from: a launch whose shader cache misses loads them instead of compiling
+/// them, about 150 ms before its first frame on an M5.
+#[cfg(zgx_metallib)]
+mod built {
+    pub(crate) const DRAW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/draw.metallib"));
+    pub(crate) const COPY: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/copy_offset.metallib"));
+    pub(crate) const POLYLINE: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/polyline.metallib"));
+    include!(concat!(env!("OUT_DIR"), "/metallib_sources.rs"));
+}
+
+/// Whether the libraries built ahead are of the sources compiled in, read
+/// when zgx is compiled: one edited since is compiled at start instead.
+#[cfg(zgx_metallib)]
+const BUILT_FRESH: [bool; 3] = [
+    fnv1a(DRAW_MSL.as_bytes()) == built::DRAW_SOURCE,
+    fnv1a(COPY_MSL.as_bytes()) == built::COPY_OFFSET_SOURCE,
+    fnv1a(POLYLINE_MSL.as_bytes()) == built::POLYLINE_SOURCE,
+];
+
+/// FNV-1a over `bytes`, as build.rs hashes the sources it compiles.
+#[cfg(zgx_metallib)]
+const fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut at = 0;
+    while at < bytes.len() {
+        hash = (hash ^ bytes[at] as u64).wrapping_mul(0x0100_0000_01b3);
+        at += 1;
+    }
+    hash
+}
+
+/// The libraries built ahead and in use (whether each source still hashes
+/// as built), or none built: for tests.
+pub(crate) fn built_libraries() -> Option<[bool; 3]> {
+    #[cfg(zgx_metallib)]
+    return Some(BUILT_FRESH);
+    #[cfg(not(zgx_metallib))]
+    None
+}
+
+/// The first frame's libraries loaded from those built ahead, and compiled
+/// at start: for tests.
+pub(crate) static LOADED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static COMPILED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Compile them at start even when built ahead: for tests.
+pub(crate) static COMPILE_AT_START: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// A WGSL module in MSL with zgx's fixed slots (`Kind`) and any sampler
-/// inline, and its entry points' names there.
-/// Translated once in the process, whichever device or thread asks: parsing,
-/// validating and writing one takes milliseconds.
+/// inline, and its entry points' names there. Translated once in the process,
+/// whichever device or thread asks: parsing, validating and writing one takes
+/// milliseconds.
 fn translate(source: &str, kind: Kind) -> Result<Translated, GpuError> {
     static DONE: std::sync::Mutex<std::collections::BTreeMap<(u8, u64, usize), Translated>> =
         std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -1242,7 +1607,7 @@ fn translate_now(source: &str, kind: Kind) -> Result<Translated, GpuError> {
         })
         .collect();
     let options = naga::back::msl::Options {
-        lang_version: msl_version().1,
+        lang_version: (2, 4),
         per_entry_point_map,
         inline_samplers: vec![naga::back::msl::sampler::InlineSampler {
             coord: naga::back::msl::sampler::Coord::Normalized,
@@ -1250,7 +1615,9 @@ fn translate_now(source: &str, kind: Kind) -> Result<Translated, GpuError> {
             border_color: naga::back::msl::sampler::BorderColor::TransparentBlack,
             mag_filter: naga::back::msl::sampler::Filter::Linear,
             min_filter: naga::back::msl::sampler::Filter::Linear,
-            mip_filter: None,
+            // An image drawn smaller than it is held samples the level
+            // nearest its size (`GpuRenderer::mip_image`); others have one.
+            mip_filter: Some(naga::back::msl::sampler::Filter::Nearest),
             lod_clamp: None,
             max_anisotropy: None,
             compare_func: naga::back::msl::sampler::CompareFunc::Never,
@@ -1346,6 +1713,21 @@ impl Library {
     }
 }
 
+/// The Metal language version wgpu's Metal backend compiles with on this
+/// system (`wgpu-hal`'s `PrivateCapabilities::msl_version`): with it, frames
+/// drawn here are the bytes wgpu's are.
+fn msl_version() -> MTLLanguageVersion {
+    if objc2::available!(macos = 15.0) {
+        MTLLanguageVersion::Version3_2
+    } else if objc2::available!(macos = 14.0) {
+        MTLLanguageVersion::Version3_1
+    } else if objc2::available!(macos = 13.0) {
+        MTLLanguageVersion::Version3_0
+    } else {
+        MTLLanguageVersion::Version2_4
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1368,19 +1750,25 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         for (wgsl, kind, msl, file) in [
             (
-                include_str!("draw.wgsl"),
+                wgsl!("draw.wgsl").to_owned(),
                 Kind::Quads,
                 DRAW_MSL,
                 "draw.metal",
             ),
             (
-                include_str!("copy_offset.wgsl"),
+                wgsl!("copy_offset.wgsl").to_owned(),
                 Kind::Copies,
                 COPY_MSL,
                 "copy_offset.metal",
             ),
+            (
+                crate::polyline_source(true),
+                Kind::Quads,
+                POLYLINE_MSL,
+                "polyline.metal",
+            ),
         ] {
-            let now = ahead(wgsl, kind);
+            let now = ahead(&wgsl, kind);
             if bless {
                 std::fs::write(dir.join(file), &now).unwrap();
             } else {
@@ -1391,20 +1779,5 @@ mod tests {
                 );
             }
         }
-    }
-}
-
-/// The Metal language version wgpu's Metal backend targets on this system
-/// (`wgpu-hal` `PrivateCapabilities::msl_version`), with naga's spelling.
-/// Translating and compiling with it keeps direct frames identical to wgpu's.
-fn msl_version() -> (MTLLanguageVersion, (u8, u8)) {
-    if objc2::available!(macos = 15.0) {
-        (MTLLanguageVersion::Version3_2, (3, 2))
-    } else if objc2::available!(macos = 14.0) {
-        (MTLLanguageVersion::Version3_1, (3, 1))
-    } else if objc2::available!(macos = 13.0) {
-        (MTLLanguageVersion::Version3_0, (3, 0))
-    } else {
-        (MTLLanguageVersion::Version2_4, (2, 4))
     }
 }

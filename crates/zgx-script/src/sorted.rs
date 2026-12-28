@@ -12,6 +12,9 @@
 //! the views reading a list (`WriteLog`), so a view finds them without
 //! comparing every row, and its slots are written where the order moved
 //! (`write_back`).
+use crate::Field;
+use crate::List;
+use crate::Slice;
 use crate::{
     Vm,
     value::{State, Value},
@@ -25,7 +28,7 @@ use zgx::reactive::Signal;
 #[derive(Clone, Debug)]
 enum Key {
     Num(f64),
-    Str(Rc<str>),
+    Str(crate::Str),
     Bool(bool),
     Nil,
 }
@@ -401,8 +404,8 @@ fn written_since(list: &Signal<Value>, seen: u64) -> Option<Vec<u32>> {
 /// share it), or an equal plain value.
 fn same_item(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Map(a), Value::Map(b)) => Rc::ptr_eq(a, b),
-        (Value::List(a), Value::List(b)) => Rc::ptr_eq(a, b),
+        (Value::Map(a), Value::Map(b)) => Slice::ptr_eq(a, b),
+        (Value::List(a), Value::List(b)) => Slice::ptr_eq(a, b),
         (a, b) => a == b,
     }
 }
@@ -427,8 +430,15 @@ impl Kept {
             }
             Some(Filter::Function(filter)) => {
                 let item = crate::value::shared_lua(item, &vm.lua)?;
+                // `call` out of line, as for every item: the role only once
+                // it fails (`in_role`, cold).
                 !matches!(
-                    vm.call::<mlua::Value>(filter, item)?,
+                    vm.call::<mlua::Value>(filter, item)
+                        .map_err(|e| crate::in_role(
+                            e,
+                            "the filter function of ui.sorted",
+                            filter
+                        ))?,
                     mlua::Value::Nil | mlua::Value::Boolean(false)
                 )
             }
@@ -442,7 +452,10 @@ impl Kept {
             By::Field(name) => item.field(name).map_or(Key::Nil, Key::of_value),
             By::Function(f) => {
                 let item = crate::value::shared_lua(item, &vm.lua)?;
-                Key::of_lua(&vm.call::<mlua::Value>(f, item)?)
+                Key::of_lua(
+                    &vm.call::<mlua::Value>(f, item)
+                        .map_err(|e| crate::in_role(e, "the sort function of ui.sorted", f))?,
+                )
             }
         };
         Ok((key, kept))
@@ -504,7 +517,7 @@ impl Kept {
         &mut self,
         vm: &Vm,
         spec: &Spec,
-        items: &Rc<[Value]>,
+        items: &List,
         version: u64,
         written_since: &dyn Fn(u64) -> Option<Vec<u32>>,
     ) -> mlua::Result<()> {
@@ -528,7 +541,7 @@ impl Kept {
         &mut self,
         vm: &Vm,
         spec: &Spec,
-        items: &Rc<[Value]>,
+        items: &List,
         version: u64,
         written_since: &dyn Fn(u64) -> Option<Vec<u32>>,
     ) -> mlua::Result<()> {
@@ -581,7 +594,7 @@ impl Kept {
         &mut self,
         vm: &Vm,
         spec: &Spec,
-        items: &Rc<[Value]>,
+        items: &List,
         name: &str,
         version: u64,
         written_since: &dyn Fn(u64) -> Option<Vec<u32>>,
@@ -618,13 +631,15 @@ impl Kept {
         let Value::Map(fields) = item else {
             return None;
         };
-        if let Some((key, value)) = fields.get(hint.at)
+        if let Some(Field(key, value)) = fields.get(hint.at)
             && (key.as_ptr() as usize == hint.key || **key == *name)
         {
             hint.key = key.as_ptr() as usize;
             return Some(value);
         }
-        let at = fields.binary_search_by(|(key, _)| (**key).cmp(name)).ok()?;
+        let at = fields
+            .binary_search_by(|Field(key, _)| (**key).cmp(name))
+            .ok()?;
         *hint = Hint {
             at,
             key: fields[at].0.as_ptr() as usize,
@@ -707,11 +722,11 @@ impl Kept {
 
     /// Every item judged by script in one call (`JUDGE_ALL`), what it
     /// returns read through Luau's C API; field keys read in Rust.
-    fn judge_all(&mut self, vm: &Vm, spec: &Spec, items: &Rc<[Value]>) -> mlua::Result<()> {
+    fn judge_all(&mut self, vm: &Vm, spec: &Spec, items: &List) -> mlua::Result<()> {
         let judge = match &self.judge_all {
             Some(f) => f.clone(),
             None => {
-                let f: Function = vm.lua.load(JUDGE_ALL).set_name("=ui.sorted").eval()?;
+                let f: Function = crate::lazy::builtin(&vm.lua, "=ui.sorted", JUDGE_ALL)?.eval()?;
                 self.judge_all = Some(f.clone());
                 f
             }
@@ -725,8 +740,11 @@ impl Kept {
             Some(Filter::Function(f)) => Some(f.clone()),
             _ => None,
         };
-        let (keep, keys): (mlua::Value, mlua::Value) =
-            vm.call(&judge, (list, filter, by.clone()))?;
+        let (keep, keys): (mlua::Value, mlua::Value) = vm.call_as(
+            "the filter or sort function of ui.sorted",
+            &judge,
+            (list, filter, by.clone()),
+        )?;
         let n = items.len();
         let mut kept = vec![true; n];
         let mut script_keys: Vec<Key> = Vec::new();
@@ -810,7 +828,7 @@ impl Kept {
         &mut self,
         vm: &Vm,
         spec: &Spec,
-        items: &Rc<[Value]>,
+        items: &List,
         changed: &[u32],
         keys_are_ordered: bool,
     ) -> mlua::Result<bool> {
@@ -1103,8 +1121,8 @@ fn permute(
     };
     // A re-sort alone: a filter's change, leaving most of the view out or
     // letting most in, costs less made anew.
-    let Some(slots) =
-        Rc::get_mut(list).filter(|slots| slots.len() == shown.len() && shown.len() == order.len())
+    let Some(slots) = Slice::get_mut(list)
+        .filter(|slots| slots.len() == shown.len() && shown.len() == order.len())
     else {
         return false;
     };
@@ -1139,7 +1157,7 @@ fn permute(
 
 /// `ui.sorted(list, spec)`.
 pub(crate) fn sorted(lua: &Lua, (list, spec): (mlua::Value, mlua::Value)) -> mlua::Result<State> {
-    let source = crate::node::expect_state(&list, "ui.sorted's list")?;
+    let source = crate::node::expect_readable(&list, "ui.sorted's list")?;
     follow_writes(&source);
     let followed = source.clone();
     let spec = match spec {
@@ -1153,7 +1171,7 @@ pub(crate) fn sorted(lua: &Lua, (list, spec): (mlua::Value, mlua::Value)) -> mlu
         }
     };
     let env = crate::node::env(lua)?;
-    let out = env.runtime.signal(Value::List(Rc::from([])));
+    let out = env.runtime.signal(Value::List(Slice::from([])));
     // A spec function runs in an effect of its own: only when what it
     // reads changes (a new spec sorts it all again), not on every write.
     let current: Rc<std::cell::RefCell<Option<Spec>>> = Rc::default();
@@ -1170,7 +1188,7 @@ pub(crate) fn sorted(lua: &Lua, (list, spec): (mlua::Value, mlua::Value)) -> mlu
                     return;
                 };
                 match vm
-                    .call::<Table>(&f, ())
+                    .call_as::<Table>("the function of ui.sorted", &f, ())
                     .and_then(|t| Spec::from_table(&vm.lua, &t))
                 {
                     Ok(spec) => {
@@ -1197,9 +1215,15 @@ pub(crate) fn sorted(lua: &Lua, (list, spec): (mlua::Value, mlua::Value)) -> mlu
         let Some(spec) = current.borrow().clone() else {
             return;
         };
-        let items: Rc<[Value]> = match source.with(Clone::clone) {
+        let items: List = match source.with(Clone::clone) {
             Value::List(items) => items,
-            Value::Nil => Rc::from([]),
+            grown @ Value::Folded(_) if crate::value::grown_list(&grown).is_some() => {
+                crate::value::grown_list(&grown)
+                    .expect("just found")
+                    .flat()
+                    .clone()
+            }
+            Value::Nil => Slice::from([]),
             other => {
                 return vm.report(mlua::Error::runtime(format!(
                     "ui.sorted sorts a list, not {}",
@@ -1274,7 +1298,7 @@ pub(crate) fn sorted(lua: &Lua, (list, spec): (mlua::Value, mlua::Value)) -> mlu
                         && shown.len() == order.len()
                         && let Value::List(list) = view
                         && list.len() == order.len()
-                        && let Some(slots) = Rc::get_mut(list)
+                        && let Some(slots) = Slice::get_mut(list)
                     {
                         // `order` the writes could not change is `shown`
                         // over again: no runs to walk, nothing to mark —

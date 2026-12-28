@@ -5,10 +5,14 @@
 #![allow(clippy::duplicate_mod)]
 #[path = "../catalog_example.rs"]
 mod catalog_example;
+#[path = "../channels_example.rs"]
+mod channels_example;
 #[path = "../chat_example.rs"]
 mod chat_example;
 #[path = "../code_editor_example.rs"]
 mod code_editor_example;
+#[path = "../composed_example.rs"]
+mod composed_example;
 #[path = "../controls_lab.rs"]
 mod controls_lab;
 #[path = "../dashboard_example.rs"]
@@ -19,14 +23,20 @@ mod example_scripts;
 mod examples;
 #[path = "../frame_profiler.rs"]
 mod frame_profiler;
+#[path = "../inbox_example.rs"]
+mod inbox_example;
 #[path = "../mail_example.rs"]
 mod mail_example;
 #[path = "../monitor_example.rs"]
 mod monitor_example;
 #[path = "../navbar_lab.rs"]
 mod navbar_lab;
+#[path = "../plugins_example.rs"]
+mod plugins_example;
 #[path = "../quick_ask.rs"]
 mod quick_ask;
+#[path = "../settings_example.rs"]
+mod settings_example;
 #[path = "../sidebar_pip.rs"]
 mod sidebar_pip;
 #[path = "../sketch_example.rs"]

@@ -559,6 +559,60 @@ pub trait SelectionServices {
     fn selection_editable(&self, window: crate::window::WindowId) -> bool;
     /// Put `text` in place of `window`'s selection; whether it did.
     fn replace_selection(&self, window: crate::window::WindowId, text: &str) -> bool;
+    /// The focused field's text in `window` as an input method reads it,
+    /// NSTextView's way: its committed text with any composition in place
+    /// of the selection, in UTF-16 units. Its selection (the caret in the
+    /// composition while there is one) and the composition's range, which
+    /// the view's `selectedRange` and `markedRange` answer. `None` (no
+    /// field, the default): `{NSNotFound, 0}` and the marked text's own
+    /// range, winit's answers.
+    fn input_ranges(
+        &self,
+        _window: crate::window::WindowId,
+    ) -> Option<(std::ops::Range<usize>, Option<std::ops::Range<usize>>)> {
+        None
+    }
+    /// `range` of that text, cut to it, and the range it is
+    /// (`attributedSubstringForProposedRange:actualRange:`).
+    fn input_text(
+        &self,
+        _window: crate::window::WindowId,
+        _range: std::ops::Range<usize>,
+    ) -> Option<(String, std::ops::Range<usize>)> {
+        None
+    }
+    /// Where `range` of that text shows (`firstRectForCharacterRange:`):
+    /// `(x, y, width, height)` in the view's logical points, from its top
+    /// left, as `Window::set_ime_cursor_area` takes. `None`: the IME cursor
+    /// area.
+    fn input_area(
+        &self,
+        _window: crate::window::WindowId,
+        _range: std::ops::Range<usize>,
+    ) -> Option<(f64, f64, f64, f64)> {
+        None
+    }
+    /// Put `text` in place of `range` of that text, as an input method
+    /// correcting committed text asks (`insertText:replacementRange:` with
+    /// nothing composed); whether it did.
+    fn replace_input_range(
+        &self,
+        _window: crate::window::WindowId,
+        _range: std::ops::Range<usize>,
+        _text: &str,
+    ) -> bool {
+        false
+    }
+    /// Select `range` of that text, for a composition to stand in its place
+    /// (`setMarkedText:selectedRange:replacementRange:` over committed
+    /// text, reconversion); whether it did.
+    fn select_input_range(
+        &self,
+        _window: crate::window::WindowId,
+        _range: std::ops::Range<usize>,
+    ) -> bool {
+        false
+    }
 }
 
 /// zgx patch: give windows' views `services`, as they answer the Services
@@ -569,34 +623,82 @@ pub fn set_selection_services(services: Option<std::rc::Rc<dyn SelectionServices
     crate::platform_impl::set_selection_services(services);
 }
 
-/// zgx patch: what an input method may read of the field with the keyboard
-/// focus, as AppKit's text views answer `NSTextInputClient`: its text with
-/// any composition in place, and the selection and composition in it, in
-/// UTF-8 bytes of `text`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TextInputState {
-    /// The field's text, the composition in place of the selection.
-    pub text: String,
-    /// The selection (or caret) in `text`; inside the composition while
-    /// there is one, where the input method's caret is.
-    pub selection: std::ops::Range<usize>,
-    /// The composition in `text`, if any.
-    pub marked: Option<std::ops::Range<usize>>,
+/// zgx patch: the key a key-down `NSEvent` is, as a window's view reports it
+/// (`WindowEvent::KeyboardInput`): for an app asking whether a key a native
+/// view has (a terminal's) is one of its shortcuts. Main thread only.
+///
+/// # Safety
+///
+/// `ns_event` is a live `NSEvent` of a key kind (key down or up).
+pub unsafe fn key_event_of(ns_event: *const c_void) -> crate::event::KeyEvent {
+    // SAFETY: the caller's live key event.
+    let event = unsafe { &*ns_event.cast::<objc2_app_kit::NSEvent>() };
+    crate::platform_impl::create_key_event(event, true, false)
 }
 
-/// zgx patch: the app's answers to input methods ([`set_text_input_services`]).
-pub trait TextInputServices {
-    /// The editable field with the keyboard focus in `window`, if any (a
-    /// password field's text is no input method's to read: none).
-    fn text_input_state(&self, window: crate::window::WindowId) -> Option<TextInputState>;
+/// zgx patch: a trackpad's swipe between pages over a window (Safari's
+/// Back and Forward), which the app navigates on. Set once by the app
+/// ([`set_navigation_swipes`]).
+pub trait NavigationSwipes {
+    /// A swipe over `window`, begun at `(x, y)` (physical pixels in the
+    /// content, as `CursorMoved`'s), went back (`back`, to the right) or
+    /// forward.
+    fn swiped(&self, window: crate::window::WindowId, x: f64, y: f64, back: bool);
 }
 
-/// zgx patch: give windows' views `services`, so input methods read the
-/// focused field's text, selection and composition
-/// (`selectedRange`, `markedRange`, `attributedSubstringForProposedRange:`)
-/// and may replace text before the caret ([`crate::event::Ime::Replace`]),
-/// as they do in AppKit's text views. Main thread only; with none, a view
-/// reports no text, as winit's does.
-pub fn set_text_input_services(services: Option<std::rc::Rc<dyn TextInputServices>>) {
-    crate::platform_impl::set_text_input_services(services);
+/// zgx patch: windows' views report swipes between pages to `swipes`: a
+/// three-finger swipe as it happens (`swipeWithEvent:`, with the system set
+/// to swipe between pages so), and a two-finger one the app asked for
+/// ([`begin_navigation_swipe`]) as AppKit's tracking of it completes. Main
+/// thread only; with none, a swipe goes up the responder chain as before.
+pub fn set_navigation_swipes(swipes: Option<std::rc::Rc<dyn NavigationSwipes>>) {
+    crate::platform_impl::set_navigation_swipes(swipes);
+}
+
+/// zgx patch: what a terminate gate (`set_terminate_gate`) answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Terminate {
+    /// The app goes on: it finishes what it holds (a save) and exits itself.
+    Cancel,
+    /// It quits. Asked inside the event handler, the quit is cancelled and
+    /// sent again (`terminate:`) once the handler returns, as the events it
+    /// ends with can't be handled inside it.
+    Quit,
+    /// It quits at once, as the session ends (a logout), which a cancel would
+    /// hold for the whole system. Inside the event handler, the event loop's
+    /// last events are left out.
+    EndSession,
+}
+
+/// zgx patch: asked when the app is told to quit (⌘Q, the app menu's Quit,
+/// a logout). Main thread only; with none, a quit proceeds (`Terminate::Quit`).
+pub fn set_terminate_gate(gate: Option<std::rc::Rc<dyn Fn() -> Terminate>>) {
+    crate::platform_impl::set_terminate_gate(gate);
+}
+
+/// zgx patch: whether a trackpad's two-finger horizontal scroll can swipe
+/// between pages (`+[NSEvent isSwipeTrackingFromScrollEventsEnabled]`): the
+/// system's "Swipe between pages" set to scroll with two fingers. Main
+/// thread only.
+pub fn swipes_from_scrolls() -> bool {
+    unsafe { objc2_app_kit::NSEvent::isSwipeTrackingFromScrollEventsEnabled() }
+}
+
+/// zgx patch: the trackpad gesture scrolling over `window` swipes between
+/// pages from its next scroll: AppKit tracks it from there (elastic, given
+/// up if the fingers bring it back), the window's view takes the rest of
+/// the gesture (the app hears its scroll gesture end), and a swipe the
+/// fingers carry through reaches [`NavigationSwipes::swiped`]. For an app
+/// that found the gesture's first scroll moved nothing (every scroll view
+/// under it at its edge) over what navigates. Asked with no gesture going
+/// on, or with [`swipes_from_scrolls`] off, it is forgotten as the gesture
+/// ends. Main thread only.
+pub fn begin_navigation_swipe(window: &Window) {
+    window.window.maybe_wait_on_main(|delegate| delegate.begin_navigation_swipe());
+}
+
+/// zgx patch: whether the main thread is currently inside AppKit's
+/// `-[NSApplication sendEvent:]`. Main thread only.
+pub fn in_send_event() -> bool {
+    crate::platform_impl::in_send_event()
 }

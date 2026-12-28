@@ -44,13 +44,19 @@ fn scrollbar_track_paging_thumb_capture_resize_and_cancel() {
     ui.prepare_frame();
     let bar = bar(&ui);
     let bounds = ui.scene.borrow().bounds(bar);
+    // At its padding box's right edge, as CSS puts a scroll container's,
+    // its padding scrolling with its content, in the platform's track where
+    // scrollbars always show (a `Ui`'s default): Chrome's classic one, 15
+    // on Windows, Linux and macOS alike.
+    let track = 15.;
     assert_eq!(
         (bounds.x, bounds.y, bounds.width, bounds.height),
-        (182., 10., 8., 100.)
+        (200. - track, 0., track, 120.)
     );
-    down(&mut ui, 186., 90.);
-    up(&mut ui, 186., 90.);
-    assert_eq!(offset.get(), 100.);
+    // A page: the view's height, its padding box's.
+    down(&mut ui, 196., 90.);
+    up(&mut ui, 196., 90.);
+    assert_eq!(offset.get(), 120.);
     assert_eq!(ui.input.focused(), Some(bar));
     ui.dispatch(InputEvent::KeyDown {
         key: Key::End,
@@ -59,7 +65,8 @@ fn scrollbar_track_paging_thumb_capture_resize_and_cancel() {
     });
     assert_eq!(offset.get(), 300.);
     offset.set(100.);
-    down(&mut ui, 186., 40.);
+    // On the thumb on every platform.
+    down(&mut ui, 196., 50.);
     assert_eq!(ui.input.captured(), Some(bar));
     height.set(220.);
     ui.prepare_frame();
@@ -67,7 +74,7 @@ fn scrollbar_track_paging_thumb_capture_resize_and_cancel() {
     assert_eq!(offset.get(), 200.);
     ui.dispatch(InputEvent::PointerCancel);
     assert_eq!(ui.input.captured(), None);
-    ui.dispatch(InputEvent::PointerMove { x: 186., y: 20. });
+    ui.dispatch(InputEvent::PointerMove { x: 196., y: 20. });
     assert_eq!(offset.get(), 200.);
 }
 #[test]
@@ -206,24 +213,84 @@ fn thumb_drag_survives_unrelated_button_release() {
     );
     ui.prepare_frame();
     let track = bar(&ui);
-    down(&mut ui, 196., 10.);
+    // On the thumb on every platform: below Windows' arrow button (12
+    // long), within the shortest thumb elsewhere.
+    down(&mut ui, 196., 20.);
     assert_eq!(ui.input.captured(), Some(track));
     ui.dispatch(InputEvent::PointerDown {
         x: 196.,
-        y: 10.,
+        y: 20.,
         button: PointerButton::Secondary,
     });
     ui.dispatch(InputEvent::PointerUp {
         x: 196.,
-        y: 10.,
+        y: 20.,
         button: PointerButton::Secondary,
     });
     assert_eq!(ui.input.captured(), Some(track));
-    ui.dispatch(InputEvent::PointerMove { x: 196., y: 70. });
+    ui.dispatch(InputEvent::PointerMove { x: 196., y: 80. });
     assert!(offset.get() > 0.);
-    up(&mut ui, 196., 70.);
+    up(&mut ui, 196., 80.);
     assert_eq!(ui.input.captured(), None);
     let settled = offset.get();
-    ui.dispatch(InputEvent::PointerMove { x: 196., y: 100. });
+    ui.dispatch(InputEvent::PointerMove { x: 196., y: 110. });
     assert_eq!(offset.get(), settled);
+}
+
+/// A scroll view's own fade (`fade_edges`) fades its rows, not its
+/// scrollbar: the bar's paint takes no fade mask where a row's does, in
+/// both paint walks.
+#[test]
+fn a_scroll_views_fade_leaves_its_scrollbar_whole() {
+    let mut ui = Ui::new(500., 400.);
+    let offset = ui.signal(0.);
+    ui.mount(
+        scroll(offset)
+            .w(200.)
+            .h(120.)
+            .fade_edges(40., 40.)
+            .scrollbar(true)
+            .child(div().h(400.).bg(zgx::style::rgb(0x336699))),
+    );
+    ui.prepare_frame();
+    let bar = bar(&ui);
+    let scene = ui.scene.borrow();
+    let in_bar = |mut id: NodeId| loop {
+        if id == bar {
+            return true;
+        }
+        match scene.parent(id) {
+            Some(parent) => id = parent,
+            None => return false,
+        }
+    };
+    let masks = |items: Vec<zgx::scene::PaintItem<'_>>| {
+        let (mut bar_masks, mut row_masks) = (Vec::new(), Vec::new());
+        for item in items {
+            let mask = item.extras.as_ref().and_then(|extras| extras.mask);
+            match in_bar(item.id) {
+                true => bar_masks.push(mask),
+                // The row: the 400-point box the view scrolls (not the root, as tall).
+                false if item.bounds.height >= 400. && item.bounds.width <= 200. => {
+                    row_masks.push(mask)
+                }
+                false => {}
+            }
+        }
+        (bar_masks, row_masks)
+    };
+    for (bar_masks, row_masks) in [
+        masks(scene.paint_items().collect()),
+        masks(scene.layer_items(None)),
+    ] {
+        assert!(!bar_masks.is_empty(), "the bar paints");
+        assert!(
+            bar_masks.iter().all(Option::is_none),
+            "the bar unfaded: {bar_masks:?}"
+        );
+        assert!(
+            !row_masks.is_empty() && row_masks.iter().all(Option::is_some),
+            "rows faded: {row_masks:?}"
+        );
+    }
 }

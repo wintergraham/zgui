@@ -201,6 +201,9 @@ impl LayoutRun<'_> {
 #[derive(Debug)]
 pub struct LayoutRunIter<'b> {
     lines: &'b [BufferLine],
+    /// zgx patch: a paragraph laid out outside a buffer line, in place of
+    /// `lines` (`from_paragraph`).
+    paragraph: Option<(&'b str, &'b [LayoutLine])>,
     height_opt: Option<f32>,
     line_height: f32,
     scroll: f32,
@@ -230,6 +233,7 @@ impl<'b> LayoutRunIter<'b> {
     ) -> Self {
         Self {
             lines,
+            paragraph: None,
             height_opt,
             line_height,
             scroll,
@@ -239,46 +243,112 @@ impl<'b> LayoutRunIter<'b> {
             line_top: 0.0,
         }
     }
+
+    /// zgx patch: the visual lines of one left-to-right paragraph, `text`,
+    /// laid out outside a buffer line (zgx's plain text from its words), as
+    /// `from_lines` gives a buffer line's.
+    pub const fn from_paragraph(
+        text: &'b str,
+        layout: &'b [LayoutLine],
+        height_opt: Option<f32>,
+        line_height: f32,
+    ) -> Self {
+        Self {
+            lines: &[],
+            paragraph: Some((text, layout)),
+            height_opt,
+            line_height,
+            scroll: 0.0,
+            line_i: 0,
+            layout_i: 0,
+            total_height: 0.0,
+            line_top: 0.0,
+        }
+    }
+
+    /// The next of `layout`'s visual lines that shows, of buffer line
+    /// `text` (`next`).
+    fn next_in(
+        &mut self,
+        text: &'b str,
+        rtl: bool,
+        layout: &'b [LayoutLine],
+    ) -> Option<Option<LayoutRun<'b>>> {
+        while let Some(layout_line) = layout.get(self.layout_i) {
+            self.layout_i += 1;
+
+            let line_height = layout_line.line_height_opt.unwrap_or(self.line_height);
+            self.total_height += line_height;
+
+            let line_top = self.line_top - self.scroll;
+            let glyph_height = layout_line.max_ascent + layout_line.max_descent;
+            let centering_offset = (line_height - glyph_height) / 2.0;
+            let line_y = line_top + centering_offset + layout_line.max_ascent;
+            if let Some(height) = self.height_opt {
+                if line_y - layout_line.max_ascent > height {
+                    return Some(None);
+                }
+            }
+            self.line_top += line_height;
+            if line_y + layout_line.max_descent < 0.0 {
+                continue;
+            }
+
+            return Some(Some(LayoutRun {
+                line_i: self.line_i,
+                text,
+                rtl,
+                glyphs: &layout_line.glyphs,
+                decorations: &layout_line.decorations,
+                line_y,
+                line_top,
+                line_height,
+                line_w: layout_line.w,
+            }));
+        }
+        None
+    }
+}
+
+impl LayoutRunIter<'_> {
+    /// zgx patch: the strut of the line `next` last gave: the ascent,
+    /// descent and line height of its text, from which a renderer places
+    /// the baseline at its own scale (CSS rounds them in device pixels).
+    /// Zeros before the first line and for a CSS line box
+    /// (`LayoutLine::css_box`), whose baseline stays where layout put it.
+    /// Asked, not kept on each run: walking lines pays nothing for it.
+    pub fn last_strut(&self) -> [f32; 3] {
+        let layout = match self.paragraph {
+            Some((_, layout)) => layout,
+            None => match self.lines.get(self.line_i).and_then(BufferLine::layout_opt) {
+                Some(layout) => layout.as_slice(),
+                None => return [0.0; 3],
+            },
+        };
+        match self.layout_i.checked_sub(1).and_then(|i| layout.get(i)) {
+            Some(line) if line.css_box => [0.0; 3],
+            Some(line) => [
+                line.max_ascent,
+                line.max_descent,
+                line.line_height_opt.unwrap_or(self.line_height),
+            ],
+            None => [0.0; 3],
+        }
+    }
 }
 
 impl<'b> Iterator for LayoutRunIter<'b> {
     type Item = LayoutRun<'b>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some((text, layout)) = self.paragraph {
+            return self.next_in(text, false, layout).flatten();
+        }
         while let Some(line) = self.lines.get(self.line_i) {
             let shape = line.shape_opt()?;
             let layout = line.layout_opt()?;
-            while let Some(layout_line) = layout.get(self.layout_i) {
-                self.layout_i += 1;
-
-                let line_height = layout_line.line_height_opt.unwrap_or(self.line_height);
-                self.total_height += line_height;
-
-                let line_top = self.line_top - self.scroll;
-                let glyph_height = layout_line.max_ascent + layout_line.max_descent;
-                let centering_offset = (line_height - glyph_height) / 2.0;
-                let line_y = line_top + centering_offset + layout_line.max_ascent;
-                if let Some(height) = self.height_opt {
-                    if line_y - layout_line.max_ascent > height {
-                        return None;
-                    }
-                }
-                self.line_top += line_height;
-                if line_y + layout_line.max_descent < 0.0 {
-                    continue;
-                }
-
-                return Some(LayoutRun {
-                    line_i: self.line_i,
-                    text: line.text(),
-                    rtl: shape.rtl,
-                    glyphs: &layout_line.glyphs,
-                    decorations: &layout_line.decorations,
-                    line_y,
-                    line_top,
-                    line_height,
-                    line_w: layout_line.w,
-                });
+            if let Some(found) = self.next_in(line.text(), shape.rtl, layout) {
+                return found;
             }
             self.line_i += 1;
             self.layout_i = 0;
@@ -1113,9 +1183,51 @@ impl Buffer {
         self.redraw = true;
     }
 
+    /// zgx: mark each line whose spans hold an inline box
+    /// (`Attrs::inline_box`, `BufferLine::set_inline_boxes`): after its text
+    /// is set, before it is shaped. Text without boxes needs no call.
+    #[cold]
+    #[inline(never)]
+    pub fn find_inline_boxes(&mut self) {
+        let mut reset = false;
+        for line in &mut self.lines {
+            let holds = line.attrs_list().holds_inline_boxes();
+            reset |= line.set_inline_boxes(holds);
+        }
+        // A line reset is shaped again as it is asked for.
+        self.redraw |= reset;
+    }
+
+    /// zgx: mark each line with a span that has room before it only
+    /// (`AttrsList::holds_leads`, `BufferLine::set_leads`): after its text is
+    /// set, before it is shaped. Text without such spans needs no call.
+    #[cold]
+    #[inline(never)]
+    pub fn find_leads(&mut self) {
+        let mut reset = false;
+        for line in &mut self.lines {
+            let holds = line.attrs_list().holds_leads();
+            reset |= line.set_leads(holds);
+        }
+        self.redraw |= reset;
+    }
+
     /// True if a redraw is needed
     pub const fn redraw(&self) -> bool {
         self.redraw
+    }
+
+    /// zgx: each line takes CSS's line box (`BufferLine::set_css_line_box`):
+    /// after its text is set, before it is shaped. Text with no span that is
+    /// a box of its own needs no call.
+    #[cold]
+    #[inline(never)]
+    pub fn set_css_line_boxes(&mut self) {
+        let mut reset = false;
+        for line in &mut self.lines {
+            reset |= line.set_css_line_box(true);
+        }
+        self.redraw |= reset;
     }
 
     /// Set redraw needed flag

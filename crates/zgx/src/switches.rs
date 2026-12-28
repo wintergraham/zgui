@@ -45,10 +45,12 @@ pub static SCROLL_COPY: Switch = Switch::new(
     "scrolls copy what is drawn and paint the strip scrolled in; off, they repaint the view",
 );
 /// Steady frames hand over at a set point before a refresh (macOS's refresh
-/// grid and its latch); off, at once, as the display link's own frames do.
+/// grid and its latch), and on Windows clear of the compositor's latch
+/// (`frame_source::latch_wait`); off, at once, as the display link's own
+/// frames do.
 pub static REFRESH_GRID: Switch = Switch::new(
     "refresh_grid",
-    "steady frames present at a set point before a refresh (macOS); off, as soon as drawn",
+    "steady frames present at a set point before a refresh (macOS), or clear of the compositor's latch (Windows); off, as soon as drawn",
 );
 /// A frame paints only what changed (its damage); off, the whole window.
 pub static PARTIAL_REPAINT: Switch = Switch::new(
@@ -99,8 +101,45 @@ pub static FAINT_NATIVES: Switch = Switch::new(
     "paint over a native view too faint to see stays on the base plane; off, it takes the overlay plane",
 );
 
+/// A declared loop plays from frames drawn once (macOS's `zgx-gpu` loops.rs);
+/// off, it draws a frame each tick.
+pub static BAKED_LOOPS: Switch = Switch::new(
+    "baked_loops",
+    "small declared loops play from frames drawn once (macOS); off, they draw each tick",
+);
+
+/// A window's paint is kept, and frames after patch what changed into it
+/// (`zgx-gpu`'s `render_kept`); off, each works out what it repaints anew.
+pub static KEPT_FRAMES: Switch = Switch::new(
+    "kept_frames",
+    "a window's paint is kept and patched where it changes; off, each frame works out what it repaints anew",
+);
+/// It is kept where what changed lies under a backdrop filter too; off, such
+/// a frame gives the kept one up and keeps none.
+pub static KEPT_GLASS: Switch = Switch::new(
+    "kept_glass",
+    "a window's paint is kept under a backdrop blur too; off, a frame repainting under one keeps none",
+);
+
+/// A translucent node over content that overlaps paints as a group, in a
+/// layer of its own (`Scene`'s `regroup`); off, each part takes the opacity
+/// itself, so parts under others show through, and there is no layer. One
+/// that is a group already stays one until it is opaque or invisible.
+pub static OPACITY_GROUPS: Switch = Switch::new(
+    "opacity_groups",
+    "a translucent box over overlapping content fades as one, in a layer; off, each part fades alone, from the next fade on",
+);
+
+/// Whether declared loops play from frames drawn once (`BAKED_LOOPS`): not
+/// under a virtual or frozen clock (`crate::clock`), whose time they would
+/// not follow: they draw each tick, at that time.
+#[doc(hidden)]
+pub fn baked_loops() -> bool {
+    BAKED_LOOPS.on() && !crate::clock::is_virtual()
+}
+
 /// Every switch.
-pub static ALL: [&Switch; 10] = [
+pub static ALL: [&Switch; 14] = [
     &SCROLL_COPY,
     &REFRESH_GRID,
     &PARTIAL_REPAINT,
@@ -111,6 +150,10 @@ pub static ALL: [&Switch; 10] = [
     &CATCH_UP,
     &EXACT_GRID,
     &FAINT_NATIVES,
+    &BAKED_LOOPS,
+    &KEPT_FRAMES,
+    &KEPT_GLASS,
+    &OPACITY_GROUPS,
 ];
 
 /// The switch named `name`.

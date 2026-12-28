@@ -11,7 +11,13 @@
 //! settles. A rejection nothing handles is reported as a script error.
 //! Everything a promise calls back runs on the script's budget; a script
 //! that has reloaded since hears nothing.
-use crate::{Vm, node::env, value::Value};
+use crate::Field;
+use crate::{
+    Vm,
+    errors::{Failure, Kind, UiError},
+    node::env,
+    value::Value,
+};
 use mlua::{
     Function, IntoLuaMulti, Lua, MetaMethod, MultiValue, Table, Thread, UserData, UserDataFields,
     UserDataMethods,
@@ -58,11 +64,19 @@ pub struct Response {
 pub struct Body(Rc<BodyInner>);
 /// What hears each piece of a body: the script's handlers.
 type Sink = Box<dyn FnMut(&[u8])>;
+/// What hears a request's body go out: `on_progress(sent, total)`.
+type Progress = Box<dyn FnMut(u64, u64)>;
 struct BodyInner {
     /// What hears each piece. None: kept whole.
     sink: RefCell<Option<Sink>>,
     kept: RefCell<Vec<u8>>,
     open: Cell<bool>,
+    /// What hears the request's body going out (`on_progress`), and
+    /// whether the transport has told it.
+    progress: RefCell<Option<Progress>>,
+    told: Cell<bool>,
+    /// The script that asked (`script`).
+    script: std::cell::OnceCell<Rc<str>>,
 }
 impl Body {
     fn new(sink: Option<Sink>) -> Self {
@@ -70,11 +84,58 @@ impl Body {
             sink: RefCell::new(sink),
             kept: RefCell::default(),
             open: Cell::new(true),
+            progress: RefCell::default(),
+            told: Cell::new(false),
+            script: std::cell::OnceCell::new(),
         }))
+    }
+    /// The request is `lua`'s script's.
+    pub(crate) fn asked_by(&self, lua: &mlua::Lua) {
+        if let Some(script) = crate::script_of(lua) {
+            let _ = self.0.script.set(script);
+        }
+    }
+    /// The script that made this request (its name), for a host's transport
+    /// to answer each script in its own way. `None` for one no script made.
+    #[doc(hidden)]
+    pub fn script(&self) -> Option<&str> {
+        self.0.script.get().map(|script| &**script)
     }
     /// A body kept whole, for the response's `body`.
     pub(crate) fn kept() -> Self {
         Self::new(None)
+    }
+    /// A body for a request no script made (zgx-c's `zgx_fetch`): each
+    /// piece to `sink` (kept whole without), the request's own going out
+    /// to `progress`.
+    #[doc(hidden)]
+    pub fn streaming(sink: Option<Sink>, progress: Option<Progress>) -> Self {
+        let body = Self::new(sink);
+        *body.0.progress.borrow_mut() = progress;
+        body
+    }
+    /// Stops listening, as a script's cancel does: the transport stops.
+    #[doc(hidden)]
+    pub fn cancel(&self) {
+        self.close();
+    }
+    /// Whether the transport told how the request's body went out.
+    #[doc(hidden)]
+    pub fn told(&self) -> bool {
+        self.0.told.get()
+    }
+    /// What was kept whole, then `rest` (what the answer held).
+    #[doc(hidden)]
+    pub fn take_whole(&self, rest: Vec<u8>) -> Vec<u8> {
+        self.whole(rest)
+    }
+    /// The request is `script`'s: for one made with no script running (a
+    /// sound's file, fetched in the browser).
+    #[cfg(all(feature = "audio", target_arch = "wasm32"))]
+    pub(crate) fn asked_as(&self, script: Option<Rc<str>>) {
+        if let Some(script) = script {
+            let _ = self.0.script.set(script);
+        }
     }
     /// Write the next piece of the body. Nothing hears it once the request
     /// is cancelled (`is_open` is false).
@@ -92,6 +153,23 @@ impl Body {
                 }
             }
             None => self.0.kept.borrow_mut().extend_from_slice(bytes),
+        }
+    }
+    /// How much of the request's body has gone out: `sent` of `total`
+    /// bytes, for the script's `on_progress` (an upload's bar). A
+    /// transport tells it as it writes; one that never does is taken to
+    /// have sent it all once it answers.
+    pub fn sent(&self, sent: u64, total: u64) {
+        if !self.is_open() {
+            return;
+        }
+        self.0.told.set(true);
+        let taken = self.0.progress.borrow_mut().take();
+        if let Some(mut progress) = taken {
+            progress(sent, total);
+            if self.is_open() {
+                *self.0.progress.borrow_mut() = Some(progress);
+            }
         }
     }
     /// Whether the script still listens: false once it cancelled the
@@ -128,7 +206,7 @@ pub(crate) type AsyncActions = Rc<RefCell<HashMap<String, AsyncAction>>>;
 enum Settled {
     Pending,
     Value(Value),
-    Error(String),
+    Error(Rc<Failure>),
 }
 
 /// Who hears a promise settle.
@@ -193,7 +271,7 @@ pub(crate) struct Promise {
 pub(crate) struct PromiseUd(pub(crate) Rc<Promise>);
 
 impl Promise {
-    fn settle(self: &Rc<Self>, result: Result<Value, String>) {
+    fn settle(self: &Rc<Self>, result: Result<Value, Failure>) {
         // Cancelled first, a late answer changes nothing.
         if self.state.with_untracked(|s| *s != Settled::Pending) {
             return;
@@ -201,7 +279,7 @@ impl Promise {
         self.abort.borrow_mut().take();
         let settled = match result {
             Ok(value) => Settled::Value(value),
-            Err(error) => Settled::Error(error),
+            Err(error) => Settled::Error(Rc::new(error)),
         };
         self.state.set(settled.clone());
         let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
@@ -211,8 +289,8 @@ impl Promise {
             && let Some(vm) = self.caller.upgrade()
         {
             vm.report(mlua::Error::runtime(format!(
-                "ui.call(\"{}\"): {error} (nothing handled it: `:after(_, on_error)`, `.error` or `:await()` in a pcall)",
-                self.name
+                "ui.call(\"{}\"): {} (nothing handled it: `:after(_, on_error)`, `.error` or `:await()` in a pcall)",
+                self.name, error.message
             )));
         }
         for waiter in waiters {
@@ -252,8 +330,14 @@ fn hear(waiter: Waiter, settled: &Settled) {
         } => {
             let Some(vm) = vm.upgrade() else { return };
             let result = match settled {
-                Settled::Value(value) => on_value.map(|f| vm.call::<()>(&f, value.clone())),
-                Settled::Error(error) => on_error.map(|f| vm.call::<()>(&f, error.clone())),
+                Settled::Value(value) => {
+                    on_value.map(|f| vm.call_as::<()>("the on_value handler", &f, value.clone()))
+                }
+                Settled::Error(error) => on_error.map(|f| {
+                    vm.lua
+                        .create_userdata(UiError::of(error.clone()))
+                        .and_then(|error| vm.call_as::<()>("the on_error handler", &f, error))
+                }),
                 Settled::Pending => None,
             };
             if let Some(Err(error)) = result {
@@ -266,18 +350,23 @@ fn hear(waiter: Waiter, settled: &Settled) {
                 return;
             }
             let resumed = match settled {
-                Settled::Value(value) => (true, value.clone()),
-                Settled::Error(error) => (false, Value::Str(error.as_str().into())),
+                Settled::Value(value) => (true, value.clone()).into_lua_multi(&vm.lua),
+                Settled::Error(error) => {
+                    (false, UiError::of(error.clone())).into_lua_multi(&vm.lua)
+                }
                 Settled::Pending => return,
             };
-            drive(&vm, thread, resumed, &task);
+            match resumed {
+                Ok(resumed) => drive(&vm, thread, resumed, &task),
+                Err(error) => vm.report(error),
+            }
         }
     }
 }
 
 /// Run task `thread` from where it is until it ends, awaits a promise
 /// still pending, or `task` is cancelled.
-fn drive(vm: &Rc<Vm>, thread: Thread, args: impl IntoLuaMulti, task: &Rc<TaskState>) {
+pub(crate) fn drive(vm: &Rc<Vm>, thread: Thread, args: impl IntoLuaMulti, task: &Rc<TaskState>) {
     let mut args = Some(args.into_lua_multi(&vm.lua));
     loop {
         if task.cancelled.get() {
@@ -318,7 +407,7 @@ fn drive(vm: &Rc<Vm>, thread: Thread, args: impl IntoLuaMulti, task: &Rc<TaskSta
             }
             Settled::Value(value) => args = Some((true, value).into_lua_multi(&vm.lua)),
             Settled::Error(error) => {
-                args = Some((false, Value::Str(error.as_str().into())).into_lua_multi(&vm.lua))
+                args = Some((false, UiError::of(error.clone())).into_lua_multi(&vm.lua))
             }
         }
     }
@@ -341,7 +430,7 @@ impl UserData for PromiseUd {
         fields.add_field_method_get("error", |_, p| {
             p.0.handled.set(true);
             Ok(p.0.state.with(|s| match s {
-                Settled::Error(error) => Some(error.clone()),
+                Settled::Error(error) => Some(UiError::of(error.clone())),
                 _ => None,
             }))
         });
@@ -371,7 +460,7 @@ impl UserData for PromiseUd {
             p.0.handled.set(true);
             p.0.abort();
             let runtime = env(lua)?.runtime.clone();
-            batch(&runtime, || p.0.settle(Err("cancelled".into())));
+            batch(&runtime, || p.0.settle(Err(Failure::cancelled())));
             Ok(())
         });
         // `await` is Luau (it yields its coroutine): found through `__index`.
@@ -390,19 +479,19 @@ const AWAIT: &str = "zgx.await";
 /// `(ok, value)` when it settles.
 ///
 /// The same chunk (one made for every script) gives `ui.try(f, ...)`:
-/// `f(...)`'s value and nil, or nil and what it raised as a person reads
-/// it (an error object's text, without its traceback). Luau, so a task's
-/// await inside `f` yields through it as through `pcall`.
+/// `f(...)`'s value and nil, or nil and what it raised as a `UiError`
+/// (`ui.__error`, `errors::raised`: made the first time one is, so a script
+/// that never fails makes none). Luau, so a task's await inside `f` yields
+/// through it as through `pcall`. Kept short: it is compiled once a process.
 const AWAIT_SOURCE: &str = r#"
-local yield, yieldable = coroutine.yield, coroutine.isyieldable
-local pcall, tostring, type = pcall, tostring, type
+local ui = ...
+local yield, yieldable, pcall = coroutine.yield, coroutine.isyieldable, pcall
 local function await(promise)
     if not yieldable() then
         error("await runs inside ui.task(function() ... end)", 2)
     end
     local ok, value = yield(promise)
     if not ok then
-        -- The host's message as it wrote it.
         error(value, 0)
     end
     return value
@@ -412,18 +501,7 @@ local function try(f, ...)
     if ok then
         return value, nil
     end
-    if type(value) == "string" then
-        return nil, value
-    end
-    local text = tostring(value)
-    local cut = text:find("\nstack traceback:", 1, true)
-    if cut then
-        text = text:sub(1, cut - 1)
-    end
-    if text:sub(1, 15) == "runtime error: " then
-        text = text:sub(16)
-    end
-    return nil, text
+    return nil, ui.__error(value)
 end
 return await, try
 "#;
@@ -440,11 +518,40 @@ pub(crate) fn pending(lua: &Lua, name: String) -> mlua::Result<Rc<Promise>> {
         abort: RefCell::default(),
     }))
 }
+/// Settle `promise` with `value` now (a caller batching what it wakes).
+pub(crate) fn resolve(promise: &Rc<Promise>, value: Value) {
+    promise.settle(Ok(value));
+}
 /// Settle `promise` with what `future` gives, on the window's tasks.
 pub(crate) fn settle_with(
     lua: &Lua,
     promise: &Rc<Promise>,
+    kind: Kind,
     future: impl Future<Output = Result<Value, String>> + 'static,
+) -> mlua::Result<()> {
+    // Cancelled (`p:cancel()`), the host's future is dropped where it
+    // waits: a dialog's request (Linux's portal closes its picker; macOS's
+    // sheet and Windows's dialog stay up, their answer unheard), a read no
+    // longer waited on (its thread finishes on its own). An action goes on,
+    // its answer unheard: what it changes elsewhere isn't left half done.
+    if kind == Kind::Action || promise.abort.borrow().is_some() {
+        return settle_failing(lua, promise, async move {
+            future.await.map_err(|message| Failure::new(kind, message))
+        });
+    }
+    let stop = Rc::new(Stop::default());
+    *promise.abort.borrow_mut() = Some(Box::new({
+        let stop = stop.clone();
+        move || stop.stop()
+    }));
+    settle_failing(lua, promise, stop.or_stopped(kind, future))
+}
+/// As `settle_with`, for a future that tells its failures apart (a fetch:
+/// the transport, a cancel, a status).
+pub(crate) fn settle_failing(
+    lua: &Lua,
+    promise: &Rc<Promise>,
+    future: impl Future<Output = Result<Value, Failure>> + 'static,
 ) -> mlua::Result<()> {
     let env = env(lua)?;
     let (settling, runtime) = (promise.clone(), env.runtime.clone());
@@ -495,15 +602,222 @@ fn request(lua: &Lua, url: String, opts: Option<Table>) -> mlua::Result<Request>
     }
     Ok(request)
 }
+/// What a request's body is read from: a file, or a form's fields.
+#[doc(hidden)]
+pub enum Upload {
+    File(std::path::PathBuf),
+    /// `multipart = { name = value }`: text, or a `File`, in name order.
+    Multipart(Vec<(String, Part)>),
+}
+#[doc(hidden)]
+pub enum Part {
+    Text(String),
+    File(std::path::PathBuf),
+}
+
+/// `file`, `multipart` and `on_progress` of `ui.fetch`'s options.
+fn uploading(opts: &Table) -> mlua::Result<(Option<Upload>, Option<Function>)> {
+    let path_of = |value: mlua::Value, what: &str| -> mlua::Result<std::path::PathBuf> {
+        match value {
+            mlua::Value::Table(file) => Ok(file.get::<String>("path")?.into()),
+            mlua::Value::String(path) => Ok(path.to_str()?.to_string().into()),
+            _ => Err(mlua::Error::runtime(format!(
+                "ui.fetch: `{what}` is a file (`{{ path, … }}`, as ui.open_files gives)"
+            ))),
+        }
+    };
+    let file = opts.get::<mlua::Value>("file")?;
+    let multipart = opts.get::<Option<Table>>("multipart")?;
+    let upload = match (file, multipart) {
+        (mlua::Value::Nil, None) => None,
+        (file, None) => Some(Upload::File(path_of(file, "file")?)),
+        (mlua::Value::Nil, Some(fields)) => {
+            let mut parts = Vec::new();
+            for pair in fields.pairs::<String, mlua::Value>() {
+                let (name, value) = pair?;
+                let part = match value {
+                    mlua::Value::String(text) => Part::Text(text.to_str()?.to_string()),
+                    mlua::Value::Number(n) => Part::Text(n.to_string()),
+                    mlua::Value::Integer(n) => Part::Text(n.to_string()),
+                    mlua::Value::Boolean(b) => Part::Text(b.to_string()),
+                    other => Part::File(path_of(other, &format!("multipart.{name}"))?),
+                };
+                parts.push((name, part));
+            }
+            parts.sort_by(|a, b| a.0.cmp(&b.0));
+            Some(Upload::Multipart(parts))
+        }
+        _ => {
+            return Err(mlua::Error::runtime(
+                "ui.fetch: a body is one of `body`, `file` and `multipart`",
+            ));
+        }
+    };
+    Ok((upload, opts.get("on_progress")?))
+}
+
+/// The bytes and content type of `upload`, read on a thread of their own:
+/// a large file never holds up the window.
+fn read_upload(upload: Upload) -> impl Future<Output = Result<(Vec<u8>, String), String>> {
+    use std::sync::{Arc, Mutex};
+    type Read = Option<Result<(Vec<u8>, String), String>>;
+    let shared: Arc<Mutex<(Read, Option<std::task::Waker>)>> = Arc::default();
+    let done = shared.clone();
+    let read = move || -> Result<(Vec<u8>, String), String> {
+        let read = |path: &std::path::Path| {
+            std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        match upload {
+            Upload::File(path) => {
+                let kind = match crate::io::media_type(&path) {
+                    "" => "application/octet-stream",
+                    kind => kind,
+                };
+                Ok((read(&path)?, kind.to_string()))
+            }
+            Upload::Multipart(parts) => {
+                let boundary = format!("zgx-{:016x}{:016x}", nonce(), nonce());
+                let mut body = Vec::new();
+                for (name, part) in parts {
+                    let name = name.replace('"', "%22");
+                    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+                    match part {
+                        Part::Text(text) => {
+                            body.extend_from_slice(
+                                format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n")
+                                    .as_bytes(),
+                            );
+                            body.extend_from_slice(text.as_bytes());
+                        }
+                        Part::File(path) => {
+                            let file_name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().replace('"', "%22"))
+                                .unwrap_or_default();
+                            let kind = match crate::io::media_type(&path) {
+                                "" => "application/octet-stream",
+                                kind => kind,
+                            };
+                            body.extend_from_slice(
+                                format!(
+                                    "Content-Disposition: form-data; name=\"{name}\"; \
+                                     filename=\"{file_name}\"\r\nContent-Type: {kind}\r\n\r\n"
+                                )
+                                .as_bytes(),
+                            );
+                            body.extend_from_slice(&read(&path)?);
+                        }
+                    }
+                    body.extend_from_slice(b"\r\n");
+                }
+                body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+                Ok((body, format!("multipart/form-data; boundary={boundary}")))
+            }
+        }
+    };
+    let spawned = std::thread::Builder::new()
+        .name("zgx-script upload".into())
+        .spawn(move || {
+            let result = read();
+            let waker = {
+                let mut done = done.lock().unwrap();
+                done.0 = Some(result);
+                done.1.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
+    let failed = spawned.err().map(|e| e.to_string());
+    std::future::poll_fn(move |cx| {
+        if let Some(e) = &failed {
+            return std::task::Poll::Ready(Err(e.clone()));
+        }
+        let mut state = shared.lock().unwrap();
+        match state.0.take() {
+            Some(result) => std::task::Poll::Ready(result),
+            None => {
+                state.1 = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        }
+    })
+}
+
+/// `request` with `upload`'s body, read on a thread of its own, and its
+/// content type unless `request` names one; a GET becomes a POST.
+#[doc(hidden)]
+pub async fn with_upload(mut request: Request, upload: Upload) -> Result<Request, String> {
+    let (bytes, kind) = read_upload(upload).await?;
+    if !request
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        request.headers.push(("content-type".into(), kind));
+    }
+    if request.method == "GET" {
+        request.method = "POST".into();
+    }
+    request.body = Some(bytes);
+    Ok(request)
+}
+
+/// A number different each call (a multipart boundary's).
+fn nonce() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(0);
+    hasher.finish()
+}
+
+/// A request whose body is read from files first, or that tells
+/// `on_progress`: the transport's `Body::sent`, or all of it once the
+/// answer comes from a transport that never says.
+fn sending(
+    lua: &Lua,
+    mut request: Request,
+    upload: Option<Upload>,
+    on_progress: Option<Function>,
+    fetch: Fetcher,
+    body: Body,
+) -> mlua::Result<Fetch> {
+    if let Some(on_progress) = on_progress {
+        let vm = env(lua)?.vm.clone();
+        *body.0.progress.borrow_mut() = Some(Box::new(move |sent, total| {
+            if let Some(vm) = vm.upgrade()
+                && let Err(e) = vm.call_as::<()>(
+                    "the on_progress handler",
+                    &on_progress,
+                    (sent as f64, total as f64),
+                )
+            {
+                vm.report(e);
+            }
+        }));
+    }
+    Ok(Box::pin(async move {
+        if let Some(upload) = upload {
+            request = with_upload(request, upload).await?;
+        }
+        let total = request.body.as_ref().map_or(0, |b| b.len() as u64);
+        let response = fetch(request, body.clone()).await?;
+        if !body.0.told.get() {
+            body.sent(total, total);
+        }
+        Ok(response)
+    }))
+}
+
 /// A response as a script reads it: `status`, `ok` (2xx), `headers`
 /// (lower-case names), `body` (text) and `json` (when it is JSON).
 fn response_value(response: Response) -> Value {
-    let headers: Vec<(Rc<str>, Value)> = {
-        let mut headers: Vec<(Rc<str>, Value)> = response
+    let headers: Vec<Field> = {
+        let mut headers: Vec<Field> = response
             .headers
             .iter()
             .map(|(name, value)| {
-                (
+                Field(
                     name.to_lowercase().into(),
                     Value::Str(value.as_str().into()),
                 )
@@ -513,7 +827,7 @@ fn response_value(response: Response) -> Value {
         headers.dedup_by(|a, b| a.0 == b.0);
         headers
     };
-    let json = headers.iter().any(|(name, value)| {
+    let json = headers.iter().any(|Field(name, value)| {
         &**name == "content-type" && matches!(value, Value::Str(v) if v.contains("json"))
     });
     let body = String::from_utf8_lossy(&response.body);
@@ -522,15 +836,15 @@ fn response_value(response: Response) -> Value {
     } else {
         Value::Nil
     };
-    let mut fields: Vec<(Rc<str>, Value)> = vec![
-        ("body".into(), Value::Str(body.as_ref().into())),
-        ("headers".into(), Value::Map(headers.into())),
-        ("json".into(), parsed),
-        (
+    let mut fields: Vec<Field> = vec![
+        Field("body".into(), Value::Str(body.as_ref().into())),
+        Field("headers".into(), Value::Map(headers.into())),
+        Field("json".into(), parsed),
+        Field(
             "ok".into(),
             Value::Bool((200..300).contains(&response.status)),
         ),
-        ("status".into(), Value::Num(response.status as f64)),
+        Field("status".into(), Value::Num(response.status as f64)),
     ];
     fields.sort_by(|a, b| a.0.cmp(&b.0));
     Value::Map(fields.into())
@@ -550,17 +864,23 @@ impl Stop {
             waker.wake();
         }
     }
+    /// `future`, unless stopped first: then cancelled, the future dropped.
+    /// What it says failed is a failure of `kind`.
     async fn or_stopped<T>(
         self: Rc<Self>,
+        kind: Kind,
         future: impl Future<Output = Result<T, String>>,
-    ) -> Result<T, String> {
+    ) -> Result<T, Failure> {
         let mut future = std::pin::pin!(future);
         std::future::poll_fn(move |cx| {
             if self.stopped.get() {
-                return std::task::Poll::Ready(Err("cancelled".into()));
+                return std::task::Poll::Ready(Err(Failure::cancelled()));
             }
             *self.waker.borrow_mut() = Some(cx.waker().clone());
-            future.as_mut().poll(cx)
+            future
+                .as_mut()
+                .poll(cx)
+                .map(|done| done.map_err(|message| Failure::new(kind, message)))
         })
         .await
     }
@@ -579,9 +899,7 @@ struct Listener {
     vm: Weak<Vm>,
     runtime: Runtime,
     promise: Weak<Promise>,
-    /// A character split between pieces, waiting for its end.
-    partial: Vec<u8>,
-    events: Events,
+    stream: TextStream,
     /// The start of the body, kept until the status is known.
     failure: Vec<u8>,
 }
@@ -603,8 +921,7 @@ impl Listener {
             vm: env.vm.clone(),
             runtime: env.runtime.clone(),
             promise: Rc::downgrade(promise),
-            partial: Vec::new(),
-            events: Events::default(),
+            stream: TextStream::default(),
             failure: Vec::new(),
         }))))
     }
@@ -617,24 +934,14 @@ impl Listener {
             self.failure
                 .extend_from_slice(&bytes[..bytes.len().min(room)]);
         }
-        self.partial.extend_from_slice(bytes);
-        // Up to a character still to come; bytes that are no UTF-8 at all
-        // become U+FFFD.
-        let whole = match std::str::from_utf8(&self.partial) {
-            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            _ => self.partial.len(),
-        };
-        let text = String::from_utf8_lossy(&self.partial[..whole]).into_owned();
-        self.partial.drain(..whole);
+        let text = self.stream.text(bytes);
         self.tell(&text);
     }
     /// The body has ended: what is left of a character, as U+FFFD. An event
     /// with no blank line after it is dropped, as browsers drop it.
     fn end(&mut self) {
-        if !self.partial.is_empty() {
-            let text = String::from_utf8_lossy(&std::mem::take(&mut self.partial)).into_owned();
-            self.tell(&text);
-        }
+        let text = self.stream.end();
+        self.tell(&text);
     }
     fn tell(&mut self, text: &str) {
         if text.is_empty() {
@@ -648,23 +955,102 @@ impl Listener {
             return;
         };
         let events = match self.on_event {
-            Some(_) => self.events.feed(text),
+            Some(_) => self.stream.events(text),
             None => Vec::new(),
         };
         batch(&self.runtime, || {
             if let Some(f) = &self.on_chunk
-                && let Err(error) = vm.call::<()>(f, text)
+                && let Err(error) = vm.call_as::<()>("the on_chunk handler", f, text)
             {
                 vm.report(error);
             }
             if let Some(f) = &self.on_event {
                 for event in events {
-                    if let Err(error) = vm.call::<()>(f, event) {
+                    if let Err(error) = vm.call_as::<()>("the on_event handler", f, event.value()) {
                         vm.report(error);
                     }
                 }
             }
         });
+    }
+}
+
+/// A streamed body read as text: in whole characters, a character split
+/// between pieces waiting for its end, and server-sent events as each
+/// ends.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct TextStream {
+    /// A character split between pieces, waiting for its end.
+    partial: Vec<u8>,
+    events: Events,
+}
+impl TextStream {
+    /// The text `bytes` end, up to a character still to come.
+    pub fn text(&mut self, bytes: &[u8]) -> String {
+        self.partial.extend_from_slice(bytes);
+        // Up to a character still to come, which waits for the next piece;
+        // bytes that are no UTF-8 at all become U+FFFD, as lossy decoding of
+        // the whole body makes them, and decoding goes on past them.
+        let mut text = String::new();
+        let mut rest = &self.partial[..];
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    rest = &[];
+                    break;
+                }
+                Err(e) => {
+                    let (valid, after) = rest.split_at(e.valid_up_to());
+                    text.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                    match e.error_len() {
+                        Some(bad) => {
+                            text.push(char::REPLACEMENT_CHARACTER);
+                            rest = &after[bad..];
+                        }
+                        None => {
+                            rest = after;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let whole = self.partial.len() - rest.len();
+        self.partial.drain(..whole);
+        text
+    }
+    /// The body has ended: what is left of a character, as U+FFFD.
+    pub fn end(&mut self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.partial)).into_owned()
+    }
+    /// The server-sent events `text` ends (`text/event-stream`). An event
+    /// with no blank line after it is dropped, as browsers drop it.
+    pub fn events(&mut self, text: &str) -> Vec<ServerEvent> {
+        self.events.feed(text)
+    }
+}
+
+/// A server-sent event: its name (`"message"` unless named), its `data`
+/// lines joined by line breaks, and its id.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerEvent {
+    pub event: String,
+    pub data: String,
+    pub id: Option<String>,
+}
+impl ServerEvent {
+    fn value(self) -> Value {
+        let mut fields = vec![
+            ("event", Value::Str(self.event.as_str().into())),
+            ("data", Value::Str(self.data.as_str().into())),
+        ];
+        if let Some(id) = &self.id {
+            fields.push(("id", Value::Str(id.as_str().into())));
+        }
+        Value::record(fields)
     }
 }
 
@@ -681,11 +1067,20 @@ struct Events {
     /// The last piece ended in a carriage return: a line feed starting the
     /// next ends no second line.
     after_cr: bool,
+    /// Some text has come: a byte order mark the stream starts with is
+    /// behind it.
+    started: bool,
 }
 impl Events {
-    fn feed(&mut self, text: &str) -> Vec<Value> {
+    fn feed(&mut self, text: &str) -> Vec<ServerEvent> {
         let mut out = Vec::new();
         let mut text = text;
+        // One byte order mark the stream starts with is no part of its
+        // first field, as the HTML standard's parser drops it.
+        if !self.started && !text.is_empty() {
+            self.started = true;
+            text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        }
         if self.after_cr {
             text = text.strip_prefix('\n').unwrap_or(text);
             self.after_cr = false;
@@ -706,7 +1101,7 @@ impl Events {
         out
     }
     /// One line: a field, a comment, or (blank) the event's end.
-    fn field(&mut self, line: &str) -> Option<Value> {
+    fn field(&mut self, line: &str) -> Option<ServerEvent> {
         if line.is_empty() {
             if !self.has_data {
                 self.event.clear();
@@ -716,18 +1111,12 @@ impl Events {
                 true => "message".to_string(),
                 false => std::mem::take(&mut self.event),
             };
-            let mut fields = vec![
-                ("event", Value::Str(event.as_str().into())),
-                (
-                    "data",
-                    Value::Str(std::mem::take(&mut self.data).as_str().into()),
-                ),
-            ];
-            if let Some(id) = &self.id {
-                fields.push(("id", Value::Str(id.as_str().into())));
-            }
             self.has_data = false;
-            return Some(Value::record(fields));
+            return Some(ServerEvent {
+                event,
+                data: std::mem::take(&mut self.data),
+                id: self.id.clone(),
+            });
         }
         let (name, value) = match line.split_once(':') {
             Some(("", _)) => return None,
@@ -750,33 +1139,40 @@ impl Events {
     }
 }
 
-/// Installs `ui.call`, `ui.task` and `ui.fetch` (`fetcher`, unless the
-/// script may not reach the network: a plugin the host did not grant it).
+/// Installs `ui.call`, `ui.task` and `ui.fetch` (through `fetcher`).
 pub(crate) fn install(
     lua: &Lua,
     ui: &Table,
     actions: AsyncActions,
-    fetcher: Option<SharedFetcher>,
+    fetcher: SharedFetcher,
 ) -> mlua::Result<()> {
     let (await_fn, try_fn): (Function, Function) =
-        lua.load(AWAIT_SOURCE).set_name("=await").eval()?;
+        crate::lazy::builtin(lua, "=await", AWAIT_SOURCE)?.call(ui.clone())?;
     lua.set_named_registry_value(AWAIT, await_fn)?;
     ui.set("try", try_fn)?;
+    // `ui.try`'s error maker, made on the first error (`errors::raised`):
+    // registered here, so only a VM that names these pays even that.
+    if let Some(lazy) = lua.app_data_ref::<crate::lazy::Lazy>() {
+        lazy.ui(&["__error"], |lua, ui| {
+            ui.set("__error", crate::errors::raised(lua)?)
+        });
+    }
     ui.set(
         "call",
         lua.create_function(move |lua, (name, arg): (String, Option<Value>)| {
-            {
-                let env = env(lua)?;
-                env.permits(&env.exposed_actions, &name, "ui.call")?;
-            }
             let arg = arg.unwrap_or(Value::Nil);
             let promise = pending(lua, name.clone())?;
             let action = actions.borrow().get(&name).cloned();
             let plain = env(lua)?.actions.borrow().get(&name).cloned();
+            let who = crate::script_of(lua);
             if let Some(action) = action {
-                settle_with(lua, &promise, action(arg))?;
+                let started = crate::calling(who, || action(arg));
+                settle_with(lua, &promise, Kind::Action, started)?;
             } else if let Some(action) = plain {
-                action(arg);
+                crate::calling(who, || action(arg));
+                if let Some(error) = crate::modules::failure() {
+                    return Err(error);
+                }
                 promise.state.set(Settled::Value(Value::Nil));
             } else {
                 return Err(mlua::Error::runtime(format!(
@@ -789,12 +1185,6 @@ pub(crate) fn install(
     ui.set(
         "fetch",
         lua.create_function(move |lua, (url, opts): (String, Option<Table>)| {
-            let Some(fetcher) = &fetcher else {
-                return Err(mlua::Error::runtime(
-                    "ui.fetch: a plugin reaches the network only if the host grants it \
-                     (`ScriptHost::grant(plugin, Capability::Fetch)`)",
-                ));
-            };
             let Some(fetch) = fetcher.borrow().clone() else {
                 return Err(mlua::Error::runtime(
                     "ui.fetch: the host has no fetcher (`ScriptHost::fetcher`)",
@@ -804,6 +1194,18 @@ pub(crate) fn install(
             let listener = match &opts {
                 Some(opts) => Listener::of(lua, opts, &promise)?,
                 None => None,
+            };
+            // `raise = true`: a status outside 2xx rejects, as an `http`
+            // error with its status and body (else it resolves, `ok` false).
+            let raise = match &opts {
+                Some(opts) => opts.get::<Option<bool>>("raise")?.unwrap_or(false),
+                None => false,
+            };
+            // `file` or `multipart`: a body read from files, off the
+            // window's thread; `on_progress(sent, total)` as it goes out.
+            let (upload, on_progress) = match &opts {
+                Some(opts) => uploading(opts)?,
+                None => (None, None),
             };
             let request = request(lua, url.clone(), opts)?;
             let body = match &listener {
@@ -815,7 +1217,13 @@ pub(crate) fn install(
                 }
                 None => Body::kept(),
             };
-            let future = fetch(request, body.clone());
+            body.asked_by(lua);
+            let future = match (upload, on_progress) {
+                (None, None) => fetch(request, body.clone()),
+                (upload, on_progress) => {
+                    sending(lua, request, upload, on_progress, fetch, body.clone())?
+                }
+            };
             let stop = Rc::new(Stop::default());
             *promise.abort.borrow_mut() = Some(Box::new({
                 let (stop, body) = (stop.clone(), body.clone());
@@ -824,8 +1232,9 @@ pub(crate) fn install(
                     stop.stop();
                 }
             }));
-            settle_with(lua, &promise, async move {
-                let mut response = stop.or_stopped(future).await?;
+            settle_failing(lua, &promise, async move {
+                // What the transport says failed: no answer came.
+                let mut response = stop.or_stopped(Kind::Network, future).await?;
                 response.body = match listener {
                     // Heard in pieces: the body only to tell a failure.
                     Some(listener) => {
@@ -839,7 +1248,21 @@ pub(crate) fn install(
                     }
                     None => body.whole(response.body),
                 };
-                Ok(response_value(response))
+                let status = response.status;
+                let value = response_value(response);
+                if raise && !(200..300).contains(&status) {
+                    let body = match value.field("json") {
+                        Some(json) if *json != Value::Nil => json.clone(),
+                        _ => value.field("body").cloned().unwrap_or(Value::Nil),
+                    };
+                    return Err(Failure {
+                        kind: Kind::Http,
+                        message: format!("HTTP {status}").into(),
+                        status: Some(status),
+                        body,
+                    });
+                }
+                Ok(value)
             })?;
             Ok(PromiseUd(promise))
         })?,
@@ -848,6 +1271,7 @@ pub(crate) fn install(
     ui.set(
         "task",
         lua.create_function(|lua, (f, args): (Function, MultiValue)| {
+            crate::reloads::top_level(lua, "ui.task");
             let vm = env(lua)?
                 .vm
                 .upgrade()
@@ -887,7 +1311,7 @@ fn resource(lua: &Lua, (load, opts): (Function, Option<Table>)) -> mlua::Result<
     let wrap: Function = match lua.named_registry_value::<Function>(RESOURCE) {
         Ok(wrap) => wrap,
         Err(_) => {
-            let wrap: Function = lua.load(RESOURCE_SOURCE).set_name("=resource").eval()?;
+            let wrap: Function = crate::lazy::builtin(lua, "=resource", RESOURCE_SOURCE)?.eval()?;
             lua.set_named_registry_value(RESOURCE, wrap.clone())?;
             wrap
         }
@@ -933,6 +1357,9 @@ fn resource(lua: &Lua, (load, opts): (Function, Option<Table>)) -> mlua::Result<
                     } else {
                         Err(mlua::Error::runtime(match &value {
                             mlua::Value::String(s) => s.to_string_lossy(),
+                            mlua::Value::UserData(ud) if ud.is::<UiError>() => {
+                                ud.borrow::<UiError>()?.message().to_string()
+                            }
                             other => format!("{other:?}"),
                         }))
                     };

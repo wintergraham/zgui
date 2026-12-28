@@ -32,12 +32,14 @@ fn key(ui: &mut Ui, key: Key, modifiers: Modifiers) -> bool {
     ui.prepare_frame();
     prevented
 }
-/// The text nodes showing marks, by their text, and how many each.
+/// The text nodes showing marks, by their text, and how many each (an
+/// editor's matches, on an empty node of their own, left out).
 fn marked(ui: &Ui) -> Vec<(String, usize)> {
     let scene = ui.scene.borrow();
     let mut marked: Vec<(String, usize)> = scene
         .marked_text()
         .filter_map(|id| match scene.kind(id) {
+            NodeKind::Text { text, .. } if text.is_empty() => None,
             NodeKind::Text { text, .. } => Some((text.to_string(), scene.text_marks(id).len())),
             NodeKind::RichText { text } => {
                 Some((text.text().to_string(), scene.text_marks(id).len()))
@@ -177,6 +179,52 @@ fn a_lists_rows_are_counted_unmounted_in_slices_and_then_nothing_runs() {
     assert_eq!(scene.text_marks(row)[0].color, current);
 }
 
+/// A list that scrolls with the scroll view around it: its rows counted
+/// unmounted, and stepping to one scrolls that view to it, where it mounts.
+#[test]
+fn a_list_scrolled_with_the_view_around_it_finds_a_row_it_has_not_built() {
+    let mut ui = Ui::new(400., 300.);
+    let panel = ui.signal(0.);
+    let name = |n: usize| match n {
+        700 => "a needle here".to_string(),
+        n => format!("Row {n}"),
+    };
+    ui.mount(
+        scroll(panel.clone()).w(300.).h(200.).child(
+            column().w_full().child(text("Sections")).child(
+                virtual_list(
+                    ui.signal(0.),
+                    20.,
+                    1,
+                    || 1000,
+                    |n| n,
+                    move |_, n, _| text(name(n)),
+                )
+                .row_text(move |n| (n < 1000).then(|| name(n)))
+                .virtualize_in_ancestor()
+                .w_full(),
+            ),
+        ),
+    );
+    ui.prepare_frame();
+    ui.find_text("NEEDLE");
+    settle(&mut ui);
+    let status = ui.find_status();
+    assert_eq!(status.count, 1, "{status:?}");
+    ui.find_next();
+    ui.prepare_frame();
+    assert!(
+        (panel.get() - 700. * 20.).abs() < 200.,
+        "the view around it scrolled to the row: {}",
+        panel.get()
+    );
+    let scene = ui.scene.borrow();
+    let row = scene.marked_text().find(
+        |id| matches!(scene.kind(*id), NodeKind::Text { text, .. } if &**text == "a needle here"),
+    );
+    assert!(row.is_some(), "the row mounted and marked");
+}
+
 #[test]
 fn command_f_opens_the_bar_typing_finds_and_escape_selects_the_match() {
     let mut ui = Ui::new(500., 400.);
@@ -220,6 +268,47 @@ fn command_f_opens_the_bar_typing_finds_and_escape_selects_the_match() {
     assert!(!ui.find_status().open);
     assert_eq!(ui.selected_text(), "apple", "the current match selected");
     assert!(marked(&ui).is_empty());
+}
+
+/// A character typed in the bar and Enter, both before the next frame (two
+/// keys in one turn of the host's loop): Enter steps through what the
+/// character found, the search applied before Enter is, as each
+/// dispatch's preparation applies what the bar asked for.
+#[test]
+fn typing_then_enter_before_a_frame_steps_through_the_new_query() {
+    let mut ui = Ui::new(500., 400.);
+    let view = ui.mount(
+        column()
+            .selectable(true)
+            .child(text("apple pie"))
+            .child(text("apply now"))
+            .child(text("apple tart"))
+            .child(button().id("button").child(text("Go"))),
+    );
+    ui.prepare_frame();
+    ui.input.focus(&ui.scene, view.find("button"));
+    assert!(key(&mut ui, Key::Character("f".into()), command()));
+    for c in "appl".chars() {
+        ui.dispatch(InputEvent::Text(c.to_string()));
+    }
+    ui.prepare_frame();
+    assert_eq!(ui.find_status().count, 3);
+    // One turn: no frame between the two.
+    ui.dispatch(InputEvent::Text("e".into()));
+    ui.dispatch(InputEvent::KeyDown {
+        key: Key::Enter,
+        modifiers: Modifiers::default(),
+        repeat: false,
+    });
+    ui.prepare_frame();
+    let status = ui.find_status();
+    assert_eq!(status.query, "apple", "the character's search applied");
+    assert_eq!(status.count, 2);
+    assert_eq!(
+        status.current,
+        Some(1),
+        "Enter: the next of the new query's"
+    );
 }
 
 #[test]
@@ -318,4 +407,31 @@ fn use_selection_for_find_looks_for_what_is_selected() {
     }
     assert_eq!(ui.find_status().query, "apple");
     assert_eq!(ui.find_status().count, 2);
+}
+
+/// Each match is a shape as a selection is, rounded by `$mark.radius`,
+/// which follows `$selection.radius` unless a theme sets it.
+#[test]
+fn matches_are_shapes_rounded_by_the_mark_radius() {
+    let mut ui = Ui::new(500., 400.);
+    ui.mount(column().child(text("a cafe, then cafe")));
+    ui.prepare_frame();
+    ui.find_text("cafe");
+    let theme = ui.theme().root().clone();
+    assert_eq!(
+        theme.number_untracked(zgx::theme::tok::MARK_RADIUS),
+        theme.number_untracked(zgx::theme::tok::SELECTION_RADIUS)
+    );
+    let scene = ui.scene.borrow();
+    let node = scene.marked_text().next().expect("a marked text");
+    let pieces = scene
+        .text_mark_pieces(node, 0., 0., 2.)
+        .expect("drawn as shapes");
+    assert_eq!(pieces.len(), 2, "two matches, a shape each");
+    let radius = theme.number_untracked(zgx::theme::tok::MARK_RADIUS);
+    for (piece, _) in pieces {
+        assert!(
+            matches!(piece, zgx::scene::HighlightPiece::Run { radii, .. } if radii == [radius; 4])
+        );
+    }
 }

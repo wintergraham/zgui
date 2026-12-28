@@ -51,7 +51,7 @@ pub struct EventProcessor {
     pub dnd: Dnd,
     pub ime_receiver: ImeReceiver,
     pub ime_event_receiver: ImeEventReceiver,
-    pub randr_event_offset: u8,
+    pub randr_event_offset: Option<u8>,
     pub devices: RefCell<HashMap<DeviceId, Device>>,
     pub xi2ext: ExtensionInformation,
     pub xkbext: ExtensionInformation,
@@ -106,13 +106,16 @@ impl EventProcessor {
         // Drain IME events.
         while let Ok((window, event)) = self.ime_event_receiver.try_recv() {
             let window_id = mkwid(window as xproto::Window);
+            // zgx patch: a preedit's feedback, read while it is handled.
+            let mut feedback = Vec::new();
             let event = match event {
                 ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
                 ImeEvent::Start => {
                     self.is_composing = true;
                     WindowEvent::Ime(Ime::Preedit("".to_owned(), None))
                 },
-                ImeEvent::Update(text, position) if self.is_composing => {
+                ImeEvent::Update(text, position, runs) if self.is_composing => {
+                    feedback = runs;
                     WindowEvent::Ime(Ime::Preedit(text, Some((position, position))))
                 },
                 ImeEvent::End => {
@@ -127,7 +130,9 @@ impl EventProcessor {
                 _ => continue,
             };
 
-            callback(&self.target, Event::WindowEvent { window_id, event });
+            super::ime::with_preedit_feedback(feedback, || {
+                callback(&self.target, Event::WindowEvent { window_id, event })
+            });
         }
     }
 
@@ -323,7 +328,7 @@ impl EventProcessor {
                     let xev: &XkbAnyEvent = unsafe { &*(xev as *const _ as *const XkbAnyEvent) };
                     self.xkb_event(xev, &mut callback);
                 }
-                if event_type == self.randr_event_offset as c_int {
+                if self.randr_event_offset.is_some_and(|offset| event_type == offset as c_int) {
                     self.process_dpi_change(&mut callback);
                 }
             },
@@ -374,6 +379,15 @@ impl EventProcessor {
                 devices.insert(DeviceId(info.deviceid as _), Device::new(info));
             }
         }
+    }
+
+    /// zgx patch: whether `window` is one of ours that is hidden
+    /// (`set_visible(false)`, as a window closing is), or gone.
+    fn hidden(&self, window: xproto::Window) -> bool {
+        self.with_window(window, |w| {
+            w.shared_state_lock().visibility == super::window::Visibility::No
+        })
+        .unwrap_or(true)
     }
 
     pub fn with_window<F, Ret>(&self, window_id: xproto::Window, callback: F) -> Option<Ret>
@@ -586,6 +600,28 @@ impl EventProcessor {
             }
 
             self.dnd.source_window = Some(source_window);
+            // zgx patch: the files are where the drag is (ZGX_PATCH 12), as
+            // the window hears no motion while the source holds the pointer.
+            let packed = xev.data.get_long(2);
+            let (x, y) = ((packed >> 16) as i16, (packed & 0xffff) as i16);
+            let point = wt
+                .xconn
+                .xcb_connection()
+                .translate_coordinates(wt.root, window, x, y)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|reply| (reply.dst_x as f64, reply.dst_y as f64));
+            if let Some(point) = point.filter(|point| self.dnd.file_point != Some(*point)) {
+                self.dnd.file_point = Some(point);
+                let event = Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::CursorMoved {
+                        device_id: mkdid(util::VIRTUAL_CORE_POINTER),
+                        position: (point.0, point.1).into(),
+                    },
+                };
+                callback(&self.target, event);
+            }
             if self.dnd.result.is_none() {
                 let time = if version >= 1 {
                     xev.data.get_long(3) as xproto::Timestamp
@@ -613,10 +649,10 @@ impl EventProcessor {
 
         if xev.message_type == atoms[XdndDrop] as c_ulong {
             // zgx patch: text drops once it arrives (now, or as it does).
-            if let Some(text) = &mut self.dnd.text {
+            if let Some(accepted) = self.dnd.text.as_ref().map(|text| text.accepted) {
                 let source_window = xev.data.get_long(0) as xproto::Window;
-                if text.accepted && text.text.is_none() {
-                    text.dropped = Some(source_window);
+                if accepted && !self.dnd.text_complete() {
+                    self.dnd.text.as_mut().unwrap().dropped = Some(source_window);
                     return;
                 }
                 self.drop_text(window, source_window);
@@ -659,9 +695,18 @@ impl EventProcessor {
                 }
                 return;
             }
+            let pointed = self.dnd.file_point.is_some();
             self.dnd.reset();
             let event = Event::WindowEvent { window_id, event: WindowEvent::HoveredFileCancelled };
             callback(&self.target, event);
+            // zgx patch: the drag, and the pointer with it, left.
+            if pointed {
+                let event = Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::CursorLeft { device_id: mkdid(util::VIRTUAL_CORE_POINTER) },
+                };
+                callback(&self.target, event);
+            }
         }
     }
 
@@ -679,13 +724,29 @@ impl EventProcessor {
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
         // zgx patch: a text drag's text (property `None`: none to be had).
+        // Its HTML follows its text, where the source offers it: one
+        // conversion at a time goes through the property.
         if xev.selection == atoms[XdndSelection] as c_ulong && self.dnd.text.is_some() {
-            let text = (xev.property == atoms[XdndSelection] as c_ulong)
-                .then(|| unsafe { self.dnd.read_text(window) })
-                .flatten();
-            let drag = self.dnd.text.as_mut().unwrap();
-            drag.text = Some(text);
-            if let Some(source_window) = drag.dropped {
+            let answered = xev.property == atoms[XdndSelection] as c_ulong;
+            let html_target = self.dnd.html_target();
+            let drag = self.dnd.text.as_ref().unwrap();
+            if drag.asking_html {
+                let html = answered.then(|| unsafe { self.dnd.read_html(window) }).flatten();
+                let drag = self.dnd.text.as_mut().unwrap();
+                drag.asking_html = false;
+                drag.html = Some(html);
+            } else {
+                let text = answered.then(|| unsafe { self.dnd.read_text(window) }).flatten();
+                let ask_html = text.is_some() && drag.html.is_none();
+                let drag = self.dnd.text.as_mut().unwrap();
+                drag.text = Some(text);
+                if let (true, Some(target)) = (ask_html, html_target) {
+                    drag.asking_html = true;
+                    unsafe { self.dnd.convert_text(window, target, wt.xconn.timestamp()) };
+                    return;
+                }
+            }
+            if let Some(source_window) = self.dnd.text.as_ref().unwrap().dropped {
                 self.drop_text(window, source_window);
             }
             return;
@@ -719,9 +780,10 @@ impl EventProcessor {
         let window_id = mkwid(window);
         let drops = crate::platform::text_drop::text_drops();
         let taken = match (self.dnd.text.take(), &drops) {
-            (Some(super::dnd::TextDrag { accepted: true, text: Some(Some(text)), point, .. }), Some(drops)) => {
-                drops.dropped(window_id, point.0, point.1, &text)
-            },
+            (
+                Some(super::dnd::TextDrag { accepted: true, text: Some(Some(text)), html, point, .. }),
+                Some(drops),
+            ) => drops.dropped_with_html(window_id, point.0, point.1, &text, html.flatten().as_deref()),
             _ => false,
         };
         if !taken {
@@ -1112,12 +1174,18 @@ impl EventProcessor {
             }
 
             if let Some(mut key_processor) = self.xkb_context.key_context() {
+                // zgx patch: the X event, for the app's own input method.
+                let x11 = crate::platform::x11::KeyEventX11 {
+                    keysym: key_processor.state.get_one_sym_raw(keycode),
+                    keycode,
+                    state: xev.state,
+                };
                 let event = key_processor.process_key_event(keycode, state, repeat);
                 let event = Event::WindowEvent {
                     window_id,
                     event: WindowEvent::KeyboardInput { device_id, event, is_synthetic: false },
                 };
-                callback(&self.target, event);
+                super::with_key_event(x11, || callback(&self.target, event));
             }
 
             // Restore the client's modifiers state after replay.
@@ -1211,6 +1279,13 @@ impl EventProcessor {
             return;
         }
 
+        // zgx patch: a wheel button is a notch when pressed; its release is
+        // not another (a pointer without scroll valuators, XTEST's or a
+        // remote desktop's, scrolled two lines a notch).
+        if (4..=7).contains(&event.detail) && state == ElementState::Released {
+            return;
+        }
+
         let event = match event.detail as u32 {
             xlib::Button1 => {
                 WindowEvent::MouseInput { device_id, state, button: MouseButton::Left }
@@ -1262,9 +1337,17 @@ impl EventProcessor {
         let window_id = mkwid(window);
         let new_cursor_pos = (event.event_x, event.event_y);
 
+        // zgx patch: a move is one on the screen too. A window that follows
+        // the pointer (an app moving it by a drag) has it at the same place
+        // in the window after each step it has caught up with; the step is
+        // still a move, which the app needs to follow the next.
         let cursor_moved = self.with_window(window, |window| {
             let mut shared_state_lock = window.shared_state_lock();
-            util::maybe_change(&mut shared_state_lock.cursor_pos, new_cursor_pos)
+            let on_screen = util::maybe_change(
+                &mut shared_state_lock.cursor_root_pos,
+                (event.root_x, event.root_y),
+            );
+            util::maybe_change(&mut shared_state_lock.cursor_pos, new_cursor_pos) | on_screen
         });
 
         if cursor_moved == Some(true) {
@@ -1418,8 +1501,13 @@ impl EventProcessor {
             },
         };
 
+        // zgx patch: a hidden window (one closing) takes no input context
+        // focus: libX11 makes it a round trip to the input method
+        // (XGetICValues), which a closing window must not wait on (zgx#564).
         if let Some(ime) = wt.ime.as_ref() {
-            ime.borrow_mut().focus(window as XWindow).expect("Failed to focus input context");
+            if !self.hidden(window) {
+                ime.borrow_mut().focus(window as XWindow).expect("Failed to focus input context");
+            }
         }
 
         if self.active_window == Some(window) {
@@ -1488,8 +1576,13 @@ impl EventProcessor {
             return;
         }
 
+        // zgx patch: nor does a hidden one give it up (as above).
         if let Some(ime) = wt.ime.as_ref() {
-            ime.borrow_mut().unfocus(window as XWindow).expect("Failed to unfocus input context");
+            if !self.hidden(window) {
+                ime.borrow_mut()
+                    .unfocus(window as XWindow)
+                    .expect("Failed to unfocus input context");
+            }
         }
 
         if self.active_window.take() == Some(window) {

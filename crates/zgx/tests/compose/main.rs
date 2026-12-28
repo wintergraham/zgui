@@ -1,19 +1,27 @@
 //! Composition, widgets and lifecycle. One test binary for the area (see AGENTS.md):
 //! a test file goes in the group for its area, listed here.
+#[path = "../border_device_widths.rs"]
+mod border_device_widths;
 #[path = "../composition.rs"]
 mod composition;
 #[path = "../composition_checkbox.rs"]
 mod composition_checkbox;
 #[path = "../composition_initial_failure.rs"]
 mod composition_initial_failure;
+#[path = "../composition_portable.rs"]
+mod composition_portable;
 #[path = "../composition_progress.rs"]
 mod composition_progress;
 #[path = "../composition_slider.rs"]
 mod composition_slider;
 #[path = "../composition_split.rs"]
 mod composition_split;
+#[path = "../composition_unstyled_regions.rs"]
+mod composition_unstyled_regions;
 #[path = "../deferred_mount_failure.rs"]
 mod deferred_mount_failure;
+#[path = "../glass.rs"]
+mod glass;
 #[path = "../lazy_removal.rs"]
 mod lazy_removal;
 #[path = "../lifecycle_resources.rs"]
@@ -22,8 +30,12 @@ mod lifecycle_resources;
 mod native_views;
 #[path = "../panic_recovery.rs"]
 mod panic_recovery;
+#[path = "../pixel_snap.rs"]
+mod pixel_snap;
 #[path = "../reactive_dependencies.rs"]
 mod reactive_dependencies;
+#[path = "../shader_drive.rs"]
+mod shader_drive;
 #[path = "../widgets.rs"]
 mod widgets;
 

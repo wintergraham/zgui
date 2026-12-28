@@ -13,6 +13,7 @@
 //! rows would show), a slice each frame until all are counted, so a list of
 //! a million rows never stalls one; nothing runs once the count is done, or
 //! while no find is open.
+use crate::time::Instant;
 use crate::{
     compose::{View, ViewHandle},
     input::{EventPhase, InputEvent, Key},
@@ -23,11 +24,7 @@ use crate::{
     theme::tok,
     widgets::Ui,
 };
-use std::{
-    ops::Range,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{ops::Range, rc::Rc, time::Duration};
 
 /// Where a match is.
 #[derive(Clone, Debug, PartialEq)]
@@ -389,7 +386,7 @@ impl Ui {
             FoundAt::Editor(node) => Some(self.editor(*node)?.editor.borrow().text().into_owned()),
             FoundAt::Row { list, row } => {
                 let text = crate::selection::list_row_text(self, *list)?;
-                text(*row)
+                text.text(*row)
             }
         }
     }
@@ -474,7 +471,7 @@ impl Ui {
             while !*done {
                 // A few rows between looks at the clock.
                 for _ in 0..64 {
-                    match text(*next) {
+                    match text.text(*next) {
                         Some(row) => {
                             found.extend(crate::find_text::matches(&row, &folded).into_iter().map(
                                 |range| Found {
@@ -566,9 +563,42 @@ impl Ui {
             }
         }
     }
+    /// Scroll the scroll views around `node` (innermost first) so it shows,
+    /// with a little room, laid out where it then is: what a screen reader
+    /// moving to it asks (`AXScrollToVisible`).
+    pub fn scroll_into_view(&mut self, node: NodeId) {
+        let rect = {
+            let scene = self.scene.borrow();
+            if !scene.contains(node) {
+                return;
+            }
+            scene.transformed_bounds(node)
+        };
+        self.scroll_rect_into_view(node, rect);
+    }
+    /// Scroll the scroll views around text node `node` (innermost first) so
+    /// its bytes `range` show, with a little room: what a reader setting a
+    /// text's visible range asks (AppKit's `AXVisibleCharacterRange`, as
+    /// NSTextView's `scrollRangeToVisible:`). Nothing for a node with no
+    /// text.
+    #[doc(hidden)]
+    pub fn scroll_text_into_view(&mut self, node: NodeId, range: std::ops::Range<usize>) {
+        let Some(rect) = self.scene.borrow().text_range_area(node, range) else {
+            return;
+        };
+        self.scroll_rect_into_view(node, rect);
+    }
     /// Scroll the scroll views around `node` (innermost first) so `rect`
     /// (window points) shows, with a little room.
     fn scroll_rect_into_view(&mut self, node: NodeId, rect: Rect) {
+        self.scroll_rect_into_view_with(node, rect, true);
+    }
+    /// `scroll_rect_into_view` from within a frame's layout (an
+    /// `after_layout` step): the frame lays out what it scrolled.
+    pub(crate) fn scroll_rect_into_view_in_layout(&mut self, node: NodeId, rect: Rect) {
+        self.scroll_rect_into_view_with(node, rect, false);
+    }
+    fn scroll_rect_into_view_with(&mut self, node: NodeId, rect: Rect, settle: bool) {
         const ROOM: f32 = 24.;
         let viewports: Vec<NodeId> = {
             let scene = self.scene.borrow();
@@ -583,14 +613,16 @@ impl Ui {
             let Some(visible) = self.scene.borrow().visible_bounds(viewport) else {
                 continue;
             };
+            // The reveal's rule (`scroll_reveal::shift`), a little room spared.
             let along = |start: f32, size: f32, from: f32, length: f32| {
-                if start < from {
-                    (start - from - ROOM).max(start + size - from - length)
-                } else if start + size > from + length {
-                    (start + size - from - length + ROOM).min(start - from)
-                } else {
-                    0.
-                }
+                crate::scroll_reveal::shift(
+                    crate::compose::RowAlign::Nearest,
+                    start,
+                    size,
+                    from,
+                    length,
+                    ROOM,
+                )
             };
             let dy = along(rect.y, rect.height, visible.y, visible.height);
             let dx = along(rect.x, rect.width, visible.x, visible.width);
@@ -607,7 +639,9 @@ impl Ui {
                     delta_y: dy,
                 },
             );
-            self.prepare_frame();
+            if settle {
+                self.prepare_frame();
+            }
             rect = Rect::new(rect.x - dx, rect.y - dy, rect.width, rect.height);
         }
     }
@@ -641,7 +675,7 @@ impl Ui {
         scene: &crate::scene::Scene,
         list: NodeId,
         row: usize,
-    ) -> Vec<(NodeId, std::sync::Arc<str>)> {
+    ) -> Vec<(NodeId, crate::TextStr)> {
         let Some(index) = self.storage.list_rows.borrow().get(&list).cloned() else {
             return Vec::new();
         };
@@ -677,6 +711,7 @@ impl Ui {
             theme.color_untracked(tok::FIND_MATCH),
             theme.color_untracked(tok::FIND_CURRENT),
         );
+        let radius = theme.number_untracked(tok::MARK_RADIUS);
         let Some((folded, current, marked, editors_marked, bar)) =
             self.storage.find.borrow().as_ref().map(|s| {
                 (
@@ -703,7 +738,7 @@ impl Ui {
             }) => {
                 let scene = self.scene.borrow();
                 let nth = crate::selection::list_row_text(self, *list)
-                    .and_then(|text| text(*row))
+                    .and_then(|text| text.text(*row))
                     .map_or(0, |text| {
                         crate::find_text::matches(&text, &folded)
                             .iter()
@@ -761,23 +796,28 @@ impl Ui {
                     };
                     let bounds = scene.layout_bounds(node);
                     let frame = Rect::new(0., 0., bounds.width, bounds.height);
-                    ranges
-                        .into_iter()
-                        .flat_map(|range| {
-                            let color = if current_text.as_ref() == Some(&(node, range.clone())) {
-                                current_color
-                            } else {
-                                matched
-                            };
-                            layout
-                                .selection(range)
-                                .into_iter()
-                                .filter_map(move |r| r.intersection(frame))
-                                .map(move |rect| TextMark { rect, color })
-                        })
-                        .collect::<Vec<_>>()
+                    // Each match one shape, over the lines it runs on.
+                    let mut marks = Vec::new();
+                    let mut ends = Vec::new();
+                    for range in ranges {
+                        let color = if current_text.as_ref() == Some(&(node, range.clone())) {
+                            current_color
+                        } else {
+                            matched
+                        };
+                        marks.extend(
+                            (layout.selection(range).into_iter())
+                                .filter_map(|r| r.intersection(frame))
+                                .map(|rect| TextMark { rect, color }),
+                        );
+                        ends.push(marks.len());
+                    }
+                    (marks, ends)
                 };
-                self.scene.borrow_mut().set_text_marks(node, marks);
+                let (marks, ends) = marks;
+                self.scene
+                    .borrow_mut()
+                    .set_text_mark_shapes(node, marks, ends, radius);
                 now_marked.push(node);
             }
             for node in &now_editors {
@@ -844,6 +884,9 @@ fn status_of(session: &Session) -> FindStatus {
 
 /// After a frame is laid out: what the bar asked for, and the marks again
 /// where text mounted, moved or changed (a list's rows scrolled in).
+/// Inlined: a frame's preparation and one ahead of it both call it, and the
+/// frame's inlined it while it had the one caller.
+#[inline(always)]
 pub(crate) fn sync(ui: &Ui) {
     let Some((asked, marked_at, bar_gone)) = ui.storage.find.borrow_mut().as_mut().map(|s| {
         (

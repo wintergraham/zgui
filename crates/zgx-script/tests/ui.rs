@@ -71,6 +71,36 @@ fn computed_text_formats_as_state_text_does() {
     }
 }
 
+/// A text's string content is a template unless `literal` (given before
+/// or after it), as it is read wherever it lies in the table; text that
+/// is not UTF-8 reads as its replacement characters.
+#[test]
+fn a_text_string_is_a_template_unless_literal() {
+    let mut h = Harness::inline(
+        r#"local n = ui.state("n", 3)
+        return ui.column {
+            ui.text { id = "plain", "no braces here" },
+            ui.text { id = "template", "n is {n}" },
+            ui.text { id = "after", "n is {n}", literal = true },
+            ui.text { literal = true, id = "before", "n is {n}" },
+            ui.text { id = "escaped", "{{n}} is {n}" },
+            ui.text { id = "bytes", "caf\xff {n}" },
+            ui.text { id = "bytes-literal", "caf\xff {n}", literal = true },
+            ui.text { id = "number", 12 },
+            ui.text { id = "none" },
+        }"#,
+    );
+    assert_eq!(h.text("plain"), "no braces here");
+    assert_eq!(h.text("template"), "n is 3");
+    assert_eq!(h.text("after"), "n is {n}");
+    assert_eq!(h.text("before"), "n is {n}");
+    assert_eq!(h.text("escaped"), "{n} is 3");
+    assert_eq!(h.text("bytes"), "caf\u{fffd} 3");
+    assert_eq!(h.text("bytes-literal"), "caf\u{fffd} {n}");
+    assert_eq!(h.text("number"), "12");
+    assert_eq!(h.text("none"), "");
+}
+
 #[test]
 fn components_have_their_own_state_and_mount_hooks() {
     let mut h = Harness::inline(
@@ -201,6 +231,151 @@ fn rich_text_svg_and_canvas_render() {
 }
 
 #[test]
+fn radial_and_conic_brushes_place_their_gradients() {
+    use zgx::{affine::Affine, canvas::Brush};
+    let mut h = Harness::inline(
+        r##"return ui.canvas { id = "canvas", w = 40, h = 40, draw = function(c, w, h)
+            c:rect(0, 0, w, h, ui.radial(20, 10, 8, { "#f00", "#0f0", "#00f" }))
+            c:rect(0, 0, w, h, ui.radial(20, 10, 8, { "#f00", "#00f" }, { ry = 4, transform = { 1, 0, 0, 1, 5, 0 } }))
+            c:rect(0, 0, w, h, ui.conic(20, 10, { "#f00", "#00f" }, { angle = 90 }))
+        end }"##,
+    );
+    assert_eq!(h.host.error().get(), None);
+    let board = h.find("canvas").unwrap();
+    let scene = h.ui.scene.borrow();
+    let id = *scene
+        .children(board)
+        .iter()
+        .find(|id| matches!(scene.kind(**id), zgx::scene::NodeKind::Canvas(_)))
+        .unwrap();
+    let zgx::scene::NodeKind::Canvas(canvas) = scene.kind(id) else {
+        unreachable!()
+    };
+    let brushes: Vec<_> = canvas
+        .commands()
+        .iter()
+        .map(|draw| match draw {
+            zgx::canvas::Draw::Fill { brush, .. } => brush.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let near = |a: Affine, b: Affine| {
+        [
+            a.a - b.a,
+            a.b - b.b,
+            a.c - b.c,
+            a.d - b.d,
+            a.tx - b.tx,
+            a.ty - b.ty,
+        ]
+        .iter()
+        .all(|d| d.abs() < 1e-5)
+    };
+    let Brush::Radial { transform, stops } = &brushes[0] else {
+        panic!("{:?}", brushes[0])
+    };
+    assert!(near(
+        **transform,
+        Affine::scale(8., 8.).then(Affine::translation(20., 10.))
+    ));
+    let offsets: Vec<f32> = stops.iter().map(|s| s.offset).collect();
+    assert_eq!(offsets, [0., 0.5, 1.], "colours spread evenly");
+    let Brush::Radial { transform, .. } = &brushes[1] else {
+        panic!("{:?}", brushes[1])
+    };
+    assert!(
+        near(
+            **transform,
+            Affine::scale(8., 4.).then(Affine::translation(25., 10.))
+        ),
+        "an ellipse, moved by its transform: {transform:?}"
+    );
+    let Brush::Conic { transform, .. } = &brushes[2] else {
+        panic!("{:?}", brushes[2])
+    };
+    assert!(
+        near(
+            **transform,
+            Affine::rotation(std::f32::consts::FRAC_PI_2).then(Affine::translation(20., 10.))
+        ),
+        "turned to start straight down: {transform:?}"
+    );
+    drop(scene);
+    for (script, error) in [
+        (
+            r##"ui.radial(0, 0, 0, { "#f00", "#00f" })"##,
+            "invalid radial gradient",
+        ),
+        (
+            r##"ui.conic(0, 0, { "#f00", "#00f" }, { transform = { 1, 0, 0 } })"##,
+            "six numbers",
+        ),
+        (r##"ui.conic(0, 0, { "#f00" })"##, "invalid conic gradient"),
+    ] {
+        let h = Harness::inline(&format!(
+            r##"return ui.canvas {{ w = 10, h = 10, draw = function(c) c:rect(0, 0, 1, 1, {script}) end }}"##
+        ));
+        let shown = h.host.error().get();
+        assert!(
+            shown
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains(error)),
+            "{script}: {shown:?}"
+        );
+    }
+}
+
+#[test]
+fn a_canvas_texts_transform_maps_it() {
+    use zgx::affine::Affine;
+    let mut h = Harness::inline(
+        r##"return ui.canvas { id = "canvas", w = 40, h = 40, draw = function(c)
+            c:text("upright", 0, 0)
+            c:text("turned", 10, 20, { transform = { 0, 1, -1, 0, 30, 10 } })
+        end }"##,
+    );
+    assert_eq!(h.host.error().get(), None);
+    let board = h.find("canvas").unwrap();
+    let scene = h.ui.scene.borrow();
+    let id = *scene
+        .children(board)
+        .iter()
+        .find(|id| matches!(scene.kind(**id), zgx::scene::NodeKind::Canvas(_)))
+        .unwrap();
+    let zgx::scene::NodeKind::Canvas(canvas) = scene.kind(id) else {
+        unreachable!()
+    };
+    assert_eq!(canvas.text_transform(0), Affine::IDENTITY);
+    assert_eq!(
+        canvas.text_transform(1),
+        Affine {
+            a: 0.,
+            b: 1.,
+            c: -1.,
+            d: 0.,
+            tx: 30.,
+            ty: 10.
+        }
+    );
+    drop(scene);
+    for (matrix, error) in [
+        ("{ 1, 0, 0 }", "six numbers"),
+        ("{ 1, 0, 0, 1, 0 / 0, 0 }", "finite"),
+    ] {
+        let h = Harness::inline(&format!(
+            r##"return ui.canvas {{ w = 10, h = 10, draw = function(c) c:text("a", 0, 0, {{ transform = {matrix} }}) end }}"##
+        ));
+        let shown = h.host.error().get();
+        assert!(
+            shown
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains(error)),
+            "{matrix}: {shown:?}"
+        );
+    }
+}
+
+#[test]
 fn virtual_lists_mount_only_visible_rows() {
     let mut h = Harness::inline(
         r##"return ui.list { id = "list", count = 100000, height = 20, w = 200, h = 200,
@@ -250,6 +425,68 @@ fn script_scrolls_fade_only_where_content_runs_past() {
             .and_then(|item| item.mask().map(|(_, bands)| bands))
     };
     assert_eq!(bands(&mut h), Some([0., 0., 18., 0.]));
+}
+
+#[test]
+fn truncate_means_one_line_only_where_lines_does_not_say() {
+    use zgx::text_layout::TextOverflow;
+    let mut h = Harness::inline(
+        r##"local on = ui.state("on", true)
+        local two = ui.state("two", 2)
+        local text = "The quick brown fox jumps over the lazy dog, and on and on it goes"
+        return ui.column {
+            ui.button { id = "flip", on_click = function()
+                on:set(not on:get())
+                two:set(3)
+            end, "flip" },
+            ui.text { id = "alone", w = 120, truncate = true, text },
+            ui.text { id = "both", w = 120, lines = 2, truncate = true, text },
+            ui.text { id = "both-backwards", w = 120, truncate = true, lines = 2, text },
+            ui.text { id = "lines-only", w = 120, wrap = true, lines = 2, text },
+            ui.text { id = "state-truncate", w = 120, lines = 2, truncate = on, text },
+            ui.text { id = "state-lines", w = 120, truncate = true, lines = two, text },
+            ui.text { id = "function-truncate", w = 120, lines = 2,
+                truncate = function() return on:get() end, text },
+        }"##,
+    );
+    h.ui.prepare_frame();
+    assert_eq!(h.host.error().get(), None);
+    let of = |h: &mut Harness, id: &str| {
+        let mut stack = vec![h.find(id).unwrap()];
+        let scene = h.ui.scene.borrow();
+        while let Some(node) = stack.pop() {
+            if let zgx::scene::NodeKind::Text { .. } = scene.kind(node) {
+                let options = scene.style(node).text_options;
+                return (options.line_clamp.map_or(0, |n| n.get()), options.overflow);
+            }
+            stack.extend(scene.children(node).iter().copied());
+        }
+        panic!("{id} has no text");
+    };
+    let ellipsis = TextOverflow::Ellipsis;
+    assert_eq!(of(&mut h, "both"), (2, ellipsis));
+    assert_eq!(of(&mut h, "both-backwards"), (2, ellipsis));
+    // `truncate` alone is one line, half as tall as two.
+    assert_eq!(of(&mut h, "alone").1, ellipsis);
+    let (one, two) = (h.bounds("alone").height, h.bounds("both").height);
+    assert!(
+        (two - 2. * one).abs() < 1.,
+        "one line {one}, two lines {two}"
+    );
+    assert_eq!(of(&mut h, "lines-only").0, 2);
+    assert_ne!(of(&mut h, "lines-only").1, ellipsis);
+    assert_eq!(of(&mut h, "state-truncate"), (2, ellipsis));
+    assert_eq!(of(&mut h, "state-lines"), (2, ellipsis));
+    assert_eq!(of(&mut h, "function-truncate"), (2, ellipsis));
+
+    h.click("flip");
+    h.frames(2);
+    // Off, the clamp stays and the ellipsis goes; a changed `lines` is kept.
+    assert_eq!(of(&mut h, "state-truncate").0, 2);
+    assert_ne!(of(&mut h, "state-truncate").1, ellipsis);
+    assert_eq!(of(&mut h, "function-truncate").0, 2);
+    assert_ne!(of(&mut h, "function-truncate").1, ellipsis);
+    assert_eq!(of(&mut h, "state-lines"), (3, ellipsis));
 }
 
 #[test]
@@ -316,6 +553,616 @@ fn outlines_take_width_colour_and_offset() {
         (outline.width, outline.color, outline.offset),
         (1., zgx::scene::Color(255, 0, 0, 255), -1.)
     );
+}
+
+/// Rust's last styles, in scripts too: an outline's inner ring (its colour
+/// the background's until given), where edge fades end, a clip in percent
+/// of the node, and the font's own line spacing again.
+#[test]
+fn inner_rings_fade_insets_and_percent_clips_reach_the_scene() {
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.div { id = "ring", w = 20, h = 20, outline = 2, outline_offset = 3,
+                outline_inner = 2, outline_inner_color = "#00ff00" },
+            ui.div { id = "band", w = 20, h = 20, outline = 2, outline_inner = 1 },
+            ui.scroll { id = "s", w = 100, h = 40, fade = { 8, 8 }, fade_insets = { 4, 6 },
+                fade_x = { 2, 2 }, fade_insets_x = { 1, 3 }, ui.div { w = 100, h = 300 } },
+            ui.div { id = "clip", w = 20, h = 20, clip_inset_percent = { 0, 0, 50, 0 } },
+            ui.text { id = "normal", line_height = "normal", font = "Nothing Installed, sans", "normal" },
+        }"##,
+    );
+    h.ui.prepare_frame();
+    let [ring, band, s, clip] = ["ring", "band", "s", "clip"].map(|id| h.find(id).unwrap());
+    let scene = h.ui.scene.borrow();
+    let ring = scene.outline_inner(ring).expect("a ring");
+    assert_eq!(ring, (2., zgx::scene::Color(0, 255, 0, 255)));
+    let (width, _) = scene.outline_inner(band).expect("a band");
+    assert_eq!(width, 1.);
+    let fades = scene.style(s);
+    assert_eq!(
+        (fades.fade_insets, fades.fade_insets_x),
+        ([4., 6.], [1., 3.])
+    );
+    let clip = scene.clip_inset(clip).expect("a clip");
+    assert_eq!(clip.bottom, zgx::layout::Length::Percent(0.5));
+    drop(scene);
+    assert_eq!(h.error(), None);
+}
+
+/// A script's `"normal"` is `line_height`'s alone: another number's errs.
+#[test]
+fn normal_is_line_heights_alone() {
+    let Err(err) = zgx_script::testing::TestApp::try_new(|runtime| {
+        zgx_script::ScriptHost::inline(runtime, "app", r##"return ui.div { opacity = "normal" }"##)
+    }) else {
+        panic!("opacity took \"normal\"");
+    };
+    assert!(err.contains("`opacity` expects a Num"), "{err}");
+    let h = Harness::inline(r##"return ui.text { line_height = "normal", "normal" }"##);
+    assert_eq!(h.error(), None);
+}
+
+/// `drop_shadow` gives a node a drop shadow, the box shadow's form; it
+/// paints as a layer while it has one.
+#[test]
+fn drop_shadows_reach_the_scene() {
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.div { id = "cast", w = 20, h = 20, drop_shadow = { x = 2, y = 4, blur = 3, color = "#ff000080" } },
+            ui.div { id = "plain", w = 20, h = 20 } }"##,
+    );
+    h.ui.prepare_frame();
+    let (cast, plain) = (h.find("cast").unwrap(), h.find("plain").unwrap());
+    let scene = h.ui.scene.borrow();
+    let shadow = scene.drop_shadow(cast).copied().expect("a drop shadow");
+    // Its blur CSS's, the sigma half of it.
+    assert_eq!(
+        (shadow.offset.x, shadow.offset.y, shadow.blur),
+        (2., 4., 1.5)
+    );
+    assert_eq!(shadow.color, zgx::scene::Color(255, 0, 0, 128));
+    assert!(scene.is_layer(cast));
+    assert!(scene.drop_shadow(plain).is_none() && !scene.is_layer(plain));
+}
+
+/// `slice` draws an image in nine pieces: `{ top, right, bottom, left }`
+/// into its pixels, as many points in from the box.
+#[test]
+fn image_slices_reach_the_scene() {
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.div { id = "sides", w = 20, h = 20, slice = { 1, 2, 3, 4 } },
+            ui.div { id = "even", w = 20, h = 20, slice = { 6, 6, 6, 6 } },
+            ui.div { id = "whole", w = 20, h = 20 } }"##,
+    );
+    h.ui.prepare_frame();
+    let ids = ["sides", "even", "whole"].map(|id| h.find(id).unwrap());
+    let scene = h.ui.scene.borrow();
+    let sides = scene.image_slice(ids[0]).expect("sliced");
+    assert_eq!(sides.slice, [1., 2., 3., 4.]);
+    assert_eq!(sides.widths, [1., 2., 3., 4.]);
+    assert_eq!(scene.image_slice(ids[1]).unwrap().slice, [6.; 4]);
+    assert!(scene.image_slice(ids[2]).is_none());
+}
+
+/// `image_rendering = "pixelated"` reaches the scene; unsaid, smooth.
+#[test]
+fn image_rendering_reaches_the_scene() {
+    use zgx::image::ImageRendering;
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.div { id = "pixelated", w = 20, h = 20, image_rendering = "pixelated" },
+            ui.div { id = "smooth", w = 20, h = 20 } }"##,
+    );
+    h.ui.prepare_frame();
+    let (pixelated, smooth) = (h.find("pixelated").unwrap(), h.find("smooth").unwrap());
+    let scene = h.ui.scene.borrow();
+    assert_eq!(scene.image_rendering(pixelated), ImageRendering::Pixelated);
+    assert_eq!(scene.image_rendering(smooth), ImageRendering::Auto);
+}
+
+/// So on a `ui.image`: the node drawing its picture samples it nearest,
+/// whatever wraps it (a `fallback`'s switch).
+#[test]
+fn a_pixelated_image_draws_its_picture_pixelated() {
+    use zgx::image::ImageRendering;
+    use zgx::scene::NodeKind;
+    let mut h = Harness::inline(
+        r##"local bits = ui.bitmap(2, 2, function(x, y) return (x + y) % 2 end)
+        return ui.column {
+            ui.image { id = "plain", src = bits, w = 20, h = 20, image_rendering = "pixelated" },
+            ui.image { id = "falls", src = bits, w = 20, h = 20, image_rendering = "pixelated",
+                fallback = ui.text { "-" } } }"##,
+    );
+    h.ui.prepare_frame();
+    for id in ["plain", "falls"] {
+        let top = h.find(id).unwrap();
+        let scene = h.ui.scene.borrow();
+        let mut stack = vec![top];
+        let mut drawn = None;
+        while let Some(n) = stack.pop() {
+            match scene.kind(n) {
+                NodeKind::Image(_) => drawn = Some(n),
+                _ => stack.extend(scene.children(n).iter().copied()),
+            }
+        }
+        let drawn = drawn.expect("its picture's node");
+        assert_eq!(
+            scene.image_rendering(drawn),
+            ImageRendering::Pixelated,
+            "{id}"
+        );
+    }
+}
+
+/// `paging = true` on a scroll view: a wheel goes for the next page, on a spring,
+/// rather than moving it by the wheel's distance at once.
+#[test]
+fn a_scroll_view_takes_paging() {
+    let scrolled = |paging: &str| {
+        let mut h = Harness::inline(&format!(
+            r##"return ui.scroll_x {{ id = "pager", w = 100, h = 50, {paging}
+                ui.div {{ w = 500, h = 50 }} }}"##
+        ));
+        h.ui.prepare_frame();
+        h.ui.dispatch(zgx::input::InputEvent::Scroll {
+            x: 10.,
+            y: 10.,
+            delta_x: 30.,
+            delta_y: 0.,
+        });
+        h.ui.prepare_frame();
+        let pager = h.find("pager").unwrap();
+        let (offset, ..) = h.ui.scroll_report(pager).unwrap();
+        (offset, h.ui.next_interaction_deadline().is_some())
+    };
+    assert_eq!(scrolled(""), (30., false));
+    assert_eq!(scrolled("paging = true,"), (0., true));
+    assert_eq!(scrolled("paging = false,"), (30., false));
+}
+
+/// `corner_curve = "continuous"` is `CornerCurve::Continuous`; unset, it is
+/// circular.
+#[test]
+fn a_box_takes_its_corner_curve() {
+    use zgx::decoration::CornerCurve;
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.div { id = "continuous", w = 20, h = 20, rounded = 6, bg = "#000", corner_curve = "continuous" },
+            ui.div { id = "circular", w = 20, h = 20, rounded = 6, bg = "#000", corner_curve = "circular" },
+            ui.div { id = "plain", w = 20, h = 20, rounded = 6, bg = "#000" } }"##,
+    );
+    h.ui.prepare_frame();
+    let ids = ["continuous", "circular", "plain"].map(|id| h.find(id).unwrap());
+    let scene = h.ui.scene.borrow();
+    let curves = ids.map(|id| scene.corner_curve(id));
+    assert_eq!(
+        curves,
+        [
+            CornerCurve::Continuous,
+            CornerCurve::Circular,
+            CornerCurve::Circular
+        ]
+    );
+}
+
+/// `bg_clip` and `bg_origin` name CSS's boxes; a content box carries the
+/// padding it lies inside.
+#[test]
+fn a_box_takes_its_background_boxes() {
+    use zgx::decoration::{Background, BackgroundBox};
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.div { id = "padding", w = 40, h = 40, border = 4, bg = "#f00", bg_clip = "padding-box" },
+            ui.div { id = "content", w = 40, h = 40, p = 6, gradient = { "#f00", "#00f" },
+                bg_clip = "content-box", bg_origin = "border-box" },
+            ui.div { id = "plain", w = 40, h = 40, rounded = 4, bg = "#f00" } }"##,
+    );
+    h.ui.prepare_frame();
+    let ids = ["padding", "content", "plain"].map(|id| h.find(id).unwrap());
+    let scene = h.ui.scene.borrow();
+    let laid = ids.map(|id| match scene.kind(id) {
+        zgx::scene::NodeKind::Quad(q) | zgx::scene::NodeKind::Panel { quad: q, .. } => {
+            q.decoration.as_ref().and_then(|d| match &d.background {
+                Some(Background::Layers(layers)) => Some(layers.clone()),
+                _ => None,
+            })
+        }
+        other => panic!("{other:?}"),
+    });
+    // Its colour alone, cut inside the border.
+    let padding = laid[0].as_ref().expect("the colour laid as CSS's");
+    assert!(padding.layers.is_empty());
+    assert_eq!(padding.clip, BackgroundBox::Padding);
+    // A gradient laid over the border box, cut to the content box: the
+    // padding it lies inside carried.
+    let content = laid[1].as_ref().expect("the gradient laid as CSS's");
+    assert_eq!(
+        (
+            content.layers[0].clip,
+            content.layers[0].origin,
+            content.clip
+        ),
+        (
+            BackgroundBox::Content,
+            BackgroundBox::Border,
+            BackgroundBox::Content
+        )
+    );
+    assert_eq!(content.padding, zgx::scene::Insets::all(6.));
+    assert!(laid[2].is_none(), "unset: CSS's defaults, a plain fill");
+}
+
+/// `bg_size`, `bg_position`, `bg_repeat` and `bg_attachment` read CSS's
+/// syntax and lay a gradient's tiles; a value CSS wouldn't take leaves
+/// CSS's default.
+#[test]
+fn a_box_lays_its_background_tiles() {
+    use zgx::decoration::{
+        Background, BackgroundAttachment, BackgroundPosition, BackgroundRepeat, BackgroundSize,
+        LayerLength, Repeat,
+    };
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.div { id = "tiled", w = 40, h = 40, gradient = { "#f00", "#00f" },
+                bg_size = "10px 50%", bg_position = "right 4px bottom", bg_repeat = "space",
+                bg_attachment = "fixed" },
+            ui.div { id = "odd", w = 40, h = 40, gradient = { "#f00", "#00f" },
+                bg_size = "10px", bg_position = "sideways", bg_repeat = "tile",
+                bg_attachment = "pinned" } }"##,
+    );
+    h.ui.prepare_frame();
+    let ids = ["tiled", "odd"].map(|id| h.find(id).unwrap());
+    let scene = h.ui.scene.borrow();
+    let layer = |id| match scene.kind(id) {
+        zgx::scene::NodeKind::Quad(q) | zgx::scene::NodeKind::Panel { quad: q, .. } => {
+            match &q.decoration.as_ref().unwrap().background {
+                Some(Background::Layers(layers)) => layers.layers[0].clone(),
+                other => panic!("{other:?}"),
+            }
+        }
+        other => panic!("{other:?}"),
+    };
+    let tiled = layer(ids[0]);
+    assert_eq!(
+        tiled.size,
+        BackgroundSize::Sized(LayerLength::Points(10.), LayerLength::Fraction(0.5))
+    );
+    assert_eq!(
+        Some(tiled.position),
+        BackgroundPosition::parse("right 4px bottom")
+    );
+    assert_eq!(
+        tiled.repeat,
+        BackgroundRepeat {
+            x: Repeat::Space,
+            y: Repeat::Space
+        }
+    );
+    assert_eq!(tiled.attachment, BackgroundAttachment::Fixed);
+    let odd = layer(ids[1]);
+    assert_eq!(
+        odd.size,
+        BackgroundSize::Sized(LayerLength::Points(10.), LayerLength::Auto)
+    );
+    assert_eq!(odd.position, BackgroundPosition::default());
+    assert_eq!(odd.repeat, BackgroundRepeat::default());
+    assert_eq!(odd.attachment, BackgroundAttachment::Scroll);
+}
+
+/// `bg_layers` lowers a list of tables onto the box's layers, the first on
+/// top, each with CSS's properties in CSS's syntax; a layer whose image
+/// hasn't loaded is left out.
+#[test]
+fn a_box_lays_its_background_layers() {
+    use zgx::decoration::{Background, BackgroundBox, BackgroundRepeat, LayerPaint};
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.div { id = "layered", w = 40, h = 40, bg = "#0f0", bg_repeat = "no-repeat",
+                bg_layers = {
+                    { gradient = { "#f00", "#f00" }, bg_size = "10px 10px", bg_position = "center" },
+                    { bg_image = "missing.png" },
+                    { gradient = { angle = 90, stops = { "#00f", "#fff" } }, bg_clip = "padding-box",
+                        bg_repeat = "repeat-x" },
+                } } }"##,
+    );
+    h.ui.prepare_frame();
+    let id = h.find("layered").unwrap();
+    let scene = h.ui.scene.borrow();
+    let laid = match scene.kind(id) {
+        zgx::scene::NodeKind::Quad(q) | zgx::scene::NodeKind::Panel { quad: q, .. } => {
+            match &q.decoration.as_ref().unwrap().background {
+                Some(Background::Layers(layers)) => layers.clone(),
+                other => panic!("{other:?}"),
+            }
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(laid.layers.len(), 2, "the unloaded image left out");
+    assert!(matches!(laid.layers[0].paint, LayerPaint::Linear { .. }));
+    assert_eq!(
+        laid.layers[0].repeat,
+        BackgroundRepeat::parse("no-repeat").unwrap(),
+        "the box's own"
+    );
+    assert_eq!(
+        laid.layers[1].repeat,
+        BackgroundRepeat::parse("repeat-x").unwrap()
+    );
+    assert_eq!(laid.clip, BackgroundBox::Padding, "the last one's clip");
+}
+
+/// `border_image` draws a box's border from a gradient (or an image) cut
+/// as `border_image_slice`, `_width` and `_repeat` say; a path not loaded
+/// leaves the border as it is.
+#[test]
+fn a_box_draws_its_border_image() {
+    use zgx::decoration::{
+        Background, BorderImageRepeat, BorderImageSlice, BorderImageWidth, LayerPaint,
+    };
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.div { id = "framed", w = 40, h = 40, border = 8,
+                border_image = { angle = 90, stops = { "#f00", "#00f" } },
+                border_image_slice = "25% fill", border_image_width = "1 12px",
+                border_image_repeat = "round space" },
+            ui.div { id = "missing", w = 40, h = 40, border = 8, border_color = "#000",
+                border_image = "missing.png" } }"##,
+    );
+    h.ui.prepare_frame();
+    let (framed, missing) = (h.find("framed").unwrap(), h.find("missing").unwrap());
+    let scene = h.ui.scene.borrow();
+    let decoration = |id| match scene.kind(id) {
+        zgx::scene::NodeKind::Quad(q) | zgx::scene::NodeKind::Panel { quad: q, .. } => {
+            q.decoration.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    let laid = match &decoration(framed).unwrap().background {
+        Some(Background::Layers(layers)) => layers.clone(),
+        other => panic!("{other:?}"),
+    };
+    let image = laid.border_image.as_ref().expect("its border image");
+    assert!(matches!(image.paint, LayerPaint::Linear { .. }));
+    assert_eq!(image.slice, BorderImageSlice::parse("25% fill").unwrap());
+    assert_eq!(image.width, BorderImageWidth::parse("1 12px").unwrap());
+    assert_eq!(
+        image.repeat,
+        BorderImageRepeat::parse("round space").unwrap()
+    );
+    assert!(laid.layers.is_empty(), "no background of its own");
+    let plain = decoration(missing).map(|d| d.background.clone());
+    assert!(
+        !matches!(plain, Some(Some(Background::Layers(_)))),
+        "an image not loaded leaves its border: {plain:?}"
+    );
+}
+
+/// `border_style = "dotted"` dots the border and `"dashed"` dashes it, as
+/// CSS's; `outline_style` and `outline_dash` break the outline.
+#[test]
+fn borders_and_outlines_take_their_styles() {
+    use zgx::decoration::BorderStyle;
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.div { id = "dotted", w = 20, h = 20, border = 2, border_style = "dotted",
+                outline = 1, outline_style = "dotted" },
+            ui.div { id = "dashed", w = 20, h = 20, outline = 1, outline_dash = { 6, 3 } },
+            ui.div { id = "solid", w = 20, h = 20, outline = 1 },
+            ui.div { id = "css", w = 20, h = 20, border = 2, border_style = "dashed",
+                outline = 1, outline_style = "dashed" } }"##,
+    );
+    h.ui.prepare_frame();
+    let ids = ["dotted", "dashed", "solid", "css"].map(|id| h.find(id).unwrap());
+    let scene = h.ui.scene.borrow();
+    let border = |id| match scene.kind(id) {
+        zgx::scene::NodeKind::Quad(q) | zgx::scene::NodeKind::Panel { quad: q, .. } => {
+            q.decoration.as_ref().map(|d| d.border_style)
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(border(ids[0]), Some(BorderStyle::DOTTED));
+    assert_eq!(border(ids[3]), Some(BorderStyle::CssDashed));
+    assert_eq!(scene.outline_style(ids[3]), BorderStyle::CssDashed);
+    assert_eq!(scene.outline_style(ids[0]), BorderStyle::DOTTED);
+    assert_eq!(
+        scene.outline_style(ids[1]),
+        BorderStyle::Dashed {
+            length: 6.,
+            gap: 3.
+        }
+    );
+    assert_eq!(scene.outline_style(ids[2]), BorderStyle::Solid);
+}
+
+/// CSS's other border styles reach the scene by their names, the border's
+/// and the outline's alike.
+#[test]
+fn borders_and_outlines_take_css_relief_styles() {
+    use zgx::decoration::BorderStyle;
+    let styles = [
+        ("double", BorderStyle::Double),
+        ("groove", BorderStyle::Groove),
+        ("ridge", BorderStyle::Ridge),
+        ("inset", BorderStyle::Inset),
+        ("outset", BorderStyle::Outset),
+    ];
+    let divs: Vec<String> = styles
+        .iter()
+        .map(|(name, _)| {
+            format!(
+                r#"ui.div {{ id = "{name}", w = 20, h = 20, border = 4, border_style = "{name}",
+                    outline = 3, outline_style = "{name}" }}"#
+            )
+        })
+        .collect();
+    let mut h = Harness::inline(&format!("return ui.column {{ {} }}", divs.join(", ")));
+    h.ui.prepare_frame();
+    let ids = styles.map(|(name, _)| h.find(name).unwrap());
+    let scene = h.ui.scene.borrow();
+    for ((name, style), id) in styles.into_iter().zip(ids) {
+        let border = match scene.kind(id) {
+            zgx::scene::NodeKind::Quad(q) | zgx::scene::NodeKind::Panel { quad: q, .. } => {
+                q.decoration.as_ref().map(|d| d.border_style)
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(border, Some(style), "{name}");
+        assert_eq!(scene.outline_style(id), style, "{name}");
+    }
+}
+
+/// `filter` takes CSS's `filter`, its functions in order: colour steps the
+/// layer shader takes, `blur()` the content blur, `drop-shadow()` the drop
+/// shadow (its blur Chrome's deviation), and brightness alone the colour
+/// effect, with no layer. Following a state, it changes with it.
+#[test]
+fn filter_takes_css_filters() {
+    let mut h = Harness::inline(
+        r##"local f = ui.state("f", "brightness(0.5)")
+        return ui.column {
+            ui.div { id = "chain", w = 40, h = 20, bg = "#fff", filter = "sepia(1) hue-rotate(90deg)" },
+            ui.div { id = "shadow", w = 40, h = 20, bg = "#fff",
+                filter = "blur(2px) drop-shadow(1px 2px 3px #000)" },
+            ui.div { id = "followed", w = 40, h = 20, bg = "#fff", filter = f },
+            ui.button { id = "swap", on_click = function() f:set("grayscale(1)") end } }"##,
+    );
+    h.ui.prepare_frame();
+    let ids = ["chain", "shadow", "followed"].map(|id| h.find(id).unwrap());
+    {
+        let scene = h.ui.scene.borrow();
+        let chain = scene.layer_shader(ids[0]).expect("its steps");
+        assert_eq!(chain.uniforms.params[0], [7., 1., 5., 90.]);
+        assert_eq!(scene.filter_blur(ids[1]), 2.);
+        let shadow = scene.drop_shadow(ids[1]).expect("a drop shadow");
+        assert_eq!(
+            (shadow.offset.x, shadow.offset.y, shadow.blur),
+            (1., 2., 3.)
+        );
+        assert_eq!(scene.effects(ids[2]).brightness, 0.5);
+        assert!(scene.layer_shader(ids[2]).is_none());
+    }
+    h.click("swap");
+    h.ui.prepare_frame();
+    let scene = h.ui.scene.borrow();
+    assert_eq!(scene.effects(ids[2]).brightness, 1.);
+    let gray = scene.layer_shader(ids[2]).expect("a grayscale step");
+    assert_eq!(gray.uniforms.params[0], [3., 1., 0., 0.]);
+}
+
+/// `clip_path` takes CSS's `clip-path`: the box shows through a mask of
+/// its shape, made at the flush for its size; one zgx can't read is none.
+/// Following a state, it changes with it.
+#[test]
+fn clip_path_takes_css_clip_paths() {
+    let mut h = Harness::inline(
+        r##"local c = ui.state("c", "circle(50%)")
+        return ui.column {
+            ui.div { id = "padded", w = 80, h = 40, border = 4, bg = "#fff", clip_path = "padding-box" },
+            ui.div { id = "followed", w = 40, h = 40, bg = "#fff", clip_path = c },
+            ui.div { id = "unread", w = 40, h = 40, bg = "#fff", clip_path = "url(#c)" },
+            ui.button { id = "swap", on_click = function() c:set("inset(10px)") end } }"##,
+    );
+    h.ui.prepare_frame();
+    h.ui.scene.borrow_mut().flush();
+    let ids = ["padded", "followed", "unread"].map(|id| h.find(id).unwrap());
+    {
+        let scene = h.ui.scene.borrow();
+        let padded = scene.mask(ids[0]).expect("a padding box's mask");
+        assert_eq!((padded.offset, padded.size), ((4., 4.), (72., 32.)));
+        assert_eq!(scene.mask(ids[1]).expect("a circle's").size, (40., 40.));
+        assert!(scene.mask(ids[2]).is_none());
+    }
+    h.click("swap");
+    h.ui.prepare_frame();
+    h.ui.scene.borrow_mut().flush();
+    let scene = h.ui.scene.borrow();
+    let inset = scene.mask(ids[1]).expect("an inset's");
+    assert_eq!((inset.offset, inset.size), ((10., 10.), (20., 20.)));
+}
+
+/// `isolation` takes CSS's `isolation`: "isolate" isolates the box (as
+/// `layer = true`), "auto" doesn't, other text leaves it. Following a
+/// state, it changes with it.
+#[test]
+fn isolation_takes_css_isolation() {
+    let mut h = Harness::inline(
+        r##"local i = ui.state("i", "isolate")
+        return ui.column {
+            ui.div { id = "isolated", w = 40, h = 40, isolation = "isolate" },
+            ui.div { id = "auto", w = 40, h = 40, isolation = "auto" },
+            ui.div { id = "unread", w = 40, h = 40, isolation = "group" },
+            ui.div { id = "followed", w = 40, h = 40, isolation = i },
+            ui.button { id = "swap", on_click = function() i:set("auto") end } }"##,
+    );
+    h.ui.prepare_frame();
+    h.ui.scene.borrow_mut().flush();
+    let ids = ["isolated", "auto", "unread", "followed"].map(|id| h.find(id).unwrap());
+    {
+        let scene = h.ui.scene.borrow();
+        let isolated = ids.map(|id| scene.is_isolated(id));
+        assert_eq!(isolated, [true, false, false, true]);
+    }
+    h.click("swap");
+    h.ui.prepare_frame();
+    h.ui.scene.borrow_mut().flush();
+    assert!(!h.ui.scene.borrow().is_isolated(ids[3]));
+}
+
+/// `text_gradient` and `text_radial` fill text with a gradient; text
+/// without one is no layer.
+#[test]
+fn gradient_text_reaches_the_scene() {
+    use zgx::decoration::Gradient;
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.text { id = "linear", text_gradient = { angle = 90, stops = { "#f00f", "#00ff" } },
+                "Linear" },
+            ui.text { id = "radial", text_radial = { "#f00f", "#00ff" }, "Radial" },
+            ui.text { id = "plain", "Plain" } }"##,
+    );
+    h.ui.prepare_frame();
+    // (A decorated text's box hands its gradient to its text at the flush.)
+    h.ui.scene.borrow_mut().flush();
+    let boxes = ["linear", "radial", "plain"].map(|id| h.find(id).unwrap());
+    let scene = h.ui.scene.borrow();
+    // On the text inside: `id` names `ui.text`'s box.
+    let ids = boxes.map(|node| scene.children(node).first().copied().unwrap_or(node));
+    assert!(matches!(
+        scene.text_gradient(ids[0]),
+        Some(Gradient::Linear { .. })
+    ));
+    assert!(matches!(
+        scene.text_gradient(ids[1]),
+        Some(Gradient::Radial { .. })
+    ));
+    assert!(scene.text_gradient(ids[2]).is_none());
+    assert!(scene.is_layer(ids[0]) && !scene.is_layer(ids[2]));
+}
+
+/// `mask_gradient` and `mask_radial` reach the scene as gradient masks.
+#[test]
+fn gradient_masks_reach_the_scene() {
+    use zgx::decoration::Gradient;
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.div { id = "linear", w = 20, h = 20,
+                mask_gradient = { angle = 180, stops = { "#000f", "#0000" } } },
+            ui.div { id = "radial", w = 20, h = 20, mask_radial = { "#000f", "#0000" } },
+            ui.div { id = "none", w = 20, h = 20 } }"##,
+    );
+    h.ui.prepare_frame();
+    let ids = ["linear", "radial", "none"].map(|id| h.find(id).unwrap());
+    let scene = h.ui.scene.borrow();
+    assert!(matches!(
+        scene.mask_gradient(ids[0]),
+        Some(Gradient::Linear { .. })
+    ));
+    assert!(matches!(
+        scene.mask_gradient(ids[1]),
+        Some(Gradient::Radial { .. })
+    ));
+    assert!(scene.mask_gradient(ids[2]).is_none());
 }
 
 #[test]
@@ -482,6 +1329,55 @@ fn a_button_that_squishes_is_clicked_at_its_edge() {
 }
 
 #[test]
+fn a_press_inside_what_keeps_focus_leaves_it_where_it_is() {
+    let mut h = Harness::inline(
+        r##"local n = ui.state("n", 0)
+        return ui.column {
+            ui.input { id = "field", w = 120, value = ui.state("v", "hello") },
+            ui.column { id = "list", focus_on_press = false, w = 120, gap = 4,
+                ui.button { id = "row", w = 120, h = 20, on_click = function() n:set(n:peek() + 1) end, "row" },
+                ui.div { id = "blank", w = 120, h = 20 },
+            },
+            ui.text { id = "count", function() return tostring(n:get()) end },
+            ui.button { id = "elsewhere", w = 120, h = 20, "elsewhere" },
+            -- A press layer under a row the pointer passes through.
+            ui.div { relative = true, w = 120, h = 20,
+                ui.div { absolute = true, left = 0, right = 0, top = 0, bottom = 0,
+                    focus_on_press = false, on_press = function() end },
+                ui.row { id = "over", pointer_events = "none", w = 120, h = 20 },
+            },
+        }"##,
+    );
+    h.frames(2);
+    h.click("field");
+    assert_eq!(h.ui.input.focused(), h.find("field"));
+    // A row in the list: its click comes, the field keeps the keys.
+    h.click("row");
+    h.frames(1);
+    assert_eq!(h.text("count"), "1", "the row's click came");
+    assert_eq!(
+        h.ui.input.focused(),
+        h.find("field"),
+        "the field kept the keys"
+    );
+    // Its blank room: the same.
+    h.click("blank");
+    assert_eq!(h.ui.input.focused(), h.find("field"));
+    // A press layer under a row the pointer passes through: the press is
+    // the layer's, and focus stays.
+    h.click("field");
+    h.click("over");
+    assert_eq!(
+        h.ui.input.focused(),
+        h.find("field"),
+        "the layer under kept it"
+    );
+    // Outside it, a press moves focus as ever.
+    h.click("elsewhere");
+    assert_eq!(h.ui.input.focused(), h.find("elsewhere"));
+}
+
+#[test]
 fn focus_styles_show_for_the_keyboard_not_a_click() {
     use zgx::input::{InputEvent, Key, Modifiers};
     let mut h = Harness::inline(
@@ -559,6 +1455,30 @@ fn a_hover_style_underlines_the_label_it_reaches() {
     assert_eq!(underline(&mut h), None);
 }
 
+/// A script's `font_features` can name any four bytes: those an inline box
+/// is said in make no box on its text.
+#[test]
+fn a_script_font_feature_makes_no_inline_box() {
+    let mut h = Harness::inline(
+        r##"return ui.rich { id = "p", font_features = "_ibw=1 _ibh=1 liga=0",
+            ui.span { "text", padding = { 6, 0 } } }"##,
+    );
+    h.frames(2);
+    let p = h.find("p").unwrap();
+    let scene = h.ui.scene.borrow();
+    let paragraph = scene.children(p)[0];
+    let zgx::scene::NodeKind::RichText { text } = scene.kind(paragraph) else {
+        panic!("a paragraph")
+    };
+    assert!(!text.has_inline_boxes());
+    assert!(text.inline_boxes().is_empty());
+    let features = text.runs()[0].font.features.settings();
+    assert!(
+        features.contains(&(*b"liga", 0)),
+        "the rest kept: {features:?}"
+    );
+}
+
 #[test]
 fn a_span_icon_sits_in_the_line_before_its_text() {
     use zgx::scene::NodeKind;
@@ -618,6 +1538,147 @@ fn a_span_icon_sits_in_the_line_before_its_text() {
 }
 
 #[test]
+fn a_span_icon_sits_on_its_well_behind_it_and_the_wash_spans_the_chip() {
+    use zgx::scene::{Color, NodeKind};
+    let svg = r#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><rect width='12' height='12'/></svg>"#;
+    let measure = |extra: &str| {
+        let mut h = Harness::inline(&format!(
+            r##"return ui.column {{ w = 300, ui.rich {{ id = "p",
+                ui.span {{ "notes.rs", literal = true, bg = "#ff0000", padding = {{ 2, 2 }}, radius = 5{extra} }} }} }}"##
+        ));
+        h.frames(2);
+        let p = h.find("p").unwrap();
+        let scene = h.ui.scene.borrow();
+        let origin = scene.bounds(p);
+        let (mut well, mut glyph, mut width, mut runs) = (None, None, 0., Vec::new());
+        let mut stack = vec![p];
+        while let Some(n) = stack.pop() {
+            match scene.kind(n) {
+                NodeKind::Panel { quad: q, .. } => {
+                    let b = scene.bounds(n);
+                    well = Some((b.x - origin.x, b.width, b.height, q.fill, q.radius));
+                    // The icon its child: drawn over it.
+                    let inside = scene.children(n);
+                    assert_eq!(inside.len(), 1, "the icon in the well");
+                    let g = scene.bounds(inside[0]);
+                    glyph = Some((g.x - b.x, g.y - b.y, g.width));
+                }
+                NodeKind::Svg(_) => {
+                    // (One outside a well: the icon alone.)
+                    glyph = glyph.or(Some((-1., -1., scene.bounds(n).width)));
+                }
+                NodeKind::RichText { text } => {
+                    width = scene.bounds(n).width;
+                    runs = text
+                        .runs()
+                        .iter()
+                        .map(|r| (r.background, r.radius))
+                        .collect();
+                }
+                _ => {}
+            }
+            stack.extend(scene.children(n).iter().copied());
+        }
+        (well, glyph, width, runs)
+    };
+    let icon = format!("icon = {{ code = \"{svg}\", size = 12, gap = 3");
+    let (no_well, alone, plain, _) = measure(&format!(", {icon} }}"));
+    assert!(no_well.is_none(), "no bg: no well, as before");
+    assert_eq!(alone.map(|g| g.0), Some(-1.), "the icon alone");
+    let (well, glyph, chip, runs) = measure(&format!(
+        ", {icon}, bg = \"#00ff00\", radius = 4, pad = 2 }}"
+    ));
+    let (x, w, h, fill, radius) = well.expect("the well drawn");
+    assert_eq!(
+        (x.round(), w, h),
+        (2., 16., 16.),
+        "at the padding, the icon and its room round it"
+    );
+    assert_eq!(fill, Color(0, 255, 0, 255));
+    assert_eq!(radius, 4.);
+    assert_eq!(
+        glyph,
+        Some((2., 2., 12.)),
+        "the icon `pad` in from the well's corner"
+    );
+    assert!(
+        (chip - plain - 4.).abs() < 0.5,
+        "the line keeps room for the well (2 × pad): {plain} → {chip}"
+    );
+    // The span's wash on every run of the chip (the well's room, the
+    // text, the padding after): joined, one wash under the well and text.
+    assert!(!runs.is_empty());
+    assert!(
+        runs.iter()
+            .all(|(bg, r)| *bg == Some(Color(255, 0, 0, 255)) && *r == 5.),
+        "{runs:?}"
+    );
+}
+
+#[test]
+fn a_span_takes_other_room_before_and_after_its_text() {
+    use zgx::scene::NodeKind;
+    let svg = r#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><rect width='12' height='12'/></svg>"#;
+    let measure = |extra: &str| {
+        let mut h = Harness::inline(&format!(
+            r##"return ui.column {{ w = 300, ui.rich {{ id = "p",
+                ui.span {{ "notes.rs", literal = true, bg = "#ff0000"{extra} }} }} }}"##
+        ));
+        h.frames(2);
+        let p = h.find("p").unwrap();
+        let scene = h.ui.scene.borrow();
+        let (mut well_x, mut width, mut washed) = (None, 0., true);
+        let mut stack = vec![p];
+        while let Some(n) = stack.pop() {
+            match scene.kind(n) {
+                NodeKind::Panel { .. } => well_x = Some(scene.bounds(n).x - scene.bounds(p).x),
+                NodeKind::RichText { text } => {
+                    width = scene.bounds(n).width;
+                    washed = text.runs().iter().all(|r| r.background.is_some());
+                }
+                _ => {}
+            }
+            stack.extend(scene.children(n).iter().copied());
+        }
+        (well_x, width, washed)
+    };
+    let (_, plain, _) = measure("");
+    // `{ start, end, y }` with an icon on a well: the well `start` in, the
+    // line its room, then the text, then `end`.
+    let (well_x, chip, washed) = measure(&format!(
+        ", padding = {{ 1, 7, 2 }}, icon = {{ code = \"{svg}\", size = 12, gap = 2, bg = \"#00ff00\", pad = 2 }}"
+    ));
+    assert_eq!(
+        well_x.map(f32::round),
+        Some(1.),
+        "a point in from the start"
+    );
+    assert!(
+        (chip - plain - (1. + 16. + 2. + 7.)).abs() < 0.5,
+        "1 + well 16 + 2 + text + 7: {plain} → {chip}"
+    );
+    assert!(washed, "one wash across every run");
+    // No icon: the room before and after, apart.
+    let (_, apart, washed) = measure(", padding = { 3, 9, 0 }");
+    assert!(
+        (apart - plain - 12.).abs() < 0.5,
+        "3 + text + 9: {plain} → {apart}"
+    );
+    assert!(washed);
+    // The old forms as they were: `{ x, y }` and `x`, the same both sides.
+    let (_, both, _) = measure(", padding = { 4, 2 }");
+    assert!(
+        (both - plain - 8.).abs() < 0.5,
+        "4 + text + 4: {plain} → {both}"
+    );
+    let (_, one, _) = measure(", padding = 5");
+    assert!(
+        (one - plain - 10.).abs() < 0.5,
+        "5 + text + 5: {plain} → {one}"
+    );
+}
+
+#[test]
 fn a_padded_span_wraps_its_icon_and_text() {
     use zgx::scene::NodeKind;
     let svg = r#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><rect width='12' height='12'/></svg>"#;
@@ -650,6 +1711,138 @@ fn a_padded_span_wraps_its_icon_and_text() {
         (chip - plain - 24.).abs() < 0.5,
         "4 + 12 + 4 + text + 4: {plain} → {chip}"
     );
+}
+
+#[test]
+fn a_span_says_how_its_underline_is_drawn() {
+    use zgx::{
+        rich_text::LineStyle,
+        scene::{Color, NodeKind},
+    };
+    let mut h = Harness::inline(
+        r##"ui.theme.tokens { app = { squiggle = "#ff0010" } }
+        return ui.rich { id = "p", w = 300,
+            ui.span { "typo", literal = true, underline_style = "wavy",
+                underline_color = "$app.squiggle", underline_thickness = 2 },
+            ui.span { " note", literal = true, underline_style = "dotted" },
+            ui.span { " plain", literal = true, underline = true } }"##,
+    );
+    h.frames(2);
+    let p = h.find("p").unwrap();
+    let scene = h.ui.scene.borrow();
+    let mut stack = vec![p];
+    let text = loop {
+        let n = stack.pop().expect("a paragraph");
+        if let NodeKind::RichText { text } = scene.kind(n) {
+            break text.clone();
+        }
+        stack.extend(scene.children(n).iter().copied());
+    };
+    let line = |k: usize| text.runs()[k].underline.expect("underlined");
+    assert_eq!(line(0).line_style(), LineStyle::Wavy);
+    assert_eq!(line(0).thickness(), 2.);
+    assert_eq!(
+        line(0).color,
+        Some(Color(255, 0, 16, 255)),
+        "a token resolved"
+    );
+    assert_eq!(
+        line(1).line_style(),
+        LineStyle::Dotted,
+        "any of them underlines"
+    );
+    assert_eq!(line(2).line_style(), LineStyle::Solid);
+}
+
+#[test]
+fn a_text_area_underlines_its_ranges_in_view_and_follows_them() {
+    use zgx::scene::NodeKind;
+    let mut h = Harness::inline(
+        r##"local marks = ui.state("marks", { { 7, 11, "#ff0010" } })
+        return ui.column {
+            ui.button { id = "clear", on_click = function() marks:set({}) end, "Clear" },
+            ui.button { id = "two", "Two", on_click = function()
+                marks:set({ { from = 1, to = 5, color = "#ff0010", style = "dotted" }, { 7, 11 } })
+            end },
+            ui.textarea { id = "code", value = ui.state("text", "hello world"),
+                w = 300, h = 100, underlines = marks },
+        }"##,
+    );
+    h.frames(2);
+    let canvases = |h: &mut Harness| {
+        let node = h.find("code").unwrap();
+        let scene = h.ui.scene.borrow();
+        let mut stack = vec![node];
+        let mut found = 0;
+        while let Some(n) = stack.pop() {
+            found += usize::from(matches!(scene.kind(n), NodeKind::Canvas(_)));
+            stack.extend(scene.children(n).iter().copied());
+        }
+        found
+    };
+    assert_eq!(canvases(&mut h), 1, "a range, a row");
+    h.click("two");
+    h.frames(2);
+    assert_eq!(canvases(&mut h), 2);
+    h.click("clear");
+    h.frames(2);
+    assert_eq!(canvases(&mut h), 0, "and they go");
+    assert_eq!(h.host.error().get(), None);
+}
+
+#[test]
+#[should_panic(expected = "unknown `underline_style` `squiggly`")]
+fn an_unknown_underline_style_says_which_there_are() {
+    Harness::inline(r#"return ui.rich { ui.span { "a", underline_style = "squiggly" } }"#);
+}
+
+#[test]
+fn a_box_takes_css_colour_filters() {
+    let mut h = Harness::inline(
+        r##"return ui.div { id = "icon", w = 20, h = 20, bg = "#ff0000",
+            invert = 1, hue_rotate = 90, sepia = 0.5 }"##,
+    );
+    h.frames(2);
+    assert_eq!(h.host.error().get(), None);
+    let icon = h.find("icon").unwrap();
+    assert!(
+        h.ui.scene.borrow().layer_shader(icon).is_some(),
+        "drawn through its shader"
+    );
+}
+
+#[test]
+#[should_panic(expected = "two or three stops")]
+fn a_radial_gradient_with_too_many_stops_says_so() {
+    Harness::inline(
+        r##"return ui.div { w = 20, h = 20, radial = { "#111", "#222", "#333", "#444" } }"##,
+    );
+}
+
+#[test]
+fn a_box_takes_a_radial_gradient() {
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.div { id = "a", w = 20, h = 20, radial = { "#ff0000", "#0000ff" } },
+            ui.div { id = "b", w = 20, h = 20,
+                radial = { center = { 0.5, 0 }, radius = 0.8, stops = { "#fff", { 0.3, "#888" }, "#0000" } } },
+        }"##,
+    );
+    h.frames(2);
+    assert_eq!(h.host.error().get(), None);
+    let a = h.find("a").unwrap();
+    let scene = h.ui.scene.borrow();
+    assert_eq!(scene.shader_uniforms(a).params[0], [0.5, 0.5, 1., 0.5]);
+}
+
+#[test]
+fn an_image_takes_a_position() {
+    let h = Harness::inline(
+        r##"return ui.image { id = "photo", src = ui.bitmap(2, 8, function() return 1 end),
+            w = 20, h = 20, fit = "cover", object_position = { 0.5, 0 } }"##,
+    );
+    h.frames(2);
+    assert_eq!(h.host.error().get(), None);
 }
 
 #[test]
@@ -716,6 +1909,119 @@ fn a_link_span_underlines_under_the_pointer() {
     h.ui.dispatch(zgx::input::InputEvent::PointerLeave);
     h.frames(2);
     assert!(!runs(&mut h)[1].1, "back at rest once the pointer leaves");
+}
+
+/// `ui.each` in a `scroll_x` lays out across, with the viewport's gap and as
+/// tall as a plain child there.
+#[test]
+fn each_in_a_scroll_x_lays_out_across() {
+    let mut h = Harness::inline(
+        r##"local names = ui.state("names", { "a", "b", "c" })
+        return ui.column { w = 200, h = 300,
+            ui.scroll_x { id = "s", h = 100, gap = 12,
+                ui.each(names, function(n) return ui.column { id = n, w = 100, ui.text { n } } end) },
+            ui.scroll_x { h = 100, ui.column { id = "plain", w = 100, ui.text { "p" } } } }"##,
+    );
+    h.ui.prepare_frame();
+    let bounds = |h: &mut Harness, id: &str| {
+        let node = h.find(id).unwrap();
+        h.ui.scene.borrow().bounds(node)
+    };
+    assert_eq!(bounds(&mut h, "a").x, 0.);
+    assert_eq!(bounds(&mut h, "b").x, 112.);
+    assert_eq!(bounds(&mut h, "c").x, 224.);
+    let first = bounds(&mut h, "a");
+    assert_eq!(bounds(&mut h, "c").y, first.y);
+    let plain = bounds(&mut h, "plain");
+    assert_eq!(first.height, plain.height);
+}
+
+/// A row of `ui.each` lays out as the same node on its own: it stretches
+/// across its parent unless the parent's `items` says otherwise.
+#[test]
+fn each_rows_stretch_as_their_parents_children_do() {
+    let mut h = Harness::inline(
+        r##"local a = ui.state("a", { "in-column" })
+        local b = ui.state("b", { "in-row" })
+        local c = ui.state("c", { "centred" })
+        local function row(n)
+            return ui.row { id = n, ui.text { "x" }, ui.div { id = `{n}-fill`, grow = 1, h = 4 } }
+        end
+        return ui.column { w = 600, h = 400,
+            ui.each(a, row),
+            ui.row { h = 100, ui.each(b, function(n) return ui.column { id = n, w = 50 } end) },
+            ui.column { items = "center", ui.each(c, function(n) return ui.column { id = n, h = 4, ui.text { "x" } } end) } }"##,
+    );
+    h.ui.prepare_frame();
+    let bounds = |h: &mut Harness, id: &str| {
+        let node = h.find(id).unwrap();
+        h.ui.scene.borrow().bounds(node)
+    };
+    assert_eq!(bounds(&mut h, "in-column").width, 600.);
+    assert!(bounds(&mut h, "in-column-fill").width > 500.);
+    assert_eq!(bounds(&mut h, "in-row").height, 100.);
+    assert!(
+        bounds(&mut h, "centred").width < 100.,
+        "the parent's `items` holds"
+    );
+}
+
+/// In a row, a child of `each` takes the cross axis as a plain child does,
+/// whatever the row's `items` says.
+#[test]
+fn each_rows_in_a_row_take_the_cross_axis_as_a_plain_child_does() {
+    for items in [
+        "",
+        r#"items = "start","#,
+        r#"items = "center","#,
+        r#"items = "end","#,
+    ] {
+        let mut h = Harness::inline(&format!(
+            r##"local names = ui.state("names", {{ "each" }})
+            local function child(id)
+                return ui.column {{ id = id, w = 50, ui.text {{ "x" }} }}
+            end
+            return ui.column {{ w = 600, h = 400,
+                ui.row {{ h = 100, {items} child("plain") }},
+                ui.row {{ h = 100, {items} ui.each(names, child) }} }}"##
+        ));
+        h.ui.prepare_frame();
+        let bounds = |h: &mut Harness, id: &str| {
+            let node = h.find(id).unwrap();
+            h.ui.scene.borrow().bounds(node)
+        };
+        let (plain, each) = (bounds(&mut h, "plain"), bounds(&mut h, "each"));
+        assert_eq!(each.height, plain.height, "{items}");
+        assert_eq!(each.y - 100., plain.y, "{items}");
+    }
+}
+
+/// A list's row fills the list's width, whatever it holds, as a block does:
+/// fixed, variable and measured rows alike.
+#[test]
+fn list_rows_fill_the_width_of_the_list() {
+    let mut h = Harness::inline(
+        r##"local rows = ui.state("rows", { "short" })
+        return ui.column { w = 600, h = 600,
+            ui.list { w = 300, h = 80, height = 40, count = 1,
+                row = function() return ui.column { id = "fixed", ui.text { "x" } } end },
+            ui.list { w = 300, h = 80, heights = { 40 },
+                row = function() return ui.column { id = "variable", ui.text { "x" } } end },
+            ui.list { w = 300, h = 80, measured = true, height = 40, data = rows,
+                key = function(r) return r end,
+                row = function(r) return ui.column { id = "measured", ui.text { r } } end },
+            ui.list { w = 300, h = 80, height = 40, count = 1,
+                row = function() return ui.column { id = "sized", w = 120, ui.text { "x" } } end } }"##,
+    );
+    h.ui.prepare_frame();
+    let width = |h: &mut Harness, id: &str| {
+        let node = h.find(id).unwrap();
+        h.ui.scene.borrow().bounds(node).width
+    };
+    assert_eq!(width(&mut h, "fixed"), 300.);
+    assert_eq!(width(&mut h, "variable"), 300.);
+    assert_eq!(width(&mut h, "measured"), 300.);
+    assert_eq!(width(&mut h, "sized"), 120., "a row with a width keeps it");
 }
 
 #[test]
@@ -794,6 +2100,43 @@ fn layers_stay_live_over_an_open_modal() {
         "1",
         "the layer's button takes clicks under a modal's focus"
     );
+    assert_eq!(h.host.error().get(), None);
+}
+
+/// A control in a layer built in this frame (a presence's new content)
+/// takes focus from its own `on_mount` with a modal open elsewhere, as it
+/// does once the layer is up: the change pill's first press. `el:focus()`
+/// says whether it took.
+#[test]
+fn a_layer_built_this_frame_takes_focus_under_a_modal() {
+    let mut h = Harness::inline(
+        r##"local keyed = ui.state("keyed", false)
+        local said = ui.state("said", "")
+        return ui.column { w_full = true, h_full = true,
+            ui.modal { open = ui.state("dialog", true), w = 300, h = 200,
+                ui.button { id = "inside", "inside" } },
+            ui.presence(function() return if keyed:get() then "keys" else "plain" end, function(key)
+                return ui.layer { placement = { x = "start", y = "start", inset = 8 },
+                    ui.div { w = 120, h = 40,
+                        if key == "keys" then ui.button { id = "first", w = 80, h = 30, "go",
+                            on_mount = function(el) said:set(tostring(el:focus())) end }
+                        else ui.text { "pill" } } }
+            end) }"##,
+    );
+    h.frames(3);
+    h.host
+        .set_state("keyed", zgx_script::Value::Bool(true))
+        .unwrap();
+    h.frames(3);
+    let first = h.find("first").expect("the layer's button");
+    let said = h
+        .host
+        .states()
+        .into_iter()
+        .find(|(name, _)| name == "said")
+        .map(|(_, value)| value.to_string());
+    assert_eq!(said.as_deref(), Some("true"), "el:focus() said it took");
+    assert_eq!(h.ui.input.focused(), Some(first), "the button took focus");
     assert_eq!(h.host.error().get(), None);
 }
 
@@ -884,6 +2227,20 @@ fn a_keep_open_menu_item_runs_and_leaves_the_menu_open() {
 #[test]
 fn tooltips_show_after_a_rest_and_at_once_after_another() {
     use zgx::input::InputEvent;
+    // On the test's own time, in `wait_ms`'s steps: a reshow counts from when
+    // the last tooltip closed, and a loaded machine's wall clock put that past
+    // the 500 ms a reshow is within (Dec 10).
+    let clock = zgx::clock::VirtualClock::new();
+    let wait_ms = |h: &mut Harness, ms: u64| {
+        for _ in 0..ms.div_ceil(5) {
+            clock.advance(
+                clock.elapsed() + std::time::Duration::from_millis(5),
+                || h.settle(),
+            );
+            h.settle();
+            h.frames(1);
+        }
+    };
     let mut h = Harness::inline(
         r##"return ui.column { p = 40, gap = 10,
             ui.button { id = "a", w = 40, h = 20, tooltip = "Copy link", "a" },
@@ -905,9 +2262,10 @@ fn tooltips_show_after_a_rest_and_at_once_after_another() {
             y: b.y + 5.,
         });
     };
+    let (delay, reshow) = tooltip_waits();
     to(&mut h, "b");
     assert!(!visible(&mut h, "bee"), "not at once");
-    wait_ms(&mut h, 350);
+    wait_ms(&mut h, delay + 50);
     // (It fades in over 140 ms.)
     wait_ms(&mut h, 200);
     assert!(visible(&mut h, "bee"), "after a rest");
@@ -917,7 +2275,12 @@ fn tooltips_show_after_a_rest_and_at_once_after_another() {
         !visible(&mut h, "bee"),
         "gone as the pointer leaves (after its fade)"
     );
+    // A loaded machine's pause, past any platform's reshow window (1 s at
+    // most): the test's time stands still meanwhile.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     to(&mut h, "b");
+    // At once (GTK's: after its short wait), just after another.
+    wait_ms(&mut h, reshow);
     h.frames(1);
     assert!(visible(&mut h, "bee"), "at once just after another");
 }
@@ -960,7 +2323,7 @@ fn a_key_closes_a_tooltip_and_escape_an_interactive_card() {
         h.frames(1);
     };
     to(&mut h, "a");
-    wait_ms(&mut h, 550);
+    wait_ms(&mut h, tooltip_waits().0 + 300);
     assert!(visible(&mut h, "tip"));
     press(&mut h, Key::Character("x".into()));
     assert!(!visible(&mut h, "tip"), "a key closes it, at once");
@@ -968,7 +2331,7 @@ fn a_key_closes_a_tooltip_and_escape_an_interactive_card() {
     to(&mut h, "away");
     wait_ms(&mut h, 1100);
     to(&mut h, "b");
-    wait_ms(&mut h, 550);
+    wait_ms(&mut h, tooltip_waits().0 + 300);
     assert!(visible(&mut h, "card"));
     press(&mut h, Key::Character("x".into()));
     assert!(visible(&mut h, "card"), "an interactive card takes typing");
@@ -985,6 +2348,18 @@ fn wait_ms(h: &mut Harness, ms: u64) {
         h.settle();
         h.frames(1);
     }
+}
+
+/// The platform's tooltip waits (`TooltipTiming::default`): zgx's 300 ms
+/// and at once just after another; GTK's 500 and 60 on Linux. A reshow that
+/// waits is given a frame's grace past its timer.
+fn tooltip_waits() -> (u64, u64) {
+    let timing = zgx::compose::TooltipTiming::default();
+    let reshow = timing.reshow_delay.as_millis() as u64;
+    (
+        timing.delay.as_millis() as u64,
+        if reshow > 0 { reshow + 50 } else { 0 },
+    )
 }
 
 #[test]
@@ -1063,6 +2438,45 @@ fn a_span_with_an_href_is_a_link_and_its_click_carries_the_keys_held() {
     }
     h.frames(1);
     assert_eq!(h.text("seen"), "cC", "a middle click is a ⌘-click");
+}
+
+#[test]
+fn a_swipe_between_pages_reaches_the_nearest_on_navigate() {
+    use zgx::input::{Navigation, ScrollGesture};
+    let mut h = Harness::inline(
+        r##"local seen = ui.state("seen", "")
+        return ui.column {
+            ui.column { id = "page", w = 200, h = 100,
+                on_navigate = function(e) seen:set(seen:peek() .. e.direction .. ";") end,
+                ui.div { id = "inner", w = 100, h = 40 } },
+            ui.div { id = "away", w = 50, h = 40 },
+            ui.text { "{seen}", id = "seen" } }"##,
+    );
+    h.frames(1);
+    let inner = h.bounds("inner");
+    let (x, y) = (inner.x + 10., inner.y + 10.);
+    assert!(h.ui.input.navigate(&h.ui.scene, x, y, Navigation::Back));
+    assert!(h.ui.input.navigate(&h.ui.scene, x, y, Navigation::Forward));
+    let away = h.bounds("away");
+    assert!(
+        !h.ui
+            .input
+            .navigate(&h.ui.scene, away.x + 5., away.y + 5., Navigation::Back),
+        "nothing there navigates"
+    );
+    h.frames(1);
+    assert_eq!(h.text("seen"), "back;forward;");
+    // A trackpad gesture across it, where nothing scrolls, is a swipe.
+    h.ui.set_elastic_scrolling(true);
+    h.ui.set_navigation_swipes(true);
+    h.ui.dispatch(InputEvent::ScrollGesture(ScrollGesture::Began));
+    h.ui.dispatch(InputEvent::Scroll {
+        x,
+        y,
+        delta_x: -20.,
+        delta_y: 0.,
+    });
+    assert!(h.ui.take_navigation_swipe());
 }
 
 #[test]
@@ -1301,13 +2715,15 @@ fn one_tooltip_shows_at_a_time() {
         });
         h.frames(1);
     };
+    let (delay, reshow) = tooltip_waits();
     to(&mut h, "a");
-    wait_ms(&mut h, 350);
+    wait_ms(&mut h, delay + 50);
     wait_ms(&mut h, 200);
     assert!(visible(&mut h, "ca"));
-    // Straight to the next: its card opens at once, and the last one goes
-    // (not left showing out its grace).
+    // Straight to the next: its card opens at once (GTK's: after its short
+    // wait), and the last one goes (not left showing out its grace).
     to(&mut h, "b");
+    wait_ms(&mut h, reshow);
     assert!(visible(&mut h, "cb"), "the next opens at once");
     assert!(!visible(&mut h, "ca"), "and the last one closes");
 }
@@ -1408,6 +2824,232 @@ fn virtual_lists_take_each_rows_height() {
     assert_eq!(h.host.error().get(), None);
 }
 
+/// `ui.each` takes a plain table for a list that never changes.
+#[test]
+fn each_takes_a_plain_table() {
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.each({ "a", "b" }, function(n, i) return ui.text { id = n, `{n}{i}` } end) }"##,
+    );
+    h.ui.prepare_frame();
+    assert_eq!(h.text("a"), "a1");
+    assert_eq!(h.text("b"), "b2");
+}
+
+#[test]
+fn a_following_list_follows_its_first_rows_and_after_being_cleared() {
+    // A chat transcript: empty at first, ten 20-point rows in a 60-point
+    // view arrive, it is cleared and they arrive again. Each time it rests
+    // at its end, 140 points down, measured or with its heights given.
+    for kind in ["data = items, measured = true", "heights = hs"] {
+        let mut h = Harness::inline(&format!(
+            r##"local items = ui.state("items", {{}})
+            local hs = ui.state("hs", {{}})
+            local off = ui.state("off", 0)
+            local function fill(n)
+                local list, heights = {{}}, {{}}
+                for i = 1, n do list[i] = i; heights[i] = 20 end
+                items:set(list)
+                hs:set(heights)
+            end
+            return ui.column {{
+                ui.button {{ id = "add", on_click = function() fill(10) end, "add" }},
+                ui.button {{ id = "clear", on_click = function() fill(0) end, "clear" }},
+                ui.text {{ id = "off", function() return tostring(off:get()) end }},
+                ui.list {{ {kind}, follow = true, offset = off, overscan = 0,
+                    height = 20, w = 160, h = 60,
+                    row = function(i) return ui.row {{ h = 20, ui.text("row") }} end }},
+            }}"##
+        ));
+        h.click("add");
+        h.frames(3);
+        assert_eq!(h.text("off"), "140", "{kind}: its first rows");
+        h.click("clear");
+        h.frames(3);
+        h.click("add");
+        h.frames(3);
+        assert_eq!(h.text("off"), "140", "{kind}: cleared and filled again");
+        assert_eq!(h.host.error().get(), None);
+    }
+}
+
+/// A scroll view or list in a `show`, `switch` or `presence` stretches as it
+/// does on its own: their box lays out as the view they hold.
+#[test]
+fn every_scroll_kind_stretches_in_every_dynamic_region() {
+    let mut h = Harness::inline(
+        r##"local page = ui.state("page", "a")
+        local yes = ui.state("yes", true)
+        local kinds = {
+            scroll_x = function(id) return ui.scroll_x { id = id, ui.column { w = 900, h = 40 } } end,
+            scroll = function(id) return ui.scroll { id = id, ui.column { h = 40 } } end,
+            list = function(id) return ui.list { id = id, count = 1, height = 20,
+                row = function() return ui.text { "x" } end } end,
+            variable = function(id) return ui.list { id = id, heights = { 20 },
+                row = function() return ui.text { "x" } end } end,
+        }
+        local out = {}
+        for kind, make in kinds do
+            table.insert(out, make("plain-" .. kind))
+            table.insert(out, ui.show(yes, make("show-" .. kind)))
+            table.insert(out, ui.switch(page, { a = make("switch-" .. kind) }))
+            table.insert(out, ui.presence(page, function() return make("presence-" .. kind) end))
+        end
+        return ui.column { w = 600, h = 3000, table.unpack(out) }"##,
+    );
+    h.ui.prepare_frame();
+    for kind in ["scroll_x", "scroll", "list", "variable"] {
+        for region in ["plain", "show", "switch", "presence"] {
+            let id = format!("{region}-{kind}");
+            let node = h.find(&id).unwrap();
+            assert_eq!(h.ui.scene.borrow().bounds(node).width, 600., "{id}");
+        }
+    }
+}
+
+/// A script's root fills its parent across, as a block does, and takes
+/// its height from what it holds.
+#[test]
+fn a_scripts_root_fills_its_parent_across() {
+    let root = |code: &str| {
+        let mut h = Harness::inline(code);
+        h.ui.prepare_frame();
+        assert_eq!(h.host.error().get(), None, "{code}");
+        let node = h.find("root").unwrap();
+        let window = h.ui.scene.borrow().bounds(h.ui.scene.borrow().root());
+        (h.ui.scene.borrow().bounds(node), window)
+    };
+    let (bare, window) = root(r#"return ui.column { id = "root", ui.text { "x" } }"#);
+    assert_eq!(bare.width, window.width);
+    assert!(bare.height < 40., "its height is what it holds: {bare:?}");
+    let (row, window) = root(r#"return ui.row { id = "root", ui.text { "x" } }"#);
+    assert_eq!(row.width, window.width);
+    let (sized, _) = root(r#"return ui.column { id = "root", w = 300, ui.text { "x" } }"#);
+    assert_eq!(sized.width, 300., "a width of its own holds");
+    let (half, window) = root(r#"return ui.column { id = "root", w = "50%", ui.text { "x" } }"#);
+    assert_eq!(half.width, window.width / 2.);
+    let (full, window) =
+        root(r#"return ui.column { id = "root", w_full = true, h_full = true, ui.text { "x" } }"#);
+    assert_eq!((full.width, full.height), (window.width, window.height));
+    let (tall, window) =
+        root(r#"return ui.column { id = "root", h_full = true, ui.text { "x" } }"#);
+    assert_eq!(tall.height, window.height);
+    // Content taller than the window overflows as it did: nothing shrinks.
+    let (over, window) = root(
+        r#"return ui.column { id = "root", ui.column { h = 5000, shrink = 1, ui.text { "x" } } }"#,
+    );
+    assert_eq!(over.height, 5000., "{window:?}");
+}
+
+/// Embedded in a Rust host's view, a script fills the box it is given, and
+/// in a row sized by its content it takes its own width.
+#[test]
+fn an_embedded_script_fills_its_parent_not_the_window() {
+    use zgx::compose::{div, row};
+    use zgx::style::Styled;
+    let code = r#"return ui.column { ui.text { "marker" } }"#;
+    let width = |wrap: &dyn Fn(zgx::compose::View) -> zgx::compose::View| {
+        let mut ui = zgx::widgets::Ui::new(800., 600.);
+        let host = zgx_script::ScriptHost::inline(&ui.runtime, "embedded", code);
+        host.reload().unwrap();
+        let _mounted = ui.mount(wrap(host.view()));
+        ui.prepare_frame();
+        let scene = ui.scene.borrow();
+        let mut stack = vec![scene.root()];
+        while let Some(node) = stack.pop() {
+            if let zgx::scene::NodeKind::Text { text, .. } = scene.kind(node)
+                && &**text == "marker"
+            {
+                return scene.bounds(scene.parent(node).unwrap()).width;
+            }
+            stack.extend(scene.children(node).iter().copied());
+        }
+        panic!("no marker");
+    };
+    assert_eq!(width(&|view| view), 800.);
+    assert_eq!(width(&|view| div().w(300.).h(200.).child(view)), 300.);
+    // Beside a sibling in a row: what's left, or what it needs.
+    assert_eq!(
+        width(&|view| row()
+            .w(500.)
+            .child(div().w(100.))
+            .child(div().grow().child(view))),
+        400.
+    );
+    let shrunk = width(&|view| row().child(view).child(div().w(100.)));
+    assert!(
+        shrunk > 0. && shrunk < 200.,
+        "as wide as what it holds: {shrunk}"
+    );
+}
+
+/// `show`, `switch` and `presence` are no box of their own: what a node says
+/// of its size and place holds there as it does anywhere.
+#[test]
+fn a_dynamic_region_changes_nothing_about_how_a_node_lays_out() {
+    let cases = [
+        ("width percent", r#"w = "50%", h = 20"#),
+        ("height percent", r#"w = 40, h = "50%""#),
+        ("full", "w_full = true, h_full = true"),
+        ("grow", "grow = 1"),
+        ("no shrink", "w = 900, h = 20, shrink = 0"),
+        (
+            "min and max",
+            "min_w = 120, max_w = 130, min_h = 30, max_h = 40",
+        ),
+        ("aspect", "w = 100, aspect = 2"),
+        ("margin", "w = 40, h = 20, m = 7"),
+        ("basis", "basis = 80, h = 20"),
+        ("align self", r#"w = 40, h = 20, self = "end""#),
+        (
+            "absolute",
+            "absolute = true, top = 11, left = 13, w = 40, h = 20",
+        ),
+        (
+            "absolute insets",
+            "absolute = true, top = 5, bottom = 7, left = 9, right = 11",
+        ),
+        (
+            "relative",
+            "relative = true, top = 11, left = 13, w = 40, h = 20",
+        ),
+    ];
+    for row in [false, true] {
+        for (name, props) in cases {
+            let container = if row { "ui.row" } else { "ui.column" };
+            let mut h = Harness::inline(&format!(
+                r##"local yes = ui.state("yes", true)
+                local page = ui.state("page", "a")
+                local function make(id)
+                    return ui.column {{ id = id, {props} }}
+                end
+                local function box(child)
+                    return {container} {{ w = 300, h = 200, relative = true, child,
+                        ui.column {{ w = 10, h = 10 }} }}
+                end
+                return ui.column {{
+                    box(make("plain")),
+                    box(ui.show(yes, make("show"))),
+                    box(ui.switch(page, {{ a = make("switch") }})),
+                    box(ui.presence(page, function() return make("presence") end)),
+                }}"##
+            ));
+            h.ui.prepare_frame();
+            assert_eq!(h.host.error().get(), None, "{name}");
+            let at = |h: &mut Harness, id: &str, index: f32| {
+                let node = h.find(id).unwrap();
+                let b = h.ui.scene.borrow().transformed_bounds(node);
+                (b.x, b.y - 200. * index, b.width, b.height)
+            };
+            let plain = at(&mut h, "plain", 0.);
+            for (index, region) in ["show", "switch", "presence"].into_iter().enumerate() {
+                let inside = at(&mut h, region, index as f32 + 1.);
+                assert_eq!(inside, plain, "{name} in a {region}, row {row}");
+            }
+        }
+    }
+}
+
 #[test]
 fn sticky_rows_hold_the_top_until_the_next_arrives() {
     // Sections of a 30-point header and three 10-point rows, 60 points each.
@@ -1452,6 +3094,139 @@ fn sticky_rows_hold_the_top_until_the_next_arrives() {
     // At 40, the next header (natural top 60, 20 down) pushes it up by 10.
     h.click("b");
     assert_eq!(ys(&mut h, "row 1"), vec![-40., -10.]);
+}
+
+/// With `key`, a sticky row is its section's: the overlay builds it as the
+/// list does, given its key and its index as a state, and keeps it while the
+/// section moves; another section on top builds its own.
+#[test]
+fn keyed_sticky_rows_follow_their_sections() {
+    let mut h = Harness::inline(
+        r##"local off = ui.state("off", 0)
+        local names = ui.state("names", { "a", "b", "c" })
+        local built = ui.state("built", 0)
+        local rows = ui.computed(function()
+            local out = {}
+            for _, n in names:get() do
+                table.insert(out, n)
+                for i = 1, 3 do table.insert(out, `{n}{i}`) end
+            end
+            return out
+        end)
+        local heights = ui.computed(function()
+            local out = {}
+            for _, r in rows:get() do table.insert(out, if #r == 1 then 30 else 10) end
+            return out
+        end)
+        local sticky = ui.computed(function()
+            local out = {}
+            for i, r in rows:get() do if #r == 1 then table.insert(out, i) end end
+            return out
+        end)
+        return ui.column {
+            ui.text { id = "built", function() return tostring(built:get()) end },
+            ui.button { id = "down", on_click = function() off:set(70) end, "down" },
+            ui.button { id = "first", on_click = function() names:set({ "z", "a", "b", "c" }) end, "first" },
+            ui.button { id = "drop", on_click = function() names:set({ "b", "c" }) off:set(5) end, "drop" },
+            ui.list { id = "l", heights = heights, sticky = sticky, offset = off, w = 200, h = 100,
+                key = function(i) return rows:get()[i] end,
+                row = function(key, index)
+                    if #key == 1 then built:update(function(n) return n + 1 end) end
+                    return ui.text { function() return `{key}@{index:get()}` end, h = if #key == 1 then 30 else 10 }
+                end } }"##,
+    );
+    let tops = |h: &mut Harness| -> Vec<String> {
+        h.ui.prepare_frame();
+        let list = h.find("l").unwrap();
+        let scene = h.ui.scene.borrow();
+        let top = scene.bounds(list).y;
+        let mut out = Vec::new();
+        let mut stack = vec![list];
+        while let Some(n) = stack.pop() {
+            if let zgx::scene::NodeKind::Text { text, .. } = scene.kind(n) {
+                let at = scene.transformed_bounds(n).y - top;
+                if text.contains('@') && (-0.5..0.5).contains(&at) {
+                    out.push(text.to_string());
+                }
+            }
+            stack.extend(scene.children(n).iter().copied());
+        }
+        out.sort();
+        out
+    };
+    // Row 5 ("b", 60 down) has passed the top: its section holds it.
+    h.click("down");
+    assert_eq!(tops(&mut h), vec!["b@5".to_string()]);
+    // A section in front: the view stays on it (the rows in view keep
+    // their place), the same row, its index moved on.
+    let built = h.text("built");
+    h.click("first");
+    assert_eq!(tops(&mut h), vec!["b@9".to_string()]);
+    h.click("down");
+    // Its section gone, the next takes over.
+    h.click("drop");
+    assert_eq!(tops(&mut h), vec!["b@1".to_string()]);
+    assert_ne!(h.text("built"), "0", "rows built: {built}");
+}
+
+/// With `data`, a list of `heights` shows its items as they change: an edited
+/// item's row builds again, its sticky header too, and the rest stay.
+#[test]
+fn a_list_of_data_and_heights_shows_edits() {
+    let mut h = Harness::inline(
+        r##"local entries = ui.state("entries", {
+            { id = "h1", title = "Section", header = true },
+            { id = "a", title = "first" },
+            { id = "b", title = "second" },
+        })
+        local heights = ui.computed(function()
+            local out = {}
+            for _, e in entries:get() do table.insert(out, if e.header then 30 else 20) end
+            return out
+        end)
+        return ui.column {
+            ui.button { id = "edit", on_click = function()
+                entries:set_key({ 2, "title" }, "edited")
+            end, "edit" },
+            ui.button { id = "head", on_click = function()
+                entries:set_key({ 1, "title" }, "Renamed")
+            end, "head" },
+            ui.list { w = 200, h = 100, data = entries, heights = heights, sticky = { 1 },
+                key = function(e) return e.id end,
+                row = function(e) return ui.text { id = e.id .. "-row", e.title, h = if e.header then 30 else 20 } end } }"##,
+    );
+    h.ui.prepare_frame();
+    assert_eq!(h.text("a-row"), "first");
+    h.click("edit");
+    h.ui.prepare_frame();
+    assert_eq!(h.text("a-row"), "edited");
+    assert_eq!(h.text("b-row"), "second");
+    h.click("head");
+    h.ui.prepare_frame();
+    assert_eq!(h.text("h1-row"), "Renamed");
+    assert_eq!(h.host.error().get(), None);
+}
+
+/// A sticky list takes what any list takes: its scrollbar and edge callbacks
+/// go to the list under the sticky row.
+#[test]
+fn a_sticky_list_takes_a_scrollbar_and_edge_callbacks() {
+    let mut h = Harness::inline(
+        r##"local ended = ui.state("ended", 0)
+        local hs = {}
+        for _ = 1, 100 do table.insert(hs, 30) end
+        return ui.column {
+            ui.text { id = "ended", function() return tostring(ended:get()) end },
+            ui.list { id = "l", heights = hs, sticky = { 1, 50 }, w = 200, h = 100,
+                scrollbar = true, overscroll = "contain", end_distance = 10000,
+                on_end = function() ended:add(1) end,
+                row = function(i) return ui.text { "row " .. i, h = 30 } end } }"##,
+    );
+    h.ui.prepare_frame();
+    h.settle();
+    h.ui.prepare_frame();
+    assert_eq!(h.host.error().get(), None);
+    assert_eq!(h.text("ended"), "1");
 }
 
 #[test]
@@ -1819,7 +3594,7 @@ fn nested_sparse_children_keep_order_and_first_error() {
         local ok, err = pcall(function()
             return ui.row { [30] = true, [7] = { [100] = true, [5] = 27 } }
         end)
-        assert(not ok and string.find(tostring(err), "a child must be a ui node, string or function, not integer", 1, true), tostring(err))
+        assert(not ok and string.find(tostring(err), "a child must be a ui node, string, function or message, not integer", 1, true), tostring(err))
         return ui.row(root)"#,
     );
     assert_eq!(h.texts(), ["a", "b", "c", "d"]);
@@ -2075,6 +3850,106 @@ fn shader_params_follow_registered_theme_tokens_while_time_loops() {
     );
 }
 
+/// A clocked shader's (`shader_clock`, `layer_clock`) parameters given as
+/// theme tokens, drawn over `frames` frames with a theme switched halfway:
+/// its uniforms before and after the switch.
+fn clocked_under_themes(
+    node: &str,
+) -> (
+    zgx::decoration::ShaderUniforms,
+    zgx::decoration::ShaderUniforms,
+) {
+    let mut h = common::Harness::inline(&format!(
+        r##"ui.theme.register {{ name = "t-dark", type = "dark", tokens = {{ ["app.ink"] = "#ff0000" }} }}
+        ui.theme.register {{ name = "t-light", type = "light", tokens = {{ ["app.ink"] = "#0000ff" }} }}
+        ui.theme.set("t-dark")
+        local S = ui.shader("fn fill(input: FillInput) -> vec4<f32> {{ return input.params[1]; }}")
+        local L = ui.layer_shader("fn layer(input: LayerInput) -> vec4<f32> {{ return input.params[1]; }}")
+        return ui.column {{
+            ui.button {{ id = "light", w = 10, h = 10, on_click = function() ui.theme.set("t-light") end }},
+            {node},
+        }}"##
+    ));
+    let run = |h: &mut common::Harness| {
+        for _ in 0..10 {
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    h.ui.prepare_frame();
+    run(&mut h);
+    assert_eq!(h.host.error().get(), None);
+    let id = h.find("shaded").unwrap();
+    let read = |h: &common::Harness| {
+        let scene = h.ui.scene.borrow();
+        match scene.layer_shader(id) {
+            Some(layer) => layer.uniforms,
+            None => scene.shader_uniforms(id),
+        }
+    };
+    let before = read(&h);
+    h.click("light");
+    run(&mut h);
+    (before, read(&h))
+}
+
+/// Under the engine's clock (`shader_clock`), a fill's parameters given as
+/// theme tokens are the token's colour, not zeros, and follow a theme
+/// switched mid-clock without putting its time back.
+#[test]
+fn a_clocked_shader_fills_params_follow_theme_tokens() {
+    let (dark, light) = clocked_under_themes(
+        r##"ui.div { id = "shaded", w = 10, h = 10, bg = "#00000000", bg_shader = S, shader_clock = true,
+            shader_params = { { 1, 2, 3, 4 }, "$app.ink" }, pointer_events = "none" }"##,
+    );
+    assert!(dark.time > 0., "the clock steps: {dark:?}");
+    assert_eq!(dark.params[0], [1., 2., 3., 4.], "the literal row");
+    assert_eq!(dark.params[1], [1., 0., 0., 1.], "the token: dark ink");
+    assert_eq!(light.params[1], [0., 0., 1., 1.], "it follows the theme");
+    assert_eq!(light.params[0], [1., 2., 3., 4.]);
+    assert!(
+        light.time > dark.time,
+        "the switch keeps its time: {dark:?} -> {light:?}"
+    );
+}
+
+/// As a fill's: a layer shader's parameters under `layer_clock`.
+#[test]
+fn a_clocked_layer_shaders_params_follow_theme_tokens() {
+    let (dark, light) = clocked_under_themes(
+        r##"ui.div { id = "shaded", w = 10, h = 10, bg = "#222222", layer_shader = L, layer_clock = true,
+            layer_params = { { 1, 2, 3, 4 }, "$app.ink" }, pointer_events = "none" }"##,
+    );
+    assert!(dark.time > 0., "the clock steps: {dark:?}");
+    assert_eq!(dark.params[0], [1., 2., 3., 4.], "the literal row");
+    assert_eq!(dark.params[1], [1., 0., 0., 1.], "the token: dark ink");
+    assert_eq!(light.params[1], [0., 0., 1., 1.], "it follows the theme");
+    assert_eq!(light.params[0], [1., 2., 3., 4.]);
+    assert!(
+        light.time > dark.time,
+        "the switch keeps its time: {dark:?} -> {light:?}"
+    );
+}
+
+/// An `id` given to a component replaces one on its root: nothing changes,
+/// and a warning names both.
+#[test]
+fn a_component_given_an_id_warns_when_it_replaces_its_roots() {
+    let h = Harness::inline(
+        r##"local Panel = ui.component(function(props)
+            return ui.column { id = "detail", ui.text { "x" } }
+        end)
+        return ui.column { Panel { id = 5 }, Panel { id = "detail" }, Panel {} }"##,
+    );
+    h.ui.prepare_frame();
+    let warnings = h.host.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("`id = \"5\"`") && warnings[0].contains("`id = \"detail\"`"),
+        "{warnings:?}"
+    );
+}
+
 #[test]
 fn border_sides_set_each_width() {
     let mut h = common::Harness::inline(
@@ -2159,6 +4034,288 @@ fn on_visible_handlers_that_move_layout_settle() {
     h.ui.prepare_frame();
     wait_ms(&mut h, 30);
     h.ui.prepare_frame();
+}
+
+/// Its calls so far, as `on_visible` wrote them: "name:true name:false …".
+fn margin_calls(h: &mut common::Harness) -> Vec<String> {
+    h.text("seen")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn scroll_to(h: &mut common::Harness, offset: f64) {
+    h.host
+        .set_state("off", zgx_script::Value::Num(offset))
+        .unwrap();
+    h.ui.prepare_frame();
+    wait_ms(h, 15);
+}
+
+#[test]
+fn visible_margin_reports_a_node_within_it_on_a_scroll_alone() {
+    // A view 100 tall over a row at 1,000: within 300 of it once the view's
+    // bottom passes 700 (offset 600), well before it shows (offset 900); out
+    // again once the view's top passes 1,400. A scroll alone moves it:
+    // nothing lays out again.
+    let mut h = common::Harness::inline(
+        r##"local off = ui.state("off", 0)
+        local seen = ui.state("seen", "")
+        return ui.column { w = 200,
+            ui.scroll { h = 100, offset = off,
+                ui.div { h = 1000 },
+                ui.div { id = "row", h = 100, visible_margin = 300,
+                    on_visible = function(on) seen:set(seen:get() .. "row:" .. tostring(on) .. " ") end },
+                ui.div { h = 1000 },
+            },
+            ui.text { "{seen}", id = "seen" },
+        }"##,
+    );
+    h.ui.prepare_frame();
+    wait_ms(&mut h, 20);
+    assert_eq!(
+        margin_calls(&mut h),
+        ["row:false"],
+        "told once at first layout"
+    );
+    let row = h.find("row").unwrap();
+    for (offset, calls) in [
+        (500., 1),
+        (590., 1),
+        (610., 2),
+        (850., 2),
+        (1000., 2),
+        (1390., 2),
+        (1410., 3),
+        (1300., 4),
+    ] {
+        scroll_to(&mut h, offset);
+        assert_eq!(margin_calls(&mut h).len(), calls, "at {offset}");
+    }
+    assert_eq!(
+        margin_calls(&mut h),
+        ["row:false", "row:true", "row:false", "row:true"],
+        "once each way per crossing"
+    );
+    // Told it's in view while it doesn't show yet.
+    scroll_to(&mut h, 0.);
+    scroll_to(&mut h, 650.);
+    assert_eq!(margin_calls(&mut h).last().unwrap(), "row:true");
+    assert!(
+        h.ui.scene.borrow().visible_bounds(row).is_none(),
+        "not shown yet"
+    );
+}
+
+#[test]
+fn visible_margin_flips_ahead_of_a_fast_fling() {
+    // Forty rows of 100 under a view of 400, each in view within 600; the
+    // view flung down 500 a frame. Each frame's calls come after it, so a
+    // row that shows has to have been told a frame before: within 600 of
+    // the view one 500-point step earlier.
+    let mut h = common::Harness::inline(
+        r##"local off = ui.state("off", 0)
+        local seen = ui.state("seen", "")
+        local rows = {}
+        for i = 1, 40 do
+            rows[i] = ui.div { id = "r" .. i, h = 100, visible_margin = 600,
+                on_visible = function(on) seen:set(seen:get() .. i .. ":" .. tostring(on) .. " ") end }
+        end
+        return ui.column { w = 200,
+            ui.scroll { h = 400, offset = off, rows },
+            ui.text { "{seen}", id = "seen" },
+        }"##,
+    );
+    h.ui.prepare_frame();
+    wait_ms(&mut h, 20);
+    let near = |calls: &[String]| {
+        let mut near = std::collections::BTreeSet::new();
+        for call in calls {
+            let (row, on) = call.split_once(':').unwrap();
+            let row: usize = row.parse().unwrap();
+            if on == "true" {
+                near.insert(row);
+            } else {
+                near.remove(&row);
+            }
+        }
+        near
+    };
+    let rows: Vec<_> = (1..=40)
+        .map(|i| h.find(&format!("r{i}")).unwrap())
+        .collect();
+    let mut offset = 0.;
+    while offset < 3600. {
+        let told = near(&margin_calls(&mut h));
+        offset += 500.;
+        scroll_to(&mut h, offset);
+        for (i, row) in rows.iter().enumerate() {
+            if h.ui.scene.borrow().visible_bounds(*row).is_some() {
+                assert!(
+                    told.contains(&(i + 1)),
+                    "row {} showed at {offset} untold",
+                    i + 1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn visible_margin_jumps_tell_each_row_once() {
+    // A jump from the top to far down in one step: the rows near the top
+    // leave, those near the new place come, each told once; the rows the
+    // view jumped over, never near, are told nothing.
+    let mut h = common::Harness::inline(
+        r##"local off = ui.state("off", 0)
+        local seen = ui.state("seen", "")
+        local rows = {}
+        for i = 1, 60 do
+            rows[i] = ui.div { id = "r" .. i, h = 100, visible_margin = 200,
+                on_visible = function(on) seen:set(seen:get() .. i .. ":" .. tostring(on) .. " ") end }
+        end
+        return ui.column { w = 200,
+            ui.scroll { h = 300, offset = off, rows },
+            ui.text { "{seen}", id = "seen" },
+        }"##,
+    );
+    h.ui.prepare_frame();
+    wait_ms(&mut h, 20);
+    let first = margin_calls(&mut h);
+    // Rows 1-5 (0 to 500) are within 200 of a view 0 to 300.
+    let near_top: Vec<String> = (1..=5).map(|i| format!("{i}:true")).collect();
+    assert!(near_top.iter().all(|c| first.contains(c)), "{first:?}");
+    scroll_to(&mut h, 4000.);
+    let calls = margin_calls(&mut h)[first.len()..].to_vec();
+    let mut told = std::collections::BTreeMap::new();
+    for call in &calls {
+        *told.entry(call.clone()).or_insert(0) += 1;
+    }
+    assert!(told.values().all(|n| *n == 1), "each once: {calls:?}");
+    for i in 1..=5 {
+        assert!(
+            told.contains_key(&format!("{i}:false")),
+            "row {i} left: {calls:?}"
+        );
+    }
+    // The view 4,000 to 4,300, within 200 (3,800 to 4,500): rows 39 to 45;
+    // row 46 starts at 4,500, only touching it.
+    for i in 39..=45 {
+        assert!(
+            told.contains_key(&format!("{i}:true")),
+            "row {i} came: {calls:?}"
+        );
+    }
+    assert!(
+        calls.iter().all(|c| {
+            let i: usize = c.split_once(':').unwrap().0.parse().unwrap();
+            i <= 5 || (39..=45).contains(&i)
+        }),
+        "nothing for the rows jumped over: {calls:?}"
+    );
+}
+
+#[test]
+fn on_visible_tells_a_node_mounted_in_a_frame_within_that_frame() {
+    // A row that mounts as the view jumps (a list's new rows): its first
+    // report comes in the frame that shows it, so what it builds lays out
+    // before that frame is drawn, not a frame later.
+    let mut h = common::Harness::inline(
+        r##"local shown = ui.state("shown", false)
+        local seen = ui.state("seen", "")
+        return ui.column { w = 200,
+            ui.show(shown,
+                ui.div { h = 20, visible_margin = 100,
+                    on_visible = function(on) seen:set(seen:get() .. "row:" .. tostring(on) .. " ") end }),
+            ui.text { "{seen}", id = "seen" },
+        }"##,
+    );
+    h.ui.prepare_frame();
+    wait_ms(&mut h, 20);
+    assert!(margin_calls(&mut h).is_empty());
+    h.host
+        .set_state("shown", zgx_script::Value::Bool(true))
+        .unwrap();
+    h.frame();
+    assert_eq!(
+        margin_calls(&mut h),
+        ["row:true"],
+        "told in its first frame"
+    );
+}
+
+#[test]
+fn visible_margin_goes_with_its_node() {
+    // Removed, a node's margin goes too, at the next frame that looks at
+    // visibility: removal itself does nothing more for it.
+    let mut h = common::Harness::inline(
+        r##"local shown = ui.state("shown", true)
+        return ui.column { w = 200,
+            ui.show(shown,
+                ui.div { h = 20, visible_margin = 100, on_visible = function() end }),
+            ui.div { h = 20, on_visible = function() end },
+        }"##,
+    );
+    h.ui.prepare_frame();
+    wait_ms(&mut h, 20);
+    assert_eq!(h.ui.visibility_margin_count(), 1);
+    h.host
+        .set_state("shown", zgx_script::Value::Bool(false))
+        .unwrap();
+    h.ui.prepare_frame();
+    wait_ms(&mut h, 20);
+    assert_eq!(h.ui.visibility_margin_count(), 0, "gone with its node");
+    assert_eq!(h.ui.observer_counts()[3], 1, "the other still observed");
+}
+
+#[test]
+fn visible_margin_is_judged_inside_nested_scroll_views() {
+    // A row across a view 200 wide that scrolls sideways, inside a view
+    // that scrolls down: the chip 350 to the right is within its margin of
+    // 200 only once the inner view has scrolled 100 its way, and only
+    // while the outer one shows the row.
+    let mut h = common::Harness::inline(
+        r##"local off = ui.state("off", 0)
+        local across = ui.state("across", 0)
+        local seen = ui.state("seen", "")
+        return ui.column { w = 200,
+            ui.scroll { h = 100, offset = off,
+                ui.scroll_x { w = 200, h = 40, offset = across,
+                    ui.row { w = 1000, h = 40,
+                        ui.div { w = 550, h = 40 },
+                        ui.div { id = "chip", w = 40, h = 40, visible_margin = 200,
+                            on_visible = function(on) seen:set(seen:get() .. "chip:" .. tostring(on) .. " ") end },
+                    },
+                },
+                ui.div { h = 2000 },
+            },
+            ui.text { "{seen}", id = "seen" },
+        }"##,
+    );
+    h.ui.prepare_frame();
+    wait_ms(&mut h, 20);
+    assert_eq!(
+        margin_calls(&mut h),
+        ["chip:false"],
+        "350 to the right of the inner view"
+    );
+    h.host
+        .set_state("across", zgx_script::Value::Num(200.))
+        .unwrap();
+    h.ui.prepare_frame();
+    wait_ms(&mut h, 15);
+    assert_eq!(
+        margin_calls(&mut h),
+        ["chip:false", "chip:true"],
+        "150 away: within 200"
+    );
+    // The outer view scrolls the row 300 above it: within 200 no longer.
+    scroll_to(&mut h, 340.);
+    assert_eq!(
+        margin_calls(&mut h),
+        ["chip:false", "chip:true", "chip:false"],
+        "out of the outer view's margin"
+    );
 }
 
 #[test]
@@ -2485,8 +4642,9 @@ return ui.textarea {{ id = "code", value = text, line_numbers = true, w = 300, h
         let mut stack = vec![scene.root()];
         let mut found = None;
         while let Some(n) = stack.pop() {
+            // Its first line (a text area's lines show apart).
             if let zgx::scene::NodeKind::Text { text, .. } = scene.kind(n)
-                && text.starts_with("line 1\n")
+                && &**text == "line 1"
             {
                 found = Some(scene.bounds(n).x);
             }
@@ -2803,6 +4961,20 @@ fn a_keyed_measured_list_keeps_heights_with_their_rows() {
     assert!(h.find("i1").is_none());
     let after: usize = h.text("builds").parse().unwrap();
     assert!(after <= built + 2, "{built} → {after} builds");
+}
+
+/// A split needs no `size` of the script's.
+#[test]
+fn a_split_takes_a_size_of_its_own() {
+    let mut h = Harness::inline(
+        r##"return ui.split { w = 600, h = 200,
+            ui.column { id = "a", ui.text { "a" } },
+            ui.column { id = "b", ui.text { "b" } } }"##,
+    );
+    h.ui.prepare_frame();
+    assert_eq!(h.host.error().get(), None);
+    let a = h.find("a").unwrap();
+    assert_eq!(h.ui.scene.borrow().bounds(a).width, 280.);
 }
 
 #[test]
@@ -3277,6 +5449,88 @@ fn a_controlled_input_keeps_its_typing_and_shows_changes_from_elsewhere() {
 }
 
 #[test]
+fn an_input_bound_to_a_state_commits_on_enter_and_on_leaving_it_changed() {
+    let mut h = Harness::inline(
+        r##"local draft = ui.state("draft", "")
+        local committed = ui.state("committed", "")
+        local commits = ui.state("commits", 0)
+        return ui.column {
+            ui.input { id = "field", w = 200, value = draft,
+                on_commit = function(t) committed:set(t); commits:add(1) end },
+            ui.text { id = "committed", "{committed}" },
+            ui.text { id = "commits", "{commits}" },
+            ui.button { id = "other", w = 40, h = 20, "o" },
+        }"##,
+    );
+    h.type_text("field", "ada");
+    h.frames(1);
+    assert_eq!(h.text("commits"), "0", "typing doesn't commit");
+    h.key(zgx::input::Key::Enter);
+    h.frames(1);
+    assert_eq!(h.text("committed"), "ada");
+    assert_eq!(h.text("commits"), "1");
+    // Left unchanged since Enter: nothing more.
+    h.click("other");
+    h.frames(1);
+    assert_eq!(h.text("commits"), "1");
+    // Left changed: told once more.
+    h.type_text("field", "!");
+    h.click("other");
+    h.frames(1);
+    assert_eq!(h.text("committed"), "ada!");
+    assert_eq!(h.text("commits"), "2");
+    assert_eq!(h.error(), None);
+}
+
+/// `on_submit(text)`: Enter in a one-line input (Shift+Enter isn't one),
+/// ⌘Enter (Ctrl+Enter off macOS) in a textarea, where a plain Enter keeps
+/// inserting a line break and a submit inserts none. A send clearing its
+/// state empties the field.
+#[test]
+fn on_submit_hears_enter_in_an_input_and_command_enter_in_a_textarea() {
+    let mut h = Harness::inline(
+        r##"local draft = ui.state("draft", "")
+        local body = ui.state("body", "")
+        local sent = ui.state("sent", "")
+        local sends = ui.state("sends", 0)
+        return ui.column {
+            ui.input { id = "field", w = 200, value = draft,
+                on_submit = function(t) sent:set(t); sends:add(1); draft:set("") end },
+            ui.textarea { id = "area", w = 200, h = 80, value = body,
+                on_submit = function(t) sent:set(t); sends:add(1) end },
+            ui.text { id = "sent", "{sent}" },
+            ui.text { id = "sends", "{sends}" },
+            -- The textarea's whole text, its line breaks shown.
+            ui.text { id = "body", function() return (body:get():gsub("\n", "|")) end },
+        }"##,
+    );
+    h.type_text("field", "ada");
+    h.frames(1);
+    assert_eq!(h.text("sends"), "0", "typing doesn't submit");
+    h.keys("shift+enter");
+    h.frames(1);
+    assert_eq!(h.text("sends"), "0", "Shift+Enter doesn't submit");
+    h.key(zgx::input::Key::Enter);
+    h.frames(1);
+    assert_eq!(h.text("sent"), "ada");
+    assert_eq!(h.text("sends"), "1");
+    assert_eq!(h.text("field"), "", "the send cleared it");
+
+    h.type_text("area", "one");
+    h.key(zgx::input::Key::Enter);
+    h.ui.dispatch(zgx::input::InputEvent::Text("two".into()));
+    h.settle();
+    h.frames(1);
+    assert_eq!(h.text("sends"), "1", "Enter in a textarea is a line break");
+    assert_eq!(h.text("body"), "one|two");
+    h.keys("cmd+enter");
+    h.frames(1);
+    assert_eq!(h.text("sends"), "2");
+    assert_eq!(h.text("body"), "one|two", "a submit inserts no line break");
+    assert_eq!(h.error(), None);
+}
+
+#[test]
 fn a_list_of_data_builds_rows_from_items_and_runs_only_the_row_that_changed() {
     let mut h = Harness::inline(
         r##"local messages = ui.state("messages", {
@@ -3537,6 +5791,99 @@ fn a_streamed_markdown_view_matches_a_full_render_after_every_piece() {
 }
 
 #[test]
+fn a_long_markdown_reply_appended_to_shows_what_one_set_whole_does() {
+    // Past `zgx::text::LONG`: the state holds a long text, which the view
+    // follows by its appends.
+    let mut prefix = String::new();
+    for i in 0..2_000 {
+        prefix.push_str(&format!("Paragraph {i} of what came before.\n\n"));
+    }
+    assert!(prefix.len() > zgx::text::LONG);
+    let document = "# Plan\n\nSome **bold** words, then `code` and a [link](https://example.com).\n\n```rust\nfn main() {}\n```\n\n1. one\n2. two\n\n> quoted\n\nThe end.";
+    const APP: &str =
+        r#"return ui.column { w = 380, h = 600, ui.markdown_view { "{reply}", w_full = true } }"#;
+    let app = |text: &str| {
+        let mut reply = None;
+        let h = Harness::new(|runtime| {
+            let host = zgx_script::ScriptHost::inline(runtime, "app", APP);
+            reply = Some(host.shared("reply", zgx_script::Value::from(text)));
+            host
+        });
+        (h, reply.unwrap())
+    };
+    let (mut streamed, reply) = app("");
+    reply.set(zgx_script::Value::Text(zgx::text::Text::new(&prefix)));
+    streamed.frames(1);
+    let mut so_far = prefix.clone();
+    for (i, piece) in document.as_bytes().chunks(9).enumerate() {
+        let piece = std::str::from_utf8(piece).unwrap();
+        reply.append(piece).unwrap();
+        so_far.push_str(piece);
+        streamed.frames(1);
+        assert!(
+            reply.with_untracked(|v| matches!(v, zgx_script::Value::Text(_))),
+            "a long text still"
+        );
+        if i % 6 == 0 || so_far.len() == prefix.len() + document.len() {
+            let (mut whole, _) = app(&so_far);
+            whole.frames(1);
+            assert_eq!(
+                scene_shown(&mut streamed),
+                scene_shown(&mut whole),
+                "after piece {i}"
+            );
+        }
+    }
+    assert_eq!(streamed.error(), None);
+}
+
+#[test]
+fn a_markdown_view_edited_mid_document_shows_what_a_fresh_one_does() {
+    // Streamed, then changed before its end (a full parse: every block a
+    // new value), its last block changing kind too: the view keeps no
+    // place a block had before.
+    const APP: &str =
+        r#"return ui.column { w = 380, h = 900, ui.markdown_view { "{reply}", w_full = true } }"#;
+    let app = |text: &str| {
+        let mut reply = None;
+        let h = Harness::new(|runtime| {
+            let host = zgx_script::ScriptHost::inline(runtime, "app", APP);
+            reply = Some(host.shared("reply", zgx_script::Value::from(text)));
+            host
+        });
+        (h, reply.unwrap())
+    };
+    let mut document = String::new();
+    for i in 0..12 {
+        document.push_str(&format!("Paragraph {i} with some words.\n\n"));
+    }
+    let (mut shown, reply) = app("");
+    for end in (0..document.len()).step_by(37) {
+        reply.set(zgx_script::Value::from(&document[..end]));
+        shown.frames(1);
+    }
+    for edited in [
+        document.replace("Paragraph 5", "# A heading where 5 was"),
+        format!("{document}## Last, a heading"),
+        format!(
+            "{}3. now a list",
+            document.replace("Paragraph 2 ", "Paragraph two ")
+        ),
+    ] {
+        reply.set(zgx_script::Value::from(edited.as_str()));
+        shown.frames(1);
+        let (mut fresh, _) = app(&edited);
+        fresh.frames(1);
+        assert_eq!(
+            scene_shown(&mut shown),
+            scene_shown(&mut fresh),
+            "{edited:?}"
+        );
+    }
+    assert_eq!(shown.error(), None);
+}
+
+#[test]
 fn a_shrunk_column_grows_back_to_content_that_outgrew_it() {
     let mut h = Harness::inline(
         r##"local tall = ui.state("tall", 290)
@@ -3621,4 +5968,1911 @@ return ui.column {{
             }
         }
     }
+}
+
+#[test]
+fn an_element_zooms_from_a_script_and_follows_its_state() {
+    let mut h = Harness::inline(
+        r##"local big = ui.state("big", false)
+        return ui.column {
+            ui.row {
+                ui.column { id = "panel", zoom = function() return big:get() and 2 or 1 end,
+                    ui.div { w = 50, h = 20 },
+                    ui.div { id = "fixed", zoom_fixed = true, w = 30, h = 10 } },
+                ui.div { id = "after", w = 10, h = 10 } },
+            ui.button { id = "b", on_click = function() big:set(true) end, "zoom" } }"##,
+    );
+    h.frames(2);
+    h.ui.prepare_frame();
+    let shown = |h: &mut Harness, id: &str| {
+        let node = h.find(id).unwrap();
+        h.ui.scene.borrow().transformed_bounds(node)
+    };
+    assert_eq!(shown(&mut h, "panel").width, 50.);
+    assert_eq!(shown(&mut h, "after").x, 50.);
+    h.click("b");
+    h.frames(2);
+    h.ui.prepare_frame();
+    // Twice as large, laid out again: what follows moves past it. Its
+    // fixed child takes 5 of its points, 10 on screen.
+    let panel = shown(&mut h, "panel");
+    assert_eq!((panel.width, panel.height), (100., 50.));
+    assert_eq!(shown(&mut h, "after").x, 100.);
+    // A fixed node keeps its own size inside it.
+    let fixed = shown(&mut h, "fixed");
+    assert_eq!((fixed.width, fixed.height), (30., 10.));
+}
+
+#[test]
+fn a_zoomable_element_takes_the_control_wheel_and_its_state_follows() {
+    let mut h = Harness::inline(
+        r##"local zoom = ui.state("zoom", 1)
+        return ui.column { items = "start",
+            ui.column { id = "doc", zoomable = zoom, ui.div { w = 100, h = 50 } },
+            ui.text { id = "level", function() return string.format("%.2f", zoom:get()) end } }"##,
+    );
+    h.frames(2);
+    h.ui.prepare_frame();
+    h.ui.dispatch(zgx::input::InputEvent::PointerMove { x: 20., y: 20. });
+    let taken = zgx::zoom::wheel_notched(40., || {
+        h.ui.dispatch(zgx::input::InputEvent::Scroll {
+            x: 20.,
+            y: 20.,
+            delta_x: 0.,
+            delta_y: -40.,
+        })
+        .default_prevented
+    });
+    assert!(taken, "the zoomable takes the Control-wheel over it");
+    h.frames(2);
+    h.ui.prepare_frame();
+    // A level in, shown larger, and the script's state says so.
+    let doc = h.find("doc").unwrap();
+    assert_eq!(h.ui.scene.borrow().transformed_bounds(doc).width, 110.);
+    assert_eq!(h.text("level"), "1.10");
+}
+
+/// A settled spring or tween between values far apart (±1e36, whose
+/// difference times the spring's stiffness passes f32's range) settles,
+/// as nearer values do: nothing keeps asking for frames.
+fn retargeted_far_settles(curve: &str, amplitude: f64) -> bool {
+    let h = Harness::inline(&format!(
+        r#"local x = ui.state("x", 0)
+        return ui.div {{ id = "dot", w = 20, h = 20, opacity = ui.{curve}(x) }}"#
+    ));
+    h.host
+        .set_state("x", zgx_script::Value::Num(amplitude))
+        .unwrap();
+    h.settle();
+    h.frames(600);
+    assert!(
+        !h.clock.wants_frame(),
+        "{curve} {amplitude} settles the first time"
+    );
+    h.host
+        .set_state("x", zgx_script::Value::Num(-amplitude))
+        .unwrap();
+    h.settle();
+    h.frames(1200);
+    !h.clock.wants_frame()
+}
+
+#[test]
+fn a_spring_or_tween_between_far_values_settles() {
+    for curve in ["spring", "tween"] {
+        assert!(retargeted_far_settles(curve, 1e30), "{curve} 1e30");
+        assert!(retargeted_far_settles(curve, 1e36), "{curve} 1e36");
+        assert!(retargeted_far_settles(curve, 3e38), "{curve} 3e38");
+    }
+}
+
+/// A target that isn't a number, or has no end, is not eased to: it would
+/// never be reached, and every frame asked for would step towards it. The
+/// next one that is a number is.
+#[test]
+fn a_spring_or_tween_to_a_target_not_finite_ends() {
+    let num = zgx_script::Value::Num;
+    for curve in ["spring", "tween"] {
+        for target in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut h = Harness::inline(&format!(
+                r#"local x = ui.state("x", 0.2)
+                return ui.div {{ id = "dot", w = 20, h = 20, opacity = ui.{curve}(x) }}"#
+            ));
+            for from in [0.2, target] {
+                h.host.set_state("x", num(from)).unwrap();
+                h.settle();
+                h.frames(600);
+                assert!(!h.clock.wants_frame(), "{curve} from {from} rests");
+                // The same again: still nothing to ease to.
+                h.host.set_state("x", num(target)).unwrap();
+                h.settle();
+                h.frames(2);
+                assert!(!h.clock.wants_frame(), "{curve} to {target} ends");
+            }
+            // On its way somewhere, it ends too.
+            h.host.set_state("x", num(0.9)).unwrap();
+            h.settle();
+            h.frames(3);
+            h.host.set_state("x", num(target)).unwrap();
+            h.settle();
+            h.frames(600);
+            assert!(!h.clock.wants_frame(), "{curve} turned to {target} ends");
+
+            h.host.set_state("x", num(0.5)).unwrap();
+            h.settle();
+            h.frames(600);
+            assert!(!h.clock.wants_frame(), "{curve} settles after {target}");
+            assert_eq!(h.opacity("dot"), 0.5, "{curve} after {target}");
+        }
+    }
+}
+
+/// A rail in a card built before it is first opened: what is in its scroll
+/// view changes while nothing of it is displayed. Its boxes are given no
+/// size then (one was as wide as a number goes), so a highlight placed by
+/// them eases to somewhere, and an interface at rest asks for no frames.
+#[test]
+fn a_hidden_rails_rows_change_without_a_box_or_a_frame() {
+    let mut h = Harness::inline(
+        r##"local open = ui.state("open", false)
+        local more = ui.state("more", true)
+        local bad = ui.state("bad", "")
+        local place = ui.state("place", { x = 0, w = 0 })
+        local box, row
+        local function finite(n) return n == n and math.abs(n) < 1e6 end
+        local function check(size)
+            if not (finite(size.w) and finite(size.h)) then bad:set(`size {size.w} {size.h}`) end
+            if box and row and box.x and row.x then
+                local x, w = row.x - box.x, row.width
+                if not (finite(x) and finite(w)) then bad:set(`place {x} {w}`) end
+                place:set({ x = x, w = w })
+            end
+        end
+        return ui.overlay { w = 800, h = 600,
+            ui.div { absolute = true, left = 0, top = 0, right = 0, bottom = 0,
+                hidden = function() return not open:get() end,
+                ui.row { w = 700, h = 500,
+                    ui.overlay { w = 52, h_full = true, shrink = 0, overflow = "hidden",
+                        ui.div { absolute = true, left = 0, top = 0, bottom = 0,
+                            ui.column { w = 52, h_full = true, px = 8, py = 12, items = "center",
+                                ui.div { w = 36, h = 32, shrink = 0 },
+                                ui.scroll { id = "list", w_full = true, grow = 1, basis = 0, min_h = 0, items = "center",
+                                    ui.column { id = "box", w_full = true, shrink = 0, items = "center",
+                                        on_mount = function(el) box = el end, on_resize = check,
+                                        ui.div { absolute = true, left = 0, top = 0, h = 32, bg = "#ff0000",
+                                            x = ui.tween(ui.computed(function() return place:get().x end)),
+                                            w = ui.tween(ui.computed(function() return place:get().w end)) },
+                                        ui.div { id = "row", w = 36, h = 32, on_resize = check,
+                                            on_mount = function(el) row = el end },
+                                        ui.show(function() return more:get() end,
+                                            ui.div { id = "more", w = 36, h = 32 }),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        }"##,
+    );
+    assert_eq!(h.error(), None);
+    let bad = |h: &Harness| {
+        let states = h.host.states();
+        let bad = states.into_iter().find(|(name, _)| name == "bad");
+        format!("{:?}", bad.expect("it's a state").1)
+    };
+    let none = bad(&h);
+    for hidden_again in [false, true] {
+        for more in [false, true, false] {
+            h.host
+                .set_state("more", zgx_script::Value::Bool(more))
+                .unwrap();
+            h.settle();
+            h.frames(60);
+            assert_eq!(bad(&h), none, "more {more}, hidden again {hidden_again}");
+            assert!(!h.clock.wants_frame(), "nothing moves, or can be seen to");
+        }
+        h.host
+            .set_state("open", zgx_script::Value::Bool(true))
+            .unwrap();
+        h.settle();
+        h.frames(60);
+        assert_eq!(bad(&h), none, "opened");
+        let (list, row) = (h.bounds("box"), h.bounds("row"));
+        assert_eq!((list.x, list.width, list.height), (8., 36., 32.));
+        assert_eq!((row.x, row.y, row.width, row.height), (8., 44., 36., 32.));
+        h.host
+            .set_state("open", zgx_script::Value::Bool(false))
+            .unwrap();
+        h.settle();
+        h.frames(60);
+    }
+}
+
+/// Rows of a list built and changed while an ancestor isn't displayed draw
+/// once it is, and go on drawing as the list scrolls. A row moved out of a
+/// box laid out where nothing is would carry its ink along from there
+/// (`Scene::shift`), and every repaint cut to its damage would miss it: the
+/// icons of Ask's settings rail went at the first scroll.
+#[test]
+fn rows_changed_while_hidden_draw_once_shown_and_scrolled() {
+    let mut h = Harness::inline(
+        r##"local open = ui.state("open", false)
+        local more = ui.state("more", true)
+        local function row(id)
+            return ui.div { id = id, w = 36, h = 32, shrink = 0, justify = "center", items = "center",
+                opacity = function() return if more:get() then 0.9 else 1 end,
+                ui.div { shrink = 0, opacity = 0.6,
+                    ui.div { id = id .. "_icon", w = 16, h = 16, bg = "#00ff00" } } }
+        end
+        return ui.overlay { w = 800, h = 600,
+            ui.div { absolute = true, left = 0, top = 0, right = 0, bottom = 0,
+                hidden = function() return not open:get() end,
+                ui.row { w = 700, h = 100,
+                    ui.overlay { w = 52, h_full = true, shrink = 0, overflow = "hidden",
+                        ui.div { absolute = true, left = 0, top = 0, bottom = 0,
+                            ui.column { w = 52, h_full = true, px = 8, items = "center",
+                                ui.scroll { id = "list", w_full = true, grow = 1, basis = 0, min_h = 0,
+                                    items = "center", offset = ui.state("offset", 0),
+                                    ui.column { id = "box", w_full = true, shrink = 0, items = "center",
+                                        row("a"), row("b"), row("c"),
+                                        ui.show(function() return more:get() end, row("more")),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        }"##,
+    );
+    assert_eq!(h.error(), None);
+    let set = |h: &mut Harness, name: &str, value| {
+        h.host.set_state(name, value).unwrap();
+        h.settle();
+        // Flushed each frame, as a window's scene is: a flush works out the
+        // inks a later move carries along.
+        for _ in 0..30 {
+            h.frame();
+            h.ui.scene.borrow_mut().flush();
+        }
+    };
+    for more in [false, true] {
+        set(&mut h, "more", zgx_script::Value::Bool(more));
+    }
+    set(&mut h, "open", zgx_script::Value::Bool(true));
+    for offset in [0., 4., 0.] {
+        set(&mut h, "offset", zgx_script::Value::Num(offset));
+        for id in ["a_icon", "b_icon", "c_icon"] {
+            let icon = h.find(id).unwrap();
+            let place = h.bounds(id);
+            let scene = h.ui.scene.borrow();
+            assert!(scene.ink_may_show(icon), "{id} at {offset}, {place:?}");
+            let damage = [place];
+            let items = scene.layer_items_within(None, Some(&damage));
+            assert!(
+                items.iter().any(|item| item.id == icon),
+                "{id} isn't repainted at {offset}, {place:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_textarea_styles_its_highlight_spans_and_takes_its_own_caret() {
+    use zgx::scene::Color;
+    let mut h = Harness::inline(
+        r##"local text = ui.state("text", "a **bold** `code`")
+        return ui.column {
+            ui.textarea { id = "draft", value = text, w = 300, h = 100, wrap = true,
+                caret_color = "#ff4000", caret_width = 2,
+                highlight = function(line, state)
+                    local spans = {}
+                    local a, b = string.find(line, "%*%*.-%*%*")
+                    if a then
+                        table.insert(spans, { a, a + 1, "#808080" })
+                        table.insert(spans, { a, b, weight = 600 })
+                        table.insert(spans, { b - 1, b, "#808080" })
+                    end
+                    local c, d = string.find(line, "`.-`")
+                    if c then
+                        table.insert(spans, { c, d, "$accent", bg = "#202020", italic = true, strike = true })
+                    end
+                    return spans, state
+                end },
+            ui.input { id = "name", value = ui.state("name", ""), caret_color = "$danger" },
+        }"##,
+    );
+    assert_eq!(h.error(), None);
+    let draft = h.find("draft").unwrap();
+    h.ui.input.focus(&h.ui.scene, Some(draft));
+    h.frames(1);
+    let editor = h.ui.focused_editor().unwrap();
+    {
+        let scene = h.ui.scene.borrow();
+        assert_eq!(scene.bounds(editor.caret).width, 2.);
+        assert_eq!(
+            scene.kind(editor.caret),
+            &NodeKind::Rect(Color(255, 64, 0, 255))
+        );
+    }
+    let runs = {
+        let scene = h.ui.scene.borrow();
+        let mut pending = vec![draft];
+        let mut found = None;
+        while let Some(id) = pending.pop() {
+            if let NodeKind::RichText { text } = scene.kind(id) {
+                found = Some(
+                    text.runs()
+                        .iter()
+                        .map(|run| (text.text()[run.range.clone()].to_string(), run.clone()))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            pending.extend(scene.children(id).iter().copied());
+        }
+        found.expect("the line shows styled")
+    };
+    let run = |text: &str| runs.iter().find(|(t, _)| t == text).unwrap().1.clone();
+    // The delimiters grey, the whole bold: spans merge.
+    assert_eq!(run("**").font.weight, 600);
+    assert_eq!(run("**").color, Color(128, 128, 128, 255));
+    assert_eq!(run("bold").font.weight, 600);
+    let code = run("`code`");
+    assert!(code.font.italic && code.strikethrough.is_some());
+    assert_eq!(code.background, Some(Color(32, 32, 32, 255)));
+    assert_eq!(run("a ").font.weight, 400);
+    // A token colours the input's caret; its width is the app's.
+    let name = h.find("name").unwrap();
+    h.ui.input.focus(&h.ui.scene, Some(name));
+    h.frames(1);
+    let editor = h.ui.focused_editor().unwrap();
+    let danger = zgx::theme::Themes::of(&h.ui.runtime)
+        .root()
+        .color(zgx::theme::tok::DANGER);
+    let scene = h.ui.scene.borrow();
+    assert_eq!(scene.kind(editor.caret), &NodeKind::Rect(danger));
+    assert_eq!(scene.bounds(editor.caret).width, h.ui.caret_width());
+}
+
+/// A progress bar takes a number or a function, as a list row's does.
+#[test]
+fn a_progress_bar_takes_a_number_or_a_function() {
+    let mut h = Harness::inline(
+        r##"local v = ui.state("v", 0.5)
+        return ui.column {
+            ui.progress { id = "number", value = 0.25 },
+            ui.progress { id = "one", value = 1 },
+            ui.progress { id = "function", value = function() return v:get() end } }"##,
+    );
+    h.ui.prepare_frame();
+    assert_eq!(h.host.error().get(), None);
+    assert!(h.find("number").is_some() && h.find("function").is_some());
+}
+
+/// `el:edit` moves the caret and deletes as keys do, a move extending the
+/// selection with `extend`; `el:set_history_limits` bounds what undo keeps.
+#[test]
+fn an_input_moves_and_deletes_as_its_keys_do() {
+    let mut h = Harness::inline(
+        r##"local text = ui.state("text", "one two three")
+        local box = ui.ref()
+        local said = ui.state("said", "")
+        local function run(name, extend)
+            local el = box:get()
+            local changed = el:edit(name, extend)
+            local a, f = el:selection()
+            said:set(string.format("%s %d %d %s", tostring(changed), a, f, text:get()))
+        end
+        ui.command { id = "end", run = function() box:get():set_selection(13) end }
+        ui.command { id = "word_left", run = function() run("word_left", true) end }
+        ui.command { id = "delete", run = function() run("backspace") end }
+        ui.command { id = "again", run = function() run("document_end") end }
+        ui.command { id = "undo", run = function() said:set(tostring(ui.editor.undo(box:get()))) end }
+        ui.command { id = "limit", run = function() box:get():set_history_limits(0, 0) end }
+        ui.command { id = "bad", run = function()
+            local _, err = pcall(function() box:get():edit("sideways") end)
+            said:set(tostring(err))
+        end }
+        return ui.column {
+            ui.input { id = "box", ref = box, value = text, w = 200 },
+            ui.text { id = "said", "{said}" },
+        }"##,
+    );
+    h.frames(1);
+    assert_eq!(h.host.error().get(), None);
+    let run = |h: &mut Harness, command: &str| {
+        assert!(h.host.run_command(command), "{command}");
+        h.frames(1);
+        h.text("said")
+    };
+    run(&mut h, "end");
+    assert_eq!(run(&mut h, "word_left"), "true 13 8 one two three");
+    assert_eq!(run(&mut h, "delete"), "true 8 8 one two ");
+    assert_eq!(run(&mut h, "again"), "false 8 8 one two ");
+    assert_eq!(run(&mut h, "undo"), "true");
+    // Nothing kept: nothing to undo.
+    run(&mut h, "end");
+    run(&mut h, "word_left");
+    run(&mut h, "delete");
+    run(&mut h, "limit");
+    assert_eq!(run(&mut h, "undo"), "false");
+    assert!(run(&mut h, "bad").contains("el:edit(`sideways`): one of left, right"));
+}
+
+#[test]
+fn a_paste_is_heard_first_and_may_be_taken() {
+    let mut h = Harness::inline(
+        r##"local heard = ui.state("heard", "")
+        local text = ui.state("text", "")
+        local box = ui.ref()
+        return ui.column {
+            ui.textarea { id = "box", ref = box, value = text, w = 200, h = 60, on_paste = function(e)
+                heard:set(e.text or "no text")
+                return e.text == nil or #e.text > 8
+            end },
+            ui.textarea { id = "plain", value = ui.state("other", ""), w = 200, h = 60 },
+            ui.textarea { id = "locked", value = ui.state("kept", "x"), w = 200, h = 60, read_only = true,
+                on_paste = function() heard:set("locked") return true end },
+            ui.text { id = "heard", "{heard}" },
+            ui.text { id = "shown", "{text}" },
+            ui.button { id = "swap", w = 20, h = 20, on_click = function()
+                box:get():replace_selection("from a script")
+            end },
+        }"##,
+    );
+    h.frames(1);
+    let editor = |h: &mut Harness, id: &str| {
+        let node = h.find(id).unwrap();
+        h.ui.editor(node).unwrap()
+    };
+    let paste = |h: &mut Harness, id: &str, text: Option<&str>| {
+        let editor = editor(h, id);
+        h.ui.paste_into(&editor, text);
+        h.frames(1);
+    };
+    // Not taken: it goes in as ever.
+    paste(&mut h, "box", Some("short"));
+    assert_eq!(h.text("heard"), "short");
+    assert_eq!(h.text("shown"), "short");
+    // Taken: nothing goes in.
+    paste(&mut h, "box", Some("a long text, an attachment"));
+    assert_eq!(h.text("heard"), "a long text, an attachment");
+    assert_eq!(h.text("shown"), "short");
+    // No text (an image): heard, and nothing to put in.
+    paste(&mut h, "box", None);
+    assert_eq!(h.text("heard"), "no text");
+    assert_eq!(h.text("shown"), "short");
+    // An editor without it pastes as it did; a read-only one hears nothing.
+    paste(&mut h, "plain", Some("in"));
+    assert_eq!(
+        editor(&mut h, "plain").editor.borrow().text().to_string(),
+        "in"
+    );
+    paste(&mut h, "locked", Some("no"));
+    assert_eq!(h.text("heard"), "no text");
+    // A script's own edit isn't a person's paste.
+    h.click("swap");
+    h.frames(1);
+    assert_eq!(h.text("heard"), "no text");
+    assert!(
+        h.text("shown").contains("from a script"),
+        "{}",
+        h.text("shown")
+    );
+    assert_eq!(h.error(), None);
+}
+
+/// `c:text` lays a line over the drawing, placed by its anchor, measured by
+/// `c:measure_text`, and follows a state as the drawing does.
+#[test]
+fn a_canvas_draws_text_where_it_says() {
+    let mut h = Harness::inline(
+        r##"local label = ui.state("label", "first")
+        local measured = ui.state("measured", 0)
+        local seen = 0
+        return ui.column { w = 400, h = 300,
+            ui.button { id = "read", on_click = function() measured:set(seen) end, "read" },
+            ui.button { id = "change", on_click = function() label:set("second") end, "change" },
+            ui.button { id = "fewer", on_click = function() label:set("") end, "fewer" },
+            ui.text { id = "measured", function() return tostring(measured:get()) end },
+            ui.canvas { id = "c", w = 200, h = 100,
+                draw = function(c, w, h)
+                    c:rect(0, 0, w, h, "#333")
+                    local text = label:get()
+                    if text ~= "" then
+                        c:text(text, 10, 20)
+                        c:text("right", w, 50, { align = "end", baseline = "middle", size = 10 })
+                    end
+                    seen = c:measure_text("right", { size = 10 })
+                end } }"##,
+    );
+    h.ui.prepare_frame();
+    assert_eq!(h.host.error().get(), None);
+    let find = |h: &mut Harness, text: &str| {
+        let canvas = h.find("c").unwrap();
+        let scene = h.ui.scene.borrow();
+        let mut stack = vec![canvas];
+        while let Some(n) = stack.pop() {
+            if let zgx::scene::NodeKind::Text { text: t, .. } = scene.kind(n)
+                && &**t == text
+            {
+                let b = scene.transformed_bounds(n);
+                let top = scene.bounds(canvas);
+                return Some((b.x - top.x, b.y - top.y, b.width, b.height));
+            }
+            stack.extend(scene.children(n).iter().copied());
+        }
+        None
+    };
+    let first = find(&mut h, "first").expect("the text is drawn");
+    assert_eq!((first.0, first.1), (10., 20.));
+    let right = find(&mut h, "right").unwrap();
+    assert!(
+        (right.0 + right.2 - 200.).abs() < 0.5,
+        "ends at the edge: {right:?}"
+    );
+    assert!(
+        (right.1 + right.3 / 2. - 50.).abs() < 0.5,
+        "middle: {right:?}"
+    );
+    h.click("read");
+    h.ui.prepare_frame();
+    let measured: f32 = h.text("measured").parse().unwrap();
+    assert!((measured - right.2).abs() < 0.5, "{measured} and {right:?}");
+    h.click("change");
+    h.ui.prepare_frame();
+    assert!(find(&mut h, "first").is_none());
+    assert!(find(&mut h, "second").is_some());
+    h.click("fewer");
+    h.ui.prepare_frame();
+    assert!(find(&mut h, "second").is_none() && find(&mut h, "right").is_none());
+    assert_eq!(h.host.error().get(), None);
+}
+
+/// A canvas without text makes no nodes for it, and a canvas that pans and
+/// zooms draws its text into its raster, with its drawing.
+#[test]
+fn canvas_text_costs_nothing_unused_and_a_view_draws_it_in_its_raster() {
+    let mut h = Harness::inline(
+        r##"local view = ui.state("view", { x = 0, y = 0, zoom = 1 })
+        return ui.column { w = 400, h = 300,
+            ui.button { id = "zoom", on_click = function() view:set({ x = 20, y = 10, zoom = 2 }) end, "zoom" },
+            ui.canvas { id = "plain", w = 100, h = 50, draw = function(c) c:rect(0, 0, 10, 10, "#333") end },
+            ui.canvas { id = "c", w = 100, h = 50, view = view,
+                draw = function(c) c:text("mark", 10, 5) end } }"##,
+    );
+    h.ui.prepare_frame();
+    let plain = h.find("plain").unwrap();
+    assert_eq!(
+        h.ui.scene.borrow().children(plain).len(),
+        1,
+        "the drawing alone"
+    );
+    // A canvas that pans and zooms draws its text into its raster: no node
+    // for it, the drawing holds it, and the drawing follows the view.
+    let canvas = h.find("c").unwrap();
+    let drawing = |h: &Harness| {
+        let scene = h.ui.scene.borrow();
+        let kids = scene.children(canvas).to_vec();
+        assert_eq!(kids.len(), 1, "the drawing alone, its text in it");
+        let zgx::scene::NodeKind::Canvas(drawn) = scene.kind(kids[0]) else {
+            panic!("not a canvas");
+        };
+        assert!(drawn.rasters_text());
+        assert_eq!(drawn.texts().len(), 1);
+        assert_eq!((drawn.texts()[0].x, drawn.texts()[0].y), (10., 5.));
+        scene.canvas_view(kids[0])
+    };
+    let before = drawing(&h);
+    assert_eq!((before.x, before.y, before.scale), (0., 0., 1.));
+    h.click("zoom");
+    h.ui.prepare_frame();
+    let zoomed = drawing(&h);
+    assert_eq!((zoomed.x, zoomed.y, zoomed.scale), (20., 10., 2.));
+}
+
+/// A canvas redrawn keeps its text nodes: a line's node is reused by place,
+/// changed or not, and only lines beyond the new count go.
+#[test]
+fn a_redrawn_canvas_reuses_its_text_nodes() {
+    let mut h = Harness::inline(
+        r##"local t = ui.state("t", 0)
+        return ui.column { w = 400, h = 300,
+            ui.button { id = "tick", on_click = function() t:add(1) end, "tick" },
+            ui.canvas { id = "c", w = 300, h = 100,
+                draw = function(c)
+                    local v = t:get()
+                    for i = 1, 50 do
+                        c:text(`{i}: {if i % 2 == 0 then v else 0}`, i * 5, 10)
+                    end
+                end } }"##,
+    );
+    h.ui.prepare_frame();
+    let canvas = h.find("c").unwrap();
+    let nodes = |h: &Harness| -> Vec<_> {
+        let scene = h.ui.scene.borrow();
+        scene
+            .children(*scene.children(canvas).last().unwrap())
+            .to_vec()
+    };
+    let first = nodes(&h);
+    assert_eq!(first.len(), 50);
+    for _ in 0..20 {
+        h.click("tick");
+        h.ui.prepare_frame();
+        assert_eq!(nodes(&h), first, "the same nodes");
+    }
+    assert_eq!(h.host.error().get(), None);
+}
+
+/// A canvas image as drawn: its size in pixels, box, fit, radius and
+/// opacity.
+type CanvasImage = (
+    (u32, u32),
+    zgx::scene::Rect,
+    zgx::style::ObjectFit,
+    f32,
+    f32,
+);
+/// The images a canvas under `id` draws.
+fn canvas_images(h: &mut Harness, id: &str) -> Vec<CanvasImage> {
+    let root = h.find(id).unwrap();
+    let scene = h.ui.scene.borrow();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if let zgx::scene::NodeKind::Canvas(canvas) = scene.kind(n) {
+            return canvas
+                .commands()
+                .iter()
+                .filter_map(|draw| match draw {
+                    zgx::canvas::Draw::Image {
+                        image,
+                        rect,
+                        fit,
+                        radius,
+                        opacity,
+                    } => Some((
+                        (image.width(), image.height()),
+                        *rect,
+                        *fit,
+                        *radius,
+                        *opacity,
+                    )),
+                    _ => None,
+                })
+                .collect();
+        }
+        stack.extend(scene.children(n).iter().copied());
+    }
+    panic!("no canvas under {id}")
+}
+
+/// `c:image` draws a `Bitmap` in its box, as its options fit, round and
+/// fade it, and follows state as the rest of the drawing does.
+#[test]
+fn a_canvas_draws_a_bitmap_as_its_options_say() {
+    let mut h = Harness::inline(
+        r##"local faded = ui.state("faded", false)
+        local dots = ui.bitmap(3, 2, function() return 1 end)
+        return ui.column { w = 400, h = 300,
+            ui.button { id = "fade", on_click = function() faded:set(true) end, "fade" },
+            ui.canvas { id = "c", w = 200, h = 100,
+                draw = function(c)
+                    c:image(dots, 10, 20, 30, 40)
+                    c:image(dots, 50, 0, 60, 60, {
+                        fit = "cover", radius = 8, opacity = if faded:get() then 0.5 else 1 })
+                end } }"##,
+    );
+    h.ui.prepare_frame();
+    assert_eq!(h.host.error().get(), None);
+    use zgx::scene::Rect;
+    use zgx::style::ObjectFit;
+    assert_eq!(
+        canvas_images(&mut h, "c"),
+        [
+            (
+                (3, 2),
+                Rect::new(10., 20., 30., 40.),
+                ObjectFit::Fill,
+                0.,
+                1.
+            ),
+            (
+                (3, 2),
+                Rect::new(50., 0., 60., 60.),
+                ObjectFit::Cover,
+                8.,
+                1.
+            ),
+        ]
+    );
+    h.click("fade");
+    h.ui.prepare_frame();
+    assert_eq!(canvas_images(&mut h, "c")[1].4, 0.5);
+}
+
+/// `c:image` draws a file from the script's directory, decoded once; a
+/// file that isn't there draws nothing and is a warning, not an error.
+#[test]
+fn a_canvas_draws_a_picture_file_and_skips_a_missing_one() {
+    // A 2×2 PNG.
+    const PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6,
+        0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240,
+        31, 132, 25, 96, 12, 0, 71, 202, 7, 249, 103, 89, 110, 183, 0, 0, 0, 0, 73, 69, 78, 68,
+        174, 66, 96, 130,
+    ];
+    let dir = common::temp_dir("canvas-image");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("photo.png"), PNG).unwrap();
+    let app = dir.join("app.luau");
+    std::fs::write(
+        &app,
+        r##"return ui.canvas { id = "c", w = 100, h = 100,
+            draw = function(c)
+                c:image("photo.png", 0, 0, 40, 40, { fit = "contain" })
+                c:image("gone.png", 50, 0, 40, 40)
+            end }"##,
+    )
+    .unwrap();
+    let mut h = Harness::new(move |runtime| zgx_script::ScriptHost::new(runtime, app));
+    h.frames(1);
+    assert_eq!(h.error(), None);
+    assert_eq!(
+        canvas_images(&mut h, "c"),
+        [(
+            (2, 2),
+            zgx::scene::Rect::new(0., 0., 40., 40.),
+            zgx::style::ObjectFit::Contain,
+            0.,
+            1.
+        )]
+    );
+    let warnings = h.host.warnings();
+    assert!(
+        warnings.iter().any(|w| w.contains("gone.png")),
+        "{warnings:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A canvas drawing a picture the app hasn't made yet (`host:`) draws
+/// nothing for it, and draws it once the app makes it, and each that
+/// replaces it.
+#[test]
+fn a_canvas_draws_a_hosted_picture_as_it_comes() {
+    let mut h = Harness::inline(
+        r##"return ui.canvas { id = "c", w = 100, h = 100,
+            draw = function(c) c:image("host:art", 0, 0, 50, 50) end }"##,
+    );
+    h.ui.prepare_frame();
+    assert_eq!(h.host.error().get(), None);
+    assert!(canvas_images(&mut h, "c").is_empty(), "nothing yet");
+    let image = |w| {
+        std::sync::Arc::new(zgx::image::ImageData::new(w, 1, vec![255; w as usize * 4]).unwrap())
+    };
+    for w in [3, 5] {
+        h.host.image("art", Some(image(w)));
+        h.ui.prepare_frame();
+        assert_eq!(canvas_images(&mut h, "c")[0].0, (w, 1));
+    }
+}
+
+/// A canvas image's `fit` is one `ui.image` takes, or the script's error.
+#[test]
+fn a_canvas_images_fit_is_one_an_image_takes() {
+    let h = Harness::inline(
+        r##"local dots = ui.bitmap(1, 1, function() return 1 end)
+        return ui.canvas { w = 100, h = 100,
+            draw = function(c) c:image(dots, 0, 0, 10, 10, { fit = "stretch" }) end }"##,
+    );
+    let error = h.host.error().get().unwrap_or_default();
+    assert!(error.contains("`fit` is \"fill\""), "{error}");
+}
+
+/// `c:text` with a `width` wraps to it in a box that wide, its lines a
+/// `line_height` apart and aligned as the box is on `x`; `letter_spacing`
+/// spaces its characters; `c:measure_text` measures each as drawn.
+#[test]
+fn canvas_text_wraps_to_a_width_with_its_spacing() {
+    let mut h = Harness::inline(
+        r##"local measured = ui.state("measured", "")
+        local seen = ""
+        local para = "one two three four five six"
+        return ui.column { w = 400, h = 300,
+            ui.button { id = "read", on_click = function() measured:set(seen) end, "read" },
+            ui.text { id = "measured", function() return measured:get() end },
+            ui.canvas { id = "c", w = 300, h = 200,
+                draw = function(c)
+                    local o = { size = 10, width = 60, line_height = 20 }
+                    c:text(para, 10, 0, o)
+                    c:text(para, 200, 0, { size = 10, width = 60, align = "center" })
+                    c:text("spaced", 10, 150, { size = 10 })
+                    c:text("spaced", 10, 170, { size = 10, letter_spacing = 5 })
+                    local _, tall = c:measure_text(para, o)
+                    local plain = c:measure_text("spaced", { size = 10 })
+                    local wide = c:measure_text("spaced", { size = 10, letter_spacing = 5 })
+                    seen = `{tall} {wide - plain}`
+                end } }"##,
+    );
+    h.ui.prepare_frame();
+    assert_eq!(h.host.error().get(), None);
+    let canvas = h.find("c").unwrap();
+    let shown = |h: &Harness| {
+        let scene = h.ui.scene.borrow();
+        let top = scene.bounds(canvas);
+        let group = *scene.children(canvas).last().unwrap();
+        scene
+            .children(group)
+            .iter()
+            .map(|&n| {
+                let b = scene.transformed_bounds(n);
+                (
+                    (b.x - top.x, b.y - top.y, b.width, b.height),
+                    scene.font(n).align,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let shown = shown(&h);
+    let (wrapped, align) = shown[0];
+    assert_eq!(
+        (wrapped.0, wrapped.1, wrapped.2),
+        (10., 0., 60.),
+        "{shown:?}"
+    );
+    assert!(
+        wrapped.3 >= 40. && wrapped.3 % 20. == 0.,
+        "lines 20 apart, more than one: {shown:?}"
+    );
+    assert_eq!(align, zgx::text_layout::TextAlign::Start);
+    let (centred, align) = shown[1];
+    assert_eq!((centred.0, centred.2), (170., 60.), "centred on x");
+    assert_eq!(align, zgx::text_layout::TextAlign::Center, "and its lines");
+    // Five points after each of its six characters (or between them).
+    let (plain, spaced) = (shown[2].0, shown[3].0);
+    assert!(spaced.2 - plain.2 >= 24.5, "{shown:?}");
+    h.click("read");
+    h.ui.prepare_frame();
+    let measured = h.text("measured");
+    let mut measured = measured.split(' ').map(|v| v.parse::<f32>().unwrap());
+    let (tall, extra) = (measured.next().unwrap(), measured.next().unwrap());
+    assert_eq!(tall, wrapped.3, "measured as drawn");
+    assert!(
+        (extra - (spaced.2 - plain.2)).abs() < 0.5,
+        "{extra} {shown:?}"
+    );
+    assert_eq!(h.host.error().get(), None);
+}
+
+/// A canvas text's `width` is a size: none or a negative one is the
+/// script's error, at its line.
+#[test]
+fn a_canvas_texts_width_must_be_a_size() {
+    let h = Harness::inline(
+        r##"return ui.canvas { w = 100, h = 100,
+            draw = function(c) c:text("x", 0, 0, { width = -1 }) end }"##,
+    );
+    let error = h.host.error().get().unwrap_or_default();
+    assert!(
+        error.contains("`width` is a number of points above 0"),
+        "{error}"
+    );
+}
+
+/// `c:shadow` records the shadow a path casts, in the drawing's order,
+/// written as a `shadow` property is: CSS's blur, half as the sigma drawn,
+/// and its colour by default.
+#[test]
+fn a_canvas_shadow_is_written_as_a_shadow_property_is() {
+    let mut h = Harness::inline(
+        r##"local card = ui.path():rect(10, 10, 80, 40, 8)
+        return ui.canvas { id = "c", w = 200, h = 100,
+            draw = function(c)
+                c:shadow(card, { y = 4, blur = 12, spread = -2, color = "#ff000080" })
+                c:shadow(card)
+                c:fill(card, "#ffffff")
+            end }"##,
+    );
+    h.ui.prepare_frame();
+    assert_eq!(h.host.error().get(), None);
+    let root = h.find("c").unwrap();
+    let scene = h.ui.scene.borrow();
+    let mut stack = vec![root];
+    let canvas = loop {
+        let n = stack.pop().expect("a canvas");
+        if let zgx::scene::NodeKind::Canvas(canvas) = scene.kind(n) {
+            break canvas.clone();
+        }
+        stack.extend(scene.children(n).iter().copied());
+    };
+    use zgx::canvas::{Draw, Point};
+    use zgx::scene::Color;
+    let drawn: Vec<_> = canvas
+        .commands()
+        .iter()
+        .map(|draw| match draw {
+            Draw::Shadow {
+                color,
+                offset,
+                blur,
+                spread,
+                ..
+            } => format!("{color:?} {offset:?} {blur} {spread}"),
+            Draw::Fill { .. } => "fill".into(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        drawn,
+        [
+            format!("{:?} {:?} 6 -2", Color(255, 0, 0, 128), Point::new(0., 4.)),
+            format!("{:?} {:?} 0 0", Color(0, 0, 0, 90), Point::new(0., 0.)),
+            "fill".into(),
+        ]
+    );
+}
+
+/// A pointer's place in a node's box is the same however it is zoomed, in
+/// any column: a hover tilt read from it stays in its range, so a far card
+/// doesn't tilt itself across its neighbours. Each event that says where.
+#[test]
+fn local_points_read_through_a_zoom_and_a_scroll() {
+    use zgx::input::{InputEvent, PointerButton};
+    for (zoom, scrolled) in [(1., 0.), (0.76, 0.), (0.76, 30.)] {
+        let script = r##"
+        local said = ui.state("said", "")
+        local function note(name)
+            return function(e)
+                said:set(said:peek() .. string.format("%s %.2f %.2f;", name, e.local_x, e.local_y))
+            end
+        end
+        return ui.column {
+            ui.text { id = "said", said },
+            ui.scroll { id = "page", w = 380, h = 240, ui.div { zoom = ZOOM, w = 500, h = 900,
+                ui.row { gap = 10,
+                    ui.div { w = 100, h = 120, shrink = 0 },
+                    ui.div { w = 100, h = 120, shrink = 0 },
+                    ui.div { id = "card", w = 100, h = 120, shrink = 0, bg = "#334",
+                        on_pointer_move = note("move"), on_press = note("press"),
+                        context_menu = function(e)
+                            note("menu")(e)
+                            return {}
+                        end } } } } }"##
+            .replace("ZOOM", &zoom.to_string());
+        let mut h = Harness::inline(&script);
+        h.frames(2);
+        if scrolled > 0. {
+            h.scroll("page", scrolled);
+        }
+        let card = h.find("card").unwrap();
+        let laid = h.bounds("card");
+        let (x, y) = {
+            let scene = h.ui.scene.borrow();
+            scene.window_point(card, laid.x + 50., laid.y + 60.)
+        };
+        h.ui.dispatch(InputEvent::PointerMove { x, y });
+        for button in [PointerButton::Secondary, PointerButton::Primary] {
+            h.ui.dispatch(InputEvent::PointerDown { x, y, button });
+            h.ui.dispatch(InputEvent::PointerUp { x, y, button });
+        }
+        h.frames(2);
+        let said = h.text("said");
+        for name in ["move", "press", "menu"] {
+            assert!(
+                said.contains(&format!("{name} 50.00 60.00;")),
+                "zoom {zoom}, scrolled {scrolled}: {said}"
+            );
+        }
+    }
+}
+
+/// `Harness::click` reaches a node where it shows, zoomed and tilted, as
+/// `zgx inspect click` does.
+#[test]
+fn a_zoomed_tilted_card_is_clicked_where_it_shows() {
+    let mut h = Harness::inline(
+        r##"local clicks = ui.state("clicks", 0)
+        return ui.column { ui.text { id = "clicks", "{clicks}" },
+            ui.div { zoom = 0.76, w = 500, h = 200, ui.row { gap = 10,
+                ui.div { w = 100, h = 120, shrink = 0 }, ui.div { w = 100, h = 120, shrink = 0 },
+                ui.div { id = "card", w = 100, h = 120, shrink = 0, bg = "#334",
+                    perspective = 900, rotate_y = 12,
+                    on_click = function() clicks:set(clicks:peek() + 1) end } } } }"##,
+    );
+    h.frames(2);
+    h.click("card");
+    h.frames(1);
+    assert_eq!(h.text("clicks"), "1");
+}
+
+/// A drag over a zoomed target says where it is in the target's own box.
+#[test]
+fn a_drag_over_a_zoomed_target_says_its_local_point() {
+    let mut h = Harness::inline(
+        r##"local said = ui.state("said", "")
+        return ui.column { ui.text { id = "said", said },
+            ui.div { zoom = 0.76, w = 500, h = 200, ui.row { gap = 10,
+                ui.div { id = "from", w = 100, h = 120, shrink = 0, bg = "#222",
+                    on_drag = function() return "card" end },
+                ui.div { w = 100, h = 120, shrink = 0 },
+                ui.div { id = "to", w = 100, h = 120, shrink = 0, bg = "#334",
+                    on_drag_over = function(_, e)
+                        said:set(string.format("%.0f %.0f %.0f", e.local_x, e.w, e.h))
+                    end,
+                    on_drop = function() end } } } }"##,
+    );
+    h.frames(2);
+    h.drag("from", "to");
+    h.frames(2);
+    let said = h.text("said");
+    assert_eq!(said, "50 100 120", "its middle, in its own box");
+}
+
+/// Under `zoom = 0.5`, what a wheel and a drag move is in the box's own
+/// points, so content follows the hand on screen: a scroll view's offset, an
+/// `on_wheel`'s `dx`/`dy`, a draggable's `x`. A drag's `grab_x` stays in the
+/// window's points, from where the source shows, as its preview is placed.
+#[test]
+fn wheels_and_drags_move_a_zoomed_box_as_far_as_the_hand() {
+    use zgx::input::{InputEvent, PointerButton};
+    let mut h = Harness::inline(
+        r##"local off = ui.state("off", 0)
+        local said = ui.state("said", "")
+        anime.createDraggable("#knob", { y = false, velocityMultiplier = 0 })
+        return ui.column {
+            ui.text { id = "said", said },
+            ui.text { id = "off", "{off}" },
+            ui.div { zoom = 0.5, w = 800, h = 1200, ui.column {
+                ui.scroll { id = "view", w = 200, h = 100, offset = off,
+                    ui.column { h = 2000 } },
+                ui.div { id = "pad", w = 200, h = 100,
+                    on_wheel = function(e)
+                        said:set(said:peek() .. string.format("wheel %.0f;", e.dy))
+                        return true
+                    end },
+                ui.div { id = "knob", w = 40, h = 40 },
+                ui.row { ui.div { w = 100, h = 40 },
+                    ui.div { id = "tab", w = 100, h = 40,
+                        on_drag = function() return "t" end,
+                        on_drag_outside = function(_, e)
+                            said:set(said:peek() .. string.format("grab %.0f;", e.grab_x))
+                        end } } } } }"##,
+    );
+    h.frames(2);
+    let middle = |h: &mut Harness, id: &str| {
+        let node = h.find(id).unwrap();
+        let b = h.ui.scene.borrow().transformed_bounds(node);
+        (b.x + b.width / 2., b.y + b.height / 2., b)
+    };
+    let (x, y, _) = middle(&mut h, "pad");
+    h.ui.dispatch(InputEvent::PointerMove { x, y });
+    h.ui.dispatch(InputEvent::Scroll {
+        x,
+        y,
+        delta_x: 0.,
+        delta_y: 25.,
+    });
+    // A new gesture: the last stays latched to the pad for 300 ms.
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    let (x, y, _) = middle(&mut h, "view");
+    h.ui.dispatch(InputEvent::Scroll {
+        x,
+        y,
+        delta_x: 0.,
+        delta_y: 30.,
+    });
+    h.frames(2);
+    assert_eq!(h.text("off"), "60", "30 points on screen are 60 of its own");
+    let (x, y, _) = middle(&mut h, "knob");
+    let button = PointerButton::Primary;
+    h.ui.dispatch(InputEvent::PointerDown { x, y, button });
+    h.ui.dispatch(InputEvent::PointerMove { x: x + 30., y });
+    h.ui.dispatch(InputEvent::PointerUp {
+        x: x + 30.,
+        y,
+        button,
+    });
+    h.frames(2);
+    let knob = h.find("knob").unwrap();
+    let moved = h.ui.scene.borrow().transform(knob).x;
+    assert!(
+        (moved - 60.).abs() < 0.5,
+        "it stays under the pointer: {moved}"
+    );
+    let (_, _, tab) = middle(&mut h, "tab");
+    h.ui.dispatch(InputEvent::PointerDown {
+        x: tab.x + 10.,
+        y: tab.y + 5.,
+        button,
+    });
+    h.ui.dispatch(InputEvent::PointerMove {
+        x: tab.x + 40.,
+        y: tab.y + 15.,
+    });
+    h.ui.input.end_drag_elsewhere(&h.ui.scene, false, true);
+    h.frames(2);
+    assert_eq!(h.text("said"), "wheel 50;grab 10;");
+}
+
+/// `ui.window_rect(el)` is where it shows, in window points, through a zoom;
+/// `el.x` and `el.width` stay as laid out.
+#[test]
+fn a_refs_window_rect_is_where_it_shows() {
+    let mut h = Harness::inline(
+        r##"local card = ui.ref()
+        local said = ui.state("said", "")
+        ui.after(10, function()
+            local el = card:peek()
+            local r = ui.window_rect(el)
+            said:set(string.format("%.0f %.0f %.0f %.0f | %.0f %.0f", r.x, r.y, r.width, r.height, el.x, el.width))
+        end)
+        return ui.column { ui.text { id = "said", said },
+            ui.div { zoom = 0.5, w = 800, h = 400, ui.row {
+                ui.div { w = 100, h = 40 },
+                ui.div { ref = card, w = 200, h = 80 } } } }"##,
+    );
+    h.frames(2);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    h.frames(2);
+    let said = h.text("said");
+    let parts: Vec<&str> = said.split(" | ").collect();
+    let window: Vec<f32> = parts[0].split(' ').map(|v| v.parse().unwrap()).collect();
+    let own: Vec<f32> = parts[1].split(' ').map(|v| v.parse().unwrap()).collect();
+    assert_eq!((window[2], window[3]), (100., 40.), "shown at half: {said}");
+    assert_eq!(own[1], 200., "laid out at its own size: {said}");
+    assert_eq!(
+        window[0], 50.,
+        "its x shows at half its laid-out 100: {said}"
+    );
+    assert_eq!(own[0], 100., "{said}");
+}
+
+/// `text_shadow` gives a text its shadows, the box shadow's form; `false`
+/// takes them away.
+#[test]
+fn a_text_takes_a_shadow() {
+    let mut h = Harness::inline(
+        r##"local on = ui.state("on", true)
+        return ui.column {
+            ui.text { id = "one", "Hi", text_shadow = function()
+                return if on:get() then { x = 1, y = 2, blur = 4, color = "#ff0000" } else false
+            end },
+            ui.text { id = "two", "Hi", text_shadow = { { x = 1, y = 1 }, { x = -1, y = -1, color = "#00ff00" } } },
+            ui.column { text_shadow = { x = 3, y = 3 }, ui.text { id = "three", "Inherits" } },
+        }"##,
+    );
+    h.frames(2);
+    assert_eq!(h.host.error().get(), None);
+    // On the text inside: `id` names `ui.text`'s box.
+    let shadows = |h: &mut Harness, id: &str| {
+        let node = h.find(id).unwrap();
+        let scene = h.ui.scene.borrow();
+        let text = scene.children(node)[0];
+        scene.text_shadows(text).to_vec()
+    };
+    let one = shadows(&mut h, "one");
+    assert_eq!(one.len(), 1);
+    assert_eq!(
+        (one[0].offset.x, one[0].offset.y, one[0].blur),
+        (1., 2., 2.)
+    );
+    assert_eq!(one[0].color, zgx::scene::Color(255, 0, 0, 255));
+    assert_eq!(shadows(&mut h, "two").len(), 2);
+    let three = shadows(&mut h, "three");
+    assert_eq!(three.len(), 1, "inherited from its column");
+    assert_eq!(three[0].offset.x, 3.);
+    h.host
+        .set_state("on", zgx_script::Value::Bool(false))
+        .unwrap();
+    h.frames(2);
+    assert!(shadows(&mut h, "one").is_empty(), "taken away");
+}
+
+/// The framework's issues reach a script host by kind: `on_issue` hears both
+/// errors and degradations, `on_error` hears errors only (never double-reporting
+/// `IssueKind::Degraded` diagnostics), and `issues` (what `zgx inspect errors`
+/// lists) keeps the last of them.
+#[test]
+fn a_host_hears_issues_by_kind() {
+    use zgx::issues::IssueKind;
+    let h = Harness::inline(r#"return ui.text { "hi" }"#);
+    let kinds = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (k, e) = (kinds.clone(), errors.clone());
+    h.host
+        .on_issue(move |kind, issue| k.borrow_mut().push((kind, issue.to_string())));
+    h.host
+        .on_error(move |issue| e.borrow_mut().push(issue.to_string()));
+    zgx::issues::report_kind(&h.ui.runtime, IssueKind::Degraded, "a layer went coarser");
+    zgx::issues::report(&h.ui.runtime, "a script failed");
+    assert_eq!(
+        *kinds.borrow(),
+        [
+            (IssueKind::Degraded, "a layer went coarser".to_string()),
+            (IssueKind::Error, "a script failed".to_string()),
+        ]
+    );
+    assert_eq!(
+        *errors.borrow(),
+        ["a script failed".to_string()],
+        "on_error hears errors only, not degradations"
+    );
+    assert_eq!(h.host.issues().len(), 2);
+}
+
+/// A `ui.image` with a `fallback` places its picture as one without does:
+/// its `fit`, `object_position` and `image_rendering` are the picture's,
+/// not the box around it (the fallback's switch). A 4:1 picture in a 56 by
+/// 40 box, each way.
+#[test]
+fn an_image_with_a_fallback_keeps_its_fit() {
+    use zgx::image::ImageRendering;
+    use zgx::scene::NodeKind;
+    let mut ids = Vec::new();
+    let mut code =
+        String::from("local wide = ui.bitmap(4, 1, function() return 1 end)\nreturn ui.column {\n");
+    for fit in ["fill", "contain", "cover", "none", "scale_down"] {
+        for fallback in [false, true] {
+            let id = format!("{fit}-{fallback}");
+            let extra = if fallback {
+                ", fallback = ui.div {}"
+            } else {
+                ""
+            };
+            code += &format!(
+                "ui.overlay {{ w = 56, h = 40, overflow = 'hidden', ui.image {{ id = '{id}', src = wide, fit = '{fit}', object_position = {{ 0, 1 }}, image_rendering = 'pixelated', w_full = true, h_full = true{extra} }} }},\n"
+            );
+            ids.push((id, fit, fallback));
+        }
+    }
+    code += "}";
+    let mut h = Harness::inline(&code);
+    h.ui.prepare_frame();
+    let mut placed = std::collections::HashMap::new();
+    for (id, fit, fallback) in &ids {
+        let top = h.find(id).unwrap();
+        let scene = h.ui.scene.borrow();
+        let mut stack = vec![top];
+        let mut drawn = None;
+        while let Some(n) = stack.pop() {
+            match scene.kind(n) {
+                NodeKind::Image(_) => drawn = Some(n),
+                _ => stack.extend(scene.children(n).iter().copied()),
+            }
+        }
+        let drawn = drawn.expect("its picture");
+        let (outer, inner) = (scene.bounds(top), scene.bounds(drawn));
+        assert_eq!(
+            scene.image_rendering(drawn),
+            ImageRendering::Pixelated,
+            "{id}"
+        );
+        placed.insert(
+            (*fit, *fallback),
+            (
+                inner.x - outer.x,
+                inner.y - outer.y,
+                inner.width,
+                inner.height,
+                outer.width,
+                outer.height,
+            ),
+        );
+    }
+    for fit in ["fill", "contain", "cover", "none", "scale_down"] {
+        assert_eq!(
+            placed[&(fit, true)],
+            placed[&(fit, false)],
+            "{fit}: with a fallback as without"
+        );
+    }
+    // Cover: the box's height, four times as wide, at its left (position
+    // x 0); contain: its width, a quarter as tall, at its bottom (y 1).
+    let (x, y, w, h, bw, bh) = placed[&("cover", true)];
+    assert_eq!((x, y, w, h), (0., 0., bh * 4., bh), "cover in {bw}x{bh}");
+    let (x, y, w, h, bw, bh) = placed[&("contain", true)];
+    assert_eq!(
+        (x, y, w, h),
+        (0., bh - bw / 4., bw, bw / 4.),
+        "contain in {bw}x{bh}"
+    );
+}
+
+/// A `theme = …` table's `font.sans` / `font.mono`, families by name (a
+/// quoted one too, as CSS's font-family lists them), reach the text in it,
+/// inherited or in a font token, and follow the state it reads. (They were
+/// read as text, which a font token refused: the theme's own fonts stayed.)
+#[test]
+fn a_theme_tables_font_families_reach_its_text() {
+    let mut h = Harness::inline(
+        r##"local sans = ui.state("sans", "")
+        return ui.column { w = 400, h = 300,
+            theme = function()
+                local s = sans:get()
+                if s == "" then return nil end
+                return { ["font.sans"] = s, ["font.mono"] = '"3270 Mono"' }
+            end,
+            ui.button { id = "change", on_click = function() sans:set("Chosen Sans") end, "change" },
+            ui.button { id = "back", on_click = function() sans:set("") end, "back" },
+            ui.text { id = "plain", "plain" },
+            ui.text { id = "token", font = "$font.sans", "token" },
+            ui.text { id = "mono", font = "$font.mono", "mono" },
+        }"##,
+    );
+    h.ui.prepare_frame();
+    assert_eq!(h.host.error().get(), None);
+    let family = |h: &mut Harness, id: &str| {
+        let node = h.find(id).unwrap();
+        let scene = h.ui.scene.borrow();
+        let text = scene.children(node).first().copied().unwrap_or(node);
+        scene.font(text).family.clone()
+    };
+    use zgx::text_layout::FontFamily;
+    let (plain, mono) = (family(&mut h, "plain"), family(&mut h, "mono"));
+    h.click("change");
+    h.ui.prepare_frame();
+    assert_eq!(h.host.error().get(), None);
+    assert_eq!(family(&mut h, "plain"), FontFamily::from("Chosen Sans"));
+    assert_eq!(family(&mut h, "token"), FontFamily::from("Chosen Sans"));
+    assert_eq!(family(&mut h, "mono"), FontFamily::from("3270 Mono"));
+    h.click("back");
+    h.ui.prepare_frame();
+    assert_eq!(family(&mut h, "plain"), plain);
+    assert_eq!(family(&mut h, "mono"), mono);
+}
+
+#[test]
+fn ui_glass_is_a_box_that_holds_children_drawn_with_no_system_glass() {
+    let mut h = Harness::inline(
+        r##"return ui.glass { id = "pane", w = 200, h = 100, clear = false, radius = 16,
+            ui.text { id = "inside", "Over it" } }"##,
+    );
+    h.frames(2);
+    assert_eq!(h.host.error().get(), None);
+    assert!(h.find("inside").is_some());
+    let pane = h.find("pane").unwrap();
+    let scene = h.ui.scene.borrow();
+    // Its material drawn: a layer shader reading what's behind it, under its children.
+    let backing = scene.children(pane)[0];
+    assert!(
+        scene
+            .layer_shader(backing)
+            .is_some_and(|l| l.reads_backdrop())
+    );
+}
+
+#[test]
+fn ui_glass_rounds_each_corner_it_is_given() {
+    let mut h = Harness::inline(
+        r##"return ui.glass { id = "pane", w = 200, h = 100,
+            corners = { tl = 56, tr = 56, br = 38, bl = 38 } }"##,
+    );
+    h.frames(2);
+    assert_eq!(h.host.error().get(), None);
+    let pane = h.find("pane").unwrap();
+    let scene = h.ui.scene.borrow();
+    let backing = scene.children(pane)[0];
+    let corners = match scene.kind(backing) {
+        zgx::scene::NodeKind::Quad(quad) | zgx::scene::NodeKind::Panel { quad, .. } => {
+            quad.decoration.as_deref().and_then(|d| d.corners)
+        }
+        _ => None,
+    }
+    .expect("the backing's corners");
+    assert_eq!(
+        (
+            corners.top_left,
+            corners.top_right,
+            corners.bottom_right,
+            corners.bottom_left
+        ),
+        (56., 56., 38., 38.)
+    );
+}
+
+#[test]
+fn a_shaders_passes_and_tagged_boxes_are_read_from_the_script() {
+    let mut h = zgx_script::testing::TestApp::inline(
+        r##"
+        local shader = ui.layer_shader("fn layer(input: LayerInput) -> vec4<f32> { return zgx_state(input.p / input.size); }", {
+            geometry = "cards",
+            passes = {
+                { name = "state", shader = "fn run(input: PassInput) -> vec4<f32> { return zgx_state(input.uv); }", size = { 8, 8 }, format = "rgba16float", feedback = true, steps = 2 },
+            },
+        })
+        return ui.div {
+            ui.div { id = "fx", w = 40, h = 20, layer_shader = shader },
+            ui.div { id = "card", w = 30, h = 10, rounded = 4, bg = "#222222", geometry = "cards" },
+        }
+        "##,
+    );
+    let fx = h.target("fx").unwrap();
+    let scene = h.ui.scene.borrow();
+    let inputs = scene
+        .layer_shader(fx)
+        .and_then(|layer| layer.shader.clone())
+        .unwrap();
+    let inputs = inputs.inputs().unwrap();
+    assert_eq!(inputs.passes[0].name, "state");
+    assert_eq!(inputs.passes[0].steps, 2);
+    assert!(inputs.passes[0].feedback);
+    let mut boxes = Vec::new();
+    scene.geometry_of(inputs.geometry.unwrap(), &mut boxes);
+    assert_eq!(boxes.len(), 1);
+    assert_eq!((boxes[0].0.width, boxes[0].1[0]), (30., 4.));
+}
+#[test]
+fn the_lava_list_runs_no_script_per_frame_and_a_row_dropped_in_is_gone() {
+    use zgx::input::{InputEvent, Modifiers, PointerButton};
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/lava/app.luau");
+    let mut app =
+        zgx_script::testing::TestApp::new(|runtime| zgx_script::ScriptHost::new(runtime, path));
+    // Its window's size, which places the floor's line.
+    app.ui.scene.borrow_mut().resize(900., 800.);
+    app.frames(10);
+    let before = app.calls();
+    app.frames(120);
+    assert_eq!(app.calls(), before, "the fire and floor run with no script");
+    assert!(app.texts().iter().any(|text| text.starts_with("5 tasks")));
+    // Picked up, carried past the line, let go.
+    let button = PointerButton::Primary;
+    let send = |app: &mut zgx_script::testing::TestApp, event| {
+        app.ui.dispatch_with_modifiers(event, Modifiers::default());
+        app.settle();
+    };
+    let row = app.bounds("task2");
+    let (x, y) = (row.x + row.width / 2., row.y + row.height / 2.);
+    send(&mut app, InputEvent::PointerMove { x, y });
+    send(&mut app, InputEvent::PointerDown { x, y, button });
+    for step in 1..=20 {
+        let y = y + (600. - y) * step as f32 / 20.;
+        send(&mut app, InputEvent::PointerMove { x, y });
+        app.frames(2);
+    }
+    send(&mut app, InputEvent::PointerUp { x, y: 600., button });
+    app.frames(200);
+    let texts = app.texts();
+    assert!(
+        texts.iter().any(|text| text.starts_with("4 tasks")),
+        "{texts:?} {row:?}"
+    );
+}
+#[test]
+fn a_pass_that_does_not_compile_is_the_scripts_error_naming_it() {
+    let error = zgx_script::testing::TestApp::try_new(|runtime| {
+        zgx_script::ScriptHost::inline(
+            runtime,
+            "app",
+            r#"
+            local shader = ui.layer_shader("fn layer(input: LayerInput) -> vec4<f32> { return input.color; }", {
+                passes = { { name = "broken", shader = "fn run(input: PassInput) -> vec4<f32> { return nope; }" } },
+            })
+            return ui.div { layer_shader = shader }
+            "#,
+        )
+    })
+    .err()
+    .expect("it fails");
+    assert!(error.contains("pass `broken`"), "{error}");
+}
+#[test]
+fn each_call_with_inputs_is_its_own_effect() {
+    let mut h = zgx_script::testing::TestApp::inline(
+        r#"
+        local function fx()
+            return ui.layer_shader("fn layer(input: LayerInput) -> vec4<f32> { return zgx_a(vec2<f32>(0.0)); }", {
+                passes = { { name = "a", shader = "fn run(input: PassInput) -> vec4<f32> { return vec4<f32>(1.0); }" } },
+            })
+        end
+        return ui.div {
+            ui.div { id = "one", w = 4, h = 4, layer_shader = fx() },
+            ui.div { id = "two", w = 4, h = 4, layer_shader = fx() },
+        }
+        "#,
+    );
+    let (one, two) = (h.target("one").unwrap(), h.target("two").unwrap());
+    let scene = h.ui.scene.borrow();
+    let id = |node| {
+        scene
+            .layer_shader(node)
+            .and_then(|layer| layer.shader.clone())
+            .unwrap()
+            .id()
+    };
+    assert_ne!(id(one), id(two));
+}
+#[test]
+fn the_engine_keeps_a_layer_shader_up_with_no_script_per_frame() {
+    let mut h = Harness::inline(
+        r##"local on = ui.state("on", false)
+        local level = ui.state("level", 0.25)
+        local shader = ui.layer_shader("fn layer(input: LayerInput) -> vec4<f32> { return input.color; }")
+        return ui.column {
+            ui.button { id = "switch", w = 40, h = 20, on_click = function() on:set(true) end, "On" },
+            ui.button { id = "raise", w = 40, h = 20, on_click = function() level:set(0.75) end, "Up" },
+            ui.div { id = "pane", w = 40, h = 20, bg = "#222222", layer_shader = shader,
+                layer_bleed = 8, layer_clock = true, layer_on = on,
+                layer_params = function() return { { level:get(), 0, 0, 0 } } end },
+        }"##,
+    );
+    h.frames(2);
+    assert_eq!(h.host.error().get(), None);
+    let pane = h.find("pane").unwrap();
+    assert!(!h.ui.scene.borrow().is_layer(pane), "off, no layer");
+    h.click("switch");
+    h.frames(2);
+    {
+        let scene = h.ui.scene.borrow();
+        let layer = scene.layer_shader(pane).expect("its shader");
+        assert!(layer.shader.is_some());
+        assert_eq!(layer.bleed, 8.);
+        assert_eq!(layer.uniforms.params[0][0], 0.25);
+    }
+    h.click("raise");
+    h.frames(2);
+    let scene = h.ui.scene.borrow();
+    assert_eq!(
+        scene.layer_shader(pane).unwrap().uniforms.params[0][0],
+        0.75
+    );
+}
+
+/// A pointer event's table has every field a handler reads, as Lua
+/// values of their kinds, a table of its own for each event, and the
+/// extras a press, a wheel and a pinch add: however it's built.
+#[test]
+fn a_pointer_event_says_where_and_the_keys_held() {
+    use zgx::input::{InputEvent, PointerButton};
+    let script = r##"
+    local said = ui.state("said", "")
+    local last = nil
+    local function note(name)
+        return function(e)
+            local fresh = e ~= last
+            last = e
+            e.mine = true
+            local fields = {}
+            for k, v in e do
+                table.insert(fields, `{k}={typeof(v)}`)
+            end
+            table.sort(fields)
+            said:set(said:peek() .. string.format("%s %.1f %.1f %.1f %.1f %s %s %s %s %s %s [%s];", name,
+                e.x, e.y, e.local_x, e.local_y, tostring(e.shift), tostring(e.ctrl), tostring(e.alt),
+                tostring(e.meta), tostring(e.cmd), tostring(fresh), table.concat(fields, ",")))
+            return false
+        end
+    end
+    return ui.column {
+        ui.text { id = "said", said },
+        ui.div { id = "box", w = 100, h = 80, bg = "#334",
+            on_pointer_move = note("move"), on_press = note("press"), on_wheel = note("wheel") } }"##;
+    let mut h = Harness::inline(script);
+    h.frames(2);
+    let laid = h.bounds("box");
+    let (x, y) = (laid.x + 30., laid.y + 20.);
+    h.ui.dispatch(InputEvent::PointerMove { x, y });
+    h.ui.dispatch(InputEvent::PointerMove { x: x + 1., y });
+    h.ui.dispatch(InputEvent::PointerDown {
+        x,
+        y,
+        button: PointerButton::Primary,
+    });
+    h.ui.dispatch(InputEvent::PointerUp {
+        x,
+        y,
+        button: PointerButton::Primary,
+    });
+    h.ui.dispatch(InputEvent::Scroll {
+        x,
+        y,
+        delta_x: 0.,
+        delta_y: 3.,
+    });
+    h.frames(2);
+    let said = h.text("said");
+    // A move says how far it went (`dx`, `dy`) too, in its one table, and
+    // whether the button is down.
+    let moved = "alt=boolean,cmd=boolean,ctrl=boolean,dx=number,dy=number,local_x=number,local_y=number,meta=boolean,mine=boolean,pressed=boolean,shift=boolean,x=number,y=number";
+    let at = format!(
+        "{:.1} {:.1} 30.0 20.0 false false false false false true",
+        x, y
+    );
+    assert!(said.contains(&format!("move {at} [{moved}];")), "{said}");
+    assert!(
+        said.contains(&format!(
+            "move {:.1} {:.1} 31.0 20.0 false false false false false true [{moved}];",
+            x + 1.,
+            y
+        )),
+        "{said}"
+    );
+    assert!(said.contains(&format!("press {at} [alt=boolean,clicks=number,cmd=boolean,ctrl=boolean,local_x=number,local_y=number,meta=boolean,mine=boolean,shift=boolean,x=number,y=number];")), "{said}");
+    assert!(
+        said.contains("wheel ") && said.contains("dx=number,dy=number"),
+        "{said}"
+    );
+}
+
+/// `context_menu_open = state` on a node with a context menu: true as its
+/// menu opens, false as Escape closes it.
+#[test]
+fn context_menu_open_says_whether_the_menu_shows() {
+    let mut h = Harness::inline(
+        r##"local open = ui.state("menu_open", false)
+        return ui.column { w = 400, h = 300,
+            ui.div { id = "page", w = 400, h = 300, focusable = true,
+                context_menu_open = open,
+                context_menu = function()
+                    return { ui.menu_item { "Copy", id = "copy", on_click = function() end } }
+                end,
+            },
+        }"##,
+    );
+    h.settle();
+    h.ui.prepare_frame();
+    let read = |h: &Harness| {
+        h.host
+            .states()
+            .into_iter()
+            .find(|(name, _)| name == "menu_open")
+            .map(|(_, v)| v.truthy())
+    };
+    assert_eq!(read(&h), Some(false));
+    let button = zgx::input::PointerButton::Secondary;
+    h.ui.dispatch(zgx::input::InputEvent::PointerDown {
+        x: 100.,
+        y: 80.,
+        button,
+    });
+    h.ui.dispatch(zgx::input::InputEvent::PointerUp {
+        x: 100.,
+        y: 80.,
+        button,
+    });
+    h.settle();
+    assert!(h.find("copy").is_some(), "the menu shows");
+    assert_eq!(read(&h), Some(true), "true as it opens");
+    h.key(zgx::input::Key::Escape);
+    assert_eq!(read(&h), Some(false), "false as Escape closes it");
+    assert_eq!(h.error(), None);
+}
+
+/// A component's props carry nodes anywhere, in named slots.
+#[test]
+fn a_component_takes_nodes_nested_in_its_props() {
+    let mut h = Harness::inline(
+        r##"local Card = ui.component(function(props)
+            local items = {}
+            for i, n in props.attachments do items[i] = n end
+            return ui.column { id = "card", props.editor.input, ui.column(items) }
+        end)
+        return Card { attachments = { ui.text { id = "a1", "one" }, ui.text { id = "a2", "two" } },
+            editor = { input = ui.text { id = "in", "typed" } } }"##,
+    );
+    h.frames(2);
+    assert_eq!(h.error(), None);
+    for id in ["in", "a1", "a2"] {
+        assert!(h.find(id).is_some(), "{id}");
+    }
+}
+
+/// `ui.find_in_page` drives the window's find bar and reads its status;
+/// `ui.text_selection` reads, selects and clears the window's selected
+/// text; an input's `el:copy()`, `el:cut()` and `el:range_boxes()`.
+#[test]
+fn a_script_finds_in_its_page_and_copies_its_text() {
+    let mut h = Harness::inline(
+        r##"local text = ui.state("text", "one two three")
+        local box = ui.ref()
+        local page = ui.ref()
+        local said = ui.state("said", "")
+        local find = ui.find_in_page
+        local sel = ui.text_selection
+        local function status()
+            local s = find.status()
+            return string.format("%s %s %d %d", tostring(s.open), s.query, s.count, s.current or 0)
+        end
+        ui.command { id = "find", run = function()
+            find.open()
+            find.find("apple")
+            said:set(status())
+        end }
+        ui.command { id = "next", run = function() find.next(); said:set(status()) end }
+        ui.command { id = "previous", run = function() find.previous(); said:set(status()) end }
+        ui.command { id = "close", run = function() find.close(); said:set(status()) end }
+        ui.command { id = "select", run = function()
+            sel.select_all(page:get())
+            said:set(string.format("%s|%s", tostring(sel.has()), sel.text() or ""))
+        end }
+        ui.command { id = "clear", run = function()
+            sel.clear()
+            said:set(string.format("%s|%s", tostring(sel.has()), tostring(sel.text())))
+        end }
+        ui.command { id = "copy", run = function()
+            local el = box:get()
+            el:set_selection(4, 7)
+            local copied = el:copy()
+            local cut = el:cut()
+            local boxes = el:range_boxes(0, 3)
+            local wider = el:range_boxes(0, 9)
+            said:set(string.format("%s %s %s %d %s", copied, cut, text:get(), #boxes,
+                tostring(#boxes == 1 and #wider == 1 and wider[1].width > boxes[1].width and boxes[1].height > 0)))
+        end }
+        return ui.column {
+            ui.column { ref = page, selectable = true,
+                ui.text { "apple pie" }, ui.text { "apple tart" }, ui.text { "plum" } },
+            ui.input { id = "box", ref = box, value = text, w = 200 },
+            ui.text { id = "said", "{said}" },
+        }"##,
+    );
+    h.frames(1);
+    assert_eq!(h.host.error().get(), None);
+    let run = |h: &mut Harness, command: &str| {
+        assert!(h.host.run_command(command), "{command}");
+        h.frames(1);
+        assert_eq!(h.host.error().get(), None, "{command}");
+        h.text("said")
+    };
+    assert_eq!(run(&mut h, "find"), "true apple 2 1");
+    assert_eq!(run(&mut h, "next"), "true apple 2 2");
+    assert_eq!(run(&mut h, "previous"), "true apple 2 1");
+    assert_eq!(run(&mut h, "close"), "false  0 0");
+    let selected = run(&mut h, "select");
+    assert!(selected.starts_with("true|apple pie"), "{selected}");
+    assert!(selected.contains("plum"), "{selected}");
+    assert_eq!(run(&mut h, "clear"), "false|");
+    assert_eq!(run(&mut h, "copy"), "two two one  three 1 true");
+}
+
+/// An engine that finds two of anything and records what it is told.
+struct Finding(RefCell<Vec<String>>);
+impl zgx::web_view::WebViewBackend for Finding {
+    fn run(&self, command: zgx::web_view::WebViewCommand) {
+        self.0.borrow_mut().push(format!("{command:?}"));
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn print(&self) {
+        self.0.borrow_mut().push("print".into());
+    }
+    fn find(
+        &self,
+        text: &str,
+        options: &zgx::web_view::FindOptions,
+        reply: Box<dyn FnOnce(zgx::web_view::FindResult)>,
+    ) {
+        self.0
+            .borrow_mut()
+            .push(format!("find {text} {}", options.backwards));
+        let mut found = zgx::web_view::FindResult::default();
+        found.found = true;
+        found.matches = Some(2);
+        zgx::native_view::post(move || reply(found));
+    }
+    fn clear_find(&self) {
+        self.0.borrow_mut().push("clear_find".into());
+    }
+}
+
+/// A script's page runs its scripts first, serves its scheme, finds,
+/// prints, steps its history and decides its navigations.
+#[test]
+fn a_web_view_serves_its_scheme_finds_and_decides_its_navigations() {
+    use zgx::{
+        native_view::NativeContent,
+        web_view::{
+            HistoryItem, NavigationKind, NavigationRequest, SchemeRequest, SchemeResponder,
+        },
+    };
+    let mut h = Harness::inline(
+        r##"local web = ui.web {
+            profile = "ephemeral",
+            scripts = { "window.a = 1", { source = "window.b = 2", main_frame_only = true } },
+            schemes = {
+                myapp = function(r)
+                    if r.url == "myapp://missing" then return nil end
+                    return { headers = { ["Content-Type"] = "text/plain" }, body = r.method .. " " .. r.headers.Accept }
+                end,
+            },
+        }
+        local said = ui.state("said", "")
+        web:set_navigation_policy(function(nav)
+            return nav.kind == "link" and nav.main_frame and not string.find(nav.url, "blocked")
+        end)
+        ui.command { id = "find", run = function()
+            web:find("zgx", { backwards = true }):after(function(r)
+                said:set(string.format("%s %d", tostring(r.found), r.matches))
+            end)
+        end }
+        ui.command { id = "print", run = function() web:print(); web:clear_find(); web:go_to_history(-1) end }
+        ui.command { id = "open", run = function() web:set_navigation_policy(nil) end }
+        return ui.column {
+            ui.webview { id = "page", web = web, w = 200, h = 100 },
+            ui.text { id = "history", function()
+                local out = {}
+                for _, p in web.back_list do table.insert(out, p.title) end
+                table.insert(out, "|")
+                for _, p in web.forward_list do table.insert(out, p.title) end
+                return table.concat(out, " ")
+            end },
+            ui.text { id = "said", "{said}" },
+        }"##,
+    );
+    h.frames(1);
+    assert_eq!(h.host.error().get(), None);
+    let page = h.find("page").unwrap();
+    let Some(NativeContent::Web(web)) = h.natives.content(page) else {
+        panic!("no page")
+    };
+    let options = web.options();
+    assert_eq!(options.scripts.len(), 2);
+    assert_eq!(options.scripts[0].source, "window.a = 1");
+    assert!(!options.scripts[0].main_frame_only && options.scripts[1].main_frame_only);
+    assert_eq!(options.schemes[0].scheme, "myapp");
+    // The scheme serves from the script's function, at once.
+    for (url, want) in [
+        ("myapp://page", Some((200, "GET text/html".to_owned()))),
+        ("myapp://missing", None),
+    ] {
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let into = heard.clone();
+        let responder = SchemeResponder::new(move |response| {
+            *into.lock().unwrap() = Some(response.map(|r| {
+                assert_eq!(
+                    r.headers,
+                    [("Content-Type".to_owned(), "text/plain".to_owned())]
+                );
+                (r.status, String::from_utf8(r.body).unwrap())
+            }));
+        });
+        let request = SchemeRequest {
+            url: url.into(),
+            method: "GET".into(),
+            headers: vec![("Accept".into(), "text/html".into())],
+            ..SchemeRequest::default()
+        };
+        (options.schemes[0].serve)(request, responder);
+        assert_eq!(heard.lock().unwrap().take().unwrap(), want, "{url}");
+    }
+    assert_eq!(h.host.error().get(), None);
+    // The policy decides.
+    let nav = |url: &str, kind| NavigationRequest {
+        url: url.into(),
+        main_frame: true,
+        kind,
+        source_url: String::new(),
+    };
+    assert!(web.allows(&nav("https://ok/", NavigationKind::Link)));
+    assert!(!web.allows(&nav("https://blocked/", NavigationKind::Link)));
+    assert!(!web.allows(&nav("https://ok/", NavigationKind::Reload)));
+    let backend = Rc::new(Finding(RefCell::new(Vec::new())));
+    web.attach(backend.clone());
+    assert!(h.host.run_command("find"));
+    zgx::native_view::deliver_posted();
+    h.settle();
+    assert_eq!(h.text("said"), "true 2");
+    assert!(h.host.run_command("print"));
+    h.frames(1);
+    let log = backend.0.borrow().clone();
+    assert!(log.contains(&"find zgx true".to_owned()), "{log:?}");
+    assert!(log.contains(&"print".to_owned()) && log.contains(&"clear_find".to_owned()));
+    assert!(log.iter().any(|l| l.contains("GoToHistory(-1)")), "{log:?}");
+    // Its history follows the page.
+    web.update_state(|s| {
+        let item = |title: &str| HistoryItem {
+            title: title.into(),
+            ..HistoryItem::default()
+        };
+        s.back_list = vec![item("B"), item("A")];
+        s.forward_list = vec![item("C")];
+    });
+    h.frames(1);
+    assert_eq!(h.text("history"), "B A | C");
+    assert!(h.host.run_command("open"));
+    h.frames(1);
+    assert!(web.allows(&nav("https://blocked/", NavigationKind::Reload)));
+    assert_eq!(h.host.error().get(), None);
 }

@@ -6,17 +6,32 @@
 //! (`onUpdate`, `onRender`, function eases or modifiers).
 use super::{
     ease::Ease,
+    param::{ClipOwner, Func, Tbl},
     target::{Key, Target},
     value::V,
 };
 use crate::{Vm, element::Element};
+
+thread_local! {
+    /// Whether tracks still at what their property holds skip their frames
+    /// (`Engine::holds`): off, for tests comparing them with writing.
+    static STILL_SKIPS: Cell<bool> = const { Cell::new(true) };
+    /// Frames still tracks skipped on this thread, for tests.
+    static STILL_SKIPPED: Cell<u64> = const { Cell::new(0) };
+}
+pub(crate) fn set_still_skips(skip: bool) {
+    STILL_SKIPS.with(|s| s.set(skip));
+}
+pub(crate) fn still_skipped() -> u64 {
+    STILL_SKIPPED.with(Cell::get)
+}
+use crate::time::Instant;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    future::poll_fn,
+    future::{Future, poll_fn},
     rc::{Rc, Weak},
     task::{Poll, Waker},
-    time::Instant,
 };
 use zgx::{frame::FrameClock, reactive::Runtime};
 
@@ -24,7 +39,8 @@ use zgx::{frame::FrameClock, reactive::Runtime};
 pub(crate) enum Modifier {
     /// Round to this many decimals: no script call.
     Round(f64),
-    Script(mlua::Function),
+    /// A script's function or an app's: called every frame it writes.
+    Script(super::param::Func),
 }
 impl Modifier {
     fn apply(&self, v: V, vm: Option<&Vm>) -> V {
@@ -34,14 +50,7 @@ impl Modifier {
                 let scale = 10f64.powf(*decimals);
                 V::Num((n * scale).round() / scale)
             }
-            Modifier::Script(f) => match vm.map(|vm| (vm, vm.call::<f64>(f, n))) {
-                Some((_, Ok(m))) => V::Num(m),
-                Some((vm, Err(e))) => {
-                    vm.report(e);
-                    V::Num(n)
-                }
-                None => V::Num(n),
-            },
+            Modifier::Script(f) => V::Num(f.num(n, vm)),
         }
     }
 }
@@ -90,6 +99,12 @@ pub(crate) struct Track {
     /// an earlier tween where a later one begins. Meanwhile it is marked
     /// `overridden`, so frames skip it as they skip a replaced track.
     pub deferred: bool,
+    /// Found not still (`still`): a tween between different values, a
+    /// modifier, an ease calling a script. Never asked again: should its
+    /// tweens change to still ones after (a left-out `from` read in, a
+    /// timeline trimming it), that only misses skips. A still track is asked
+    /// again every frame, so one changed to moving is seen at once.
+    pub moving: Cell<bool>,
 }
 impl Track {
     /// The value at clip time `t`: the first tween's start before it, the
@@ -119,6 +134,43 @@ impl Track {
     }
     pub fn end(&self) -> f64 {
         self.segs.iter().map(|s| s.end).fold(0., f64::max)
+    }
+    /// The number it is at every time, if one: each tween from that number
+    /// to it, nothing reshaping it (a modifier, a motion path), and no ease
+    /// calling a script (whose call each frame is a frame's work). A list's
+    /// rows moving up and down hold their offset across like this.
+    pub fn still(&self) -> Option<f64> {
+        if self.moving.get() {
+            return None;
+        }
+        let still = self.still_now();
+        if still.is_none() {
+            self.moving.set(true);
+        }
+        still
+    }
+    fn still_now(&self) -> Option<f64> {
+        fn calls_script(ease: &Ease) -> bool {
+            match ease {
+                Ease::Script(_) => true,
+                Ease::Mirror(inner) => calls_script(inner),
+                _ => false,
+            }
+        }
+        if self.modifier.is_some() || self.path.is_some() {
+            return None;
+        }
+        let first = match &self.segs.first()?.from {
+            V::Num(n) => *n,
+            _ => return None,
+        };
+        self.segs
+            .iter()
+            .all(|seg| {
+                matches!((&seg.from, &seg.to), (V::Num(a), V::Num(b)) if *a == first && *b == first)
+                    && !calls_script(&seg.ease)
+            })
+            .then_some(first)
     }
 }
 
@@ -163,7 +215,13 @@ impl Timing {
         if !self.iteration.is_finite() || !self.loops.is_finite() {
             return f64::INFINITY;
         }
-        self.delay + self.iterations() * self.iteration + self.loops * self.loop_delay
+        // No loops, no gaps between them (0 × ∞ would be NaN).
+        let gaps = if self.loops > 0. {
+            self.loops * self.loop_delay
+        } else {
+            0.
+        };
+        self.delay + self.iterations() * self.iteration + gaps
     }
 }
 
@@ -180,18 +238,18 @@ pub(crate) enum Event {
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
-    pub begin: Option<mlua::Function>,
-    pub before_update: Option<mlua::Function>,
-    pub update: Option<mlua::Function>,
-    pub render: Option<mlua::Function>,
-    pub loop_: Option<mlua::Function>,
-    pub pause: Option<mlua::Function>,
-    pub complete: Option<mlua::Function>,
+    pub begin: Option<Func>,
+    pub before_update: Option<Func>,
+    pub update: Option<Func>,
+    pub render: Option<Func>,
+    pub loop_: Option<Func>,
+    pub pause: Option<Func>,
+    pub complete: Option<Func>,
     /// `then(fn)`: run once on completion.
-    pub then: Vec<mlua::Function>,
+    pub then: Vec<Func>,
 }
 impl Callbacks {
-    pub fn get(&self, event: Event) -> Option<&mlua::Function> {
+    pub fn get(&self, event: Event) -> Option<&Func> {
         match event {
             Event::Begin => self.begin.as_ref(),
             Event::BeforeUpdate => self.before_update.as_ref(),
@@ -206,7 +264,7 @@ impl Callbacks {
 
 /// Something a timeline does at a time: a `call`, or a child's callbacks.
 pub(crate) enum Mark {
-    Call(mlua::Function),
+    Call(Func),
     Child(Rc<Callbacks>, Event),
 }
 
@@ -236,8 +294,8 @@ struct State {
     /// Time banked toward the next frame when a frame rate is set.
     banked: f64,
     built: bool,
-    /// Built before a target was laid out: a percentage of its size read
-    /// zero, so the first frame builds again.
+    /// Built before a target was laid out: its size, or a percentage of
+    /// it, read zero, so the first frame builds again.
     provisional: bool,
     playing: bool,
     /// Has advanced at least once.
@@ -250,10 +308,13 @@ struct State {
 pub(crate) struct Clip {
     pub id: u64,
     engine: Weak<Engine>,
-    pub owner: Weak<Vm>,
+    pub owner: ClipOwner,
     pub timing: RefCell<Timing>,
     state: RefCell<State>,
     pub tracks: RefCell<Vec<Track>>,
+    /// It moves boxes with `x` or `y` (a script's `anime.animate`): where it
+    /// leaves them as it finishes rests on whole device pixels.
+    pub snaps: std::cell::Cell<bool>,
     pub marks: RefCell<Vec<(f64, Mark)>>,
     pub spans: RefCell<Vec<Span>>,
     pub labels: RefCell<HashMap<String, f64>>,
@@ -262,7 +323,7 @@ pub(crate) struct Clip {
     pub label: RefCell<Option<String>>,
     /// A timeline's operations and child defaults, replayed when it builds.
     pub ops: RefCell<Vec<super::build::TlOp>>,
-    pub defaults: RefCell<Option<mlua::Table>>,
+    pub defaults: RefCell<Option<Tbl>>,
     pub is_timeline: Cell<bool>,
     /// What lives as long as the clip (a scroll observer's effect).
     pub keep: RefCell<Vec<Box<dyn std::any::Any>>>,
@@ -271,6 +332,12 @@ pub(crate) struct Clip {
     /// Some track waits to take its property (`Track::deferred`): checked
     /// once a frame, so the other clips' frames do no more for it.
     deferring: Cell<bool>,
+    /// Played by the compositor (`consider_baking`): the engine leaves it
+    /// alone while the renderer does.
+    #[cfg(target_os = "macos")]
+    baked: RefCell<Option<Rc<zgx::scene::BakedLoop>>>,
+    #[cfg(target_os = "macos")]
+    baking: Cell<Baking>,
 }
 
 /// A script line that makes animations, and how many times in a row its
@@ -301,11 +368,28 @@ fn paint_only(key: &Key) -> bool {
             | Key::Layer(_)
     )
 }
+/// The most frames a loop bakes.
+#[cfg(target_os = "macos")]
+const MOST_BAKED: usize = 300;
+/// How long after the renderer refused a loop it is offered again (it may
+/// have scrolled out of a fade's band).
+#[cfg(target_os = "macos")]
+const OFFER_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
+/// What `consider_baking` knows of a clip.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq)]
+enum Baking {
+    /// Not looked at yet.
+    Unknown,
+    /// A loop that can bake, from this moment.
+    From(crate::time::Instant),
+    Never,
+}
 
 impl Clip {
     pub fn new(
         engine: &Rc<Engine>,
-        owner: Weak<Vm>,
+        owner: ClipOwner,
         timing: Timing,
         builder: Option<Builder>,
     ) -> Rc<Self> {
@@ -318,6 +402,7 @@ impl Clip {
             timing: RefCell::new(timing),
             state: RefCell::default(),
             tracks: RefCell::default(),
+            snaps: std::cell::Cell::new(false),
             marks: RefCell::default(),
             spans: RefCell::default(),
             labels: RefCell::default(),
@@ -330,6 +415,10 @@ impl Clip {
             keep: RefCell::default(),
             site: RefCell::default(),
             deferring: Cell::new(false),
+            #[cfg(target_os = "macos")]
+            baked: RefCell::new(None),
+            #[cfg(target_os = "macos")]
+            baking: Cell::new(Baking::Unknown),
         })
     }
     pub fn engine(&self) -> Option<Rc<Engine>> {
@@ -349,9 +438,13 @@ impl Clip {
         super::target::UNMEASURED.with(|u| u.set(false));
         if let Some(builder) = &builder
             && let Err(error) = builder(self)
-            && let Some(vm) = self.owner.upgrade()
         {
-            vm.report(mlua::Error::runtime(error));
+            // Built after the call returned: the line that made it says where.
+            let error = match &*self.site.borrow() {
+                Some(site) => format!("{}: {error}", site.at),
+                None => error,
+            };
+            self.owner.report(error);
         }
         *self.builder.borrow_mut() = builder;
         self.state.borrow_mut().provisional =
@@ -384,6 +477,19 @@ impl Clip {
     pub fn is_backwards(&self) -> bool {
         self.state.borrow().backwards
     }
+    /// Where it is in its current iteration (ms; delay and loop delays
+    /// left out).
+    pub fn iteration_time(self: &Rc<Self>) -> f64 {
+        self.ensure_built();
+        let t = self.timing.borrow().clone();
+        let local = (self.time() - t.delay).max(0.);
+        let cycle = t.iteration + t.loop_delay;
+        if cycle > 0. && cycle.is_finite() {
+            (local - self.iteration() * cycle).min(t.iteration)
+        } else {
+            local
+        }
+    }
     pub fn iteration(&self) -> f64 {
         self.state.borrow().iteration
     }
@@ -398,17 +504,193 @@ impl Clip {
         }
     }
 
-    /// Advances by `dt` ms of engine time and renders.
-    fn advance(self: &Rc<Self>, dt: f64, engine: &Engine) {
+    /// Bakes this clip if it can and its scene's renderer plays loops.
+    #[cfg(target_os = "macos")]
+    fn consider_baking(self: &Rc<Self>) {
+        if self.baking.get() == Baking::Unknown {
+            self.baking.set(match self.can_bake() {
+                true => Baking::From(crate::time::Instant::now()),
+                false => Baking::Never,
+            });
+        }
+        let Baking::From(from) = self.baking.get() else {
+            return;
+        };
+        if crate::time::Instant::now() < from || !zgx::switches::baked_loops() || !self.can_bake() {
+            return;
+        }
+        let first = self.tracks.borrow().first().map(|t| t.target.clone());
+        if let Some(Target::Element(element)) = first
+            && element.read(|scene, _| scene.plays_loops()) == Some(true)
         {
+            self.bake(&element);
+        }
+    }
+    /// An endless loop of a lone element's opacity and shader time, at a
+    /// fixed frame rate, with no script watching it and always showing.
+    #[cfg(target_os = "macos")]
+    fn can_bake(&self) -> bool {
+        let timing = self.timing.borrow();
+        let plain = timing.loops.is_infinite()
+            && timing.iteration.is_finite()
+            && timing.iteration > 0.
+            && timing.delay == 0.
+            && timing.speed == 1.
+            && !timing.reversed
+            && timing.playback_ease.is_none()
+            && timing.frame_rate.is_some_and(|fps| fps > 0.);
+        let callbacks = self.callbacks.borrow();
+        let unwatched = callbacks.before_update.is_none()
+            && callbacks.update.is_none()
+            && callbacks.render.is_none()
+            && callbacks.loop_.is_none()
+            && self.marks.borrow().is_empty();
+        let tracks = self.tracks.borrow();
+        let Some(first) = tracks.first() else {
+            return false;
+        };
+        plain
+            && unwatched
+            && tracks.iter().all(|t| {
+                t.target.same(&first.target)
+                    && matches!(t.target, Target::Element(_))
+                    && matches!(t.key, Key::Opacity | Key::Shader(0))
+            })
+    }
+    /// One period of the loop, sampled as `render` would: (opacity, shader
+    /// time) at each frame. `None` past `MOST_BAKED`, or if it ever hides
+    /// (an item at opacity 0 isn't drawn, so nothing would place its layer).
+    #[cfg(target_os = "macos")]
+    fn sampled(&self, element: &Element) -> Option<Vec<(f32, f32)>> {
+        let timing = self.timing.borrow();
+        let fps = timing.frame_rate?;
+        let cycle = timing.iteration + timing.loop_delay;
+        let period = cycle * if timing.alternate { 2. } else { 1. };
+        let count = (period / 1000. * fps).round() as usize;
+        if !(2..=MOST_BAKED).contains(&count) {
+            return None;
+        }
+        let vm = self.owner.vm();
+        let vm = vm.as_deref().map(|v| v.vm());
+        let tracks = self.tracks.borrow();
+        let frames: Vec<(f32, f32)> = (0..count)
+            .map(|frame| {
+                let local = frame as f64 * 1000. / fps;
+                let index = (local / cycle).floor();
+                let mut t = (local - index * cycle).min(timing.iteration);
+                if timing.alternate && index % 2. == 1. {
+                    t = timing.iteration - t;
+                }
+                let (mut opacity, mut time) = (element.opacity(), 0.);
+                for track in tracks.iter() {
+                    let Some(value) = track.at(t, vm).and_then(|v| v.num()) else {
+                        continue;
+                    };
+                    match track.key {
+                        Key::Opacity => opacity = value as f32,
+                        _ => time = value as f32,
+                    }
+                }
+                (opacity, time)
+            })
+            .collect();
+        frames
+            .iter()
+            .all(|(opacity, _)| *opacity > 0.)
+            .then_some(frames)
+    }
+    #[cfg(target_os = "macos")]
+    fn bake(self: &Rc<Self>, element: &Rc<Element>) {
+        let Some(frames) = self.sampled(element) else {
+            self.baking.set(Baking::Never);
+            return;
+        };
+        let Some(fps) = self.timing.borrow().frame_rate else {
+            return;
+        };
+        let engine = self.engine.clone();
+        let baked = Rc::new(zgx::scene::BakedLoop::new(
+            frames,
+            fps as f32,
+            Box::new(move || {
+                if let Some(engine) = engine.upgrade() {
+                    engine.wake();
+                }
+            }),
+        ));
+        element.set_bake(Some(baked.clone()));
+        *self.baked.borrow_mut() = Some(baked);
+        if let Some(engine) = self.engine() {
+            // Its first frame, which a frame rate's wait may not have come
+            // to: it has begun, and holds its properties for what replaces it.
+            let time = self.state.borrow().time;
+            self.render(time, &engine, false);
+            engine.queue_element(element);
+        }
+    }
+    /// Takes the loop back from the renderer, at the time it has reached.
+    /// `again`: when to offer it once more, if ever.
+    #[cfg(target_os = "macos")]
+    fn unbake(self: &Rc<Self>, again: Option<std::time::Duration>) {
+        let Some(baked) = self.baked.borrow_mut().take() else {
+            return;
+        };
+        self.baking.set(match again {
+            Some(after) => Baking::From(crate::time::Instant::now() + after),
+            None => Baking::Never,
+        });
+        {
+            let mut s = self.state.borrow_mut();
+            s.time += baked.started.elapsed().as_secs_f64() * 1000.;
+        }
+        let first = self.tracks.borrow().first().map(|t| t.target.clone());
+        if let Some(Target::Element(element)) = first {
+            element.set_bake(None);
+            if let Some(engine) = self.engine() {
+                engine.queue_element(&element);
+                engine.flush();
+            }
+        }
+    }
+    /// Whether the engine ticks it: playing, and not playing baked.
+    fn ticks(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.baked.borrow().as_ref().is_some_and(|b| !b.refused()) {
+            return false;
+        }
+        self.is_playing()
+    }
+    /// Advances by `dt` ms of engine time and renders. `slept`: the engine
+    /// slept through them with this clip playing (`Engine::sleep_passive`).
+    fn advance(self: &Rc<Self>, dt: f64, slept: bool, engine: &Engine) {
+        #[cfg(target_os = "macos")]
+        {
+            let refused = self.baked.borrow().as_ref().map(|baked| baked.refused());
+            match refused {
+                Some(false) => return,
+                Some(true) => self.unbake(Some(OFFER_AGAIN)),
+                None => {}
+            }
+        }
+        let first = {
             let mut s = self.state.borrow_mut();
             if !s.advanced && s.provisional {
                 s.built = false;
                 s.provisional = false;
             }
-            s.advanced = true;
-        }
+            !std::mem::replace(&mut s.advanced, true)
+        };
+        // A clip's first frame moves it a frame at most, however long the
+        // engine waited before it (a long frame, a slowed engine). Not a
+        // timer the engine slept on: the time slept was its own.
+        let dt = if first && !slept {
+            dt.min(FIRST_STEP)
+        } else {
+            dt
+        };
         self.ensure_built();
+        #[cfg(target_os = "macos")]
+        self.consider_baking();
         let (speed, frame_rate, total) = {
             let t = self.timing.borrow();
             (t.speed, t.frame_rate, t.total())
@@ -433,7 +715,8 @@ impl Clip {
         }
         let time = {
             let mut s = self.state.borrow_mut();
-            s.time = (s.time + step).clamp(0., total);
+            // `max`: a total below 0 would panic `clamp` (times are built ≥ 0).
+            s.time = (s.time + step).clamp(0., total.max(0.));
             s.time
         };
         self.render(time, engine, false);
@@ -464,6 +747,32 @@ impl Clip {
         }
         if let Some(site) = &*self.site.borrow() {
             site.restarts.set(0);
+        }
+        // Its states' and tables' properties are no longer its to write:
+        // owned by nothing, as a cancel leaves them (a restart claims them
+        // again). Kept, their owners stayed in the engine's map for good, one
+        // a target, and with each the clip's allocation (`Owner::playing`).
+        // An element's go with the element, and its next clip takes them over.
+        if let Some(engine) = self.engine() {
+            for track in self.tracks.borrow().iter() {
+                if !matches!(track.target, Target::Element(_)) {
+                    engine.release_finished(&track.target, &track.key, self.id);
+                }
+            }
+        }
+        // A box it moved with `x` or `y` rests on whole device pixels: put
+        // there once, at the next frame, after its last place is written
+        // (`Scene::snap_once`). Not while it moves: no frame pays for it,
+        // and a clip that moves none (a list's reorder) asks nothing.
+        if self.snaps.get() {
+            for track in self.tracks.borrow().iter() {
+                if matches!(track.key, Key::X | Key::Y)
+                    && let Target::Element(element) = &track.target
+                    && let (Some(scene), Some(node)) = (element.scene(), element.node())
+                {
+                    scene.borrow_mut().snap_once(node);
+                }
+            }
         }
         self.queue(Event::Complete);
     }
@@ -509,8 +818,10 @@ impl Clip {
                 t = iteration_length - t;
             }
             if let Some(ease) = &timing.playback_ease {
-                t = ease.at(t / iteration_length, self.owner.upgrade().as_deref())
-                    * iteration_length;
+                t = ease.at(
+                    t / iteration_length,
+                    self.owner.vm().as_deref().map(|v| v.vm()),
+                ) * iteration_length;
             }
         }
         let previous_iteration =
@@ -518,7 +829,8 @@ impl Clip {
         if previous_iteration != iteration && !seeking {
             self.queue(Event::Loop);
         }
-        let vm = self.owner.upgrade();
+        let vm = self.owner.vm();
+        let vm = vm.as_deref().map(|v| v.vm());
         if self.deferring.get() {
             self.take_deferred(t, engine);
         }
@@ -526,7 +838,16 @@ impl Clip {
             if !engine.writes(self.id, track) {
                 continue;
             }
-            if let Some(value) = track.at(t, vm.as_deref()) {
+            // Still at what its property holds already: writing it again
+            // would change nothing (`Engine::holds`).
+            if let Some(value) = track.still()
+                && STILL_SKIPS.with(Cell::get)
+                && engine.holds(track, value)
+            {
+                STILL_SKIPPED.with(|n| n.set(n.get() + 1));
+                continue;
+            }
+            if let Some(value) = track.at(t, vm) {
                 engine.write(track, value);
             }
         }
@@ -607,6 +928,45 @@ impl Clip {
             }
         }
         self.deferring.set(deferring);
+        drop(tracks);
+        if crate::element::any_hit() {
+            self.note_hit_goals();
+        }
+    }
+    /// Where its tracks take elements that hit at their target (`hit =
+    /// "target"`): each property at its last value. Apart, after the
+    /// tracks are claimed, so that an app with none reads one flag.
+    #[cold]
+    #[inline(never)]
+    fn note_hit_goals(&self) {
+        for track in self.tracks.borrow().iter() {
+            if let Target::Element(e) = &track.target
+                && e.hits_at_target()
+            {
+                let goal = track.segs.last().and_then(|seg| seg.to.num());
+                e.anime_goal(&track.key, goal.map(|goal| goal as f32));
+            }
+        }
+    }
+    /// Its tracks let go mid-way: the elements that hit at their target
+    /// take hits where they stopped, for each property it still held.
+    #[cold]
+    #[inline(never)]
+    fn drop_hit_goals(&self) {
+        for track in self.tracks.borrow().iter() {
+            if let Target::Element(e) = &track.target
+                && e.hits_at_target()
+            {
+                let held = e
+                    .owners
+                    .borrow()
+                    .iter()
+                    .any(|(key, owner)| *key == track.key && owner.clip == self.id);
+                if held {
+                    e.anime_goal(&track.key, None);
+                }
+            }
+        }
     }
 
     /// Its deferred tracks whose tween starts by clip time `t` take their
@@ -625,6 +985,10 @@ impl Clip {
                 && let Some(first) = track.segs.first_mut()
             {
                 first.from = track.target.read(&track.key);
+                // As `build` does: no perspective yet is no distance to come from.
+                if track.key == Key::Perspective && first.from == V::Num(0.) {
+                    first.from = first.to.clone();
+                }
             }
             engine.claim(track, self);
         }
@@ -636,8 +1000,14 @@ impl Clip {
     /// than its targets' own for a frame.
     pub fn prime(self: &Rc<Self>) {
         self.ensure_built();
+        // Built from a size not laid out yet: its first frame builds again
+        // and writes then.
+        if self.state.borrow().provisional {
+            return;
+        }
         let Some(engine) = self.engine() else { return };
-        let vm = self.owner.upgrade();
+        let vm = self.owner.vm();
+        let vm = vm.as_deref().map(|v| v.vm());
         engine.runtime.clone().batch(|| {
             for track in self.tracks.borrow().iter() {
                 if track.composition == Composition::Add {
@@ -650,7 +1020,7 @@ impl Clip {
                 {
                     continue;
                 }
-                if let Some(value) = track.at(0., vm.as_deref()) {
+                if let Some(value) = track.at(0., vm) {
                     engine.write(track, value);
                 }
             }
@@ -684,6 +1054,8 @@ impl Clip {
         self.start();
     }
     pub fn pause(self: &Rc<Self>) {
+        #[cfg(target_os = "macos")]
+        self.unbake(None);
         let was = std::mem::replace(&mut self.state.borrow_mut().paused, true);
         self.state.borrow_mut().slept = false;
         if !was {
@@ -694,6 +1066,8 @@ impl Clip {
         }
     }
     pub fn reverse(self: &Rc<Self>) {
+        #[cfg(target_os = "macos")]
+        self.unbake(None);
         {
             let mut s = self.state.borrow_mut();
             s.backwards = true;
@@ -714,6 +1088,8 @@ impl Clip {
         self.start();
     }
     pub fn restart(self: &Rc<Self>) {
+        #[cfg(target_os = "macos")]
+        self.unbake(None);
         {
             let mut s = self.state.borrow_mut();
             s.time = 0.;
@@ -742,6 +1118,8 @@ impl Clip {
         self.seek(0.);
     }
     pub fn seek(self: &Rc<Self>, time: f64) {
+        #[cfg(target_os = "macos")]
+        self.unbake(None);
         let total = self.total();
         let time = time.clamp(0., total.min(f64::MAX));
         {
@@ -757,6 +1135,8 @@ impl Clip {
         }
     }
     pub fn complete(self: &Rc<Self>) {
+        #[cfg(target_os = "macos")]
+        self.unbake(None);
         let total = self.total();
         if total.is_finite() {
             self.state.borrow_mut().time = total;
@@ -805,8 +1185,7 @@ impl Clip {
                         // clipped away — and the track only changes how it
                         // paints, so its time still draws nothing.
                         paint_only(&t.key)
-                            && e
-                                .animated
+                            && e.animated
                                 .borrow()
                                 .opacity
                                 .unwrap_or_else(|| scene.effects(id).opacity)
@@ -831,7 +1210,12 @@ impl Clip {
             s.playing = false;
             s.slept = false;
         }
+        #[cfg(target_os = "macos")]
+        self.unbake(None);
         if let Some(engine) = self.engine() {
+            if crate::element::any_hit() {
+                self.drop_hit_goals();
+            }
             for track in self.tracks.borrow().iter() {
                 engine.release(&track.target, &track.key, self.id);
             }
@@ -877,6 +1261,10 @@ impl Clip {
     }
     pub fn set_speed(&self, speed: f64) {
         self.timing.borrow_mut().speed = speed.max(0.);
+        #[cfg(target_os = "macos")]
+        if let Some(baked) = &*self.baked.borrow() {
+            baked.refuse();
+        }
         if let Some(engine) = self.engine() {
             engine.wake();
         }
@@ -1011,6 +1399,8 @@ impl Notify {
 const LAG_MS: f64 = 50.;
 /// What a stalled frame advances animations by: one 60 Hz frame.
 const LAG_STEP_MS: f64 = 1000. / 60.;
+/// The most a clip's first frame advances it (ms): one 60 Hz frame.
+const FIRST_STEP: f64 = 1000. / 60.;
 
 pub(crate) struct Engine {
     pub runtime: Runtime,
@@ -1026,7 +1416,7 @@ pub(crate) struct Engine {
     dirty: RefCell<Vec<Rc<Element>>>,
     queue: RefCell<Vec<(Rc<Clip>, Event)>>,
     child_queue: RefCell<Vec<ChildEvent>>,
-    calls: RefCell<Vec<(mlua::Function, Rc<Clip>)>>,
+    calls: RefCell<Vec<(Func, Rc<Clip>)>>,
     /// Owners of state and table properties; elements keep their own.
     owners: RefCell<HashMap<(usize, Key), Owner>>,
     sites: RefCell<HashMap<String, Rc<Site>>>,
@@ -1050,7 +1440,9 @@ pub(crate) struct Engine {
     /// Clips kept without playing (scroll-linked), until their script goes.
     held: RefCell<Vec<Rc<Clip>>>,
     /// Scopes being added to (`createScope():add(fn)`), innermost last.
-    pub(crate) scopes: RefCell<Vec<(Option<mlua::Table>, Weak<super::api::Scope>)>>,
+    pub(crate) scopes: RefCell<Vec<(Option<super::param::Tbl>, Weak<super::api::Scope>)>>,
+    /// A test's time, which its sleeps on a timer keep (`use_test_clock`).
+    test_clock: RefCell<Option<Rc<crate::timers::TestClock>>>,
 }
 
 impl Engine {
@@ -1080,7 +1472,13 @@ impl Engine {
             pending: RefCell::default(),
             held: RefCell::default(),
             scopes: RefCell::default(),
+            test_clock: RefCell::default(),
         })
+    }
+    /// Sleep on a test's time from now on, as `ui.after` does: its frames
+    /// advance the timers the engine sleeps on, never the wall clock.
+    pub(crate) fn use_test_clock(&self, clock: Option<Rc<crate::timers::TestClock>>) {
+        *self.test_clock.borrow_mut() = clock;
     }
     /// Script time to ms (`engine.timeUnit`).
     pub fn ms(&self, value: f64) -> f64 {
@@ -1103,6 +1501,9 @@ impl Engine {
             clips.push(clip.clone());
         }
         drop(clips);
+        // Something may now be seen: the engine looks every frame again
+        // (the next tick says whether it still need not).
+        self.unseen.set(false);
         self.wake.notify();
     }
     pub fn wake(&self) {
@@ -1117,7 +1518,7 @@ impl Engine {
             return None;
         }
         let mut rate: Option<f64> = None;
-        for clip in self.clips.borrow().iter().filter(|c| c.is_playing()) {
+        for clip in self.clips.borrow().iter().filter(|c| c.ticks()) {
             let cap = clip.timing.borrow().frame_rate.filter(|f| *f > 0.)?;
             // Slowing a clip down only makes its values change less often,
             // so its cap stays an upper bound.
@@ -1125,10 +1526,25 @@ impl Engine {
         }
         rate
     }
+    /// Its lines of a memory report: the clips playing, and the states' and
+    /// tables' properties a clip owns (an element's own go with it).
+    pub(crate) fn memory(&self, report: &mut zgx::memory::Report) {
+        report.add(
+            "anime",
+            "clips playing",
+            Some(self.clips.borrow().len()),
+            None,
+        );
+        report.add(
+            "anime",
+            "state and table properties owned",
+            Some(self.owners.borrow().len()),
+            None,
+        );
+    }
     pub fn is_active(&self) -> bool {
         !self.paused.get()
-            && (!self.tickers.borrow().is_empty()
-                || self.clips.borrow().iter().any(|c| c.is_playing()))
+            && (!self.tickers.borrow().is_empty() || self.clips.borrow().iter().any(|c| c.ticks()))
     }
     /// Keeps `clip` while its script lives.
     pub(crate) fn hold(&self, clip: Rc<Clip>) {
@@ -1157,7 +1573,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn tween(
         self: &Rc<Self>,
-        owner: Weak<Vm>,
+        owner: ClipOwner,
         writes: Vec<(Target, Key, V)>,
         duration: f64,
         ease: Ease,
@@ -1183,6 +1599,7 @@ impl Engine {
                 path: None,
                 implicit_from: false,
                 deferred: Default::default(),
+                moving: Default::default(),
             })
             .collect();
         let clip = Clip::new(
@@ -1205,18 +1622,14 @@ impl Engine {
             .clips
             .borrow()
             .iter()
-            .filter(|c| c.owner.strong_count() == 0)
+            .filter(|c| !c.owner.alive())
             .cloned()
             .collect();
         for clip in orphans {
             clip.cancel();
         }
-        self.clips
-            .borrow_mut()
-            .retain(|c| c.owner.strong_count() > 0);
-        self.held
-            .borrow_mut()
-            .retain(|c| c.owner.strong_count() > 0);
+        self.clips.borrow_mut().retain(|c| c.owner.alive());
+        self.held.borrow_mut().retain(|c| c.owner.alive());
         // Drop ownership, additive slots, and restart-warning sites that belong
         // only to orphaned/dropped clips so replaced scripts leave nothing behind.
         let clips = self.clips.borrow();
@@ -1238,8 +1651,9 @@ impl Engine {
             .borrow_mut()
             .retain(|_, site| Rc::strong_count(site) > 1);
     }
-    /// Whether every live playing clip is currently an unseen endless loop
-    /// and no Rust tickers are running.
+    /// Whether every live clip the engine ticks (`Clip::ticks`: not one the
+    /// compositor plays) is currently an unseen endless loop, and no Rust
+    /// tickers are running.
     fn all_unseen(&self) -> bool {
         if !self.tickers.borrow().is_empty() {
             return false;
@@ -1247,7 +1661,7 @@ impl Engine {
         let clips = self.clips.borrow();
         let mut any = false;
         for clip in clips.iter() {
-            if clip.is_playing() && clip.owner.strong_count() > 0 {
+            if clip.ticks() && clip.owner.alive() {
                 any = true;
                 if !clip.unseen_loop() {
                     return false;
@@ -1271,7 +1685,7 @@ impl Engine {
         })
         .await
     }
-    /// If every live non-unseen playing clip is a passive timer (e.g.
+    /// If every live clip it ticks that may show is a passive timer (e.g.
     /// `anime.createTimer { duration, onComplete }` / `B.after` / `K.after`)
     /// and no Rust tickers are running, returns the sleep duration until the
     /// earliest milestone plus whether any unseen loops are also parked.
@@ -1286,7 +1700,7 @@ impl Engine {
         let mut earliest_ms: Option<f64> = None;
         let mut has_unseen = false;
         for clip in clips.iter() {
-            if !clip.is_playing() || clip.owner.strong_count() == 0 {
+            if !clip.ticks() || !clip.owner.alive() {
                 continue;
             }
             if clip.unseen_loop() {
@@ -1302,20 +1716,35 @@ impl Engine {
         let dur = if ms <= 0. {
             std::time::Duration::ZERO
         } else {
-            std::time::Duration::from_secs_f64((ms + 0.5) / 1000.)
+            // However long the delay a script asks for: capped, it is slept
+            // in turns.
+            let most = zgx::timer::MAX_SLEEP.as_secs_f64();
+            std::time::Duration::from_secs_f64(((ms + 0.5) / 1000.).min(most))
         };
         Some((dur, has_unseen))
     }
-    async fn sleep_passive(&self, wait: std::time::Duration, watch_scene: bool) {
+    /// Sleeps `wait`, or until something starts (or, with `watch_scene`, a
+    /// scene changes what it shows): the ms it slept, on the time timers keep
+    /// (a test's own: `use_test_clock`).
+    async fn sleep_passive(&self, wait: std::time::Duration, watch_scene: bool) -> f64 {
         for clip in self.clips.borrow().iter() {
-            let playing = clip.is_playing();
+            // (One the compositor plays counts its own time: `unbake`.)
+            let playing = clip.ticks();
             clip.state.borrow_mut().slept = playing;
         }
         if wait.is_zero() {
-            return;
+            return 0.;
         }
+        let test = self.test_clock.borrow().clone();
+        let test_from = test.as_ref().map(|test| test.now());
+        let started = zgx::clock::now();
         let since = zgx::scene::changes();
-        let mut timer = std::pin::pin!(zgx::timer::sleep(wait));
+        let mut timer = std::pin::pin!(async {
+            match &test {
+                Some(test) => test.sleep(wait).await,
+                None => zgx::timer::sleep(wait).await,
+            }
+        });
         let mut woken = std::pin::pin!(self.wake.wait());
         let mut changed = std::pin::pin!(zgx::scene::changed_since(since));
         poll_fn(|cx| {
@@ -1328,7 +1757,12 @@ impl Engine {
                 Poll::Pending
             }
         })
-        .await
+        .await;
+        let slept = match (&test, test_from) {
+            (Some(test), Some(from)) => test.now() - from,
+            _ => zgx::clock::since(started),
+        };
+        slept.as_secs_f64() * 1000.
     }
     /// Ticks once per display frame while anything plays.
     pub async fn run(self: Rc<Self>, frames: FrameClock) {
@@ -1339,6 +1773,8 @@ impl Engine {
                     self.attach_pending();
                 }
             }
+            // What ended the wait plays seen until a frame says otherwise.
+            self.unseen.set(false);
             let mut last: Option<Instant> = None;
             let mut stalled = false;
             while self.is_active() {
@@ -1359,9 +1795,7 @@ impl Engine {
                     continue;
                 }
                 if let Some((wait, has_unseen)) = self.passive_timer_wait() {
-                    let started = Instant::now();
-                    self.sleep_passive(wait, has_unseen).await;
-                    let dt = started.elapsed().as_secs_f64() * 1000.;
+                    let dt = self.sleep_passive(wait, has_unseen).await;
                     last = None;
                     stalled = false;
                     // What started during the sleep (and ended it) starts
@@ -1414,7 +1848,7 @@ impl Engine {
             self.clips
                 .borrow()
                 .iter()
-                .filter(|c| c.is_playing() && c.owner.strong_count() > 0)
+                .filter(|c| c.is_playing() && c.owner.alive())
                 .cloned(),
         );
         let dt = dt * self.speed.get();
@@ -1435,11 +1869,13 @@ impl Engine {
         // Loops no one can see wait (their time stands still) until they show.
         playing.retain(|clip| !clip.unseen_loop());
         let tickers = self.tickers.borrow().clone();
-        self.unseen.set(playing.is_empty() && tickers.is_empty());
+        // (One the compositor plays needs no frame of ours either.)
+        self.unseen
+            .set(tickers.is_empty() && !playing.iter().any(|clip| clip.ticks()));
         self.runtime.clone().batch(|| {
             for clip in &playing {
-                let began_since = slept && !clip.state.borrow().slept;
-                clip.advance(if began_since { 0. } else { dt }, self);
+                let through = slept && clip.state.borrow().slept;
+                clip.advance(if slept && !through { 0. } else { dt }, through, self);
             }
             if !tickers.is_empty() {
                 let dt = if slept { 0. } else { dt };
@@ -1458,7 +1894,7 @@ impl Engine {
         *self.scratch.borrow_mut() = playing;
         self.clips
             .borrow_mut()
-            .retain(|c| c.is_playing() && c.owner.strong_count() > 0);
+            .retain(|c| c.is_playing() && c.owner.alive());
         self.drain();
     }
 
@@ -1589,6 +2025,16 @@ impl Engine {
             }
         }
     }
+    /// A finished clip's state or table property let go, if still its: one
+    /// lookup (finishes are many; `release` is a cancel's).
+    fn release_finished(&self, target: &Target, key: &Key, clip: u64) {
+        use std::collections::hash_map::Entry;
+        if let Entry::Occupied(owner) = self.owners.borrow_mut().entry((target.addr(), key.clone()))
+            && owner.get().clip == clip
+        {
+            owner.remove();
+        }
+    }
     fn release(&self, target: &Target, key: &Key, clip: u64) {
         match target {
             Target::Element(e) => e
@@ -1607,6 +2053,26 @@ impl Engine {
         }
     }
 
+    /// Whether writing `value` for `track` would leave everything as it is:
+    /// a layout animation's offset already at it (as `write_element` stores
+    /// it), the track not additive and no additive slot to set a base in.
+    /// The element is then neither changed nor queued: its queue entry
+    /// would flush nothing, as everything that changes an element queues it.
+    pub(crate) fn holds(&self, track: &Track, value: f64) -> bool {
+        let Target::Element(element) = &track.target else {
+            return false;
+        };
+        if track.composition == Composition::Add || !self.adds.borrow().is_empty() {
+            return false;
+        }
+        let animated = element.animated.borrow();
+        let value = value as f32;
+        match (&track.key, animated.offset, animated.translate) {
+            (Key::OffsetX, Some((x, _)), _) | (Key::X, _, Some((x, _))) => x == value,
+            (Key::OffsetY, Some((_, y)), _) | (Key::Y, _, Some((_, y))) => y == value,
+            _ => false,
+        }
+    }
     /// Writes one value: additive values collect per property and frame.
     pub(crate) fn write(&self, track: &Track, value: V) {
         if track.composition != Composition::Add && self.adds.borrow().is_empty() {
@@ -1646,6 +2112,13 @@ impl Engine {
             return;
         }
         self.put(&track.target, &track.key, &value, track.unit.as_deref());
+    }
+    /// Queues `element` for the next flush.
+    #[cfg(target_os = "macos")]
+    fn queue_element(&self, element: &Rc<Element>) {
+        if element.queue() {
+            self.dirty.borrow_mut().push(element.clone());
+        }
     }
     fn put(&self, target: &Target, key: &Key, value: &V, unit: Option<&str>) {
         if target.write(key, value, unit)
@@ -1751,36 +2224,30 @@ impl Engine {
             }
             for (clip, event) in queued {
                 let callbacks = clip.callbacks.borrow().clone();
-                let Some(vm) = clip.owner.upgrade() else {
+                if !clip.owner.alive() {
                     continue;
-                };
-                let handle = super::api::ClipUd(clip.clone());
+                }
                 if let Some(f) = callbacks.get(event) {
-                    let _ = vm.call::<()>(f, handle.clone()).map_err(|e| vm.report(e));
+                    f.clip(&clip);
                 }
                 if event == Event::Complete {
                     for f in &callbacks.then {
-                        let _ = vm.call::<()>(f, handle.clone()).map_err(|e| vm.report(e));
+                        f.clip(&clip);
                     }
                 }
             }
             for (callbacks, event, clip) in children {
-                let Some(vm) = clip.owner.upgrade() else {
+                if !clip.owner.alive() {
                     continue;
-                };
+                }
                 if let Some(f) = callbacks.get(event) {
-                    let _ = vm
-                        .call::<()>(f, super::api::ClipUd(clip.clone()))
-                        .map_err(|e| vm.report(e));
+                    f.clip(&clip);
                 }
             }
             for (f, clip) in calls {
-                let Some(vm) = clip.owner.upgrade() else {
-                    continue;
-                };
-                let _ = vm
-                    .call::<()>(&f, super::api::ClipUd(clip.clone()))
-                    .map_err(|e| vm.report(e));
+                if clip.owner.alive() {
+                    f.clip(&clip);
+                }
             }
         }
     }

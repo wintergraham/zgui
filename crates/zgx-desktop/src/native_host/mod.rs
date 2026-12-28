@@ -8,23 +8,36 @@
 //! backdrops under overlay glass in one Core Animation transaction (macOS)
 //! or DirectComposition commit (Windows, with the `webview2` feature), so
 //! they never drift a frame apart. A window without native views does none
-//! of it.
+//! of it. On Linux (the `webkitgtk` feature) pages are images in the
+//! window's own paint instead (`webkitgtk.rs`), and none of this applies.
 #[cfg(all(windows, not(feature = "webview2")))]
 mod child;
 #[cfg(all(windows, feature = "webview2"))]
 mod dcomp;
 #[cfg(all(target_os = "macos", feature = "ghostty"))]
 mod ghostty;
+#[cfg(any(all(target_os = "macos", feature = "ghostty"), test))]
+mod ghostty_colors;
+#[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+mod gtk;
+#[cfg(all(unix, feature = "ladybird"))]
+pub(crate) mod ladybird;
+#[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+pub(crate) mod webkitgtk;
 #[cfg(all(target_os = "macos", feature = "ghostty"))]
 pub(crate) use ghostty::processes_changed;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::modifiers_watched;
 #[cfg(target_os = "macos")]
 mod webkit;
 #[cfg(target_os = "linux")]
 mod x11;
 #[cfg(all(windows, feature = "webview2"))]
 mod webview2;
+#[cfg(any(all(windows, feature = "webview2"), test))]
+mod webview2_keys;
 
 use std::rc::Rc;
 use zgx::{
@@ -36,7 +49,9 @@ use zgx::{
 #[cfg(target_os = "macos")]
 pub use macos::{BackdropReport, NativeDiagnostics, NativeViewReport};
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{commit_now, disable_cursor_rects, native_view_at, set_cursor, shield_drags};
+pub(crate) use macos::{
+    commit_now, disable_cursor_rects, native_view_at, set_cursor, shield_drags, show_cursor,
+};
 #[cfg(target_os = "macos")]
 pub(crate) type NativeDiagnosticsHandle = NativeDiagnostics;
 #[cfg(not(target_os = "macos"))]
@@ -117,11 +132,22 @@ pub(crate) struct NativeHost {
         allow(dead_code)
     )]
     input: zgx::input::InputDispatcher,
+    /// The window's runtime, for the modifier keys a page's focus hides
+    /// from winit (macOS's `Router::runtime`).
+    #[cfg(target_os = "macos")]
+    runtime: zgx::reactive::WeakRuntime,
     _waker: zgx::native_view::WakerGuard,
+    /// Wakes the window when WebKitGTK's thread has something for it.
+    #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+    _pages_waker: webkitgtk::WakerGuard,
+    /// Wakes the window when the Ladybird host has something for it.
+    #[cfg(all(unix, feature = "ladybird"))]
+    _ladybird_waker: ladybird::WakerGuard,
 }
 
 impl NativeHost {
-    pub fn new(ui: &Ui, wake: impl Fn() + 'static) -> Self {
+    pub fn new(ui: &Ui, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let wake = std::sync::Arc::new(wake);
         let natives = NativeViews::new();
         // Pages go in DirectComposition visuals, which only Direct3D 12
         // presents into: a `WGPU_BACKEND` without it leaves them placeholders.
@@ -135,6 +161,8 @@ impl NativeHost {
         // Linux: X11 windows (XWayland included); a Wayland window turns it off at its first plan.
         let supported = cfg!(any(target_os = "macos", windows, target_os = "linux"));
         natives.set_supported(supported);
+        #[cfg(target_os = "macos")]
+        natives.set_glass_supported(macos::glass_available());
         Self {
             natives,
             diagnostics: Default::default(),
@@ -162,7 +190,13 @@ impl NativeHost {
             retire_since: None,
             scene: Rc::downgrade(&ui.scene),
             input: ui.input.clone(),
-            _waker: zgx::native_view::set_waker(wake),
+            #[cfg(target_os = "macos")]
+            runtime: ui.runtime.downgrade(),
+            #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+            _pages_waker: webkitgtk::add_waker(wake.clone()),
+            #[cfg(all(unix, feature = "ladybird"))]
+            _ladybird_waker: ladybird::add_waker(wake.clone()),
+            _waker: zgx::native_view::set_waker(move || wake()),
         }
     }
     /// The window's renderer, sharing `context` when given. On Windows with
@@ -209,9 +243,17 @@ impl NativeHost {
         }
         zgx_gpu::GpuRenderer::for_window_with_transparency(window, context, transparent)
     }
-    /// Whether this window has native views to keep up (now or last frame).
+    /// Whether this window has native views to keep up (now or last frame,
+    /// one that was hidden included: its view is still to be taken out).
     pub fn active(&self) -> bool {
-        !self.natives.is_empty() || !self.split.is_empty()
+        !self.natives.is_empty() || !self.split.is_empty() || !self.split.mounts().is_empty()
+    }
+    /// Whether a native view now on show splits the window into planes. One
+    /// hidden with its tab, or its panel, keeps its place in `active` and splits
+    /// nothing. (Only macOS asks: its caret is Core Animation's.)
+    #[cfg(target_os = "macos")]
+    pub fn splits_planes(&self) -> bool {
+        !self.split.is_empty()
     }
     /// Whether `node` is a native view's node (pointer over the page: the
     /// platform view owns the cursor).
@@ -284,7 +326,9 @@ impl NativeHost {
         if self.planned == Some(key) {
             return (key, self.split.clone(), Vec::new());
         }
-        let (split, damage) = PlaneSplit::compute(scene, &self.natives.nodes(), &self.split);
+        // One node a page: the one that shows (`shown_nodes`).
+        let (split, damage) =
+            PlaneSplit::compute(scene, &self.natives.shown_nodes(scene), &self.split);
         (key, Rc::new(split), damage)
     }
     /// The native views went away with the window (suspend/recreate).
@@ -329,10 +373,9 @@ impl NativeHost {
         scale: f32,
         zoom: f32,
     ) -> Result<Vec<Rect>, zgx_gpu::GpuError> {
-        // Frames go with native geometry, in one transaction, while there is any.
-        renderer.present_with_native_views(self.active());
         // Unsupported (no runtime, no surfaces): native nodes paint placeholders.
         if !self.active() || !self.natives.supported() {
+            renderer.present_with_native_views(false);
             return Ok(Vec::new());
         }
         if self.surfaces.is_none() {
@@ -344,6 +387,8 @@ impl NativeHost {
                 #[cfg(target_os = "macos")]
                 unheard: Default::default(),
                 zoom: std::cell::Cell::new(1.),
+                #[cfg(target_os = "macos")]
+                runtime: self.runtime.clone(),
             };
             #[cfg(target_os = "macos")]
             let surfaces = macos::Surfaces::new(window, router);
@@ -361,11 +406,18 @@ impl NativeHost {
                 Err(error) => {
                     eprintln!("zgx: native views unavailable: {error}");
                     self.natives.set_supported(false);
+                    renderer.present_with_native_views(false);
                     return Ok(Vec::new());
                 }
             }
         }
         let (key, split, damage) = self.split_for(scene, scale, zoom);
+        // Frames go with native geometry in one transaction only while a native
+        // view actually shows (`!split.is_empty()`). When the last native view
+        // unmounts or hides, `moved` still schedules `present_plain_for(SYNCED)`
+        // for the transitional commit, and `with_natives` clears immediately so
+        // `CAMetalLayer` drawables resume once no native view is visible.
+        renderer.present_with_native_views(!split.is_empty());
         let surfaces = self.surfaces.as_mut().expect("made above");
         // A new zoom moves every view without the split changing.
         let rezoomed = self.zoom != zoom;
@@ -373,7 +425,13 @@ impl NativeHost {
             self.zoom = zoom;
             surfaces.set_zoom(zoom);
         }
-        let moved = surfaces.differs(&split, &self.split) || rezoomed;
+        // Views to attach, take out or swap, which a hidden one needs with
+        // nothing moved: it paints nothing, so no frame may come of it.
+        let remounted = split.mounts() != self.split.mounts()
+            || self
+                .planned
+                .is_none_or(|planned| planned.registrations != key.registrations);
+        let moved = surfaces.differs(&split, &self.split) || rezoomed || remounted;
         if moved {
             self.pending = true;
             #[cfg(target_os = "macos")]
@@ -451,7 +509,7 @@ impl NativeHost {
     /// Open the transaction a frame's planes and native geometry commit in.
     pub fn begin(&self) -> Option<platform::Transaction> {
         #[cfg(target_os = "macos")]
-        return self.active().then(macos::Transaction::begin);
+        return (self.active() || self.pending).then(macos::Transaction::begin);
         // Also for the frame that takes the last page out (DirectComposition
         // shows nothing until it commits, where Core Animation commits itself).
         #[cfg(all(windows, feature = "webview2"))]
@@ -784,7 +842,8 @@ impl NativeHost {
                 }
             }
         }
-        let (split, damage) = PlaneSplit::compute(scene, &self.natives.nodes(), &self.split);
+        let (split, damage) =
+            PlaneSplit::compute(scene, &self.natives.shown_nodes(scene), &self.split);
         let split = Rc::new(split);
         let surfaces = self.surfaces.as_mut().expect("made above");
         let rezoomed = self.zoom != zoom;

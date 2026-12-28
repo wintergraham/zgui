@@ -27,17 +27,29 @@ impl View {
 
     /// Begin a primary-button drag after moving four logical pixels. A simple
     /// press/release retains ordinary click behavior. Payloads stay window-local.
-    pub fn on_drag<T: 'static>(self, payload: impl FnMut() -> T + 'static) -> Self {
-        self.on_drag_when(|_, _| true, payload)
+    /// A descendant that takes presses and covers at least three quarters of
+    /// this node doesn't stop it: moved, the press drags instead of clicking.
+    /// A smaller one keeps its press, as a tab's close button does.
+    pub fn on_drag<T: 'static>(self, mut payload: impl FnMut() -> T + 'static) -> Self {
+        self.on_drag_when(move || Some(payload()))
     }
-    /// `on_drag`, beginning only once `when(dx, dy)` (the pointer's offset
-    /// from the press) says so: until then the press keeps the pointer and
-    /// the view's own pointer moves see it, so a tab can slide along its strip
-    /// and only lift into a drag once it is pulled well away.
-    pub fn on_drag_when<T: 'static>(
+    /// `on_drag`, whose payload may say no drag starts from this press
+    /// (`None`), asked as the pointer passes the drag threshold: a row that
+    /// drags only some of what it shows, recycled for another. Declined, the
+    /// press stays a press: no preview, no drag events, and let go on the
+    /// node it clicks.
+    #[doc(hidden)]
+    pub fn on_drag_when<T: 'static>(self, payload: impl FnMut() -> Option<T> + 'static) -> Self {
+        self.on_drag_gated(|_, _| true, payload)
+    }
+    /// `on_drag_when`, beginning only once `when(dx, dy)` (the pointer's
+    /// offset from the press) says so: until then the press keeps the pointer
+    /// and the view's own pointer moves see it, so a tab can slide along its
+    /// strip and only lift into a drag once it is pulled well away.
+    pub fn on_drag_gated<T: 'static>(
         self,
         mut when: impl FnMut(f32, f32) -> bool + 'static,
-        mut payload: impl FnMut() -> T + 'static,
+        mut payload: impl FnMut() -> Option<T> + 'static,
     ) -> Self {
         let mut origin = None;
         self.on_event(move |cx| {
@@ -49,7 +61,7 @@ impl View {
                     x,
                     y,
                     button: PointerButton::Primary,
-                } if !cx.capture_requested() => {
+                } if !cx.keeps_press_from_drag() => {
                     origin = Some((x, y));
                     cx.capture_pointer();
                 }
@@ -59,7 +71,13 @@ impl View {
                         .filter(|(px, py)| (x - px).hypot(y - py) > far && when(x - px, y - py))
                     {
                         origin = None;
-                        cx.start_drag_from(payload(), px, py);
+                        let source = cx.current_target;
+                        let (session, payload) = cx.starting_drag(source, &mut payload);
+                        if let Some(payload) = payload {
+                            cx.start_drag_from_session(payload, px, py, session);
+                        } else {
+                            cx.flush_declined_drag(session);
+                        }
                     }
                 }
                 InputEvent::PointerUp { .. } | InputEvent::PointerCancel | InputEvent::Blur => {
@@ -283,11 +301,23 @@ pub(crate) fn mount(ui: &mut Ui, source: NodeId, mut builder: PreviewBuilder) {
                     old.unmount();
                 }
                 if let Some(view) = (builder.build)(&event.payload) {
-                    let view = ui.mount(view);
+                    // In a box of its own, out of the window's flow: a
+                    // preview whose root lays out as its children
+                    // (`contents`, as a Luau component's does) has no box
+                    // to take `absolute`, and would take room from the page.
+                    let view = ui.mount(crate::compose::div().child(view));
                     let node = view.node();
                     let mut style = ui.scene.borrow().style(node);
                     style.absolute = true;
-                    ui.scene.borrow_mut().set_style(node, style);
+                    let mut scene = ui.scene.borrow_mut();
+                    scene.set_style(node, style);
+                    // The box moves with the pointer: on whole device pixels
+                    // if the preview asked for its own (`View::pixel_snap`).
+                    let inner = scene.children(node).first().copied();
+                    if inner.is_some_and(|inner| scene.snaps_to_pixels(inner)) {
+                        scene.set_pixel_snap(node, true);
+                    }
+                    drop(scene);
                     ui.input.set_drag_preview(Some(node));
                     // Where popups have windows of their own, so does the
                     // preview: the host moves its window with the pointer,

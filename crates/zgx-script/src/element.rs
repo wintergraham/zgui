@@ -55,6 +55,42 @@ pub(crate) struct Animated {
 /// A node's literal translation and local transform.
 pub(crate) type BaseTransform = (Option<(f32, f32)>, Option<LocalTransform>);
 
+/// `hit = "target"`'s goals for an element (`Element::sync_hit`).
+#[derive(Clone, Default)]
+pub(crate) struct HitGoals {
+    /// Where its style is taking it.
+    style: zgx::scene::HitTarget,
+    /// Where `anime` animations are taking properties, each the last value
+    /// of the track that holds it.
+    anime: Vec<(crate::anime::Key, f32)>,
+}
+thread_local! {
+    /// `hit = "target"`'s goals, by element, for the few that ask
+    /// (`Element::mark_hit`): kept apart, so that no element grows or drops
+    /// anything more for them.
+    static HIT_GOALS: RefCell<Vec<(std::rc::Weak<Element>, HitGoals)>> =
+        const { RefCell::new(Vec::new()) };
+}
+/// Whether any element ever asked: what an animation reads first, all an
+/// app with none pays.
+static ANY_HIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether any element ever asked to hit at its target: what animations
+/// read before looking (`ANY_HIT`).
+#[inline(always)]
+pub(crate) fn any_hit() -> bool {
+    ANY_HIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// `f` on `element`'s goals, if it asked; those of elements gone go.
+fn with_goals<R>(element: &Element, f: impl FnOnce(&mut HitGoals) -> R) -> Option<R> {
+    HIT_GOALS.with(|goals| {
+        let mut goals = goals.borrow_mut();
+        goals.retain(|(held, _)| held.strong_count() > 0);
+        goals
+            .iter_mut()
+            .find(|(held, _)| std::ptr::eq(held.as_ptr(), element))
+            .map(|(_, goals)| f(goals))
+    })
+}
 pub(crate) struct Element {
     handle: OnceCell<NodeHandle>,
     pub id: Option<Rc<str>>,
@@ -67,6 +103,9 @@ pub(crate) struct Element {
     pub revision: Signal<u64>,
     styles_changed: Cell<bool>,
     compositor_changed: Cell<bool>,
+    /// A baked loop to hand the scene at the next flush (`Some(None)` ends it).
+    #[cfg(target_os = "macos")]
+    bake: RefCell<Option<Option<Rc<zgx::scene::BakedLoop>>>>,
     /// Queued for this frame's flush.
     queued: Cell<bool>,
     /// Its node went: its selector entries are stale (`Registered`).
@@ -79,6 +118,10 @@ pub(crate) struct Element {
     scene: OnceCell<std::rc::Weak<RefCell<Scene>>>,
     /// Pointer and key listeners added after mount (`createDraggable`).
     pub listeners: RefCell<Vec<Listener>>,
+    /// Whether the node has the listener that runs `listeners`: from the
+    /// first, for a node takes the pointer once it listens, and `id` or
+    /// `on_mount` alone should not make it (`pointer_events = "none"`).
+    forwards: Cell<bool>,
     /// A scroll view's offset (points), for scroll observers.
     pub scroll: OnceCell<(Signal<f32>, bool)>,
     /// What the node's literals set: where an animation starts from before
@@ -104,20 +147,29 @@ impl Element {
         classes: Rc<[Rc<str>]>,
         tag: &'static str,
     ) -> Rc<Self> {
+        let revision = runtime.signal(0);
+        // Bumped as anime or a list's motion restyles it: named so in traces.
+        #[cfg(feature = "inspect")]
+        if zgx::trace::enabled() {
+            crate::node::name_kind(&revision, &format!("a {tag}'s restyle (anime, motion)"));
+        }
         Rc::new(Self {
             handle: OnceCell::new(),
             id,
             classes,
             tag,
             animated: RefCell::default(),
-            revision: runtime.signal(0),
+            revision,
             styles_changed: Cell::new(false),
             compositor_changed: Cell::new(false),
+            #[cfg(target_os = "macos")]
+            bake: RefCell::new(None),
             queued: Cell::new(false),
             unregistered: Cell::new(false),
             owners: RefCell::default(),
             scene: OnceCell::new(),
             listeners: RefCell::default(),
+            forwards: Cell::new(false),
             scroll: OnceCell::new(),
             base: Cell::new((None, None)),
             base_effects: Cell::new((1., 0.)),
@@ -355,6 +407,12 @@ impl Element {
         drop(animated);
         self.compositor_changed.set(true);
     }
+    /// Hands the scene `bake` (see `Scene::set_baked_loop`) at the next flush.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_bake(&self, bake: Option<Rc<zgx::scene::BakedLoop>>) {
+        *self.bake.borrow_mut() = Some(bake);
+        self.compositor_changed.set(true);
+    }
     pub fn set_base_clip(&self, clip: Option<[f32; 4]>) {
         self.base_clip.set(clip);
     }
@@ -374,6 +432,10 @@ impl Element {
     pub fn base_transform(&self) -> BaseTransform {
         self.base.get()
     }
+    /// Its mounted node, once it is.
+    pub(crate) fn node_handle(&self) -> Option<&NodeHandle> {
+        self.handle.get()
+    }
     /// Binds an element only Rust animates (a layout animation's) to its
     /// mounted node, without making it something selectors find.
     pub fn attach(&self, handle: NodeHandle) {
@@ -381,6 +443,137 @@ impl Element {
             let _ = self.scene.set(Rc::downgrade(&scene));
         }
         let _ = self.handle.set(handle);
+    }
+    /// Adds a pointer and key listener to the mounted node.
+    pub fn listen(self: &Rc<Self>, listener: Listener) {
+        self.listeners.borrow_mut().push(listener);
+        let Some(handle) = self.handle.get() else {
+            return;
+        };
+        if self.forwards.replace(true) {
+            return;
+        }
+        let element = self.clone();
+        handle.on_event(move |event| {
+            let listeners = element.listeners.borrow().clone();
+            for listener in listeners {
+                listener(event);
+            }
+        });
+    }
+    /// It's leaving, gone from the data it showed: while its exit plays it
+    /// takes no input (`NodeHandle::leave`), so a second click or a key acts
+    /// on what is still there.
+    pub(crate) fn leave(&self) {
+        if let Some(handle) = self.handle.get() {
+            handle.leave();
+        }
+    }
+    /// Whether its node takes hits where it's going (`hit = "target"`).
+    /// One load an app with none pays (`ANY_HIT`); the look-up apart.
+    #[inline(always)]
+    pub(crate) fn hits_at_target(&self) -> bool {
+        ANY_HIT.load(std::sync::atomic::Ordering::Relaxed) && self.asked_hit()
+    }
+    #[cold]
+    #[inline(never)]
+    fn asked_hit(&self) -> bool {
+        with_goals(self, |_| ()).is_some()
+    }
+    /// Its node takes hits where it's going (`hit = "target"`): from now,
+    /// before it mounts and an animation in `on_mount` starts.
+    pub(crate) fn mark_hit(self: &Rc<Self>) {
+        ANY_HIT.store(true, std::sync::atomic::Ordering::Relaxed);
+        if with_goals(self, |_| ()).is_none() {
+            HIT_GOALS.with(|goals| {
+                goals
+                    .borrow_mut()
+                    .push((Rc::downgrade(self), HitGoals::default()))
+            });
+        }
+    }
+    /// Where its style is taking it (`hit = "target"`): with `anime`'s goals
+    /// over it, where it takes hits.
+    pub(crate) fn set_style_hit(&self, style: zgx::scene::HitTarget) {
+        if with_goals(self, |goals| goals.style = style).is_some() {
+            self.sync_hit();
+        }
+    }
+    /// Where an `anime` animation of `key` is taking it, or `None` once it
+    /// lets the property go. Nothing unless its node hits at its target.
+    pub(crate) fn anime_goal(&self, key: &crate::anime::Key, goal: Option<f32>) {
+        let held = with_goals(self, |goals| {
+            goals.anime.retain(|(k, _)| k != key);
+            if let Some(goal) = goal {
+                goals.anime.push((key.clone(), goal));
+            }
+        });
+        if held.is_some() {
+            self.sync_hit();
+        }
+    }
+    /// Its hit target: its style's goals, then `anime`'s over them.
+    fn sync_hit(&self) {
+        use crate::anime::Key;
+        let Some(target) = with_goals(self, |hit| hit.clone()).map(|hit| {
+            let mut target = hit.style;
+            // What `anime` wrote is shown over the style (`shown`): an
+            // animation let go of mid-way left it there.
+            let animated = self.animated.borrow();
+            if let Some((x, y)) = animated.translate {
+                target.translation = zgx::scene::Transform { x, y };
+            }
+            if animated.local.is_some() {
+                target.local = animated.local;
+            }
+            if let Some(opacity) = animated.opacity {
+                target.gone = opacity <= 0.;
+            }
+            drop(animated);
+            let mut local = target.local.unwrap_or_else(|| self.local());
+            let mut turned = false;
+            for (key, v) in &hit.anime {
+                turned |= matches!(
+                    key,
+                    Key::Scale
+                        | Key::ScaleX
+                        | Key::ScaleY
+                        | Key::Rotate
+                        | Key::RotateX
+                        | Key::RotateY
+                        | Key::Perspective
+                        | Key::Skew
+                        | Key::SkewX
+                        | Key::SkewY
+                );
+                match key {
+                    Key::X => target.translation.x = *v,
+                    Key::Y => target.translation.y = *v,
+                    Key::Opacity => target.gone = *v <= 0.,
+                    Key::Scale => local.scale = (*v, *v),
+                    Key::ScaleX => local.scale.0 = *v,
+                    Key::ScaleY => local.scale.1 = *v,
+                    Key::Rotate => local.rotate = *v,
+                    Key::RotateX => local.rotate_x = *v,
+                    Key::RotateY => local.rotate_y = *v,
+                    Key::Perspective => local.perspective = v.max(0.),
+                    Key::Skew => local.skew = (*v, *v),
+                    Key::SkewX => local.skew.0 = *v,
+                    Key::SkewY => local.skew.1 = *v,
+                    // A layout animation's offset: its target is layout's place.
+                    _ => {}
+                }
+            }
+            if turned {
+                target.local = Some(local);
+            }
+            target
+        }) else {
+            return;
+        };
+        if let (Some(scene), Some(node)) = (self.scene(), self.node()) {
+            scene.borrow_mut().set_hit_target(node, Some(target));
+        }
     }
     pub fn read<R>(&self, f: impl FnOnce(&Scene, NodeId) -> R) -> Option<R> {
         let scene = self.scene()?;
@@ -584,6 +777,10 @@ impl Element {
             && let Some(id) = self.node()
             && scene.contains(id)
         {
+            #[cfg(target_os = "macos")]
+            if let Some(bake) = self.bake.borrow_mut().take() {
+                scene.set_baked_loop(id, bake);
+            }
             let animated = self.animated.borrow();
             let translate = self.shown(&animated, None).map(|(x, y)| Transform { x, y });
             let effects =
@@ -656,6 +853,30 @@ impl Element {
     }
 }
 
+/// The hosts' elements on a runtime (an app's windows each have one), by
+/// which targets (`driver::find`) read the classes of a node mounted.
+#[derive(Default)]
+pub(crate) struct Classes(RefCell<Vec<Weak<Elements>>>);
+impl Classes {
+    pub fn register(runtime: &zgx::reactive::Runtime, elements: &Rc<Elements>) {
+        let classes = runtime.extension(|_| Classes::default());
+        let mut all = classes.0.borrow_mut();
+        all.retain(|e| e.strong_count() > 0);
+        all.push(Rc::downgrade(elements));
+    }
+    /// Whether the element mounted at `node` has every one of `classes`.
+    pub fn has(runtime: &zgx::reactive::Runtime, node: NodeId, classes: &[String]) -> bool {
+        let all = runtime.extension(|_| Classes::default());
+        let all = all.0.borrow();
+        all.iter().filter_map(Weak::upgrade).any(|elements| {
+            elements.at(node).is_some_and(|element| {
+                classes
+                    .iter()
+                    .all(|class| element.classes.iter().any(|own| **own == **class))
+            })
+        })
+    }
+}
 /// Every targetable element, by id and class.
 #[derive(Default)]
 pub(crate) struct Elements {
@@ -844,9 +1065,10 @@ pub(crate) fn sort_by_document_order(elements: &mut [Rc<Element>]) {
     };
     let scene = scene.borrow();
     // Each node's place among its siblings, a parent's children indexed
-    // once: a thousand rows of one list are not each searched for.
-    let mut places: HashMap<NodeId, usize> = HashMap::new();
-    let mut indexed = std::collections::HashSet::new();
+    // once: a thousand rows of one list are not each searched for. Node ids
+    // hash by a multiply (Fx), not SipHash: these lookups are all it does.
+    let mut places: rustc_hash::FxHashMap<NodeId, usize> = Default::default();
+    let mut indexed: rustc_hash::FxHashSet<NodeId> = Default::default();
     let mut path = |element: &Rc<Element>| {
         let mut path = Vec::new();
         let mut node = element.node();
@@ -1021,10 +1243,6 @@ impl UserData for RefUd {
 /// their target as one.
 #[derive(Clone)]
 pub(crate) struct ElementUd(pub Rc<Element>);
-/// What a state just set is synced into (an input's text), and what an
-/// input just edited synced out to, before an input's selection is read or
-/// set: a handler setting the text, then selecting in it, selects in the
-/// new text (`Runtime::settle`).
 /// `again` once the input event in hand has been handled whole
 /// (`Runtime::defer`): a handler's focus or selection is made at once, so
 /// the handler reads it back, and made again if the event's own default
@@ -1056,7 +1274,12 @@ fn bump(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>) -> u64 {
 /// nothing the script asked since changed it and the field's own edit (or
 /// its text arriving from state) moved it: an inline completion keeps its
 /// suffix selected as typing goes on.
-fn select_and_keep(lua: &mlua::Lua, editor: zgx::widgets::EditorHandle, anchor: usize, focus: usize) {
+fn select_and_keep(
+    lua: &mlua::Lua,
+    editor: zgx::widgets::EditorHandle,
+    anchor: usize,
+    focus: usize,
+) {
     {
         let editor = editor.clone();
         off_clock(lua, move |_| editor.set_selection(anchor, focus));
@@ -1076,7 +1299,15 @@ fn select_and_keep(lua: &mlua::Lua, editor: zgx::widgets::EditorHandle, anchor: 
         }
     });
 }
+/// What a state just set is synced into (an input's text), and what an
+/// input just edited synced out to, before an input's selection is read or
+/// set: a handler setting the text, then selecting in it, selects in the
+/// new text (`Runtime::settle`).
 fn settle(lua: &mlua::Lua) {
+    // Most find nothing due: no clocks read for it, each a system call.
+    if crate::node::env(lua).is_ok_and(|env| env.runtime.nothing_due()) {
+        return;
+    }
     off_clock(lua, |runtime| runtime.settle());
 }
 /// `work` with the runtime, off the calling script's clock: what an input's
@@ -1092,6 +1323,177 @@ fn off_clock<R>(lua: &mlua::Lua, work: impl FnOnce(&zgx::reactive::Runtime) -> R
         None => work(&runtime),
     })
 }
+/// `ui.editor`: a field's undo and the byte under a point, for an app's own
+/// undo stack across panes and drops where the pointer is. On `ui`, made
+/// when first read, so an element's metatable stays as small as it was.
+pub(crate) fn install_editor(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<()> {
+    type El<'a> = mlua::UserDataRef<ElementUd>;
+    let editor_of = |e: &El| e.0.handle.get().and_then(NodeHandle::editor);
+    // Its text, atoms and undo on every target (the DOM's text area with
+    // atoms keeps a model of its own).
+    let edits_of = |e: &El| e.0.handle.get().and_then(NodeHandle::text_edits);
+    let table = lua.create_table()?;
+    table.set(
+        "undo",
+        lua.create_function(move |lua, e: El| {
+            settle(lua);
+            let Some(editor) = edits_of(&e) else {
+                return Ok(false);
+            };
+            let mut done = false;
+            bump(&SELECT_ASKED);
+            off_clock(lua, |_| done = editor.undo());
+            settle(lua);
+            Ok(done)
+        })?,
+    )?;
+    table.set(
+        "redo",
+        lua.create_function(move |lua, e: El| {
+            settle(lua);
+            let Some(editor) = edits_of(&e) else {
+                return Ok(false);
+            };
+            let mut done = false;
+            bump(&SELECT_ASKED);
+            off_clock(lua, |_| done = editor.redo());
+            settle(lua);
+            Ok(done)
+        })?,
+    )?;
+    table.set(
+        "can_undo",
+        lua.create_function(move |lua, e: El| {
+            settle(lua);
+            Ok(edits_of(&e).is_some_and(|editor| editor.can_undo()))
+        })?,
+    )?;
+    table.set(
+        "can_redo",
+        lua.create_function(move |lua, e: El| {
+            settle(lua);
+            Ok(edits_of(&e).is_some_and(|editor| editor.can_redo()))
+        })?,
+    )?;
+    table.set(
+        "offset_at",
+        lua.create_function(move |lua, (e, x, y): (El, f32, f32)| {
+            settle(lua);
+            Ok(editor_of(&e).and_then(|editor| editor.offset_at(x, y)))
+        })?,
+    )?;
+    // `ui.editor.insert_atom(el, label, { id, data, style = { bg }, replace =
+    // { from, to } })`: `label` made an atom at the caret (over the
+    // selection), or over the characters `replace` names (the `@que` typed to
+    // ask for it); one step of undo, the caret after it. Its id (the one
+    // given, or one made), or nil where the element is not an editor. Here,
+    // not a method of every element: a VM makes it only when a script names
+    // it (`lazy`).
+    table.set(
+        "insert_atom",
+        lua.create_function(
+            move |lua, (e, label, options): (El, String, Option<mlua::Table>)| {
+                settle(lua);
+                let Some(editor) = edits_of(&e) else {
+                    return Ok(None);
+                };
+                let (mut key, mut data, mut bg, mut range, mut name) =
+                    (None, crate::value::Value::Nil, None, None, None);
+                if let Some(options) = &options {
+                    key = options.get::<Option<String>>("id")?;
+                    name = options.get::<Option<String>>("name")?;
+                    data = options
+                        .get::<Option<crate::value::Value>>("data")?
+                        .unwrap_or_default();
+                    if let Some(style) = options.get::<Option<mlua::Table>>("style")? {
+                        bg = style.get::<Option<String>>("bg")?;
+                    }
+                    if let Some(replace) = options.get::<Option<mlua::Table>>("replace")? {
+                        let text = editor.text();
+                        let from = replace.get::<Option<usize>>("from")?;
+                        let to = replace.get::<Option<usize>>("to")?;
+                        range = match (from, to) {
+                            (Some(from), Some(to)) if from <= to => {
+                                crate::atoms::byte_of_char(&text, from)
+                                    .zip(crate::atoms::byte_of_char(&text, to))
+                                    .map(|(from, to)| from..to)
+                            }
+                            _ => return Ok(None),
+                        };
+                    }
+                }
+                let key = key.unwrap_or_else(crate::atoms::fresh_key);
+                let wash = bg.as_deref().and_then(crate::node::parse_color);
+                let payload = crate::atoms::payload(key.clone(), &data, bg);
+                // The caret goes after it, wherever the script had just put it.
+                bump(&SELECT_ASKED);
+                let made = off_clock(lua, |_| {
+                    let id = editor.insert_atom(&label, range, wash, Some(payload))?;
+                    // What a reader reads for it instead of its text.
+                    if let Some(name) = name.filter(|name| !name.is_empty()) {
+                        editor.set_atom_name(id, Some(std::sync::Arc::from(name)));
+                    }
+                    Some(id)
+                })
+                .flatten();
+                settle(lua);
+                Ok(made.map(|_| key))
+            },
+        )?,
+    )?;
+    // `ui.editor.atoms(el)`: its atoms, `{ id, from, to, data?, style? }`
+    // each, characters from 0.
+    table.set(
+        "atoms",
+        lua.create_function(move |lua, e: El| {
+            let Some(editor) = edits_of(&e) else {
+                return Ok(None);
+            };
+            let text = editor.text();
+            let list = crate::atoms::list(&editor.atoms(), |byte| {
+                crate::atoms::char_of_byte(&text, byte)
+            });
+            crate::value::to_lua(&list, lua, false).map(Some)
+        })?,
+    )?;
+    // `ui.editor.scroll_to_line(el, n, { align })`: line `n` from 1 at that
+    // place in the view, its caret left where it is.
+    table.set(
+        "scroll_to_line",
+        lua.create_function(
+            move |lua, (e, line, options): (El, f64, Option<mlua::Table>)| {
+                use zgx::compose::RowAlign;
+                let align = match options {
+                    Some(options) => options.get::<Option<String>>("align")?,
+                    None => None,
+                };
+                let align = match align.as_deref() {
+                    None | Some("nearest") => RowAlign::Nearest,
+                    Some("start") => RowAlign::Start,
+                    Some("center") => RowAlign::Center,
+                    Some("end") => RowAlign::End,
+                    Some(other) => {
+                        return Err(mlua::Error::runtime(format!(
+                            "scroll_to_line's align is \"start\", \"center\", \"end\" or \"nearest\", not `{other}`"
+                        )));
+                    }
+                };
+                settle(lua);
+                let Some(editor) = editor_of(&e) else {
+                    return Ok(false);
+                };
+                if !(line.is_finite() && line >= 1.) {
+                    return Ok(false);
+                }
+                off_clock(lua, |_| editor.scroll_to_line(line as usize - 1, align));
+                Ok(true)
+            },
+        )?,
+    )?;
+    table.set_readonly(true);
+    ui.set("editor", table)
+}
+
 impl UserData for ElementUd {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get("id", |_, e| Ok(e.0.id.as_deref().map(str::to_owned)));
@@ -1109,24 +1511,64 @@ impl UserData for ElementUd {
         // `a == b`: the same node, however each handle reached the script
         // (each handler call makes a new one).
         methods.add_meta_method(mlua::MetaMethod::Eq, |_, e, other: mlua::AnyUserData| {
-            Ok(other.borrow::<ElementUd>().is_ok_and(|o| Rc::ptr_eq(&e.0, &o.0)))
+            Ok(other
+                .borrow::<ElementUd>()
+                .is_ok_and(|o| Rc::ptr_eq(&e.0, &o.0)))
         });
-        // Keyboard focus to the node or its first focusable descendant, once
-        // the handler's writes have settled: an input the same handler
+        // On the script's clock, as `offset_at` is: a query, not an update,
+        // and each new width lays out every line, so a loop of widths off it
+        // would hold the thread past any budget.
+        methods.add_method("text_metrics", |lua, e, width: f32| {
+            let Some(editor) = e.0.handle.get().and_then(NodeHandle::editor) else {
+                return Ok(None);
+            };
+            let Some(metrics) = editor.text_metrics(width) else {
+                return Ok(None);
+            };
+            let table = lua.create_table()?;
+            table.set("width", metrics.width)?;
+            table.set("unwrapped_width", metrics.unwrapped_width)?;
+            table.set("wrapped_height", metrics.wrapped_height)?;
+            table.set("line_height", metrics.line_height)?;
+            table.set("revision", metrics.revision)?;
+            table.set("exact", true)?;
+            Ok(Some(table))
+        });
+        // Keyboard focus to the node or its first focusable descendant,
+        // scrolled into view; `{ scroll = false }` leaves it where it is.
+        // Once the handler's writes have settled: an input the same handler
         // reveals can take it.
-        methods.add_method("focus", |lua, e, ()| {
+        methods.add_method("focus", |lua, e, options: Option<mlua::Table>| {
+            let scroll = match options {
+                Some(options) => options.get::<Option<bool>>("scroll")?.unwrap_or(true),
+                None => true,
+            };
             settle(lua);
             let Some(handle) = e.0.handle.get().cloned() else {
                 return Ok(false);
             };
             let asked = bump(&FOCUS_ASKED);
-            let took = handle.focus();
+            let took = handle.focus_with(scroll);
             again(lua, move || {
                 if FOCUS_ASKED.with(|n| n.get()) == asked && !handle.has_focus_within() {
-                    handle.focus();
+                    handle.focus_with(scroll);
                 }
             });
             Ok(took)
+        });
+        // How far a scroll view or list is scrolled and how far it can go:
+        // `{ offset, range, at_start, at_end }` along its axis, nil for
+        // anything else.
+        methods.add_method("scroll_info", |lua, e, ()| {
+            let Some((offset, range)) = e.0.handle.get().and_then(|h| h.scroll_extent()) else {
+                return Ok(None);
+            };
+            let info = lua.create_table()?;
+            info.set("offset", offset)?;
+            info.set("range", range)?;
+            info.set("at_start", offset <= 0.5)?;
+            info.set("at_end", offset >= range - 0.5)?;
+            Ok(Some(info))
         });
         // A list's row in view: `el:scroll_to_row(i, { align = "center" })`,
         // `i` from 1, `align` start, center, end or nearest (the default).
@@ -1159,6 +1601,41 @@ impl UserData for ElementUd {
                     .is_some_and(|list| list.scroll_to_row(row, align)))
             },
         );
+        // The scroll views around it moved so it shows, as the web's
+        // `element.scrollIntoView`: `el:scroll_into_view { block = "center" }`,
+        // `block` (down; "start" by default) and `inline` (across; "nearest")
+        // each "start", "center", "end" or "nearest", `animate` easing there
+        // (by default, unless the system reduces motion). Whether any moved.
+        methods.add_method("scroll_into_view", |_, e, options: Option<mlua::Table>| {
+            use zgx::compose::{RowAlign, ScrollIntoView};
+            let align = |options: &Option<mlua::Table>, key: &str, default: RowAlign| {
+                let named = match options {
+                    Some(options) => options.get::<Option<String>>(key)?,
+                    None => None,
+                };
+                Ok(match named.as_deref() {
+                    None => default,
+                    Some("nearest") => RowAlign::Nearest,
+                    Some("start") => RowAlign::Start,
+                    Some("center") => RowAlign::Center,
+                    Some("end") => RowAlign::End,
+                    Some(other) => {
+                        return Err(mlua::Error::runtime(format!(
+                            "scroll_into_view's {key} is \"start\", \"center\", \"end\" or \"nearest\", not {other:?}"
+                        )));
+                    }
+                })
+            };
+            let how = ScrollIntoView {
+                block: align(&options, "block", RowAlign::Start)?,
+                inline: align(&options, "inline", RowAlign::Nearest)?,
+                animate: match &options {
+                    Some(options) => options.get::<Option<bool>>("animate")?,
+                    None => None,
+                },
+            };
+            Ok(e.0.handle.get().is_some_and(|h| h.scroll_into_view(how)))
+        });
         // An input's selection, in characters (Unicode code points, from
         // 0, as `utf8.len` counts them): `el:select_all()`,
         // `el:set_selection(a, b)` (`b` defaults to `a`, a caret) and
@@ -1278,6 +1755,105 @@ impl UserData for ElementUd {
             editor.push_history(token as u64);
             Ok(true)
         });
+        // A caret move or a deletion, as its key does it: `el:edit("word_left")`,
+        // `el:edit("line_end", true)` extending the selection there,
+        // `el:edit("delete_word_backward")` (one step of undo). Whether the
+        // selection or the text changed; false for other elements, and for
+        // a change to a read-only field.
+        methods.add_method("edit", |lua, e, (name, extend): (String, Option<bool>)| {
+            let Some(edit) = zgx::text_edit::EditAction::parse(&name) else {
+                let names: Vec<_> = zgx::text_edit::EditAction::ALL
+                    .iter()
+                    .map(|(n, _)| *n)
+                    .collect();
+                return Err(mlua::Error::runtime(format!(
+                    "el:edit(`{name}`): one of {}",
+                    names.join(", ")
+                )));
+            };
+            settle(lua);
+            bump(&SELECT_ASKED);
+            let Some(editor) = e.0.handle.get().and_then(NodeHandle::editor) else {
+                return Ok(false);
+            };
+            let changed =
+                off_clock(lua, |_| editor.edit(edit, extend.unwrap_or(false))).unwrap_or(false);
+            // The state it is bound to holds the new text when this returns.
+            settle(lua);
+            Ok(changed)
+        });
+        // Its undo and redo stacks bounded each to `entries` steps and
+        // `bytes` of the text they keep: a long log's field that keeps
+        // little history. False for other elements.
+        methods.add_method(
+            "set_history_limits",
+            |_, e, (entries, bytes): (f64, f64)| {
+                let Some(editor) = e.0.handle.get().and_then(NodeHandle::editor) else {
+                    return Ok(false);
+                };
+                let clamp = |n: f64| {
+                    if n >= usize::MAX as f64 {
+                        usize::MAX
+                    } else {
+                        n.max(0.) as usize
+                    }
+                };
+                editor
+                    .editor
+                    .borrow_mut()
+                    .set_history_limits(clamp(entries), clamp(bytes));
+                Ok(true)
+            },
+        );
+        // Its selected text, as its Copy puts on the clipboard (empty in a
+        // password field); `el:cut()` then deletes it where the field is
+        // editable. Nil for other elements.
+        for (name, cut) in [("copy", false), ("cut", true)] {
+            methods.add_method(name, move |lua, e, ()| {
+                settle(lua);
+                let Some(editor) = e.0.handle.get().and_then(NodeHandle::editor) else {
+                    return Ok(None);
+                };
+                if !cut {
+                    return Ok(Some(editor.copy()));
+                }
+                bump(&SELECT_ASKED);
+                let text = off_clock(lua, |_| editor.cut()).unwrap_or_default();
+                // The state it is bound to holds the new text when this returns.
+                settle(lua);
+                Ok(Some(text))
+            });
+        }
+        // The box (`x`, `y`, `width`, `height` in the window's points) of
+        // each line its text from `first` to `last` (characters from 0, as
+        // `selection` counts) runs on, in order: a mention's chip wrapped
+        // across lines has one on each. Empty for other elements.
+        methods.add_method("range_boxes", |lua, e, (first, last): (i64, i64)| {
+            settle(lua);
+            let out = lua.create_table()?;
+            let Some(editor) = e.0.handle.get().and_then(NodeHandle::editor) else {
+                return Ok(out);
+            };
+            let range = {
+                let held = editor.editor.borrow();
+                let text = held.text();
+                let byte = |chars: i64| {
+                    text.char_indices()
+                        .nth(chars.max(0) as usize)
+                        .map_or(text.len(), |(at, _)| at)
+                };
+                byte(first)..byte(last)
+            };
+            for (i, b) in editor.range_boxes(range).into_iter().enumerate() {
+                let t = lua.create_table()?;
+                t.raw_set("x", b.x)?;
+                t.raw_set("y", b.y)?;
+                t.raw_set("width", b.width)?;
+                t.raw_set("height", b.height)?;
+                out.raw_set(i + 1, t)?;
+            }
+            Ok(out)
+        });
         // A picture of the element as the window last showed it, at most
         // `max_width` pixels wide (480 if not given): the `src` of an image
         // showing it, replaced on each call; nil if it is not laid out, or
@@ -1305,21 +1881,28 @@ impl UserData for ElementUd {
         // it: an effect only while something runs. Its `layer_params` and
         // `layerParam` animations carry on. For an element whose props set
         // no `layer_shader` of their own (a restyle puts that one back).
-        methods.add_method("set_layer_shader", |_, e, shader: Option<mlua::AnyUserData>| {
-            let shader = match shader {
-                Some(ud) => Some(
-                    ud.borrow::<crate::node::LayerShaderUd>()
-                        .map_err(|_| mlua::Error::runtime("set_layer_shader takes a ui.layer_shader or nil"))?
-                        .0
-                        .clone(),
-                ),
-                None => None,
-            };
-            if let Some(handle) = e.0.handle.get() {
-                handle.set_layer_shader(shader);
-            }
-            Ok(())
-        });
+        methods.add_method(
+            "set_layer_shader",
+            |_, e, shader: Option<mlua::AnyUserData>| {
+                let shader = match shader {
+                    Some(ud) => Some(
+                        ud.borrow::<crate::node::LayerShaderUd>()
+                            .map_err(|_| {
+                                mlua::Error::runtime(
+                                    "set_layer_shader takes a ui.layer_shader or nil",
+                                )
+                            })?
+                            .0
+                            .clone(),
+                    ),
+                    None => None,
+                };
+                if let Some(handle) = e.0.handle.get() {
+                    handle.set_layer_shader(shader);
+                }
+                Ok(())
+            },
+        );
         methods.add_method("has_class", |_, e, class: String| {
             Ok(e.0.classes.iter().any(|c| **c == *class))
         });
@@ -1330,5 +1913,56 @@ impl UserData for ElementUd {
             }
             Ok(())
         });
+        // The pointer locked to the element (the DOM's
+        // `requestPointerLock`): only in a press's, a release's or a key's
+        // handler (or just after); whether it holds it.
+        methods.add_method("lock_pointer", |_, e, ()| {
+            Ok(e.0.handle.get().is_some_and(|h| h.lock_pointer()))
+        });
+        methods.add_method("unlock_pointer", |_, e, ()| {
+            if let Some(handle) = e.0.handle.get() {
+                handle.unlock_pointer();
+            }
+            Ok(())
+        });
     }
+}
+
+/// What had keyboard focus and a field's selection (`ui.focus_snapshot()`),
+/// put back by `:restore()`.
+struct FocusSnapshotUd(
+    zgx::widgets::FocusSnapshot,
+    std::rc::Rc<std::cell::RefCell<Option<NodeHandle>>>,
+);
+impl mlua::UserData for FocusSnapshotUd {
+    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        // Focus back where it was, a field's selection with it, nothing
+        // scrolled: false if its node is gone or its text no longer fits.
+        methods.add_method("restore", |lua, snapshot, ()| {
+            let root = snapshot.1.borrow().clone();
+            let restored = root.is_some_and(|root| root.restore_focus(&snapshot.0));
+            settle(lua);
+            Ok(restored)
+        });
+    }
+}
+
+/// `ui.focus_snapshot()`: what has keyboard focus in the app's window and,
+/// for a text field, its selection, to put back later (a guide that takes
+/// the user elsewhere and returns them); nil if nothing has focus. Taking
+/// one moves neither.
+pub(crate) fn install_focus_snapshot(
+    lua: &mlua::Lua,
+    ui: &mlua::Table,
+    root: std::rc::Rc<std::cell::RefCell<Option<NodeHandle>>>,
+) -> mlua::Result<()> {
+    ui.set(
+        "focus_snapshot",
+        lua.create_function(move |_, ()| {
+            let handle = root.borrow().clone();
+            Ok(handle
+                .and_then(|handle| handle.focus_snapshot())
+                .map(|snapshot| FocusSnapshotUd(snapshot, root.clone())))
+        })?,
+    )
 }

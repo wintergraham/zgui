@@ -10,21 +10,17 @@
 //! a press shapes the text it lands on (once: layouts are kept while the
 //! selection is made), and a change of selection repaints only the text
 //! whose highlight changed (`Scene::set_text_highlight`).
+use crate::time::Instant;
 use crate::{
     input::{EventPhase, InputEvent, Key, Modifiers, PointerButton},
-    scene::{Color, NodeId, NodeKind, Rect, Scene, TextHighlight, TextLeaf},
-    semantics::Role,
+    scene::{Color, Direction, NodeId, NodeKind, Rect, Scene, TextHighlight, TextLeaf},
+    semantics::{Role, Semantics},
     text_layout::{FontStyle, TextLayout},
     theme::tok,
     widgets::{Ui, WeakUi},
 };
 use std::{
-    cmp::Ordering,
-    collections::HashMap,
-    ops::Range,
-    rc::Rc,
-    sync::Arc,
-    time::{Duration, Instant},
+    any::Any, cmp::Ordering, collections::HashMap, ops::Range, rc::Rc, sync::Arc, time::Duration,
 };
 
 /// A place in selectable text: a text node and a UTF-8 byte offset into
@@ -43,7 +39,7 @@ struct Hit {
     position: crate::text_layout::TextPosition,
     /// The pointer in the node's box.
     local: (f32, f32),
-    text: Arc<str>,
+    text: crate::TextStr,
     layout: Rc<dyn TextLayout>,
 }
 impl Hit {
@@ -104,17 +100,10 @@ struct Gesture {
     /// Where the pointer is: held past a scroll viewport's edge, the
     /// viewport scrolls toward it.
     pointer: (f32, f32),
-    /// Where the press was, and the text it landed on.
-    pressed: Pressed,
-}
-
-/// Where a press on text was, and the place in the text that was there.
-#[derive(Clone, Copy)]
-struct Pressed {
-    at: (f32, f32),
-    point: TextPoint,
-    /// The pointer has been past the press's slop since: a drag.
-    left: bool,
+    /// Where the press was, and the system's drag threshold while the
+    /// pointer hasn't gone past it: until it does, the press is a click
+    /// (a shaking hand, a trackpad's click) and selects nothing.
+    slop: Option<((f32, f32), f32)>,
 }
 
 /// Where a point in a virtual list's row lies in the list: the row's index
@@ -124,6 +113,12 @@ struct Pressed {
 struct RowAddress {
     content: NodeId,
     index: usize,
+    /// The row's node when the end was set (or last found) in it.
+    row: NodeId,
+    /// The row's key in its list, when the list gave it one: the row is
+    /// found by it again, wherever rows added or removed above have moved
+    /// it, rather than by an index another row now has.
+    key: Option<RowKey>,
     path: Vec<u32>,
     /// The row's text as a copy takes it, when the end was set there, and
     /// where the end lies in it: a copy of an end whose row has scrolled
@@ -139,19 +134,23 @@ enum End {
     Gone,
 }
 
-/// A press on a link or button in selectable text: a drag from it selects.
+/// A press on a link or button in selectable text: a drag from a link
+/// selects; a button keeps its press (a long press on either selects its
+/// word, `select_word_at`).
 #[derive(Clone, Copy)]
 struct Pending {
     root: NodeId,
     x: f32,
     y: f32,
+    /// A link's: a drag from it selects.
+    drags: bool,
 }
 
 /// What a text node was shaped from, telling when its layout is stale.
 #[derive(PartialEq)]
 enum Source {
     Plain {
-        text: Arc<str>,
+        text: crate::TextStr,
         size: u32,
         font: FontStyle,
     },
@@ -176,7 +175,8 @@ impl Source {
 struct Shaped {
     node: NodeId,
     source: Source,
-    width: u32,
+    /// Its box's width and the width it wraps at, by their bits.
+    width: u64,
     revision: u64,
     layout: Rc<dyn TextLayout>,
 }
@@ -198,6 +198,10 @@ pub(crate) struct State {
     /// Mounted selectable regions and their highlight colours (in a
     /// focused window, and in one at the back).
     roots: HashMap<NodeId, Palette>,
+    /// What decides a copy out of the few regions asked to
+    /// (`View::on_selection_copy`), by region: a list, as few have one
+    /// (empty, it takes no allocation and less room than a map).
+    copy_hooks: Vec<(NodeId, crate::widgets::SelectionCopyHook)>,
     root: Option<NodeId>,
     anchor: Option<TextPoint>,
     focus: Option<TextPoint>,
@@ -220,7 +224,7 @@ pub(crate) struct State {
     /// The region last pressed in: what select-all selects.
     active_root: Option<NodeId>,
     /// The window is in the background: highlights take the inactive colour.
-    inactive: bool,
+    pub(crate) inactive: bool,
     /// Bumped by every change of selection.
     revision: u64,
     /// A press in this dispatch went to a selectable region.
@@ -231,6 +235,7 @@ pub(crate) struct State {
     leaves: Vec<TextLeaf>,
     /// Virtual list rows in selectable regions, and their indices.
     rows: HashMap<NodeId, crate::reactive::Signal<usize>>,
+    /// Those rows' keys (each list's key, hashed).
     /// Virtual lists' row text for copying rows they have not mounted
     /// (`View::row_text`), by the node holding their rows.
     row_texts: HashMap<NodeId, RowText>,
@@ -261,8 +266,144 @@ pub(crate) struct State {
 /// Rows a copy takes from one list's row text at most.
 const MAX_PROVIDED_ROWS: usize = 1_000_000;
 
-/// A virtual list's plain text of row `index`, `None` past its end.
-pub(crate) type RowText = Rc<dyn Fn(usize) -> Option<String>>;
+/// The last row of `rows` at or after `from`, read from its text alone (a
+/// list that doesn't say its length): found in steps doubling, then halving.
+fn last_row(rows: &dyn ListRows, from: usize) -> Option<usize> {
+    rows.text(from)?;
+    let (mut known, mut step) = (from, 1usize);
+    while known
+        .checked_add(step)
+        .is_some_and(|at| rows.text(at).is_some())
+    {
+        known += step;
+        step = step.saturating_mul(2);
+    }
+    // Row `known` is there; `known + step` is not (or past usize).
+    let mut gone = known.saturating_add(step);
+    while gone - known > 1 {
+        let mid = known + (gone - known) / 2;
+        match rows.text(mid) {
+            Some(_) => known = mid,
+            None => gone = mid,
+        }
+    }
+    Some(known)
+}
+
+/// A virtual list a selection spans: its rows' node, its row text, and the
+/// first and last rows (`spanned_lists`).
+type SpannedList = (NodeId, RowText, usize, usize);
+
+/// The selection's ends, start first, and each virtual list with row text
+/// it spans: the node holding its rows, its row text, and the first and
+/// last rows it spans (the last `usize::MAX` where it runs on past the
+/// list's end). `None` with no selection.
+fn spanned_lists(state: &State, scene: &Scene) -> Option<(End, End, Vec<SpannedList>)> {
+    let rows = &state.rows;
+    let end = |point: Option<TextPoint>, row: &Option<RowAddress>| match point {
+        Some(point) => revive(rows, &state.row_texts, scene, point, row.as_ref()),
+        None => End::Gone,
+    };
+    let (anchor, focus) = (
+        end(state.anchor, &state.anchor_row),
+        end(state.focus, &state.focus_row),
+    );
+    if matches!(anchor, End::Gone) || matches!(focus, End::Gone) {
+        return None;
+    }
+    let (start, end) = match order_ends(rows, scene, &anchor, &focus).is_le() {
+        true => (anchor, focus),
+        false => (focus, anchor),
+    };
+    // Where an end lies against a list: its row there, or before (Less)
+    // or after (Greater) the whole list.
+    let place = |end: &End, content: NodeId| -> Result<usize, std::cmp::Ordering> {
+        match end {
+            End::Parked(row, _) if row.content == content => Ok(row.index),
+            End::Parked(row, _) => Err(scene.document_order(row.content, content)),
+            End::Live(point) => match row_of(rows, scene, point.node) {
+                Some((at, index)) if at == content => Ok(index),
+                _ => Err(scene.document_order(point.node, content)),
+            },
+            End::Gone => Err(std::cmp::Ordering::Equal),
+        }
+    };
+    let mut lists = Vec::new();
+    // All of a region: every row of its lists.
+    let all = state.root.filter(|_| state.all);
+    for (content, text) in &state.row_texts {
+        if !scene.contains(*content) {
+            continue;
+        }
+        let (lo, hi) = match all {
+            Some(root) if scene.ancestors(*content).any(|at| at == root) => (0, usize::MAX),
+            Some(_) => continue,
+            None => {
+                let lo = match place(&start, *content) {
+                    Ok(index) => index,
+                    Err(std::cmp::Ordering::Less) => 0,
+                    Err(_) => continue,
+                };
+                let hi = match place(&end, *content) {
+                    Ok(index) => index,
+                    Err(std::cmp::Ordering::Greater) => usize::MAX,
+                    Err(_) => continue,
+                };
+                (lo, hi)
+            }
+        };
+        lists.push((*content, text.clone(), lo, hi));
+    }
+    Some((start, end, lists))
+}
+
+/// A virtual list's rows as a selection reads them (`View::row_text`).
+pub(crate) type RowText = Rc<dyn ListRows>;
+
+/// A virtual list's rows as a selection reads them: their plain text and,
+/// for a list that has them, their keys (`RowSource::rows`). A function of
+/// a row's index is its text alone, so a list's row text stays one
+/// allocation, its keys in it.
+pub(crate) trait ListRows {
+    /// Row `index`'s plain text, `None` past its end.
+    fn text(&self, index: usize) -> Option<String>;
+    /// How many rows it has, where it knows without building them.
+    fn len(&self) -> Option<usize> {
+        None
+    }
+    /// Row `index`'s key, if the list has keys.
+    fn key(&self, _index: usize) -> Option<Rc<dyn Any>> {
+        None
+    }
+    /// Where the row with `key` (the list's key type) is now, last seen at
+    /// `seen`: there if it still is, else found down the list; `None` once
+    /// no row has it.
+    fn find(&self, _key: &dyn Any, seen: usize) -> Option<usize> {
+        Some(seen)
+    }
+}
+
+impl<F: Fn(usize) -> Option<String>> ListRows for F {
+    fn text(&self, index: usize) -> Option<String> {
+        self(index)
+    }
+}
+
+/// A row's key, as its list gave it: what finds the row again.
+#[derive(Clone)]
+struct RowKey(Rc<dyn Any>);
+
+impl PartialEq for RowKey {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for RowKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RowKey")
+    }
+}
 
 /// Removes a virtual list's row text once it is unmounted.
 struct RowTextGuard {
@@ -382,10 +523,16 @@ struct RootGuard {
 }
 impl Drop for RootGuard {
     fn drop(&mut self) {
+        // The app's hook goes after the state is let go: dropping it may
+        // run the app's code.
+        let mut hook = None;
         if let Some(ui) = self.ui.upgrade()
             && let Ok(mut state) = ui.selection_state().try_borrow_mut()
         {
             state.roots.remove(&self.root);
+            if let Some(at) = state.copy_hooks.iter().position(|(r, _)| *r == self.root) {
+                hook = Some(state.copy_hooks.swap_remove(at).1);
+            }
             if state.active_root == Some(self.root) {
                 state.active_root = None;
             }
@@ -396,6 +543,7 @@ impl Drop for RootGuard {
                 state.pending = None;
             }
         }
+        drop(hook);
     }
 }
 
@@ -420,12 +568,37 @@ impl Palette {
     }
 }
 
-/// A region's own highlight colours (`View::selection_color`,
-/// `selected_text_color`), over the theme's, in either window state.
+/// A region's own highlight look (`View::selection_color`,
+/// `selected_text_color`, `selection_radius`), over the theme's, in either
+/// window state.
 #[derive(Default)]
 pub(crate) struct SelectionStyle {
     pub(crate) background: Option<Box<dyn FnMut() -> Color>>,
     pub(crate) text: Option<Box<dyn FnMut() -> Color>>,
+    pub(crate) radius: Option<Box<dyn FnMut() -> f32>>,
+}
+
+/// Style editor `editor`'s selection (at `root`) as its view asks
+/// (`View::selection_color` and the like, CSS's `::selection` on a field),
+/// following the values they read; the rest the theme's.
+pub(crate) fn style_editor(
+    ui: &mut Ui,
+    root: NodeId,
+    editor: crate::widgets::EditorHandle,
+    mut style: SelectionStyle,
+) {
+    ui.bind(root, move || {
+        editor.set_selection_look(crate::widgets::SelectionLook {
+            background: style.background.as_mut().map(|color| color()),
+            // Transparent: the glyphs' own colour, as a region's.
+            text: style
+                .text
+                .as_mut()
+                .map(|color| color())
+                .filter(|color| color.3 > 0),
+            radius: style.radius.as_mut().map(|radius| radius().max(0.)),
+        });
+    });
 }
 
 /// Make `root` a selectable region (`View::selectable(true)`).
@@ -466,6 +639,9 @@ pub(crate) fn mount_root(ui: &mut Ui, root: NodeId, mut style: SelectionStyle) {
         };
         if let Some(background) = &mut style.background {
             colors.background = [background(); 2];
+        }
+        if let Some(radius) = &mut style.radius {
+            colors.radius = radius().max(0.);
         }
         if let Some(color) = &mut style.text {
             colors.text = [text(color()); 2];
@@ -517,8 +693,9 @@ pub(crate) fn mount_root(ui: &mut Ui, root: NodeId, mut style: SelectionStyle) {
                 // A control under the press keeps it (a slider drags, a
                 // button presses); a link or button gives it up to a drag.
                 if cx.capture_requested() && cx.target != root {
-                    if ui.yields_drag(root, cx.target) {
-                        ui.selection_state().borrow_mut().pending = Some(Pending { root, x, y });
+                    if let Some(drags) = ui.yields_drag(root, cx.target) {
+                        ui.selection_state().borrow_mut().pending =
+                            Some(Pending { root, x, y, drags });
                     }
                     return;
                 }
@@ -529,6 +706,14 @@ pub(crate) fn mount_root(ui: &mut Ui, root: NodeId, mut style: SelectionStyle) {
                     return;
                 }
                 if ui.press_selection(root, x, y, cx.click_count().max(1), modifiers) {
+                    // A press selects only once it moves past the system's
+                    // drag threshold, as a Mac text view's does. A double or
+                    // triple press's too: text sliding or changing under a
+                    // resting pointer (an answer coming in, a trace folding)
+                    // isn't dragged over by a click's own jitter.
+                    if let Some(gesture) = ui.selection_state().borrow_mut().gesture.as_mut() {
+                        gesture.slop = Some(((x, y), cx.drag_threshold()));
+                    }
                     cx.capture_pointer();
                 }
             }
@@ -540,7 +725,7 @@ pub(crate) fn mount_root(ui: &mut Ui, root: NodeId, mut style: SelectionStyle) {
                     .is_some_and(|(at, ..)| at == root) =>
             {
                 let (_, px, py) = ui.selection_state().borrow().text_press.unwrap();
-                if (x - px).hypot(y - py) > cx.drag_threshold() {
+                if crate::input::past_drag_threshold(x - px, y - py, cx.drag_threshold()) {
                     ui.selection_state().borrow_mut().text_press = None;
                     let text = ui.selected_text();
                     cx.start_drag_from(crate::input::DraggedText::new(text), px, py);
@@ -566,7 +751,7 @@ pub(crate) fn mount_root(ui: &mut Ui, root: NodeId, mut style: SelectionStyle) {
                 let pending = ui.selection_state().borrow().pending;
                 if let Some(pending) = pending.filter(|p| p.root == root) {
                     let (dx, dy) = (x - pending.x, y - pending.y);
-                    if dx.hypot(dy) <= cx.drag_threshold() {
+                    if !pending.drags || dx.hypot(dy) <= cx.drag_threshold() {
                         return;
                     }
                     ui.selection_state().borrow_mut().pending = None;
@@ -576,9 +761,7 @@ pub(crate) fn mount_root(ui: &mut Ui, root: NodeId, mut style: SelectionStyle) {
                         return;
                     }
                 }
-                if ui.slid_under_press(root, x, y, cx.drag_threshold())
-                    || ui.drag_selection(root, x, y)
-                {
+                if ui.drag_selection(root, x, y) {
                     cx.prevent_default();
                 }
             }
@@ -627,15 +810,43 @@ impl Ui {
             .any(|id| self.is_editor(id))
     }
     /// Whether the control under a press in `root` gives the pointer up to
-    /// a drag: a link or a button, not a slider or a scrollbar.
-    fn yields_drag(&self, root: NodeId, target: NodeId) -> bool {
+    /// a drag: a link (words in the text) does, `Some(true)`; a button keeps
+    /// it (a press on one is the button's, as on a Mac), `Some(false)`, but
+    /// a long press on it still selects its word; a slider or a scrollbar
+    /// isn't asked, `None`.
+    fn yields_drag(&self, root: NodeId, target: NodeId) -> Option<bool> {
         let scene = self.scene.borrow();
         let semantics = self.semantics.borrow();
         std::iter::once(target)
             .chain(scene.ancestors(target))
             .take_while(|id| *id != root)
             .find_map(|id| semantics.get(id).map(|node| node.role))
-            .is_some_and(|role| matches!(role, Role::Link | Role::Button))
+            .and_then(|role| match role {
+                Role::Link => Some(true),
+                Role::Button => Some(false),
+                _ => None,
+            })
+    }
+    /// What select-all selects with no region pressed in yet and no field
+    /// focused: the region under the pointer's last place, else the one
+    /// region if there is only one; with several and none under it,
+    /// nothing, as in a browser with no focus to go by.
+    #[cold]
+    #[inline(never)]
+    fn select_all_fallback(&self) -> Option<NodeId> {
+        let scene = self.scene.borrow();
+        let under = self.input.pointer().and_then(|(x, y)| {
+            let hit = scene.hit_test(x, y)?;
+            scene.selection_root(hit)
+        });
+        if under.is_some() {
+            return under;
+        }
+        // Regions inside another are part of it: the outermost, once each.
+        let state = self.selection_state().borrow();
+        let mut outermost = (state.roots.keys()).filter_map(|root| scene.selection_root(*root));
+        let only = outermost.next()?;
+        outermost.all(|other| other == only).then_some(only)
     }
     /// Whether `x`, `y` in `root` falls inside its selection, not at an edge.
     fn on_selection(&self, root: NodeId, x: f32, y: f32) -> bool {
@@ -683,11 +894,6 @@ impl Ui {
             self.set_selection(None, None, None);
             return false;
         };
-        let pressed = Pressed {
-            at: (x, y),
-            point: hit.point,
-            left: false,
-        };
         let extend = modifiers.shift && state.root == Some(root) && state.anchor.is_some();
         // A shift-press extending words or paragraphs selected: by those.
         let units = state.units.filter(|(_, _, made)| {
@@ -700,7 +906,7 @@ impl Ui {
                 edges,
                 dragged: false,
                 pointer: (x, y),
-                pressed,
+                slop: None,
             });
             drop(state);
             return self.drag_selection(root, x, y);
@@ -708,7 +914,8 @@ impl Ui {
         let unit = match count {
             _ if extend => Unit::Character,
             2 => Unit::Word,
-            3 => Unit::Paragraph,
+            // A triple click's, and any after it in a row, as Chrome's.
+            3.. => Unit::Paragraph,
             _ => Unit::Character,
         };
         let edges = hit.edges(unit);
@@ -723,35 +930,12 @@ impl Ui {
             edges: if extend { (anchor, anchor) } else { edges },
             dragged: false,
             pointer: (x, y),
-            pressed,
+            slop: None,
         });
         state.units = (unit != Unit::Character).then_some((unit, edges, (anchor, edges.1)));
         drop(state);
         self.set_selection(Some(root), Some(anchor), Some(edges.1));
         true
-    }
-    /// Whether the pointer, now at `x`, `y`, still rests where it pressed
-    /// (never yet past `slop`) while the text there has changed under it: a
-    /// section unfolding, a label swapped, an answer sliding in over steps
-    /// folding away. A click's jitter would then select from the text
-    /// pressed to whatever came there; only a drag does. Over text that
-    /// stays put, a drag selects from its first move.
-    fn slid_under_press(&self, root: NodeId, x: f32, y: f32, slop: f32) -> bool {
-        let (at, point) = {
-            let mut state = self.selection_state().borrow_mut();
-            let Some(gesture) = state.gesture.as_mut().filter(|g| g.root == root) else {
-                return false;
-            };
-            let pressed = &mut gesture.pressed;
-            let (dx, dy) = (x - pressed.at.0, y - pressed.at.1);
-            pressed.left |= dx.hypot(dy) > slop;
-            if pressed.left {
-                return false;
-            }
-            (pressed.at, pressed.point)
-        };
-        self.point_at(root, at.0, at.1)
-            .is_none_or(|hit| hit.point != point)
     }
     /// The pointer moved to `x`, `y` during a gesture in `root`.
     fn drag_selection(&self, root: NodeId, x: f32, y: f32) -> bool {
@@ -760,8 +944,15 @@ impl Ui {
             let Some(gesture) = state.gesture.as_mut().filter(|g| g.root == root) else {
                 return false;
             };
-            gesture.dragged = true;
             gesture.pointer = (x, y);
+            // Not yet past the drag threshold: still a click.
+            if let Some(((px, py), threshold)) = gesture.slop {
+                if !crate::input::past_drag_threshold(x - px, y - py, threshold) {
+                    return true;
+                }
+                gesture.slop = None;
+            }
+            gesture.dragged = true;
             (gesture.unit, gesture.edges)
         };
         let Some(hit) = self.point_at(root, x, y) else {
@@ -820,6 +1011,25 @@ impl Ui {
     fn point_at(&self, root: NodeId, x: f32, y: f32) -> Option<Hit> {
         self.point_near(root, x, y, true)
     }
+    /// The text a selection in region `root` takes, in document order
+    /// (`Scene::selectable_text`): not an editor's, which selects on its
+    /// own, nor a list's markers.
+    fn selectable_leaves(&self, scene: &Scene, root: NodeId, visit: impl FnMut(TextLeaf)) {
+        let semantics = self.semantics.borrow();
+        // A button's label isn't text to select, as in a browser: left out
+        // with what it holds unless it says `selectable(true)` itself.
+        let button = |id: NodeId| {
+            semantics
+                .get(id)
+                .is_some_and(|node| node.role == Role::Button)
+                && scene.user_select(id) != Some(true)
+        };
+        scene.selectable_text(
+            root,
+            |id| self.is_editor(id) || list_marker(scene, &semantics, id).is_some() || button(id),
+            visit,
+        );
+    }
     /// `point_at`; not `visible`, over all the region's laid-out text, at a
     /// point already in its layout space: the keyboard's steps, which reach
     /// text scrolled out of view.
@@ -829,44 +1039,40 @@ impl Ui {
         // The nearest text, its distance and the pointer in its space.
         type Nearest = (TextLeaf, (f32, f32), (f32, f32));
         let mut best: Option<Nearest> = None;
-        scene.selectable_text(
-            root,
-            |id| self.is_editor(id),
-            |leaf| {
-                let Some(visible) = (if only_visible {
-                    leaf.visible
+        self.selectable_leaves(&scene, root, |leaf| {
+            let Some(visible) = (if only_visible {
+                leaf.visible
+            } else {
+                Some(leaf.bounds)
+            }) else {
+                return;
+            };
+            // The pointer where the text is laid out, through scales
+            // and rotations on the way.
+            let Some((x, y)) = (match only_visible {
+                true => scene.point_in(leaf.id, x, y),
+                false => Some((x, y)),
+            }) else {
+                return;
+            };
+            let distance = |at: f32, start: f32, extent: f32| {
+                if at < start {
+                    start - at
+                } else if at >= start + extent {
+                    at - (start + extent) + 0.01
                 } else {
-                    Some(leaf.bounds)
-                }) else {
-                    return;
-                };
-                // The pointer where the text is laid out, through scales
-                // and rotations on the way.
-                let Some((x, y)) = (match only_visible {
-                    true => scene.point_in(leaf.id, x, y),
-                    false => Some((x, y)),
-                }) else {
-                    return;
-                };
-                let distance = |at: f32, start: f32, extent: f32| {
-                    if at < start {
-                        start - at
-                    } else if at >= start + extent {
-                        at - (start + extent) + 0.01
-                    } else {
-                        0.
-                    }
-                };
-                let key = (
-                    distance(y, visible.y, visible.height),
-                    distance(x, visible.x, visible.width),
-                );
-                // Ties go to what paints later, over the rest.
-                if best.is_none_or(|(_, best, _)| key <= best) {
-                    best = Some((leaf, key, (x, y)));
+                    0.
                 }
-            },
-        );
+            };
+            let key = (
+                distance(y, visible.y, visible.height),
+                distance(x, visible.x, visible.width),
+            );
+            // Ties go to what paints later, over the rest.
+            if best.is_none_or(|(_, best, _)| key <= best) {
+                best = Some((leaf, key, (x, y)));
+            }
+        });
         let (leaf, _, (x, y)) = best?;
         let bounds = leaf.bounds;
         let visible = match only_visible {
@@ -874,7 +1080,7 @@ impl Ui {
             false => bounds,
         };
         let layout = self.selection_layout(&scene, leaf.id)?;
-        let text: Arc<str> = text_of(&scene, leaf.id)?;
+        let text: crate::TextStr = text_of(&scene, leaf.id)?;
         let end = text.len();
         // Past an edge of the text (not of its clip): its start or end.
         let offset = if y < visible.y && bounds.y >= visible.y - 0.5 {
@@ -915,11 +1121,14 @@ impl Ui {
     pub(crate) fn selection_layout(&self, scene: &Scene, id: NodeId) -> Option<Rc<dyn TextLayout>> {
         let source = Source::of(scene, id)?;
         let width = scene.layout_bounds(id).width;
+        // Its box's width, and the width it wraps at in it (balanced).
+        let widths =
+            (u64::from(width.to_bits()) << 32) | u64::from(scene.text_wrap(id, width).0.to_bits());
         let revision = scene.text_shaper_revision();
         let mut state = self.selection_state().borrow_mut();
         if let Some(index) = state.layouts.iter().position(|s| s.node == id) {
             let kept = &state.layouts[index];
-            if kept.width == width.to_bits() && kept.revision == revision && kept.source == source {
+            if kept.width == widths && kept.revision == revision && kept.source == source {
                 return Some(kept.layout.clone());
             }
             state.layouts.remove(index);
@@ -933,7 +1142,7 @@ impl Ui {
         state.layouts.push(Shaped {
             node: id,
             source,
-            width: width.to_bits(),
+            width: widths,
             revision,
             layout: layout.clone(),
         });
@@ -959,7 +1168,7 @@ impl Ui {
                            old: Option<TextPoint>,
                            kept: &Option<RowAddress>| match point {
                     Some(point) if Some(point) == old => kept.clone(),
-                    Some(point) => row_address(&state.rows, &scene, point),
+                    Some(point) => row_address(&state.rows, &state.row_texts, &scene, point),
                     None => None,
                 };
                 (
@@ -997,7 +1206,7 @@ impl Ui {
         let (anchor, focus) = {
             let scene = self.scene.borrow();
             let end = |point: Option<TextPoint>, row: &Option<RowAddress>| match point {
-                Some(point) => revive(&state.rows, &scene, point, row.as_ref()),
+                Some(point) => revive(&state.rows, &state.row_texts, &scene, point, row.as_ref()),
                 None => End::Gone,
             };
             (
@@ -1010,6 +1219,42 @@ impl Ui {
         }
         if let End::Live(point) = focus {
             state.focus = Some(point);
+        }
+        // Back in a row mounted again: that row is its row now.
+        {
+            let scene = self.scene.borrow();
+            let state = &mut *state;
+            for (end, kept) in [
+                (&anchor, &mut state.anchor_row),
+                (&focus, &mut state.focus_row),
+            ] {
+                if let (End::Live(point), Some(kept)) = (end, kept)
+                    && !scene.contains(kept.row)
+                    && let Some(row) = std::iter::once(point.node)
+                        .chain(scene.ancestors(point.node))
+                        .find(|at| scene.parent(*at) == Some(kept.content))
+                {
+                    kept.row = row;
+                }
+            }
+        }
+        // An unmounted row's end that its key found moved: kept where it is
+        // now.
+        if let End::Parked(row, _) = &anchor
+            && state
+                .anchor_row
+                .as_ref()
+                .is_some_and(|kept| kept.index != row.index)
+        {
+            state.anchor_row = Some(row.clone());
+        }
+        if let End::Parked(row, _) = &focus
+            && state
+                .focus_row
+                .as_ref()
+                .is_some_and(|kept| kept.index != row.index)
+        {
+            state.focus_row = Some(row.clone());
         }
         let root = state
             .root
@@ -1038,9 +1283,13 @@ impl Ui {
                 (anchor, focus)
             };
             leaves.clear();
-            scene.selectable_text(root, |id| self.is_editor(id), |leaf| leaves.push(leaf));
+            self.selectable_leaves(&scene, root, |leaf| leaves.push(leaf));
             // The leaves from the start to the end: an end that does not show
-            // (hidden, or in an unmounted row) by where it would be.
+            // (hidden, or in an unmounted row) by where it would be. A parked
+            // end's own row, if mounted (back, its text not where it was:
+            // still building), shows none of it: where in it the end lies
+            // isn't known, and taking it all lit a whole message for a
+            // caret. A copy takes that row's part as it was cut.
             let first = match &start {
                 End::Live(point) => leaves.iter().position(|l| l.id == point.node).or_else(|| {
                     leaves
@@ -1049,7 +1298,7 @@ impl Ui {
                 }),
                 End::Parked(row, _) => leaves
                     .iter()
-                    .position(|l| row_order(rows, &scene, l.id, row).is_ge()),
+                    .position(|l| row_order(rows, &scene, l.id, row).is_gt()),
                 End::Gone => None,
             };
             let last = match &end {
@@ -1060,7 +1309,7 @@ impl Ui {
                 }),
                 End::Parked(row, _) => leaves
                     .iter()
-                    .rposition(|l| row_order(rows, &scene, l.id, row).is_le()),
+                    .rposition(|l| row_order(rows, &scene, l.id, row).is_lt()),
                 End::Gone => None,
             };
             let (first, last) = match (first, last) {
@@ -1234,6 +1483,8 @@ impl Ui {
     /// Keep highlights on the text as it is laid out again, and drop a
     /// selection whose text is gone. Frame preparation calls this; it
     /// returns at once unless a selection shows and the scene changed.
+    /// (Inlined: a second, cold caller would outline it from every frame.)
+    #[inline(always)]
     pub(crate) fn sync_selection(&self) {
         let synced = {
             let state = self.selection_state().borrow();
@@ -1325,7 +1576,8 @@ impl Ui {
         if !moving {
             state.scroll = None;
         } else if state.scroll.is_none() {
-            let now = Instant::now();
+            // On the interface's clock, as the steps that scroll it are.
+            let now = crate::clock::now();
             state.scroll = Some((now + Duration::from_millis(16), now));
         }
     }
@@ -1394,7 +1646,7 @@ impl Ui {
         self.selection_state().borrow().gesture.is_some()
     }
     /// Whether window point `x`, `y` is on selected text.
-    fn on_selected_text(&self, x: f32, y: f32) -> bool {
+    pub(crate) fn on_selected_text(&self, x: f32, y: f32) -> bool {
         let shown = self.selection_state().borrow().shown.clone();
         let scene = self.scene.borrow();
         shown.iter().any(|part| {
@@ -1420,6 +1672,112 @@ impl Ui {
     pub fn text_selection(&self) -> Option<(TextPoint, TextPoint)> {
         let state = self.selection_state().borrow();
         state.anchor.zip(state.focus)
+    }
+    /// `hook` decides what a copy out of selectable region `root` puts on
+    /// the clipboard (`View::on_selection_copy`); it goes as the region does.
+    pub(crate) fn set_selection_copy_hook(
+        &self,
+        root: NodeId,
+        hook: crate::widgets::SelectionCopyHook,
+    ) {
+        let mut state = self.selection_state().borrow_mut();
+        let was = match state.copy_hooks.iter_mut().find(|(r, _)| *r == root) {
+            Some((_, was)) => Some(std::mem::replace(was, hook)),
+            None => {
+                state.copy_hooks.push((root, hook));
+                None
+            }
+        };
+        // The old hook goes after the state is let go, as `RootGuard`'s.
+        drop(state);
+        drop(was);
+    }
+    /// The person copied the selected display text (⌘C, the Edit menu, the
+    /// selection's context menu, `Ui::copy_selection`): its region's
+    /// `View::on_selection_copy` says what goes on the clipboard, else the
+    /// selection's text and HTML, and `write` puts it there. Nothing is
+    /// asked of a region without a hook. Whether the clipboard took it; no
+    /// selection, nothing. (Pin line.)
+    #[doc(hidden)]
+    pub fn copy_selection_from(
+        &self,
+        write: impl FnOnce(crate::widgets::ClipboardContent) -> bool,
+    ) -> bool {
+        if !self.has_text_selection() {
+            return false;
+        }
+        let (text, html) = (self.selected_text(), self.selected_html());
+        let hook = {
+            let state = self.selection_state().borrow();
+            state.root.and_then(|root| {
+                let (_, hook) = state.copy_hooks.iter().find(|(r, _)| *r == root)?;
+                Some((root, hook.clone()))
+            })
+        };
+        // Nothing borrowed: the hook may read the selection or the scene.
+        let content = hook.and_then(|(region, hook)| {
+            let leaves = self.selected_leaves();
+            let rows = self.selected_rows();
+            hook(&crate::widgets::SelectionCopyRequest {
+                text: &text,
+                html: &html,
+                leaves: &leaves,
+                rows: &rows,
+                region,
+                ui: self,
+            })
+        });
+        write(content.unwrap_or_else(|| crate::widgets::ClipboardContent::new(text, Some(html))))
+    }
+    /// Copy the selected display text to `platform`'s clipboard as the
+    /// person would (`Ui::copy_selection_from`). Whether the clipboard took
+    /// it. (Pin line.)
+    #[doc(hidden)]
+    pub fn copy_selection(&self, platform: &crate::platform::PlatformService) -> bool {
+        self.copy_selection_from(|content| crate::widgets::write_clipboard(platform, content))
+    }
+    /// The rows of each virtual list the selection spans, mounted or not,
+    /// in document order: what a Select All over rows scrolled away takes.
+    fn selected_rows(&self) -> Vec<crate::widgets::SelectedRows> {
+        let lists = {
+            let state = self.selection_state().borrow();
+            if state.row_texts.is_empty() {
+                return Vec::new();
+            }
+            let scene = self.scene.borrow();
+            match spanned_lists(&state, &scene) {
+                Some((_, _, lists)) => lists,
+                None => return Vec::new(),
+            }
+        };
+        // Nothing borrowed: a row's text may be built by the app's code.
+        let mut spans: Vec<_> = lists
+            .into_iter()
+            .filter_map(|(list, text, first, last)| {
+                let last = match text.len() {
+                    Some(len) => last.min(len.checked_sub(1)?),
+                    None if last == usize::MAX => last_row(&*text, first)?,
+                    None => last,
+                };
+                (first <= last).then_some(crate::widgets::SelectedRows { list, first, last })
+            })
+            .collect();
+        let scene = self.scene.borrow();
+        spans.retain(|span| scene.contains(span.list));
+        spans.sort_by(|a, b| scene.document_order(a.list, b.list));
+        spans
+    }
+    /// The text nodes the selection spans, in order, each once.
+    fn selected_leaves(&self) -> Vec<NodeId> {
+        let state = self.selection_state().borrow();
+        let scene = self.scene.borrow();
+        let mut leaves: Vec<NodeId> = Vec::with_capacity(state.shown.len());
+        for part in &state.shown {
+            if scene.contains(part.node) && leaves.last() != Some(&part.node) {
+                leaves.push(part.node);
+            }
+        }
+        leaves
     }
     /// Whether some text is selected.
     pub fn has_text_selection(&self) -> bool {
@@ -1467,6 +1825,31 @@ impl Ui {
             _ => false,
         }
     }
+    /// Select All, as the Edit menu's and ⌘A (Ctrl+A elsewhere) do it: all
+    /// of the focused editor's text, else all of the selectable region the
+    /// person last selected in or pressed (else the window's own, if it has
+    /// one). Whether anything took it.
+    #[doc(hidden)]
+    pub fn select_all(&self) -> bool {
+        if let Some(editor) = self.focused_editor() {
+            editor.select_all();
+            return true;
+        }
+        self.select_all_in_region()
+    }
+    /// [`Ui::select_all`] with no editor focused: the region's text.
+    fn select_all_in_region(&self) -> bool {
+        if self.selection_state().borrow().roots.is_empty() {
+            return false;
+        }
+        let root = {
+            let state = self.selection_state().borrow();
+            state.root.or(state.active_root)
+        };
+        let root = root.filter(|root| self.scene.borrow().contains(*root));
+        root.or_else(|| self.select_all_fallback())
+            .is_some_and(|root| self.select_all_text(root))
+    }
     /// Select all the text in the selectable region holding `node`.
     pub fn select_all_text(&self, node: NodeId) -> bool {
         let Some(root) = self.scene.borrow().selection_root(node) else {
@@ -1486,14 +1869,10 @@ impl Ui {
     fn region_ends(&self, root: NodeId) -> (Option<TextPoint>, Option<TextPoint>) {
         let scene = self.scene.borrow();
         let (mut first, mut last) = (None, None);
-        scene.selectable_text(
-            root,
-            |id| self.is_editor(id),
-            |leaf| {
-                first.get_or_insert(leaf.id);
-                last = Some(leaf.id);
-            },
-        );
+        self.selectable_leaves(&scene, root, |leaf| {
+            first.get_or_insert(leaf.id);
+            last = Some(leaf.id);
+        });
         let end = last
             .and_then(|id| text_of(&scene, id))
             .map_or(0, |text| text.len());
@@ -1522,11 +1901,6 @@ impl Ui {
             return false;
         };
         let (anchor, focus) = hit.edges(Unit::Word);
-        let pressed = Pressed {
-            at: (x, y),
-            point: hit.point,
-            left: false,
-        };
         {
             let mut state = self.selection_state().borrow_mut();
             state.active_root = Some(root);
@@ -1544,7 +1918,7 @@ impl Ui {
                 edges: (anchor, focus),
                 dragged: true,
                 pointer: (x, y),
-                pressed,
+                slop: None,
             });
         }
         self.set_selection(Some(root), Some(anchor), Some(focus));
@@ -1559,7 +1933,16 @@ impl Ui {
     /// their layout shows (see `separator`). Text that does not show is
     /// left out.
     pub fn selected_text(&self) -> String {
-        let shown = self.selection_state().borrow().shown.clone();
+        let shown: Vec<Shown> = {
+            let state = self.selection_state().borrow();
+            let scene = self.scene.borrow();
+            state
+                .shown
+                .iter()
+                .filter(|part| scene.contains(part.node))
+                .cloned()
+                .collect()
+        };
         let provided = self.provided_rows(&shown);
         let scene = self.scene.borrow();
         let mut out = String::new();
@@ -1587,12 +1970,15 @@ impl Ui {
             if let Some((before, before_size)) = previous {
                 out.push_str(separator(&scene, before, part.node, before_size.min(size)));
             }
-            let range = part.range.start.min(text.len())..part.range.end.min(text.len());
-            out.extend(
-                text[range]
-                    .chars()
-                    .filter(|c| *c != '\u{2060}' && *c != '\u{fffc}'),
-            );
+            let start = boundary(&text, part.range.start);
+            let end = boundary(&text, part.range.end);
+            if start < end {
+                out.extend(
+                    text[start..end]
+                        .chars()
+                        .filter(|c| *c != '\u{2060}' && *c != '\u{fffc}'),
+                );
+            }
             previous = Some((part.node, size));
         }
         for (_, row) in provided {
@@ -1614,67 +2000,22 @@ impl Ui {
         }
         let scene = self.scene.borrow();
         let rows = &state.rows;
-        let end = |point: Option<TextPoint>, row: &Option<RowAddress>| match point {
-            Some(point) => revive(rows, &scene, point, row.as_ref()),
-            None => End::Gone,
-        };
-        let (anchor, focus) = (
-            end(state.anchor, &state.anchor_row),
-            end(state.focus, &state.focus_row),
-        );
-        if matches!(anchor, End::Gone) || matches!(focus, End::Gone) {
+        let Some((start, end, lists)) = spanned_lists(&state, &scene) else {
             return Vec::new();
-        }
-        let (start, end) = match order_ends(rows, &scene, &anchor, &focus).is_le() {
-            true => (anchor, focus),
-            false => (focus, anchor),
-        };
-        // Where an end lies against a list: its row there, or before (Less)
-        // or after (Greater) the whole list.
-        let place = |end: &End, content: NodeId| -> Result<usize, std::cmp::Ordering> {
-            match end {
-                End::Parked(row, _) if row.content == content => Ok(row.index),
-                End::Parked(row, _) => Err(scene.document_order(row.content, content)),
-                End::Live(point) => match row_of(rows, &scene, point.node) {
-                    Some((at, index)) if at == content => Ok(index),
-                    _ => Err(scene.document_order(point.node, content)),
-                },
-                End::Gone => Err(std::cmp::Ordering::Equal),
-            }
         };
         let mut provided = Vec::new();
-        // All of a region: every row of its lists.
-        let all = state.root.filter(|_| state.all);
-        for (content, text) in &state.row_texts {
-            if !scene.contains(*content) {
-                continue;
-            }
-            let (lo, hi) = match all {
-                Some(root) if scene.ancestors(*content).any(|at| at == root) => (0, usize::MAX),
-                Some(_) => continue,
-                None => {
-                    let lo = match place(&start, *content) {
-                        Ok(index) => index,
-                        Err(std::cmp::Ordering::Less) => 0,
-                        Err(_) => continue,
-                    };
-                    let hi = match place(&end, *content) {
-                        Ok(index) => index,
-                        Err(std::cmp::Ordering::Greater) => usize::MAX,
-                        Err(_) => continue,
-                    };
-                    (lo, hi)
-                }
-            };
+        for (content, text, lo, hi) in lists {
+            let (content, text) = (&content, &text);
             // A mounted row an end lies in copies as it shows, which may be
             // none of it (the selection collapsed there, or ending at its
             // start); one between the ends that shows no text (drawn, not
             // written) takes its row text.
+            // (A parked end's row shows none of the selection, mounted or
+            // not: it copies from the end's cut.)
             let in_row = |end: &End| match end {
                 End::Live(point) => row_of(rows, &scene, point.node)
                     .filter(|(list, _)| list == content)
                     .map(|(_, index)| index),
-                End::Parked(row, _) if row.content == *content => Some(row.index),
                 _ => None,
             };
             let ends = [in_row(&start), in_row(&end)];
@@ -1695,7 +2036,9 @@ impl Ui {
                 .collect();
             let after_list = shown
                 .iter()
-                .position(|part| scene.document_order(part.node, *content).is_gt())
+                .position(|part| {
+                    scene.contains(part.node) && scene.document_order(part.node, *content).is_gt()
+                })
                 .unwrap_or(shown.len());
             // Bounded, should a list never end.
             let hi = hi.min(lo.saturating_add(MAX_PROVIDED_ROWS));
@@ -1711,11 +2054,12 @@ impl Ui {
                 if !mounted_ends.contains(&index) && !mounted.iter().any(|(_, m)| *m == index) {
                     let row = match (cut(&start, index), cut(&end, index)) {
                         (Some((row, from)), Some((_, to))) if from <= to && to <= row.len() => {
+                            let (from, to) = (boundary(&row, from), boundary(&row, to));
                             row[from..to].to_owned()
                         }
-                        (Some((row, from)), None) => row[from.min(row.len())..].to_owned(),
-                        (None, Some((row, to))) => row[..to.min(row.len())].to_owned(),
-                        _ => match text(index) {
+                        (Some((row, from)), None) => row[boundary(&row, from)..].to_owned(),
+                        (None, Some((row, to))) => row[..boundary(&row, to)].to_owned(),
+                        _ => match text.text(index) {
                             Some(row) => row,
                             None => break,
                         },
@@ -1744,50 +2088,135 @@ impl Ui {
             .collect()
     }
     /// The selected text as HTML, for pasting into rich text: paragraphs,
-    /// headings (`<h1>`…) and line breaks where `selected_text` has them;
+    /// headings (`<h1>`…), preformatted blocks (`<pre>`: monospace text of
+    /// more than one line) and line breaks where `selected_text` has them;
     /// bold, italic, monospace (code), underline and strikethrough runs;
-    /// links with their targets; and the rows of virtual lists with row
-    /// text that they have not mounted, as `selected_text` copies them.
+    /// runs coloured apart from the text the selection starts in; links
+    /// with their targets; lists (`Role::List`, `Role::ListItem`) as `<ul>`
+    /// or `<ol start>` (as their markers read), their markers left to the
+    /// list; and the rows of virtual lists with row text that they have
+    /// not mounted, as `selected_text` copies them.
     pub fn selected_html(&self) -> String {
-        let shown = self.selection_state().borrow().shown.clone();
+        let shown: Vec<Shown> = {
+            let state = self.selection_state().borrow();
+            let scene = self.scene.borrow();
+            state
+                .shown
+                .iter()
+                .filter(|part| scene.contains(part.node))
+                .cloned()
+                .collect()
+        };
         let provided = self.provided_rows(&shown);
         let state = self.selection_state().borrow();
         let scene = self.scene.borrow();
         let semantics = self.semantics.borrow();
-        // The block a text node is in: a heading's level, or a paragraph.
-        let heading = |id: NodeId| -> Option<usize> {
-            std::iter::once(id)
-                .chain(scene.ancestors(id))
-                .take_while(|at| state.root != Some(*at))
+        // The lists a text node is in, outermost first: each list, the item
+        // of it the node is in, and the list's tag (`ol` as its marker reads
+        // a number, with that number to start from).
+        // A node's ancestors up to the selectable root, the root among them:
+        // a list that is itself the root is the list its items are in.
+        let root = state.root;
+        let up_to_root = |id: NodeId| {
+            let mut past = false;
+            scene.ancestors(id).take_while(move |at| {
+                let inside = !past;
+                past |= root == Some(*at);
+                inside
+            })
+        };
+        let items_of = |id: NodeId| -> Vec<(NodeId, NodeId)> {
+            let mut items: Vec<(NodeId, NodeId)> = up_to_root(id)
+                .filter(|at| semantics.get(*at).is_some_and(|n| n.role == Role::ListItem))
+                .filter_map(|item| {
+                    let list = up_to_root(item)
+                        .find(|at| semantics.get(*at).is_some_and(|n| n.role == Role::List))?;
+                    Some((list, item))
+                })
+                .collect();
+            items.reverse();
+            items
+        };
+        let list_tag = |item: NodeId| -> (&'static str, Option<usize>) {
+            // Its marker: the leading text that `list_marker` takes for it.
+            let mut at = item;
+            while let Some(&first) = scene.children(at).first() {
+                at = first;
+            }
+            let number = (list_marker(&scene, &semantics, at) == Some(item))
+                .then(|| text_of(&scene, at))
+                .flatten()
+                .and_then(|marker| {
+                    let marker = marker.trim().trim_end_matches(['.', ')']);
+                    marker.parse::<usize>().ok()
+                });
+            match number {
+                Some(start) => ("ol", Some(start)),
+                None => ("ul", None),
+            }
+        };
+        // The block a text node is in: a heading, preformatted text, a list
+        // item's, or a paragraph.
+        let block_of = |id: NodeId| -> HtmlBlock {
+            // The node, then its ancestors up to the root, the root among
+            // them: a heading that is itself the root is the block.
+            let heading = std::iter::once(id)
+                .chain(up_to_root(id).filter(|_| root != Some(id)))
                 .find_map(|at| {
                     semantics
                         .get(at)
                         .filter(|n| n.role == Role::Heading)
                         .map(|n| n.level.unwrap_or(1).clamp(1, 6))
-                })
+                });
+            let monospace =
+                |font: &FontStyle| font.family == crate::text_layout::FontFamily::Monospace;
+            let preformatted = match scene.kind(id) {
+                NodeKind::Text { text, .. } => monospace(scene.font(id)) && text.contains('\n'),
+                NodeKind::RichText { text } => {
+                    text.runs().iter().all(|run| monospace(&run.font)) && text.text().contains('\n')
+                }
+                _ => false,
+            };
+            match heading {
+                Some(level) => HtmlBlock::Heading(level),
+                None if preformatted => HtmlBlock::Pre,
+                // A list item's text is the item's, inline in its `<li>`.
+                None if !items_of(id).is_empty() => HtmlBlock::Item,
+                None => HtmlBlock::Paragraph,
+            }
         };
-        let tag = |level: Option<usize>| match level {
-            Some(level) => format!("h{level}"),
-            None => "p".to_owned(),
-        };
+        // The colour of the text the selection starts in: runs coloured
+        // otherwise say theirs.
+        let base = shown.iter().find_map(|part| match scene.kind(part.node) {
+            NodeKind::Text { color, .. } => Some(*color),
+            NodeKind::RichText { text } => text
+                .runs()
+                .iter()
+                .find(|run| run.range.end > part.range.start)
+                .map(|run| run.color),
+            _ => None,
+        });
+        let apart = |color: Color| (Some(color) != base).then_some(color);
         let mut out = String::from("<meta charset=\"utf-8\">");
         // The block open now, if any.
-        let mut block: Option<Option<usize>> = None;
-        let enter = |out: &mut String, block: &mut Option<Option<usize>>, level| {
+        let mut block: Option<HtmlBlock> = None;
+        let enter = |out: &mut String, block: &mut Option<HtmlBlock>, next: HtmlBlock| {
             if let Some(open) = block.take() {
-                out.push_str(&format!("</{}>", tag(open)));
+                out.push_str(&open.close());
             }
-            out.push_str(&format!("<{}>", tag(level)));
-            *block = Some(level);
+            out.push_str(&next.open());
+            *block = Some(next);
         };
+        // The lists open now: each, its item open in it, and its tag.
+        let mut open: Vec<(NodeId, NodeId, &'static str)> = Vec::new();
         let mut previous: Option<(NodeId, f32)> = None;
         let mut provided = provided.into_iter().peekable();
-        let row = |out: &mut String, block: &mut Option<Option<usize>>, text: &str| {
+        let row = |out: &mut String, block: &mut Option<HtmlBlock>, text: &str| {
             match block {
                 Some(_) => out.push_str("<br>"),
-                None => enter(out, block, None),
+                None => enter(out, block, HtmlBlock::Paragraph),
             }
-            html_run(out, text, &FontStyle::default(), None, false, false);
+            html_run(out, text, &FontStyle::default(), None, None, false, false);
         };
         for (at, part) in shown.into_iter().enumerate() {
             while let Some((_, text)) = provided.next_if(|(before, _)| *before == at) {
@@ -1798,11 +2227,55 @@ impl Ui {
                 continue;
             }
             let size = font_size(&scene, part.node);
-            let level = heading(part.node);
+            let level = block_of(part.node);
+            // Into another list item: the block and the items and lists it
+            // leaves close, and those it enters open.
+            let items = items_of(part.node);
+            let kept = open
+                .iter()
+                .zip(&items)
+                .take_while(|((list, item, _), (l, i))| list == l && item == i)
+                .count();
+            if kept < open.len() || kept < items.len() {
+                if let Some(done) = block.take() {
+                    out.push_str(&done.close());
+                }
+                previous = None;
+                // A list the next item is in, at the level it left, stays open.
+                let mut reopened = None;
+                while open.len() > kept {
+                    let (list, _, tag) = open.pop().unwrap();
+                    out.push_str("</li>");
+                    if open.len() == kept && items.get(kept).is_some_and(|(l, _)| *l == list) {
+                        reopened = Some(tag);
+                    } else {
+                        out.push_str(&format!("</{tag}>"));
+                    }
+                }
+                for &(list, item) in &items[kept..] {
+                    let tag = match reopened.take() {
+                        Some(tag) => tag,
+                        None => {
+                            let (tag, start) = list_tag(item);
+                            match start {
+                                Some(start) if start != 1 => {
+                                    out.push_str(&format!("<ol start=\"{start}\">"))
+                                }
+                                _ => out.push_str(&format!("<{tag}>")),
+                            }
+                            tag
+                        }
+                    };
+                    out.push_str("<li>");
+                    open.push((list, item, tag));
+                }
+            }
             match (block, previous) {
                 (Some(open), Some((before, before_size))) if open == level => {
                     match separator(&scene, before, part.node, before_size.min(size)) {
                         "\t" => out.push(' '),
+                        // An item's paragraphs break within its `<li>`.
+                        "\n\n" if level == HtmlBlock::Item => out.push_str("<br>"),
                         "\n\n" => enter(&mut out, &mut block, level),
                         _ => out.push_str("<br>"),
                     }
@@ -1812,21 +2285,23 @@ impl Ui {
             }
             let links = state.links.get(&part.node);
             match scene.kind(part.node) {
-                NodeKind::Text { text, .. } if !scene.font(part.node).masked => {
-                    let range = part.range.start.min(text.len())..part.range.end.min(text.len());
+                NodeKind::Text { text, color, .. } if !scene.font(part.node).masked => {
+                    let start = boundary(text, part.range.start);
+                    let end = boundary(text, part.range.end).max(start);
                     html_run(
                         &mut out,
-                        &text[range],
+                        &text[start..end],
                         scene.font(part.node),
                         None,
+                        apart(*color),
                         false,
                         false,
                     );
                 }
                 NodeKind::RichText { text } => {
                     for run in text.runs() {
-                        let start = run.range.start.max(part.range.start);
-                        let end = run.range.end.min(part.range.end);
+                        let start = boundary(text.text(), run.range.start.max(part.range.start));
+                        let end = boundary(text.text(), run.range.end.min(part.range.end));
                         if start < end {
                             let href = links.and_then(|links| {
                                 links
@@ -1839,6 +2314,8 @@ impl Ui {
                                 &text.text()[start..end],
                                 &run.font,
                                 href,
+                                // A link's colour is the link's.
+                                href.is_none().then(|| apart(run.color)).flatten(),
                                 run.underline.is_some(),
                                 run.strikethrough.is_some(),
                             );
@@ -1853,14 +2330,26 @@ impl Ui {
             row(&mut out, &mut block, &text);
         }
         match block {
-            Some(open) => out.push_str(&format!("</{}>", tag(open))),
-            None => out.push_str("<p></p>"),
+            Some(done) => out.push_str(&done.close()),
+            None if open.is_empty() => out.push_str("<p></p>"),
+            None => {}
+        }
+        for (_, _, tag) in open.into_iter().rev() {
+            out.push_str(&format!("</li></{tag}>"));
         }
         out
     }
     /// The window was activated or sent to the back: selections show the
     /// active or inactive colour.
     pub fn set_window_active(&self, active: bool) {
+        if let Some(window_active) = self.window_active_observed()
+            && window_active.with_untracked(|was| *was != active)
+        {
+            window_active.set(active);
+        }
+        if self.window_is_active() != active {
+            crate::caret_blink::window_active_changed(self, active);
+        }
         let changed = {
             let mut state = self.selection_state().borrow_mut();
             let changed = state.inactive == active;
@@ -1891,7 +2380,7 @@ impl Ui {
                 return false;
             }
             let mut leaves = Vec::new();
-            scene.selectable_text(root, |id| self.is_editor(id), |leaf| leaves.push(leaf));
+            self.selectable_leaves(&scene, root, |leaf| leaves.push(leaf));
             let Some(at) = leaves.iter().position(|leaf| leaf.id == focus.node) else {
                 return false;
             };
@@ -1905,6 +2394,9 @@ impl Ui {
             match step {
                 Step::Character(forward) | Step::Word(forward) => {
                     let word = matches!(step, Step::Word(_));
+                    // Right and Left go the way the block runs, as Chrome
+                    // extends: Right back through a right-to-left one.
+                    let forward = forward != (scene.direction(focus.node) == Direction::Rtl);
                     let within = if forward {
                         next_boundary(&own, offset, word)
                     } else {
@@ -1997,14 +2489,29 @@ impl Ui {
             });
             let bounds = scene.bounds(focus.node);
             let (top, bottom) = (bounds.y + caret.y, bounds.y + caret.y + caret.height);
-            let Some(visible) = scene
+            let Some((viewport, shown)) = scene
                 .ancestors(focus.node)
                 .find(|id| scene.is_scroll_content(*id))
                 .and_then(|content| scene.parent(content))
-                .and_then(|viewport| scene.visible_bounds(viewport))
+                .and_then(|viewport| Some((viewport, scene.visible_bounds(viewport)?)))
             else {
                 return;
             };
+            // What of it shows, in the window, back in its own points (a zoom
+            // or a scale around it undone): the focus is in them, and the
+            // scroll it takes is too.
+            let (Some(start), Some(end)) = (
+                scene.point_in(viewport, shown.x, shown.y),
+                scene.point_in(viewport, shown.x + shown.width, shown.y + shown.height),
+            ) else {
+                return;
+            };
+            let visible = crate::scene::Rect::new(
+                start.0.min(end.0),
+                start.1.min(end.1),
+                (end.0 - start.0).abs(),
+                (end.1 - start.1).abs(),
+            );
             if top < visible.y {
                 top - visible.y
             } else if bottom > visible.y + visible.height {
@@ -2042,19 +2549,10 @@ impl Ui {
                 }
             }
             SelectionEvent::SelectAll => {
-                if result.default_prevented
-                    || self.selection_state().borrow().roots.is_empty()
-                    || self.focused_editor().is_some()
-                {
+                if result.default_prevented || self.focused_editor().is_some() {
                     return;
                 }
-                let root = {
-                    let state = self.selection_state().borrow();
-                    state.root.or(state.active_root)
-                };
-                if let Some(root) = root.filter(|root| self.scene.borrow().contains(*root))
-                    && self.select_all_text(root)
-                {
+                if self.select_all_in_region() {
                     result.default_prevented = true;
                 }
             }
@@ -2120,7 +2618,7 @@ pub(crate) fn context_menu(
     platform: Option<Rc<crate::platform::PlatformService>>,
 ) -> crate::compose_context_menu::ContextMenuBuilder {
     let weak = ui.downgrade();
-    Box::new(move |event| {
+    Box::new(move |event, _| {
         let Some(ui) = weak.upgrade() else {
             return Vec::new();
         };
@@ -2150,9 +2648,7 @@ pub(crate) fn context_menu(
                 .id("selection-copy")
                 .on_click(move || {
                     if let (Some(ui), Some(platform)) = (copy.upgrade(), &platform) {
-                        platform
-                            .0
-                            .set_clipboard_rich_text(ui.selected_text(), ui.selected_html());
+                        ui.copy_selection(platform);
                     }
                 }),
             crate::compose::menu_item("Select All")
@@ -2316,22 +2812,45 @@ fn stamp(scene: &Scene, id: NodeId) -> Option<(u32, u32, usize, usize, u64)> {
 }
 
 fn shape(scene: &Scene, id: NodeId, width: f32) -> Option<Rc<dyn TextLayout>> {
-    // Renderers lay text out at its box's width, wrapping or not.
-    Some(match scene.kind(id) {
-        NodeKind::Text {
-            text, font_size, ..
-        } => scene
-            .shape_text_with_font(text, *font_size, Some(width), scene.font(id))
-            .into(),
-        NodeKind::RichText { text } => scene.shape_rich_text(text, Some(width)).into(),
-        _ => return None,
-    })
+    // As renderers lay it out: at its box's width (narrower, balanced),
+    // wrapping or not.
+    scene.shape_node_text(id, width).map(Rc::from)
 }
 
-pub(crate) fn text_of(scene: &Scene, id: NodeId) -> Option<Arc<str>> {
+/// The list item whose marker `id` is: text hidden from assistive
+/// technology that leads a list item ("•", "3."), as markdown draws one.
+/// The list shows it, as a browser draws an `<li>`'s marker: a selection
+/// takes no part of it, its plain text leaves it out, and its HTML says
+/// `<ul>` or `<ol>` instead.
+fn list_marker(scene: &Scene, semantics: &Semantics, id: NodeId) -> Option<NodeId> {
+    if !matches!(
+        scene.kind(id),
+        NodeKind::Text { .. } | NodeKind::RichText { .. }
+    ) || !semantics.get(id).is_some_and(|s| s.hidden)
+    {
+        return None;
+    }
+    // Leading: on the way up to its item, each node its parent's first.
+    let mut at = id;
+    while let Some(parent) = scene.parent(at) {
+        if scene.children(parent).first() != Some(&at) {
+            return None;
+        }
+        if semantics
+            .get(parent)
+            .is_some_and(|s| s.role == Role::ListItem)
+        {
+            return Some(parent);
+        }
+        at = parent;
+    }
+    None
+}
+
+pub(crate) fn text_of(scene: &Scene, id: NodeId) -> Option<crate::TextStr> {
     match scene.kind(id) {
         NodeKind::Text { text, .. } if !scene.font(id).masked => Some(text.clone()),
-        NodeKind::RichText { text } => Some(text.text_arc()),
+        NodeKind::RichText { text } => Some(text.text_arc().into()),
         _ => None,
     }
 }
@@ -2377,7 +2896,7 @@ fn semantic_offset(scene: &Scene, id: NodeId, offset: usize) -> usize {
         NodeKind::RichText { text } => {
             let icon = crate::compose_rich::ICON_PLACEHOLDER;
             offset
-                - text.text()[..offset.min(text.text().len())]
+                - text.text()[..boundary(text.text(), offset)]
                     .matches(icon)
                     .count()
                     * icon.len()
@@ -2410,11 +2929,43 @@ fn scene_offset(scene: &Scene, id: NodeId, semantic: usize) -> usize {
 }
 
 /// One styled run of `selected_html`: escaped, with its line breaks.
+/// A block of copied HTML: a paragraph, a heading of a level,
+/// preformatted text, or a list item's text (inline in its `<li>`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HtmlBlock {
+    Paragraph,
+    Heading(usize),
+    Pre,
+    Item,
+}
+impl HtmlBlock {
+    fn tag(self) -> String {
+        match self {
+            Self::Paragraph => "p".to_owned(),
+            Self::Heading(level) => format!("h{level}"),
+            Self::Pre => "pre".to_owned(),
+            Self::Item => String::new(),
+        }
+    }
+    fn open(self) -> String {
+        match self {
+            Self::Item => String::new(),
+            _ => format!("<{}>", self.tag()),
+        }
+    }
+    fn close(self) -> String {
+        match self {
+            Self::Item => String::new(),
+            _ => format!("</{}>", self.tag()),
+        }
+    }
+}
 fn html_run(
     out: &mut String,
     text: &str,
     font: &FontStyle,
     href: Option<&str>,
+    color: Option<Color>,
     underline: bool,
     strike: bool,
 ) {
@@ -2422,6 +2973,15 @@ fn html_run(
         out.push_str("<a href=\"");
         escape_html(out, href);
         out.push_str("\">");
+    }
+    if let Some(Color(r, g, b, a)) = color {
+        out.push_str(&match a {
+            255 => format!("<span style=\"color:#{r:02x}{g:02x}{b:02x}\">"),
+            _ => format!(
+                "<span style=\"color:rgba({r},{g},{b},{:.3})\">",
+                f32::from(a) / 255.
+            ),
+        });
     }
     let tags = [
         (font.weight >= 600, "b"),
@@ -2443,6 +3003,9 @@ fn html_run(
     escape_html(out, text);
     for (_, tag) in tags.iter().rev().filter(|(on, _)| *on) {
         out.push_str(&format!("</{tag}>"));
+    }
+    if color.is_some() {
+        out.push_str("</span>");
     }
     if href.is_some() {
         out.push_str("</a>");
@@ -2514,6 +3077,7 @@ fn row_of(
 /// Where `point` lies in a virtual list's row, as a `RowAddress`.
 fn row_address(
     rows: &HashMap<NodeId, crate::reactive::Signal<usize>>,
+    lists: &HashMap<NodeId, RowText>,
     scene: &Scene,
     point: TextPoint,
 ) -> Option<RowAddress> {
@@ -2525,9 +3089,17 @@ fn row_address(
     while let Some(parent) = scene.parent(at) {
         if let Some(index) = rows.get(&at) {
             path.reverse();
+            let index = index.with_untracked(|index| *index);
             return Some(RowAddress {
                 content: parent,
-                index: index.with_untracked(|index| *index),
+                index,
+                row: at,
+                // Read from its list only here, as an end is set in it: a
+                // row costs nothing more as it mounts.
+                key: lists
+                    .get(&parent)
+                    .and_then(|list| list.key(index))
+                    .map(RowKey),
                 path,
                 copied: row_copy(scene, at, point),
             });
@@ -2563,7 +3135,7 @@ fn row_copy(scene: &Scene, row: NodeId, point: TextPoint) -> Option<(Rc<str>, us
             out.push_str(separator(scene, before, id, before_size.min(size)));
         }
         if id == point.node {
-            let cut = point.offset.min(text.len());
+            let cut = boundary(&text, point.offset);
             clean(&text[..cut], &mut out);
             at = Some(out.len());
             clean(&text[cut..], &mut out);
@@ -2603,6 +3175,7 @@ fn text_in_row(scene: &Scene, row: NodeId, path: &[u32]) -> Option<NodeId> {
 /// `point` as it stands, found again in its row if that was recycled.
 fn revive(
     rows: &HashMap<NodeId, crate::reactive::Signal<usize>>,
+    lists: &HashMap<NodeId, RowText>,
     scene: &Scene,
     point: TextPoint,
     row: Option<&RowAddress>,
@@ -2613,19 +3186,33 @@ fn revive(
     let Some(row) = row.filter(|row| scene.contains(row.content)) else {
         return End::Gone;
     };
-    // Scrolled away, the end waits for its row. With the row there and the
-    // text not (a section folded shut, a label swapped), it is gone, as text
-    // removed outside a list is: parked, it would stand for the whole row,
-    // and even a click's empty selection would show all of it selected.
-    let Some(mounted) = mounted_row(rows, scene, row) else {
-        return End::Parked(row.clone(), point.offset);
+    // Rows may have come or gone above it while it was away: its key finds
+    // where it is now (one read when it hasn't moved), so it comes back on
+    // its own row, never on the one now at its old index. A key no row has
+    // any more ends it.
+    let moved = match (&row.key, lists.get(&row.content)) {
+        (Some(key), Some(list)) => match list.find(&*key.0, row.index) {
+            None => return End::Gone,
+            Some(index) => (index != row.index).then(|| RowAddress {
+                index,
+                ..row.clone()
+            }),
+        },
+        _ => None,
     };
-    text_in_row(scene, mounted, &row.path).map_or(End::Gone, |node| {
-        End::Live(TextPoint {
+    let row = moved.as_ref().unwrap_or(row);
+    let mounted = mounted_row(rows, scene, row);
+    match mounted.and_then(|mounted| text_in_row(scene, mounted, &row.path)) {
+        Some(node) => End::Live(TextPoint {
             node,
             offset: point.offset,
-        })
-    })
+        }),
+        // Its row never left and its text did (a section folded shut, a
+        // label swapped): gone, as text removed outside a list is. A row
+        // that was unmounted, or is back another way, still waits for it.
+        None if mounted == Some(row.row) => End::Gone,
+        None => End::Parked(row.clone(), point.offset),
+    }
 }
 
 fn live(end: &End) -> Option<TextPoint> {

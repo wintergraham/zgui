@@ -77,6 +77,49 @@ bounds a new window's size (`xdg_toplevel.configure_bounds`) and winit keeps
 to it: a 1200 by 800 window opens at 1024 by 640 on a 1024 by 640 sway output.
 `work_area_smoke.py` checks X11 below a panel.
 
+A window covering its display (`WindowOptions::covers_display`) is the
+display's size: on X11 its mode's pixels, on Wayland the compositor's logical
+pixels, which xdg-output says (`wayland_output.rs`). winit gives a Wayland
+output's mode and its scale as a whole number (2 for an output scaled 1.5),
+and takes a window's physical size at the scale the window has at its first
+configure, which Hyprland says only after the window's first frame: over a
+3840 by 2160 output scaled 1.5 such a window opened 3840 by 2160 logical
+pixels, half as large again as the output, and now opens 2560 by 1440. Where
+it shows is the compositor's to choose; sway and Hyprland float a window of
+a fixed size and centre it, over the whole output. `covers_display_smoke.py`
+checks it under sway at 1, 2 and 1.5.
+
+## Fractional scaling
+
+On Wayland a window draws at its output's own scale, fractional ones
+included, and the compositor shows its pixels one for one: winit binds
+`wp_fractional_scale_v1` and `wp_viewporter`, hears the output's scale in
+120ths (`preferred_scale(150)` for 1.25), commits a buffer of that many
+device pixels (1000 by 750 for an 800 by 600 window at 1.25) with a buffer
+scale of 1, and sets the viewport's destination to the window's logical
+size. Moved to an output scaled 1.5 it hears 180 and draws 1200 by 900. A
+line of whole logical pixels has edges on device pixels there, and the
+renderer snaps boxes to them, so it is black and white with no grey across
+it; Chrome and GTK 4 draw at the same scale but leave lines between pixels
+grey. Nothing is drawn at 2 and scaled down.
+
+On X11 the desktop has one scale, taken as Chrome takes it: GTK's window
+scale (`GDK_SCALE`, else XSETTINGS' `Gdk/WindowScalingFactor`, GNOME's
+whole-number scale) times its font DPI over 96, in 64ths. The font DPI is
+XSETTINGS' `Gdk/UnscaledDPI` where the window scale is XSETTINGS' (GNOME
+sets it beside an `Xft/DPI` that already holds the window scale), else
+`Xft/DPI`, else the `Xft.dpi` resource. So `Xft.dpi: 120` is 1.25, 110 is
+73/64, `GDK_SCALE=2` is 2 and 2.5 with `Xft.dpi: 120`, GNOME at 2 is 2 and
+2.5 with Large Text, and `GDK_SCALE=2` over GNOME at 2 is 4, as in Chrome.
+winit took `Xft.dpi` alone, so a session scaled by `GDK_SCALE` or GNOME's
+window scale drew zgx at 1 beside Chrome and GTK at 2. A change of XSETTINGS
+(a scale changed in GNOME's Settings) rescales open windows.
+`WINIT_X11_SCALE_FACTOR` still overrides it. GTK 4 itself scales only by
+whole numbers on X11 and takes the DPI for its fonts alone. The arithmetic
+is `vendor/winit/src/platform_impl/linux/x11/util/desktop_scale.rs`, tested
+on every platform. `fractional_scale_smoke.py` checks both, beside Chrome
+and GTK 4 under the same sway and Xvfb.
+
 ## Launching
 
 A launcher hands a new app a token: `XDG_ACTIVATION_TOKEN` on Wayland,
@@ -108,8 +151,11 @@ manager alone: Openbox, i3, a sway without xdg-desktop-portal), zgx shows
 zenity's chooser, GTK's, as rfd and Chromium fall back to GTK's own: modal,
 attached to its window on X11 with zenity 3, and ended when its window closes
 or its request is dropped (the waiting thread sleeps on the process and the
-request together, through a pidfd). Without zenity either, the request fails
-with `BackendUnavailable`. `zenity_dialog_smoke.py` checks it.
+request together, through a pidfd). On a KDE session (`XDG_CURRENT_DESKTOP`
+naming KDE) kdialog's chooser, KDE's own, comes first, run, attached and
+ended as zenity's is; elsewhere kdialog stands in where zenity is missing.
+With neither, the request fails with `BackendUnavailable`.
+`zenity_dialog_smoke.py` and `kdialog_dialog_smoke.py` check them.
 
 ## Popups past the window
 
@@ -132,6 +178,10 @@ kept for reuse. A popup's window is mapped off screen, takes its first
 frame there (an unmapped window's swapchain never completes a present), then
 moves into place; closed, it moves off and is unmapped. On Wayland a popup is
 an `xdg_popup` instead ([Popups on Wayland](#popups-on-wayland)).
+A popup's `backdrop_blur` blurs what its window last drew under it, on X11 and
+Wayland as on Windows ([Popups](windows.md#popups)); `popup_glass_smoke.py`
+checks it, over the window and past its edge.
+
 `popup_windows_smoke.py` checks a menu past its window's edge, at a scale of
 1 and of 2 (its window in the screen's pixels, where the scene put it, drawn
 to its far corner and chosen from).
@@ -207,11 +257,39 @@ an app did not start ("Failed to create surface for any enabled backend").
 The GL instance is made only once Vulkan finds no driver, so a Vulkan system
 loads no EGL. `gl_fallback_smoke.py` draws the gallery both ways.
 
+Windows draw on the GPU their display server composites with
+(`display_gpu.rs`): the device a Wayland compositor names as its main one in
+linux-dmabuf's default feedback (version 4 on), or the one an X server opens
+for a client over DRI3 (Xwayland opens its compositor's), taken as the Vulkan
+adapter at that device's PCI address in sysfs. Elsewhere zgx takes the
+low-power adapter, which keeps a laptop's discrete GPU asleep; on Linux that
+took an integrated GPU wherever there was one, and on a desktop whose
+displays are on a card beside it each frame was drawn on the integrated GPU
+and handed across: Hyprland on an RTX 3080 showed a window drawn on a
+Ryzen's integrated Radeon (RADV) black, as it shows `vkcube --gpu_number` on
+that GPU, and under Xwayland the window's surface failed to configure. Where
+the server names no device (no linux-dmabuf version 4, no DRI3, a device not
+on PCI) or no adapter is at its address, the low-power adapter is taken, as
+on a laptop whose integrated GPU drives its displays. Asking takes about
+0.15 ms, once per GPU context.
+
 Where no font is installed, or none fontconfig finds (a minimal system, a
 container), text shapes to nothing and everything else draws; the first text
 says once on stderr why it does not show. Before, shaping panicked every
 frame and the window drew nothing. `no_fonts_smoke.py` runs the gallery
 with a fontconfig that lists only an empty directory.
+
+An app reads the system's fonts from a cache (`$XDG_CACHE_HOME/zgx/`, else
+`~/.cache/zgx/`). Otherwise fontdb parses fontconfig's configuration and opens
+every installed font at each launch: about 11.7 M instructions with 113
+fonts, against 0.46 M from the cache. The cache is used while these are
+unchanged:
+- the configuration files fontconfig read (and their directories);
+- the font directories they name;
+- the environment fontdb reads (`HOME`, `XDG_CONFIG_HOME`, `FONTCONFIG_FILE`).
+It also keeps the generic families fontconfig's aliases chose. A font file
+changed in place drops it for the next launch. Removing the file is always
+safe.
 On an X screen of 16 bits (some VNC servers, older setups) or 30 (deep
 colour), a window takes a TrueColor visual of 24 bits, or of 32 (the one
 compositing adds), rather than the screen's own (`x11_visual`): Mesa's Vulkan
@@ -298,7 +376,36 @@ extension. Also open: drawing a frame later in the refresh, as macOS does,
 would cut the animating case toward the at-rest one. On Wayland that needs
 the compositor's refresh phase, from `wp_presentation` feedback.
 
-## Input method candidates while scrolling
+## Input methods on X11
+
+zgx picks its input method on X11 as GTK picks its module. `ZGX_IME`
+(`ibus` or `xim`) decides first. Otherwise IBus is used when
+`GTK_IM_MODULE` is `ibus`, or when it is unset and `XMODIFIERS` names IBus
+(`@im=ibus`) or no input method at all, IBus being GTK's default where it
+is installed. Any other input method (Fcitx's `@im=fcitx`) goes through XIM.
+IBus is used only when its daemon is running (`IBUS_ADDRESS`, or the address
+file it wrote for the display); otherwise zgx uses XIM, as before.
+
+With IBus, zgx talks to it over D-Bus as GTK's and Qt's IBus modules do
+(`ibus.rs`), and winit opens no XIM. Each window that has an editor gets an
+input context, served on a thread of its own that sleeps on IBus's socket.
+- **Keys** go to IBus first. Each one is held until IBus says whether it
+  took it, and the answers are applied in the order the keys were sent, so a
+  fast burst keeps its order and a shortcut in it fires once, where it came.
+- **Timeout:** a key IBus never answers goes on as untaken after D-Bus's
+  default 25 s, the timeout GTK's module waits too (it passes -1 to GDBus).
+- **Preedit:** an engine's background (or its selection hint) is drawn as
+  the clause being converted, with the thick underline, and its underlines
+  as thin clauses.
+- **Surrounding text:** an engine that asks is told the text around the
+  caret, and may delete from it (`DeleteSurroundingText`). XIM carries
+  neither.
+- **Forwarded keys:** keys the engine sends back (`ForwardKeyEvent`) reach
+  the app as keys.
+
+`scripts/x11_ibus_smoke.py` checks all of this with an engine of its own;
+`native_ime_smoke.py --xim` keeps XIM, the fallback, checked.
+
 
 zgx gives the input method the caret's rectangle on every frame the caret
 moves, scrolling included, so the candidate window opens at the caret
@@ -415,50 +522,143 @@ Not yet: the grab (`xdg_popup.grab`, which moves the keyboard to the popup,
 so keys must come through a `wl_keyboard` of zgx's own with winit's
 keymap).
 
+## Terminals
+
+Terminals are drawn by zgx (the desktop host's `terminal` feature, which
+zgx-run turns on): a pseudoterminal from openpty, the shell started in a
+session of its own (`setsid`), its screen kept by `alacritty_terminal` and
+drawn in the window's own text, on X11 and Wayland alike. Input methods
+(XIM, IBus or Fcitx over Wayland's text input) compose at the cursor. See
+[native surfaces](native-surfaces.md#terminals) for what they show and
+what they can't do yet. `scripts/terminal_smoke.py` checks one on X11:
+typed keys and the app's input reach the shell, Ctrl+C interrupts, a
+curly and a double underline draw in the colours a program gives them, the
+grid follows the window's size, and an idle, focused terminal spends no
+CPU.
+
 ## Web views
 
-`zgx::web_view` has no Linux implementation: a web view shows its labelled
-placeholder and its controller still answers, as headless. This is a
-deliberate gap, not an oversight. Here is why, and what an implementation
-would take.
+`zgx::web_view` pages are WebKitGTK's (`webkit2gtk-4.1`), with the
+`webkitgtk` feature of `zgx-desktop` (off by default; `zgx-run` turns it on).
+The library is opened as the first page shows, not linked: a build with the
+feature needs nothing to build, and on a system without WebKitGTK 4.1
+(`libwebkit2gtk-4.1-0` on Debian and Ubuntu, `webkit2gtk4.1` on Fedora) pages
+render their placeholders and say so once on stderr. Without the feature
+nothing of this is compiled.
 
-On macOS and Windows a page is a surface of the window's own compositor tree:
-zgx renders a base plane under it and an overlay plane over it (a popover, a
-composer), and the frame's presents and the page's geometry commit in one
-transaction (Core Animation, DirectComposition), so the page moves with zgx
-content. Linux needs the page as a surface zgx's own window controls, and
-WebKitGTK cannot be one:
+```sh
+cargo run -p zgx-desktop --features webkitgtk --example web_view
+```
 
-- WebKitGTK (`webkit2gtk-4.1` on GTK 3, `webkitgtk-6.0` on GTK 4) is a GTK
-  widget. GTK draws it through its own display connection into a toplevel GTK
-  owns. Wayland has no cross-client embedding (a subsurface belongs to the
-  client that made its parent), and GTK cannot draw into a surface another
-  connection made. So a WebKitGTK page cannot sit inside a winit window on
-  Wayland, which is the default session on GNOME and KDE.
-- On X11, GTK 3 can embed by reparenting a GTK window into the zgx window
-  (XEmbed). GTK 4 removed `GtkSocket` and `GtkPlug`. wry's child web views do
-  this, and are X11-only for this reason. It would make web views X11-only in
-  zgx too, so an app would have to run under XWayland on Wayland desktops.
-  zgx paint over a page would have to be a separate child window, which X
-  cannot commit together with the page, so it would trail the page by a frame
-  while scrolling. GTK's main loop would also need to run alongside winit's.
+A page is drawn offscreen and shown as an image, the same on X11 and Wayland.
+Wayland cannot embed another client's surface (a subsurface belongs to the
+client that made its parent, and GTK draws through a connection of its own),
+and an X11 child window can't be faded, rounded but by a one-bit shape, or
+covered by translucent zgx content; WPE WebKit, made for hosts like this, is
+not packaged on Ubuntu 24.04. So each page is a `WebKitWebView` in a window
+drawn offscreen (below), on a thread of GTK's own running its main loop (winit's
+never runs GLib's; an idle page costs that thread's wait). What it draws is
+copied into a frame shared with the window, and the page's box is a GPU view
+(`zgx::gpu_view`) whose painter uploads the damaged part into a texture. So
+the page is clipped, rounded, faded, transformed and blurred under glass as
+any image is, and zgx content over it is ordinary paint: no planes, no
+second surface.
 
-The route that works on both is WPE WebKit, WebKit's port for hosts without a
-toolkit. Its fdo backend hands the host each rendered frame as a dmabuf:
-- On Wayland, zgx would attach those frames to a subsurface of its window,
-  between a base and an overlay subsurface, and commit the three together, as
-  macOS and Windows commit theirs.
-- On X11, the renderer would import them as textures.
+Input reaches the page's box as any node's does and goes to the page as GDK
+events. The page has keys before zgx does, but for those the app reserves
+(`KeyBinding::reserved`); those it leaves alone (WebKit sends them back to
+its window) come back to the app's shortcuts, as on macOS. An input method
+composes into the page through an input method context of zgx's, fed by the
+window's (IBus or Fcitx5, XIM or text-input-v3): the candidates follow the
+page's caret. A `<select>`'s popup is a zgx menu under the element; WebKit's
+own context menu and full screen are off. The cursor is the one WebKit sets,
+as it sets it: CSS's named cursors are the theme's, and an image cursor
+(`cursor: url(…)`) is the window's while the pointer is over the page, made of
+its image on Wayland and, on X11, the very cursor GDK made on the server. On X11 the page uses the system
+clipboard itself; on Wayland, where GTK's connection never has the keyboard
+and so can't set or read the selection, a paste key gives the page zgx's
+clipboard text first, and what the page copies goes to zgx's clipboard as
+text. Navigation, its state and events, history lists, script evaluation,
+messages (`window.zgx.postMessage`, with the sending document's origin and
+frame), user scripts, app schemes (each its own origin and a secure context),
+the navigation policy, new-window requests, profiles (named ones under
+`$XDG_DATA_HOME/<program>/web-profiles/<name>`), zoom, transparency and Web
+Inspector (a window of its own, as WebView2's is: WebKit, docking it in a
+page large enough, is told to detach it at once) work as on macOS.
 
-The costs:
-- zgx on Linux renders a single surface today, so the plane split would come
-  first. It would serve any native view, terminals included.
-- The host would forward pointer, keyboard, IME and touch input into the page,
-  as WebView2's visual hosting does on Windows.
-- The host would draw what the page asks for: cursors, `<select>` popups and
-  dialogs.
-- The page's accessibility tree would need its own bridge to AT-SPI.
-- WPE is a separate library from WebKitGTK, so apps would depend on it.
+Video and audio play through WebKit's GStreamer: `libwebkit2gtk-4.1-0`
+depends on `gstreamer1.0-plugins-base` and `-good`, which play WebM (VP8,
+VP9, Opus, Vorbis) and Ogg; H.264 and AAC need `gstreamer1.0-libav` (or
+`-plugins-bad` and `-ugly`), which an app shipping such media should ask
+its users for. WebKitGTK takes a page in a `GtkOffscreenWindow` for one in
+no window, and a page in no window starts no media (a `<video>` never asked
+for its source; an `AudioContext` stayed suspended). So a page's window is
+zgx's own `ZgxOffscreenWindow`: `GtkWindow`'s class with the methods
+`GtkOffscreenWindow`'s replaces (show, hide, realize, size requests and
+allocation, resizing), drawn offscreen as that one is, and embedded in the
+root window so that WebKit, asking which monitor it's on, gets one. Where
+GTK's classes differ from 3.24's otherwise, zgx says so once on stderr and
+pages show in a `GtkOffscreenWindow`, without media.
 
-That is a project of the size of the WebView2 host plus the Wayland plane
-split. It is not started.
+The page's accessible tree, which WebKit serves from its web process, is
+the window's too: the page's box is an internal frame (as a browser's iframe
+is) whose child is the page's document, and the document's parent is the
+box, so a screen reader following focus into the page finds the window
+above it. Orca reads the page's focused field, and in browse mode its
+headings by its heading keys. GTK's own window for the page is no window
+to a reader: it takes the role of a filler and announces no activation,
+and GTK in this process names WebKitGTK as its toolkit, so Orca keeps to
+its web script for the page's objects (named GTK, the page's root switched
+Orca to its GTK script at the page's focus, losing a mode switch or the
+next focus). Tab (or Shift+Tab) into a page's box focuses the page's first
+(or last) focusable element, as tabbing into a browser's frame does, and
+Orca names it with its role.
+
+A click on a page's plain content (no field, link or other focusable
+element) focuses nothing in it, in zgx as in a GTK window of WebKit's own:
+WebKit reports focus only for an element taking it, and never the
+document's. Orca reads where such a click moves the caret only when AT-SPI's
+registry has given it the click's button. On X11 the registry finds a
+button by polling the pointer, so a press and release closer together than
+its polls reach no one: `web-view-orca` holds each click's button until
+the registry reports the press, heard by an AT-SPI listener of its own.
+zgx can't report the document's focus for WebKit: the document is the web
+process's object, its events sent from that process's own connection, and
+WebKitGTK has no call to post one; focusing the document from a script
+needs a `tabindex` on it, which the page would see (its focus events,
+`document.activeElement`, `:focus` styles).
+
+Unlike macOS:
+
+- Each frame the page draws is copied on the CPU: WebKit paints it into
+  zgx's surface, and zgx copies and uploads its damaged parts
+  ([measured](native-surfaces.md#what-a-linux-page-frame-costs)). Video and
+  WebGL pages cost more than on macOS. While WebKit composites (the
+  default), a frame is the whole page, whatever moved;
+  `WebViewOptions::accelerated` off paints the page on the CPU and copies
+  only what changed, without `backdrop-filter` or 3D perspective.
+- The page renders at the window's scale through its zoom, so
+  `devicePixelRatio` is 1 at any scale.
+- A message posted to `window.webkit.messageHandlers.zgx` directly, rather
+  than through `window.zgx`, has no origin (empty) and `main_frame` false.
+- On Wayland the clipboard bridge carries what the page copies to other
+  apps: a selection as plain text and HTML, an image (the clipboard API, a
+  canvas's PNG) as `image/png`. The primary selection is the page's own,
+  and an image another app copied doesn't paste into a page (WebKitGTK
+  gives a page's paste no image, on X11 too).
+- A drag out of the page is zgx's: its link, image or selected text drops
+  on zgx's targets (as `DraggedText`, the selection or the address) and,
+  out of the window, on other apps (the address, the text, and an image's
+  bytes as WebKit has them, so a page behind a login drags its images too).
+  A selection goes as plain text. The page's own drag is cancelled once its
+  `dragstart` listeners ran (WebKit's GTK drag can't begin while zgx's
+  window holds the pointer), and the dragged element hears `dragend` as
+  zgx's drag ends.
+- A drag over the page is the page's, as a browser's is: its own drag
+  (back over it, or within it), zgx's text dragged onto it, and files from
+  another app reach it as `dragenter`, `dragover`, `dragleave` and `drop`
+  where the pointer is. The page's own drag carries the data its
+  `dragstart` set (`text/x-card` and the like, not only text); files come
+  as `File`s with their names, types and bytes (up to 64 MB in all; past
+  that, a file arrives empty). The events are made in the page (an
+  isolated script world gives them), so `event.isTrusted` is false.

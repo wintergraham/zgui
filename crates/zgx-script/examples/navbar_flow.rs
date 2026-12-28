@@ -1,6 +1,6 @@
 //! Ask's omnibox, driven: `ui/scratch/navbar_flow.luau` on the mock host, each step's keys followed by what the model holds
 //! and what went to the host. Run: sh ui/scratch/flow.sh
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 use zgx::input::{InputEvent, Key, Modifiers};
 use zgx_script::{ScriptHost, testing::TestApp};
 
@@ -14,7 +14,7 @@ impl Flow {
             self.h.settle();
             self.h.frame();
         }
-        std::thread::sleep(Duration::from_millis(20));
+        self.h.skip_frames(2); // 20 ms of the test's time
         self.h.settle();
         self.h.frame();
     }
@@ -58,7 +58,7 @@ impl Flow {
         for _ in 0..30 {
             self.h.frame();
         }
-        std::thread::sleep(Duration::from_millis(200));
+        self.h.skip_frames(12); // 200 ms of the test's time
         self.settle();
         self.h.host.run_command("flow_clear");
         self.settle();
@@ -68,7 +68,7 @@ impl Flow {
         for _ in 0..60 {
             self.h.frame();
         }
-        std::thread::sleep(Duration::from_millis(400));
+        self.h.skip_frames(24); // 400 ms of the test's time
         self.settle();
     }
     /// A switch: the model changed, the field still has the keyboard, the confirmation shows and the sheet didn't move for it.
@@ -104,7 +104,7 @@ fn main() {
     let meta = Modifiers { meta: true, ..Modifiers::default() };
     f.h.ui.prepare_frame();
     f.settle();
-    std::thread::sleep(Duration::from_millis(160));
+    f.h.skip_frames(10); // 160 ms of the test's time
     f.settle();
 
     f.open();
@@ -222,11 +222,11 @@ fn main() {
     for _ in 0..60 {
         f.h.frame();
     }
-    std::thread::sleep(Duration::from_millis(400));
+    f.h.skip_frames(24); // 400 ms of the test's time
     f.settle();
     f.h.click("navbar_omnibox_field");
     f.settle();
-    std::thread::sleep(Duration::from_millis(200));
+    f.h.skip_frames(12); // 200 ms of the test's time
     f.settle();
     let hit = f.h.ui.focused_editor().is_some();
     f.check("a click in the field keeps it open", &["open=true"], &[]);

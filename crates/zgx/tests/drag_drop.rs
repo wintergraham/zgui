@@ -117,6 +117,80 @@ fn a_drag_starts_past_the_systems_drag_threshold() {
     assert!(ui.input.is_dragging());
     up(&ui, 50., 20.);
 }
+/// A source may decline as the pointer passes the threshold (`on_drag_when`
+/// giving none): asked once per press, that press stays a press, with no
+/// preview and no drag events, and let go on the node it clicks. The next
+/// press drags as ever.
+#[test]
+fn a_source_declining_a_press_starts_no_drag_and_still_clicks() {
+    let mut ui = Ui::new(400., 200.);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let (asked, clicked, heard) = (log.clone(), log.clone(), log.clone());
+    let presses = Rc::new(std::cell::Cell::new(0));
+    ui.mount(
+        row()
+            .gap(20.)
+            .child(
+                button()
+                    .size(100., 80.)
+                    .on_click(move || clicked.borrow_mut().push("click".to_owned()))
+                    .on_drag_when(move || {
+                        presses.set(presses.get() + 1);
+                        asked.borrow_mut().push(format!("asked:{}", presses.get()));
+                        // The first two presses are on rows it doesn't drag.
+                        (presses.get() > 2).then_some(Card(5))
+                    })
+                    .drag_preview(|_: &Card| div().id("preview").size(100., 80.)),
+            )
+            .child(
+                div()
+                    .size(100., 80.)
+                    .on_event(move |cx| {
+                        if let InputEvent::Drag(event) = &cx.event {
+                            heard.borrow_mut().push(format!("{:?}", event.phase));
+                        }
+                    })
+                    .on_drop(|_: &Card, _| ()),
+            ),
+    );
+    ui.prepare_frame();
+    let original = ui.scene.borrow().children(ui.root()).len();
+    // Declined: past the threshold within the button, then over a target.
+    down(&ui, 20., 20.);
+    moved(&ui, 40., 20.);
+    moved(&ui, 60., 20.);
+    assert!(!ui.input.is_dragging());
+    assert_eq!(
+        ui.scene.borrow().children(ui.root()).len(),
+        original,
+        "no preview"
+    );
+    up(&ui, 60., 20.);
+    assert_eq!(&*log.borrow(), &["asked:1", "click"]);
+    down(&ui, 20., 20.);
+    moved(&ui, 40., 20.);
+    moved(&ui, 150., 20.);
+    up(&ui, 150., 20.);
+    assert_eq!(
+        &*log.borrow(),
+        &["asked:1", "click", "asked:2"],
+        "nothing heard over the target; let go off the button, no click"
+    );
+    log.borrow_mut().clear();
+    // Taken: the next press drags as ever, and the target hears it.
+    down(&ui, 20., 20.);
+    moved(&ui, 40., 20.);
+    assert!(ui.input.is_dragging());
+    moved(&ui, 150., 20.);
+    up(&ui, 150., 20.);
+    assert_eq!(log.borrow()[0], "asked:3");
+    assert!(
+        log.borrow().iter().any(|l| l.starts_with("Over")),
+        "{:?}",
+        log.borrow()
+    );
+    assert!(!log.borrow().iter().any(|l| l == "click"));
+}
 #[test]
 fn a_gated_drag_waits_for_its_gate_and_its_moves_reach_the_source() {
     let mut ui = Ui::new(400., 300.);
@@ -126,7 +200,7 @@ fn a_gated_drag_waits_for_its_gate_and_its_moves_reach_the_source() {
         button()
             .size(100., 40.)
             // Slides along its row; lifts into a drag 40 points off it.
-            .on_drag_when(|_, dy| dy.abs() > 40., || Card(2))
+            .on_drag_gated(|_, dy| dy.abs() > 40., || Some(Card(2)))
             .on_event(move |cx| {
                 if let InputEvent::PointerMove { x, .. } = cx.event {
                     if cx.phase != zgx::input::EventPhase::Capture {
@@ -750,6 +824,50 @@ fn a_drag_may_move_its_window() {
     up(&ui, 30., 10.);
     assert!(!ui.input.is_dragging());
 }
+/// The spring-loading delay is counted on the interface's clock: on a
+/// test's own, wall time passing before the drag (a loaded machine) moves
+/// neither when it is due nor when it springs.
+#[test]
+fn a_drag_springs_open_on_the_interfaces_clock() {
+    use std::time::Duration;
+    let clock = zgx::clock::VirtualClock::new();
+    let mut ui = Ui::new(400., 200.);
+    let sprang = Rc::new(RefCell::new(0));
+    let count = sprang.clone();
+    let _view = ui.mount(
+        row()
+            .gap(20.)
+            .child(div().size(80., 80.).on_drag(|| Card(1)))
+            .child(
+                div()
+                    .size(100., 80.)
+                    .on_drop(|_: &Card, _| {})
+                    .on_drag_spring(move |_: &Card| {
+                        *count.borrow_mut() += 1;
+                        true
+                    }),
+            ),
+    );
+    ui.prepare_frame();
+    // The wall clock runs on; the interface's stands where it started.
+    std::thread::sleep(Duration::from_millis(300));
+    down(&ui, 20., 20.);
+    moved(&ui, 110., 20.);
+    let due = ui.input.next_spring_deadline().expect("waiting to spring");
+    assert_eq!(
+        due,
+        clock.now() + zgx::input::SPRING_DELAY,
+        "due its delay after the drag rested, on the interface's clock"
+    );
+    clock.advance(zgx::input::SPRING_DELAY - Duration::from_millis(10), || {});
+    ui.advance_interactions(clock.now()).unwrap();
+    assert_eq!(*sprang.borrow(), 0, "not before");
+    clock.advance(zgx::input::SPRING_DELAY + Duration::from_millis(10), || {});
+    ui.advance_interactions(clock.now()).unwrap();
+    assert_eq!(*sprang.borrow(), 1, "once it has passed");
+    up(&ui, 110., 20.);
+}
+
 #[test]
 fn a_drag_resting_on_a_destination_springs_it_open_once() {
     use std::time::{Duration, Instant};
@@ -848,5 +966,367 @@ fn an_anchored_preview_hangs_below_the_pointer_centred() {
     let at = ui.scene.borrow().bounds(preview);
     assert_eq!((at.x, at.y, at.width), (150. - 30., 100. + 16., 60.));
     up(&ui, 150., 100.);
+    view.unmount();
+}
+
+/// A drag preview is out of the window's flow, whatever its root is: one
+/// whose root lays out as its children (`contents`, as a Luau component's
+/// does) takes no room from the page while the drag is held, and the page is
+/// where it was after the drop.
+#[test]
+fn a_drag_preview_takes_no_room_from_the_page() {
+    let mut ui = Ui::new(400., 300.);
+    let view = ui.mount(
+        column()
+            .w_full()
+            .h_full()
+            .child(
+                div()
+                    .id("source")
+                    .size(100., 40.)
+                    .on_drag(|| Card(1))
+                    .drag_preview(|_: &Card| {
+                        div().contents().child(div().id("ghost").size(100., 28.))
+                    }),
+            )
+            .child(div().id("page").w_full().grow()),
+    );
+    ui.prepare_frame();
+    let page = view.find("page").unwrap();
+    let bounds = |ui: &Ui| ui.scene.borrow().layout_bounds(page);
+    let before = bounds(&ui);
+    assert_eq!(before.height, 260., "the page takes the rest");
+    down(&ui, 20., 20.);
+    moved(&ui, 40., 60.);
+    assert!(ui.input.is_dragging());
+    assert!(
+        ui.input.drag_state().unwrap().preview.is_some(),
+        "a preview shows"
+    );
+    assert_eq!(bounds(&ui), before, "held: the page as it was");
+    moved(&ui, 200., 200.);
+    assert_eq!(bounds(&ui), before, "moved: the page as it was");
+    up(&ui, 200., 200.);
+    assert!(!ui.input.is_dragging());
+    assert_eq!(bounds(&ui), before, "dropped: the page as it was");
+}
+
+/// Detached drag-source listeners are scoped by drag session id so an inner
+/// nested drag ending with a removed source delivers End only to its own
+/// listeners and leaves the outer ending drag's detached listeners intact.
+#[test]
+fn nested_drag_with_removed_sources_delivers_end_only_to_matching_session() {
+    let mut ui = Ui::new(400., 240.);
+    let show_a = ui.signal(true);
+    let show_b = ui.signal(true);
+    let show_a_read = show_a.clone();
+    let show_b_read = show_b.clone();
+    let show_a_drop = show_a.clone();
+    let show_b_drop = show_b.clone();
+    let ends = Rc::new(RefCell::new(Vec::new()));
+    let ends_a = ends.clone();
+    let ends_b = ends.clone();
+    let nested_input = ui.input.clone();
+    let nested_scene = ui.scene.clone();
+    let view =
+        ui.mount(
+            column()
+                .size(400., 240.)
+                .child(
+                    row()
+                        .size(400., 60.)
+                        .child(switch(
+                            move || show_a_read.get(),
+                            move |here, _| {
+                                if !here {
+                                    return div();
+                                }
+                                let log = ends_a.clone();
+                                div()
+                                    .id("src-a")
+                                    .size(100., 40.)
+                                    .on_drag(|| Card(10))
+                                    .on_drag_end(move |card: &Card, accepted| {
+                                        log.borrow_mut().push(("A", card.0, accepted));
+                                    })
+                            },
+                        ))
+                        .child(switch(
+                            move || show_b_read.get(),
+                            move |here, _| {
+                                if !here {
+                                    return div();
+                                }
+                                let log = ends_b.clone();
+                                div()
+                                    .id("src-b")
+                                    .size(100., 40.)
+                                    .on_drag(|| Card(20))
+                                    .on_drag_end(move |card: &Card, accepted| {
+                                        log.borrow_mut().push(("B", card.0, accepted));
+                                    })
+                            },
+                        )),
+                )
+                .child(
+                    row()
+                        .size(400., 80.)
+                        .child(
+                            div()
+                                .id("drop-a")
+                                .size(150., 60.)
+                                .on_drop(move |card: &Card, _| {
+                                    if card.0 != 10 {
+                                        return;
+                                    }
+                                    // Start nested drag B while drag A is delivering Drop.
+                                    nested_input.dispatch(
+                                        &nested_scene,
+                                        InputEvent::PointerDown {
+                                            x: 120.,
+                                            y: 20.,
+                                            button: PointerButton::Primary,
+                                        },
+                                    );
+                                    nested_input.dispatch(
+                                        &nested_scene,
+                                        InputEvent::PointerMove { x: 140., y: 20. },
+                                    );
+                                    // Remove source A while drag B is active (saving A's
+                                    // detached listeners under A's session id).
+                                    show_a_drop.set(false);
+                                    // Drop B onto drop-b (x = 150..300, y = 60..120), which
+                                    // removes source B and finishes drag B before A's Drop
+                                    // returns.
+                                    nested_input.dispatch(
+                                        &nested_scene,
+                                        InputEvent::PointerMove { x: 200., y: 90. },
+                                    );
+                                    nested_input.dispatch(
+                                        &nested_scene,
+                                        InputEvent::PointerUp {
+                                            x: 200.,
+                                            y: 90.,
+                                            button: PointerButton::Primary,
+                                        },
+                                    );
+                                }),
+                        )
+                        .child(div().id("drop-b").size(150., 60.).on_drop(
+                            move |card: &Card, _| {
+                                if card.0 == 20 {
+                                    show_b_drop.set(false);
+                                }
+                            },
+                        )),
+                ),
+        );
+    ui.prepare_frame();
+    assert!(view.find("src-a").is_some());
+    assert!(view.find("src-b").is_some());
+
+    // Start dragging A (x = 0..100, y = 0..40) and drop onto drop-a (x = 0..150, y = 60..120).
+    down(&ui, 20., 20.);
+    moved(&ui, 40., 20.);
+    assert!(ui.input.is_dragging());
+    moved(&ui, 50., 90.);
+    up(&ui, 50., 90.);
+    ui.prepare_frame();
+
+    assert!(!ui.input.is_dragging());
+    assert!(view.find("src-a").is_none());
+    assert!(view.find("src-b").is_none());
+    assert_eq!(
+        *ends.borrow(),
+        vec![("B", 20, true), ("A", 10, true)],
+        "each detached drag source must receive only its own session's End event"
+    );
+    view.unmount();
+}
+
+/// If a drag's End handler removes its source, starts another drag, and then
+/// panics (caught by the host), the ending guard defers its detached listeners
+/// without dropping them during unwind, and the next safe UI turn releases
+/// those listeners and their captures even if no later drag ever starts.
+#[test]
+fn panicking_drag_end_defers_and_releases_detached_listeners_on_next_frame() {
+    let mut ui = Ui::new(400., 240.);
+    let show_a = ui.signal(true);
+    let show_a_read = show_a.clone();
+    let show_a_end = show_a.clone();
+    let capture = Rc::new(());
+    let capture_weak = Rc::downgrade(&capture);
+    let capture_in = Rc::new(RefCell::new(Some(capture)));
+    let nested_input = ui.input.clone();
+    let nested_scene = ui.scene.clone();
+    let view = ui.mount(
+        column().size(400., 240.).child(
+            row()
+                .size(400., 60.)
+                .child(switch(
+                    move || show_a_read.get(),
+                    move |here, _| {
+                        if !here {
+                            return div();
+                        }
+                        let held = capture_in.borrow_mut().take();
+                        let hide = show_a_end.clone();
+                        let input = nested_input.clone();
+                        let scene = nested_scene.clone();
+                        div()
+                            .id("src-a")
+                            .size(100., 40.)
+                            .on_drag(|| Card(1))
+                            .on_drag_end(move |_: &Card, _| {
+                                let _keep = &held;
+                                // Detach source A's listeners into A's orphan slot,
+                                // start drag B (which preserves A's live ending
+                                // orphans), then unwind out of A's End handler.
+                                hide.set(false);
+                                input.dispatch(
+                                    &scene,
+                                    InputEvent::PointerDown {
+                                        x: 120.,
+                                        y: 20.,
+                                        button: PointerButton::Primary,
+                                    },
+                                );
+                                input.dispatch(&scene, InputEvent::PointerMove { x: 140., y: 20. });
+                                panic!("simulated panic in A's on_drag_end");
+                            })
+                    },
+                ))
+                .child(div().id("src-b").size(100., 40.).on_drag(|| Card(2))),
+        ),
+    );
+    ui.prepare_frame();
+    assert!(capture_weak.upgrade().is_some());
+
+    // Start dragging A, then cancel via Escape so A's End callback panics.
+    down(&ui, 20., 20.);
+    moved(&ui, 40., 20.);
+    assert!(ui.input.is_dragging());
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ui.dispatch(InputEvent::KeyDown {
+            key: zgx::input::Key::Escape,
+            modifiers: Default::default(),
+            repeat: false,
+        });
+    }));
+    assert!(caught.is_err(), "A's on_drag_end panic must be caught");
+    assert!(
+        capture_weak.upgrade().is_some(),
+        "detached listener must not be dropped while unwinding"
+    );
+
+    // Finish drag B normally without ever starting a subsequent drag.
+    assert!(
+        ui.input.is_dragging(),
+        "nested drag B should still be active"
+    );
+    up(&ui, 140., 20.);
+    assert!(!ui.input.is_dragging());
+    ui.prepare_frame();
+    assert!(
+        capture_weak.upgrade().is_none(),
+        "deferred detached listener from unwound drag A must be released on the next safe UI turn"
+    );
+    view.unmount();
+}
+
+/// Reentering `prepare_frame` or `InputDispatcher::dispatch` from an RAII
+/// destructor while the original panic is still unwinding must leave deferred
+/// drag cleanup queued until a non-unwinding UI turn.
+#[test]
+fn reentrant_dispatch_and_prepare_frame_from_destructor_during_unwind_keep_deferred_cleanup_queued()
+{
+    let mut ui = Ui::new(400., 240.);
+    let show_a = ui.signal(true);
+    let show_a_read = show_a.clone();
+    let show_a_end = show_a.clone();
+    let capture = Rc::new(());
+    let capture_weak = Rc::downgrade(&capture);
+    let capture_in = Rc::new(RefCell::new(Some(capture)));
+    let view = ui.mount(column().size(400., 240.).child(switch(
+        move || show_a_read.get(),
+        move |here, _| {
+            if !here {
+                return div();
+            }
+            let held = capture_in.borrow_mut().take();
+            let hide = show_a_end.clone();
+            div()
+                .id("src-a")
+                .size(100., 40.)
+                .on_drag(|| Card(1))
+                .on_drag_end(move |_: &Card, _| {
+                    let _keep = &held;
+                    hide.set(false);
+                    panic!("simulated panic in on_drag_end");
+                })
+        },
+    )));
+    ui.prepare_frame();
+    assert!(capture_weak.upgrade().is_some());
+
+    down(&ui, 20., 20.);
+    moved(&ui, 40., 20.);
+    assert!(ui.input.is_dragging());
+
+    let dtor_ran = Rc::new(std::cell::Cell::new(false));
+    let dtor_saw_alive = Rc::new(std::cell::Cell::new(false));
+    let dtor_ran_in = dtor_ran.clone();
+    let dtor_saw_alive_in = dtor_saw_alive.clone();
+    let weak_in = capture_weak.clone();
+
+    struct ReenterOnUnwind<'a> {
+        ui: &'a Ui,
+        weak: std::rc::Weak<()>,
+        ran: Rc<std::cell::Cell<bool>>,
+        still_alive: Rc<std::cell::Cell<bool>>,
+    }
+    impl Drop for ReenterOnUnwind<'_> {
+        fn drop(&mut self) {
+            self.ran.set(true);
+            self.ui.prepare_frame();
+            self.ui
+                .input
+                .dispatch(&self.ui.scene, InputEvent::PointerMove { x: 10., y: 10. });
+            self.still_alive.set(self.weak.upgrade().is_some());
+        }
+    }
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = ReenterOnUnwind {
+            ui: &ui,
+            weak: weak_in,
+            ran: dtor_ran_in,
+            still_alive: dtor_saw_alive_in,
+        };
+        ui.input.dispatch(
+            &ui.scene,
+            InputEvent::KeyDown {
+                key: zgx::input::Key::Escape,
+                modifiers: Default::default(),
+                repeat: false,
+            },
+        );
+    }));
+    assert!(caught.is_err());
+    assert!(dtor_ran.get(), "destructor must run during unwind");
+    assert!(
+        dtor_saw_alive.get(),
+        "reentrant prepare_frame/dispatch during unwind must not drop deferred listeners"
+    );
+    assert!(
+        capture_weak.upgrade().is_some(),
+        "deferred listener must remain queued until a non-unwinding turn"
+    );
+
+    ui.prepare_frame();
+    assert!(
+        capture_weak.upgrade().is_none(),
+        "next non-unwinding prepare_frame must release deferred listeners"
+    );
     view.unmount();
 }

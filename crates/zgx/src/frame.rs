@@ -17,6 +17,7 @@
 //! }
 //! # }
 //! ```
+use crate::time::Instant;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
@@ -24,7 +25,7 @@ use std::{
     pin::Pin,
     rc::Rc,
     task::{Context, Poll, Waker},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// One display refresh delivered to waiting animations.
@@ -56,7 +57,7 @@ struct Inner {
     max_rate: Cell<Option<f64>>,
     /// Last refresh index delivered to each refresh divisor. Requests with the
     /// same divisor tick together and stay evenly spaced.
-    cadence: RefCell<HashMap<u64, u64>>,
+    cadence: RefCell<HashMap<u64, u64, rustc_hash::FxBuildHasher>>,
 }
 struct Waiter {
     max_rate: Option<f64>,
@@ -111,24 +112,38 @@ impl FrameClock {
     }
     /// Host entry point: deliver one display refresh. Returns how many
     /// requests it resolved.
-    pub fn deliver(&self, frame: Frame) -> usize {
+    pub fn deliver(&self, mut frame: Frame) -> usize {
+        // Under a virtual or frozen clock a frame is at that clock's time,
+        // not the display's: animations step as it moves and stand still
+        // while it does.
+        if crate::clock::is_virtual() {
+            frame.time = crate::clock::now();
+        }
         self.0.last.set(Some(frame));
         let refresh = frame.refresh_rate();
         let mut wakers = Vec::new();
         {
             let mut waiters = self.0.waiters.borrow_mut();
             let mut cadence = self.0.cadence.borrow_mut();
-            let mut due: HashMap<u64, bool> = HashMap::new();
+            // Each divisor's answer this refresh. Waiters share a handful of
+            // rates (most none), so a short list on the stack serves where a
+            // map would hash and allocate every frame.
+            let mut due: smallvec::SmallVec<[(u64, bool); 4]> = smallvec::SmallVec::new();
             for waiter in waiters.values_mut().filter(|waiter| waiter.frame.is_none()) {
                 let divisor = self.divisor(waiter.max_rate, refresh);
-                let ready = *due.entry(divisor).or_insert_with(|| {
-                    cadence
-                        .get(&divisor)
-                        // A restarted source counts from a lower index again.
-                        .is_none_or(|&last| {
-                            frame.index >= last.saturating_add(divisor) || frame.index < last
-                        })
-                });
+                let ready = match due.iter().find(|(d, _)| *d == divisor) {
+                    Some(&(_, ready)) => ready,
+                    None => {
+                        let ready = cadence
+                            .get(&divisor)
+                            // A restarted source counts from a lower index again.
+                            .is_none_or(|&last| {
+                                frame.index >= last.saturating_add(divisor) || frame.index < last
+                            });
+                        due.push((divisor, ready));
+                        ready
+                    }
+                };
                 if ready {
                     waiter.frame = Some(frame);
                     wakers.extend(waiter.waker.take());
@@ -413,5 +428,26 @@ mod tests {
         assert_eq!(clock.deliver(frame(start, 1, 120.)), 0);
         assert_eq!(clock.deliver(frame(start, 2, 120.)), 0);
         assert_eq!(clock.deliver(frame(start, 3, 120.)), 2);
+    }
+
+    #[test]
+    fn a_frozen_clock_gives_every_frame_its_time() {
+        let clock = crate::clock::VirtualClock::new();
+        let frames = FrameClock::new();
+        let real = Instant::now();
+        frames.deliver(frame(real, 1, 60.));
+        let first = frames.last().unwrap().time;
+        frames.deliver(frame(real, 5, 60.));
+        assert_eq!(
+            frames.last().unwrap().time,
+            first,
+            "stands still while it does"
+        );
+        clock.advance(Duration::from_millis(40), || {});
+        frames.deliver(frame(real, 6, 60.));
+        assert_eq!(
+            frames.last().unwrap().time - first,
+            Duration::from_millis(40)
+        );
     }
 }

@@ -214,3 +214,76 @@ fn a_long_wrapped_document_wraps_its_lines_and_moves_through_their_rows() {
     press(&mut ui, Key::End, command());
     assert_eq!(editor.selection().1, text.len());
 }
+
+/// A document pasted as one paragraph is laid out in pieces: its number, what
+/// the caret's listener is told and what is shown still go by the text's own
+/// lines, and a caret between two pieces is in one place.
+#[test]
+fn a_document_of_one_paragraph_shows_a_part_of_it_and_is_one_line() {
+    let mut ui = Ui::new(400., 300.);
+    let paragraph = "word ".repeat(40_000);
+    let text = format!("first\n{paragraph}\nlast");
+    let value = ui.signal(String::new());
+    let view = ui.mount(
+        text_area("Document", value.clone())
+            .w(300.)
+            .h(200.)
+            .text_size(10.)
+            .line_height(20.)
+            .line_numbers(true)
+            .text_wrap(true),
+    );
+    ui.prepare_frame();
+    ui.input.focus(&ui.scene, Some(view.node()));
+    let editor = ui.focused_editor().unwrap();
+    let told = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+    let tell = told.clone();
+    editor.on_caret(move |caret| tell.set((caret.line, caret.column)));
+    editor.paste(&text);
+    ui.prepare_frame();
+    let drawn = |ui: &Ui| {
+        shown(ui, editor.node)
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
+    };
+    let in_view = |ui: &Ui| {
+        let scene = ui.scene.borrow();
+        let (caret, area) = (scene.bounds(editor.caret), scene.bounds(editor.node));
+        caret.y >= area.y && caret.y + caret.height <= area.y + area.height
+    };
+    assert_eq!(told.get(), (3, 5));
+    assert!(in_view(&ui));
+    assert!(shown(&ui, editor.node).iter().any(|t| t == "3"));
+
+    // The first piece's end: where its row's last word ends, and the next's
+    // first starts.
+    let mut cut = None;
+    for at in (6..6 + 8_192).step_by(5) {
+        caret_at(&editor, at);
+        ui.prepare_frame();
+        assert_eq!(told.get(), (2, at - 5));
+        assert!(in_view(&ui), "{at}");
+        assert!(drawn(&ui) < 16 * 1024, "{at}: {}", drawn(&ui));
+        if at > 6 + 2_048 && shown(&ui, editor.node).iter().any(|t| t.len() == at - 6) {
+            cut = Some(at);
+            break;
+        }
+    }
+    let cut = cut.expect("the paragraph is in pieces");
+    // An input method asking for the caret there is given one row.
+    assert_eq!(editor.text_area(cut..cut).unwrap().height, 20.);
+    // Its line has one number, and none where a piece starts.
+    let texts = shown(&ui, editor.node);
+    assert!(!texts.iter().any(|t| t == "3" || t == "4"), "{texts:?}");
+
+    // Typed there, taken back, and the text is as it was.
+    editor.paste("typed ");
+    ui.prepare_frame();
+    assert_eq!(told.get(), (2, cut - 5 + 6));
+    press(&mut ui, Key::Character("z".into()), command());
+    assert_eq!(value.get(), text);
+    press(&mut ui, Key::End, command());
+    assert_eq!(editor.selection().1, text.len());
+    assert!(in_view(&ui));
+}

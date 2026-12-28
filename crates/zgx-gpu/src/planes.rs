@@ -39,6 +39,22 @@ impl PartialEq for PlaneState {
             && (Rc::ptr_eq(&self.split, &other.split) || self.split == other.split)
     }
 }
+/// `rect`'s edges (left, top, right, bottom) on the whole device pixels round
+/// it, at `scale` pixels a point: what a plane in `rect` draws into.
+fn plane_pixels(rect: Rect, scale: f32) -> (f32, f32, f32, f32) {
+    let left = (rect.x * scale).floor();
+    let top = (rect.y * scale).floor();
+    let right = ((rect.x + rect.width) * scale).ceil().max(left + 1.);
+    let bottom = ((rect.y + rect.height) * scale).ceil().max(top + 1.);
+    (left, top, right, bottom)
+}
+
+/// The pixels a plane in `rect` draws into, at `scale` pixels a point
+/// (`GpuRenderer::set_plane_rect`, `set_popup`): the size to make its surface.
+pub fn plane_size(rect: Rect, scale: f32) -> (u32, u32) {
+    let (left, top, right, bottom) = plane_pixels(rect, scale);
+    ((right - left) as u32, (bottom - top) as u32)
+}
 
 impl GpuRenderer {
     /// A renderer presenting into `host`, a layer of the caller's above the
@@ -62,7 +78,7 @@ impl GpuRenderer {
             ..Default::default()
         });
         // A surface of the layer's is the target (`begin_layer_frame`).
-        renderer.target = crate::texture(&renderer.device, 1, 1, 1, "retained output placeholder");
+        renderer.target = crate::texture(&renderer.device, 1, 1, "retained output placeholder");
         renderer.view = renderer.target.create_view(&Default::default());
         renderer.blit = None;
         renderer.blit_bind = None;
@@ -108,6 +124,227 @@ impl GpuRenderer {
         }
         self.set_plane_rect(rect);
     }
+    /// Draw none of `panel`'s shadows (`None`: every node's again), for a
+    /// popup whose window the system shadows (Windows' acrylic popups,
+    /// whose window is their panel's box). The window cuts its shadow past
+    /// the panel, and under it, through a translucent fill (zgx draws a
+    /// box's shadow whole under it, not cut to what lies past it), the
+    /// shadow darkened what the system blurs behind the window: by half,
+    /// under a menu's shadow of alpha 0.5.
+    pub fn set_unshadowed(&mut self, panel: Option<NodeId>) {
+        if self.unshadowed != panel {
+            self.unshadowed = panel;
+            self.fresh = true;
+        }
+    }
+    /// What this popup's backdrop filters blur: `window`'s last frame under
+    /// its box, or (`None`) its own target, which holds nothing of the app's.
+    /// A popup in a window of its own can't see the window under it; what
+    /// that window last drew can be copied, its renderer on this one's
+    /// context and at its scale. Taken now, before this renderer's next
+    /// frame: call it again when the window repaints under the popup. Past
+    /// the window's edge its edge's pixels go on, so the whole of the glass is
+    /// the window's, blurred, with nothing sharp through it. (macOS's popups
+    /// have AppKit's material; its frames encoded with Metal directly don't
+    /// read this.)
+    pub fn set_backdrop(&mut self, window: Option<&GpuRenderer>) {
+        let (Some(window), Some(rect)) = (window, self.plane_rect()) else {
+            self.backdrop = None;
+            #[cfg(d3d11)]
+            if let Some(state) = &mut self.d3d11 {
+                state.popup_backdrop = None;
+            }
+            return;
+        };
+        window.flush_pending();
+        let (width, height) = (self.width, self.height);
+        // Direct3D 11 draws the frames: its copy of the window's.
+        #[cfg(d3d11)]
+        if self.d3d11.is_some() {
+            let left = (rect.x * self.scale).round() as i64;
+            let top = (rect.y * self.scale).round() as i64;
+            let across = window_span(left, width, window.width);
+            let down = window_span(top, height, window.height);
+            self.d3d11_backdrop(window, across, down);
+            return;
+        }
+        let texture = |device: &wgpu::Device| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("popup backdrop"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: crate::FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let fits = self
+            .backdrop
+            .as_ref()
+            .is_some_and(|(texture, _)| (texture.width(), texture.height()) == (width, height));
+        if !fits {
+            let made = texture(&self.device);
+            let view = made.create_view(&Default::default());
+            self.backdrop = Some((made, view));
+        }
+        // Whole pixels of the window, as `set_plane_rect` snapped its box.
+        let left = (rect.x * self.scale).round() as i64;
+        let top = (rect.y * self.scale).round() as i64;
+        let across = window_span(left, width, window.width);
+        let down = window_span(top, height, window.height);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let copy = |encoder: &mut wgpu::CommandEncoder,
+                    source: &wgpu::Texture,
+                    from: (u32, u32),
+                    target: &wgpu::Texture,
+                    to: (u32, u32),
+                    size: (u32, u32)| {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: source,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: from.0,
+                        y: from.1,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: to.0,
+                        y: to.1,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        };
+        let (backdrop, _) = self.backdrop.as_ref().expect("made above");
+        // What lies over the window, and the window's first and last rows
+        // again past them.
+        let inner = (across.1 - across.0, down.1 - down.0);
+        copy(
+            &mut encoder,
+            &window.target,
+            (across.2, down.2),
+            backdrop,
+            (across.0, down.0),
+            inner,
+        );
+        let last_row = down.2 + inner.1 - 1;
+        for y in (0..down.0).chain(down.1..height) {
+            let row = if y < down.0 { down.2 } else { last_row };
+            copy(
+                &mut encoder,
+                &window.target,
+                (across.2, row),
+                backdrop,
+                (across.0, y),
+                (inner.0, 1),
+            );
+        }
+        // The first and last columns of all that again past them: from a
+        // copy, a texture not being copied within itself.
+        if inner.0 < width {
+            let extended = texture(&self.device);
+            copy(
+                &mut encoder,
+                backdrop,
+                (0, 0),
+                &extended,
+                (0, 0),
+                (width, height),
+            );
+            let last_column = across.1 - 1;
+            for x in (0..across.0).chain(across.1..width) {
+                let column = if x < across.0 { across.0 } else { last_column };
+                copy(
+                    &mut encoder,
+                    backdrop,
+                    (column, 0),
+                    &extended,
+                    (x, 0),
+                    (1, height),
+                );
+            }
+            let view = extended.create_view(&Default::default());
+            self.backdrop = Some((extended, view));
+        }
+        self.queue.submit([encoder.finish()]);
+    }
+    /// `set_backdrop` with Direct3D 11: what `window` last showed (its swap
+    /// chain's shown buffer, or offscreen its own target) copied into a
+    /// texture of this popup's size, as the wgpu path copies it: what lies
+    /// over the window (`across`, `down`: from, to, and where in the window),
+    /// its first and last rows again past them, then its first and last
+    /// columns past those.
+    #[cfg(d3d11)]
+    fn d3d11_backdrop(
+        &mut self,
+        window: &GpuRenderer,
+        across: (u32, u32, u32),
+        down: (u32, u32, u32),
+    ) {
+        let (width, height) = (self.width, self.height);
+        let Some(state) = &mut self.d3d11 else {
+            return;
+        };
+        state.popup_backdrop = None;
+        let device = state.device.clone();
+        let shown = (window.layer_present.as_ref())
+            .and_then(|present| present.chain.as_ref())
+            .and_then(|chain| chain.d3d11_views());
+        let source = match &shown {
+            Some(views) => &views[1],
+            None => match window.d3d11.as_ref().and_then(|w| w.target.as_ref()) {
+                Some(target) => target,
+                None => return,
+            },
+        };
+        let (Ok(first), Ok(extended)) = (
+            device.surface(width, height, false),
+            device.surface(width, height, false),
+        ) else {
+            return;
+        };
+        let inner = (across.1 - across.0, down.1 - down.0);
+        let last_row = down.2 + inner.1 - 1;
+        let rows = (0..down.0).chain(down.1..height).map(|y| {
+            let row = if y < down.0 { down.2 } else { last_row };
+            (across.2, row, inner.0, 1, across.0, y)
+        });
+        let cells = std::iter::once((across.2, down.2, inner.0, inner.1, across.0, down.0));
+        device.copy_cells(source, &first, cells.chain(rows));
+        let made = if inner.0 < width {
+            let last_column = across.1 - 1;
+            let columns = (0..across.0).chain(across.1..width).map(|x| {
+                let column = if x < across.0 { across.0 } else { last_column };
+                (column, 0, 1, height, x, 0)
+            });
+            let whole = std::iter::once((0, 0, width, height, 0, 0));
+            device.copy_cells(&first, &extended, whole.chain(columns));
+            extended
+        } else {
+            first
+        };
+        state.popup_backdrop = Some(made);
+    }
     /// The popup root this draws (`set_popup`).
     pub(crate) fn plane_popup(&self) -> Option<NodeId> {
         self.plane.as_ref().and_then(|state| state.popup)
@@ -127,28 +364,34 @@ impl GpuRenderer {
     /// surfaces (the layer shows the last frame until the next).
     pub fn set_plane_rect(&mut self, rect: Rect) {
         let scale = self.scale;
-        let left = (rect.x * scale).floor();
-        let top = (rect.y * scale).floor();
-        let right = ((rect.x + rect.width) * scale).ceil().max(left + 1.);
-        let bottom = ((rect.y + rect.height) * scale).ceil().max(top + 1.);
+        let (left, top, right, bottom) = plane_pixels(rect, scale);
         let snapped = Rect::new(
             left / scale,
             top / scale,
             (right - left) / scale,
             (bottom - top) / scale,
         );
+        let (width, height) = ((right - left) as u32, (bottom - top) as u32);
         let Some(state) = &mut self.plane else {
             return;
         };
-        if state.rect == Some(snapped) {
+        if state.rect == Some(snapped) && (self.width, self.height) == (width.max(1), height.max(1))
+        {
             return;
         }
-        let moved = state
-            .rect
-            .is_none_or(|old| (old.x, old.y) != (snapped.x, snapped.y));
+        let old = state.rect;
+        let moved = old.is_none_or(|old| (old.x, old.y) != (snapped.x, snapped.y));
         state.rect = Some(snapped);
+        // Its items count from its corner, a kept layer's texels from the
+        // window's: they move with it (a popover flipped above its trigger),
+        // or they'd draw where it was. Whole device pixels, as it snaps.
+        if let Some(old) = old
+            && moved
+        {
+            self.popup_moved(snapped.x - old.x, snapped.y - old.y);
+        }
         self.layer_origin = (snapped.x, snapped.y);
-        self.resize((right - left) as u32, (bottom - top) as u32);
+        self.resize(width, height);
         if moved {
             self.fresh = true;
         }
@@ -271,6 +514,19 @@ impl GpuRenderer {
     }
 }
 
+/// Along one axis, a popup from `start` (the window's pixels) and `size` long
+/// over a window `whole` long: the part of the popup that lies over it
+/// (`.0` to `.1`, the popup's pixels), and where that starts in the window. A
+/// popup wholly past the window takes the window's nearest pixel, so the part
+/// is never empty.
+fn window_span(start: i64, size: u32, whole: u32) -> (u32, u32, u32) {
+    let (size, whole) = (i64::from(size), i64::from(whole));
+    let from = (-start).clamp(0, size - 1);
+    let to = (whole - start).clamp(from + 1, size);
+    let at = (start + from).clamp(0, whole - 1);
+    (from as u32, (to.min(from + whole - at)) as u32, at as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +643,23 @@ mod tests {
         let (moved, _) = PlaneSplit::compute(&scene, &[native], &split);
         gpu.set_plane(Rc::new(moved), Plane::Overlay);
         assert_eq!(gpu.render(&scene, &full).unwrap().patched_items, 0);
+    }
+
+    #[test]
+    fn set_plane_rect_resizes_after_scale_factor_change() {
+        let Ok(mut renderer) = GpuRenderer::new(100, 100) else {
+            return;
+        };
+        let scene = Scene::new(400., 300.);
+        let root = scene.root();
+        let rect = Rect::new(10., 20., 120., 80.);
+        renderer.set_scale_factor(1.);
+        renderer.set_popup(root, rect);
+        assert_eq!((renderer.width, renderer.height), (120, 80));
+
+        // Same logical rect at 2x must resize the backing target to 240x160.
+        renderer.set_scale_factor(2.);
+        renderer.set_popup(root, rect);
+        assert_eq!((renderer.width, renderer.height), (240, 160));
     }
 }

@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// GNOME's test steps from its deadlines alone.
+#[cfg(not(target_os = "linux"))]
+use std::time::Instant;
 use zgx::{
     compose::prelude::*,
     input::InputEvent,
@@ -80,6 +83,8 @@ fn a_scrollbar_shows_at_rest_unless_scrollbars_are_overlays() {
     assert!(thumb(&ui).0 > 0.);
 }
 
+// zgx's own timing; Windows' is WinUI's and Linux's GNOME's (below).
+#[cfg(not(any(windows, target_os = "linux")))]
 #[test]
 fn an_overlay_scrollbar_shows_as_the_user_scrolls_then_fades() {
     let mut ui = Ui::new(300., 200.);
@@ -116,6 +121,8 @@ fn an_overlay_scrollbar_shows_as_the_user_scrolls_then_fades() {
     );
 }
 
+// zgx's own timing; Windows' is WinUI's and Linux's GNOME's (below).
+#[cfg(not(any(windows, target_os = "linux")))]
 #[test]
 fn the_pointer_on_an_overlay_scrollbar_keeps_it() {
     let mut ui = Ui::new(300., 200.);
@@ -137,4 +144,214 @@ fn the_pointer_on_an_overlay_scrollbar_keeps_it() {
     ui.advance_interactions(deadline + Duration::from_millis(250))
         .unwrap();
     assert_eq!(thumb(&ui).0, 0.);
+}
+
+/// Windows' scrollbar (WinUI's): a thin indicator that widens 0.4 s after
+/// the pointer arrives and narrows 0.5 s after it leaves, each over 167 ms,
+/// and goes 2 s after scrolling stops; each wait a single wake, nothing
+/// scheduled at rest.
+#[cfg(windows)]
+#[test]
+fn a_windows_scrollbar_widens_under_the_pointer_and_narrows_after_it() {
+    let mut ui = Ui::new(300., 200.);
+    ui.set_overlay_scrollbars(true);
+    mount(&mut ui);
+    let start = Instant::now();
+    wheel(&mut ui);
+    let (thin, _, _) = thumb(&ui);
+    assert_eq!(thin, 2., "a thin indicator");
+    let bounds = ui.scene.borrow().bounds(bar(&ui));
+    let (x, y) = (bounds.x + bounds.width / 2., bounds.y + 5.);
+    ui.dispatch(InputEvent::PointerMove { x, y });
+    ui.prepare_frame();
+    let widen = ui.next_interaction_deadline().expect("it will widen");
+    assert!(widen >= start + Duration::from_millis(390), "after 0.4 s");
+    ui.advance_interactions(widen - Duration::from_millis(5))
+        .unwrap();
+    assert_eq!(thumb(&ui).0, 2., "not yet");
+    ui.advance_interactions(widen).unwrap();
+    ui.advance_interactions(widen + Duration::from_millis(80))
+        .unwrap();
+    let midway = thumb(&ui).0;
+    assert!(2. < midway && midway < 6., "widening: {midway}");
+    ui.advance_interactions(widen + Duration::from_millis(200))
+        .unwrap();
+    assert_eq!(thumb(&ui).0, 6., "wide");
+    assert_eq!(ui.next_interaction_deadline(), None, "held, at rest");
+    // Off it: narrows after 0.5 s, then goes after 2 s.
+    ui.dispatch(InputEvent::PointerMove { x: 50., y: 50. });
+    ui.prepare_frame();
+    let left = Instant::now();
+    let narrow = ui.next_interaction_deadline().expect("it will narrow");
+    assert!(narrow >= left + Duration::from_millis(490) - Duration::from_millis(20));
+    ui.advance_interactions(narrow).unwrap();
+    ui.advance_interactions(narrow + Duration::from_millis(200))
+        .unwrap();
+    assert_eq!(thumb(&ui).0, 2., "narrow again");
+    let hide = ui.next_interaction_deadline().expect("it will go");
+    ui.advance_interactions(hide + Duration::from_millis(100))
+        .unwrap();
+    assert_eq!(thumb(&ui).0, 0., "gone");
+    assert_eq!(ui.next_interaction_deadline(), None, "nothing scheduled");
+}
+
+/// Windows' arrow buttons: where scrollbars always show, a press on the
+/// bar's end steps it, down at the bottom, up at the top, as an arrow key.
+#[cfg(windows)]
+#[test]
+fn a_windows_scrollbars_arrow_buttons_step_it() {
+    use zgx::input::PointerButton;
+    let mut ui = Ui::new(300., 200.);
+    let offset = mount(&mut ui);
+    let bounds = ui.scene.borrow().bounds(bar(&ui));
+    let press = |ui: &mut Ui, y: f32| {
+        let x = bounds.x + bounds.width / 2.;
+        for event in [
+            InputEvent::PointerDown {
+                x,
+                y,
+                button: PointerButton::Primary,
+            },
+            InputEvent::PointerUp {
+                x,
+                y,
+                button: PointerButton::Primary,
+            },
+        ] {
+            ui.dispatch(event);
+        }
+        ui.prepare_frame();
+    };
+    press(&mut ui, bounds.y + bounds.height - 4.);
+    assert_eq!(offset.get(), 40., "down a step");
+    press(&mut ui, bounds.y + 4.);
+    assert_eq!(offset.get(), 0., "and up");
+    assert_eq!(ui.next_interaction_deadline(), None, "nothing scheduled");
+}
+
+/// Windows' and Linux's scrollbar where scrollbars always show, as Chrome
+/// draws its classic Fluent one: a 15 track, a round thumb 9 across centred
+/// in it, below an arrow button 18 long, the view's share of the track
+/// between the buttons.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_classic_scrollbar_has_chromes_fluent_parts() {
+    let mut ui = Ui::new(300., 200.);
+    mount(&mut ui);
+    let bounds = ui.scene.borrow().bounds(bar(&ui));
+    assert_eq!((bounds.width, bounds.height), (15., 100.));
+    let (width, height, alpha) = thumb(&ui);
+    // 100 of 400 of the 64 between the buttons, at its start.
+    assert_eq!((width, height, alpha), (9., 17., 255));
+    let scene = ui.scene.borrow();
+    let at = scene.bounds(*scene.children(bar(&ui)).last().unwrap());
+    assert_eq!((at.x - bounds.x, at.y - bounds.y), (3., 18.));
+}
+
+/// macOS's scrollbar where scrollbars always show, as Chrome draws its
+/// legacy one: a 15 track with no buttons, a round thumb 8 across, 4 from
+/// the track's inner border (its 1 and 3 more) and 3 from the outer, the
+/// view's share of the track drawn 3 in from either end.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macos_classic_scrollbar_has_chromes_legacy_parts() {
+    let mut ui = Ui::new(300., 200.);
+    mount(&mut ui);
+    let bounds = ui.scene.borrow().bounds(bar(&ui));
+    assert_eq!((bounds.width, bounds.height), (15., 100.));
+    // 100 of 400 of the 100: 25, less 3 at either end.
+    let (width, height, alpha) = thumb(&ui);
+    assert_eq!((width, height, alpha), (8., 19., 255));
+    let scene = ui.scene.borrow();
+    let at = scene.bounds(*scene.children(bar(&ui)).last().unwrap());
+    assert_eq!((at.x - bounds.x, at.y - bounds.y), (4., 3.));
+}
+
+/// Windows' arrow buttons held where scrollbars always show (Chrome's
+/// classic scrollbar's autoscroll): a step at once, the next after 250 ms,
+/// then one each 50 ms, each a single wake, until let go.
+#[cfg(windows)]
+#[test]
+fn a_windows_scrollbars_arrow_button_held_repeats() {
+    use zgx::input::PointerButton;
+    let mut ui = Ui::new(300., 200.);
+    let offset = mount(&mut ui);
+    let bounds = ui.scene.borrow().bounds(bar(&ui));
+    let (x, y) = (bounds.x + bounds.width / 2., bounds.y + bounds.height - 4.);
+    let pressed = Instant::now();
+    ui.dispatch(InputEvent::PointerDown {
+        x,
+        y,
+        button: PointerButton::Primary,
+    });
+    ui.prepare_frame();
+    assert_eq!(offset.get(), 40., "a step at once");
+    let first = ui.next_interaction_deadline().expect("it will repeat");
+    assert!(
+        first >= pressed + Duration::from_millis(240),
+        "after 250 ms"
+    );
+    ui.advance_interactions(first).unwrap();
+    ui.prepare_frame();
+    assert_eq!(offset.get(), 80., "again");
+    let next = ui.next_interaction_deadline().expect("and again");
+    assert!(next <= first + Duration::from_millis(60), "each 50 ms");
+    ui.advance_interactions(next).unwrap();
+    ui.prepare_frame();
+    assert_eq!(offset.get(), 120.);
+    ui.dispatch(InputEvent::PointerUp {
+        x,
+        y,
+        button: PointerButton::Primary,
+    });
+    ui.prepare_frame();
+    assert_eq!(
+        ui.next_interaction_deadline(),
+        None,
+        "let go: nothing scheduled"
+    );
+}
+
+/// GNOME's scrollbar (GTK's): an indicator 3 wide that widens to 8 at once
+/// as the pointer comes on it (over 200 ms), narrows as it leaves, and goes
+/// 2 s after scrolling stops, fading over a second; each wait a single
+/// wake, nothing scheduled at rest.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_gnome_scrollbar_widens_under_the_pointer_and_fades_after_scrolling() {
+    let mut ui = Ui::new(300., 200.);
+    ui.set_overlay_scrollbars(true);
+    mount(&mut ui);
+    wheel(&mut ui);
+    assert_eq!(thumb(&ui).0, 3., "a thin indicator");
+    let bounds = ui.scene.borrow().bounds(bar(&ui));
+    let (x, y) = (bounds.x + bounds.width / 2., bounds.y + 5.);
+    ui.dispatch(InputEvent::PointerMove { x, y });
+    ui.prepare_frame();
+    let widen = ui.next_interaction_deadline().expect("it widens");
+    ui.advance_interactions(widen).unwrap();
+    ui.advance_interactions(widen + Duration::from_millis(100))
+        .unwrap();
+    let midway = thumb(&ui).0;
+    assert!(3. < midway && midway < 8., "widening: {midway}");
+    ui.advance_interactions(widen + Duration::from_millis(250))
+        .unwrap();
+    assert_eq!(thumb(&ui).0, 8., "wide");
+    assert_eq!(ui.next_interaction_deadline(), None, "held, at rest");
+    ui.dispatch(InputEvent::PointerMove { x: 50., y: 50. });
+    ui.prepare_frame();
+    let narrow = ui.next_interaction_deadline().expect("it narrows");
+    ui.advance_interactions(narrow).unwrap();
+    ui.advance_interactions(narrow + Duration::from_millis(250))
+        .unwrap();
+    assert_eq!(thumb(&ui).0, 3., "narrow again");
+    let hide = ui.next_interaction_deadline().expect("it will fade");
+    ui.advance_interactions(hide + Duration::from_millis(500))
+        .unwrap();
+    let fading = thumb(&ui).2;
+    assert!(fading > 0, "fading over a second");
+    ui.advance_interactions(hide + Duration::from_millis(1100))
+        .unwrap();
+    assert_eq!(thumb(&ui).0, 0., "gone");
+    assert_eq!(ui.next_interaction_deadline(), None, "nothing scheduled");
 }

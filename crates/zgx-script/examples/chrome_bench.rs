@@ -9,11 +9,11 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     rc::Rc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use zgx::input::{InputEvent, Key, Modifiers, PointerButton};
 use zgx_gpu::GpuRenderer;
-use zgx_script::{ScriptHost, Value, testing::TestApp};
+use zgx_script::{ScriptHost, Str, Value, testing::TestApp};
 
 const W: f32 = 1440.;
 const H: f32 = 900.;
@@ -48,7 +48,7 @@ fn value(j: &J) -> Value {
         J::String(s) => Value::from(s.as_str()),
         J::Array(items) => Value::List(items.iter().map(value).collect::<Vec<_>>().into()),
         J::Object(fields) => {
-            let mut fields: Vec<(Rc<str>, Value)> = fields.iter().map(|(k, v)| (Rc::<str>::from(k.as_str()), value(v))).collect();
+            let mut fields: Vec<(Str, Value)> = fields.iter().map(|(k, v)| (Str::from(k.as_str()), value(v))).collect();
             fields.sort_by(|a, b| a.0.cmp(&b.0));
             Value::Map(fields.into())
         }
@@ -257,7 +257,7 @@ impl Bench {
         if let Some(name) = name {
             self.results.entry(name.into()).or_default().0.push(sample);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        self.h.skip_frames(2); // 20 ms of the test's time
         self.h.settle();
         self.frame();
     }
@@ -294,7 +294,7 @@ fn run(script: &PathBuf, contract: &str, fixture: &J, placement: &str, runs: usi
     b.h.ui.prepare_frame();
     b.h.settle();
     b.rest(None);
-    std::thread::sleep(Duration::from_millis(130));
+    b.h.skip_frames(8); // 130 ms of the test's time
     b.h.settle();
     b.rest(None);
     b.failed();

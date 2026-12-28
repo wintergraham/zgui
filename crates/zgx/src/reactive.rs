@@ -10,6 +10,9 @@ use std::{
 type EffectId = u64;
 trait Dependency {
     fn unsubscribe(&self, id: EffectId);
+    /// What it takes beside its value (a memory report's): itself, in its
+    /// `Rc`, and its subscribers.
+    fn bytes(&self) -> usize;
 }
 /// One allocation: the closure lives in the `Rc` itself.
 type Callback = Rc<RefCell<dyn FnMut()>>;
@@ -32,7 +35,19 @@ struct EffectRecord {
     queued: bool,
     /// Never to run again (`Effect::stop`); freed when its handle drops.
     stopped: bool,
+    /// Reads no layout: a mount runs it without drawing its text inputs
+    /// first (`Runtime::batch_watched`).
+    mount_pure: bool,
+    /// Has held what was made while it ran (`Runtime::own`, in
+    /// `Inner::owned`): its callback was wrapped to drop that before it runs
+    /// again, and its drop drops it. Effects that never own pay nothing.
+    owns: bool,
 }
+/// What effects made while they ran, by effect (`Runtime::own`).
+type Owned = HashMap<EffectId, Vec<Box<dyn Any>>, std::hash::BuildHasherDefault<IdHasher>>;
+/// An effect running ([`Runtime::running`]), to compare with another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Running(EffectId);
 /// Effect ids are unique integers; a multiplicative hash beats SipHash here.
 #[derive(Default, Clone, Copy)]
 struct IdHasher(u64);
@@ -49,14 +64,249 @@ impl std::hash::Hasher for IdHasher {
         self.0 = value.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
 }
-type IdMap<V> = HashMap<EffectId, V, std::hash::BuildHasherDefault<IdHasher>>;
+/// Low bits of an effect's id: its slot in `Effects`.
+const SLOT_BITS: u32 = 24;
+const SLOT_MASK: EffectId = (1 << SLOT_BITS) - 1;
+/// Effects by id: slots, reused once freed. An id is `born << SLOT_BITS |
+/// slot`, `born` counting effects made, never reused: ids order effects
+/// by age as a plain count does, and a slot remembers whose it is, so a
+/// stale id finds nothing.
+#[derive(Default)]
+struct Effects {
+    slots: Vec<(EffectId, Option<EffectRecord>)>,
+    free: Vec<u32>,
+    live: usize,
+}
+impl Effects {
+    /// Room for `effects` more effects, past the freed slots they take first.
+    fn reserve(&mut self, effects: usize) {
+        let more = effects.saturating_sub(self.free.len());
+        if more > 0 {
+            self.slots.reserve(more);
+        }
+    }
+    /// Keep `record` as the effect `born`-th made: its id.
+    fn insert(&mut self, born: u64, record: EffectRecord) -> EffectId {
+        assert!(born < 1 << (64 - SLOT_BITS), "effect identifiers exhausted");
+        let slot = match self.free.pop() {
+            Some(slot) => slot as usize,
+            None => {
+                assert!(self.slots.len() < 1 << SLOT_BITS, "too many effects");
+                self.slots.push((EffectId::MAX, None));
+                self.slots.len() - 1
+            }
+        };
+        let id = born << SLOT_BITS | slot as EffectId;
+        self.slots[slot] = (id, Some(record));
+        self.live += 1;
+        id
+    }
+    #[inline(always)]
+    fn get(&self, id: &EffectId) -> Option<&EffectRecord> {
+        match self.slots.get((id & SLOT_MASK) as usize) {
+            Some((at, record)) if at == id => record.as_ref(),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn get_mut(&mut self, id: &EffectId) -> Option<&mut EffectRecord> {
+        match self.slots.get_mut((id & SLOT_MASK) as usize) {
+            Some((at, record)) if at == id => record.as_mut(),
+            _ => None,
+        }
+    }
+    fn remove(&mut self, id: &EffectId) -> Option<EffectRecord> {
+        let slot = (id & SLOT_MASK) as usize;
+        match self.slots.get_mut(slot) {
+            Some((at, record)) if at == id => {
+                *at = EffectId::MAX;
+                let record = record.take();
+                self.live -= 1;
+                self.free.push(slot as u32);
+                record
+            }
+            _ => None,
+        }
+    }
+    fn len(&self) -> usize {
+        self.live
+    }
+    /// The slots past the last effect in use go, with the room above what
+    /// is left, and what is made next takes the lowest. (A slot's id never
+    /// comes back, so that one gone and made again names no stale effect.)
+    fn rest(&mut self) {
+        while self
+            .slots
+            .last()
+            .is_some_and(|(_, record)| record.is_none())
+        {
+            self.slots.pop();
+        }
+        let left = self.slots.len() as u32;
+        self.free.retain(|slot| *slot < left);
+        self.free.sort_unstable_by(|a, b| b.cmp(a));
+        self.slots.shrink_to_fit();
+        self.free.shrink_to_fit();
+    }
+}
 /// A signal's subscribers, in no order: a flush orders what runs. A set
 /// most nodes' effects join (the inherited typography) is removed from
 /// one by one as they go, in constant time.
 type IdSet = HashSet<EffectId, std::hash::BuildHasherDefault<IdHasher>>;
+/// No effect: `born` stays under `1 << (64 - SLOT_BITS)`, so no id is it.
+const NO_EFFECT: EffectId = EffectId::MAX;
+/// A signal's subscribers: the one or two most signals have inline, a set
+/// past that. No bigger than an empty set, and allocates only at a third.
+enum Subscribers {
+    Inline([EffectId; 2]),
+    Set(IdSet),
+}
+impl Default for Subscribers {
+    fn default() -> Self {
+        Self::Inline([NO_EFFECT; 2])
+    }
+}
+impl Subscribers {
+    /// Whether `id` was not subscribed already.
+    #[inline]
+    fn insert(&mut self, id: EffectId) -> bool {
+        match self {
+            Self::Inline(ids) => {
+                if ids.contains(&id) {
+                    return false;
+                }
+                if let Some(free) = ids.iter_mut().find(|slot| **slot == NO_EFFECT) {
+                    *free = id;
+                    return true;
+                }
+                self.spill(id);
+                true
+            }
+            Self::Set(set) => set.insert(id),
+        }
+    }
+    /// A third subscriber: the set takes the two and it.
+    #[cold]
+    #[inline(never)]
+    fn spill(&mut self, id: EffectId) {
+        if let Self::Inline(ids) = *self {
+            let mut set = IdSet::default();
+            set.extend(ids);
+            set.insert(id);
+            *self = Self::Set(set);
+        }
+    }
+    #[inline]
+    fn remove(&mut self, id: EffectId) {
+        match self {
+            Self::Inline(ids) => {
+                if let Some(slot) = ids.iter_mut().find(|slot| **slot == id) {
+                    *slot = NO_EFFECT;
+                }
+            }
+            Self::Set(set) => {
+                set.remove(&id);
+            }
+        }
+    }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline(ids) => ids.iter().all(|id| *id == NO_EFFECT),
+            Self::Set(set) => set.is_empty(),
+        }
+    }
+    /// The one subscriber, when it has exactly one (held inline).
+    #[inline]
+    fn single(&self) -> Option<EffectId> {
+        match self {
+            Self::Inline([a, b]) => match (*a == NO_EFFECT, *b == NO_EFFECT) {
+                (false, true) => Some(*a),
+                (true, false) => Some(*b),
+                _ => None,
+            },
+            Self::Set(_) => None,
+        }
+    }
+    /// Call `f` with each subscriber, in no order.
+    #[inline]
+    fn for_each(&self, mut f: impl FnMut(EffectId)) {
+        match self {
+            Self::Inline(ids) => {
+                for &id in ids {
+                    if id != NO_EFFECT {
+                        f(id);
+                    }
+                }
+            }
+            Self::Set(set) => {
+                for &id in set {
+                    f(id);
+                }
+            }
+        }
+    }
+    /// The room it holds beside itself (a memory report's).
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Inline(_) => 0,
+            Self::Set(set) => crate::memory::set_bytes(set),
+        }
+    }
+}
+/// Queue effect `id` to run, unless it is stopped or queued already: in a
+/// flush, among those it made run; else for the next. Always inline:
+/// each `set` with one subscriber queues it in place, as the loop it
+/// replaces did (left to itself, the compiler made it a call).
+#[inline(always)]
+fn queue_one(inner: &Inner, id: EffectId) {
+    let mut effects = inner.effects.borrow_mut();
+    let Some(record) = effects.get_mut(&id) else {
+        return;
+    };
+    if record.stopped || std::mem::replace(&mut record.queued, true) {
+        return;
+    }
+    match inner.flushing.get() {
+        true => inner.pending.borrow_mut().push(Reverse(id)),
+        false => inner.queued.borrow_mut().push(id),
+    }
+}
+/// `notify`'s loop over a signal's subscribers, one copy for every
+/// signal's type (each `set` holds only the call). `addr` names the
+/// signal to a trace.
+#[inline(never)]
+fn queue_subscribers(inner: &Inner, subscribers: &Subscribers, addr: usize) {
+    let mut effects = inner.effects.borrow_mut();
+    let flushing = inner.flushing.get();
+    let (mut queued, mut pending) = (inner.queued.borrow_mut(), inner.pending.borrow_mut());
+    #[cfg(feature = "trace")]
+    let mut caused: Option<Vec<EffectId>> = crate::trace::enabled().then(Vec::new);
+    #[cfg(not(feature = "trace"))]
+    let _ = addr;
+    subscribers.for_each(|id| {
+        if let Some(record) = effects.get_mut(&id)
+            && !record.stopped
+            && !std::mem::replace(&mut record.queued, true)
+        {
+            #[cfg(feature = "trace")]
+            if let Some(caused) = &mut caused {
+                caused.push(id);
+            }
+            match flushing {
+                true => pending.push(Reverse(id)),
+                false => queued.push(id),
+            }
+        }
+    });
+    #[cfg(feature = "trace")]
+    if let Some(caused) = caused {
+        crate::trace::wrote(addr, &caused);
+    }
+}
 #[derive(Default)]
 struct Inner {
-    effects: RefCell<IdMap<EffectRecord>>,
+    effects: RefCell<Effects>,
     /// Effects to run, the oldest first (they were made before what they
     /// made): those queued outside a flush (a batch's writes, most of them)
     /// in `queued`, sorted once as a flush starts; those queued while it
@@ -66,9 +316,10 @@ struct Inner {
     queued: RefCell<Vec<EffectId>>,
     pending: RefCell<BinaryHeap<Reverse<EffectId>>>,
     /// Room `newest_first` orders `queued` in, kept between flushes.
-    order: RefCell<Vec<u64>>,
+    order: RefCell<Order>,
     active: Cell<Option<EffectId>>,
-    next: Cell<EffectId>,
+    /// Effects made so far (`Effects::insert`'s `born`).
+    next: Cell<u64>,
     /// Effects stopped whose handles still live (`Effect::stop`).
     stopped: Cell<usize>,
     batch_depth: Cell<usize>,
@@ -83,6 +334,15 @@ struct Inner {
     pre_flush: RefCell<Vec<Box<dyn FnOnce()>>>,
     /// One value per type that belongs to this runtime (`Runtime::extension`).
     extensions: RefCell<Vec<(TypeId, Rc<dyn Any>)>>,
+    /// What runs as a host of this runtime goes idle (`idle::on_idle`). A
+    /// field, not an extension: `extension` scans in order, and an entry
+    /// ahead of `Themes` would tax every theme read.
+    idle: RefCell<Vec<std::rc::Weak<dyn Fn()>>>,
+    /// A host's idle trim was asked for (`idle::request`).
+    idle_requested: Cell<bool>,
+    /// What effects made while they ran (`Runtime::own`), by effect: few
+    /// ever do, so a side map rather than a field each.
+    owned: RefCell<Owned>,
 }
 
 /// The effect running for as long as it lives: whatever ran before runs
@@ -105,47 +365,124 @@ impl Drop for Active<'_> {
         self.slot.set(self.previous);
     }
 }
+/// `newest_first`'s room: a bit for each effect born in the range queued,
+/// and its slot.
+#[derive(Default)]
+struct Order {
+    bits: Vec<u64>,
+    slots: Vec<u32>,
+}
 /// Sort `ids` newest (highest) first. Subscribers come in no order, but the
 /// ids a write queues are mostly close together (effects made together): a
-/// bit for each id in their range, read from the top, orders them in one
-/// pass rather than a sort's many (a dashboard queues a thousand a tick).
-/// No id is queued twice (`EffectRecord::queued`), so none is lost.
-fn newest_first(ids: &mut Vec<EffectId>, bits: &mut Vec<u64>) {
+/// bit for each id's `born` in their range, read from the top, orders them
+/// in one pass rather than a sort's many (a dashboard queues a thousand a
+/// tick). No id is queued twice (`EffectRecord::queued`), so none is lost.
+#[inline(always)]
+fn newest_first<const IN_PLACE: bool>(ids: &mut Vec<EffectId>, order: &mut Order) {
     // Effects queued as they are made come oldest first: reversed.
-    let (mut low, mut high, mut ascending) = (EffectId::MAX, 0, true);
+    let (mut low, mut high, mut ascending) = (u64::MAX, 0, true);
     let mut last = 0;
     for &id in ids.iter() {
         ascending &= id >= last;
         last = id;
-        low = low.min(id);
-        high = high.max(id);
+        let bound = if IN_PLACE { id } else { id >> SLOT_BITS };
+        low = low.min(bound);
+        high = high.max(bound);
     }
     if ascending {
         ids.reverse();
         return;
     }
+    let (low, high) = if IN_PLACE {
+        (low >> SLOT_BITS, high >> SLOT_BITS)
+    } else {
+        (low, high)
+    };
     let span = high - low;
     if ids.len() < 32 || span / 32 > ids.len() as u64 {
         ids.sort_unstable_by(|a, b| b.cmp(a));
         return;
     }
+    let Order { bits, slots } = order;
     bits.clear();
     bits.resize(span as usize / 64 + 1, 0);
-    for id in ids.iter() {
-        let at = id - low;
-        bits[at as usize / 64] |= 1 << (at % 64);
+    if slots.len() <= span as usize {
+        slots.resize(span as usize + 1, 0);
     }
-    ids.clear();
-    for (word, &set) in bits.iter().enumerate().rev() {
-        let mut set = set;
-        while set != 0 {
-            let bit = 63 - set.leading_zeros() as u64;
-            ids.push(low + word as u64 * 64 + bit);
-            set &= !(1 << bit);
+    for id in ids.iter() {
+        let at = (id >> SLOT_BITS) - low;
+        bits[at as usize / 64] |= 1 << (at % 64);
+        slots[at as usize] = (id & SLOT_MASK) as u32;
+    }
+    let id = |at: u64| (low + at) << SLOT_BITS | EffectId::from(slots[at as usize]);
+    // In place, over the ids taken (as many come out): for `flush`. The
+    // barrier's flush keeps clearing and pushing, which codegens smaller
+    // there (research A's A22).
+    if IN_PLACE {
+        let mut written = 0;
+        for (word, &set) in bits.iter().enumerate().rev() {
+            let mut set = set;
+            while set != 0 {
+                let bit = 63 - set.leading_zeros() as u64;
+                ids[written] = id(word as u64 * 64 + bit);
+                written += 1;
+                set &= !(1 << bit);
+            }
+        }
+        ids.truncate(written);
+    } else {
+        ids.clear();
+        for (word, &set) in bits.iter().enumerate().rev() {
+            let mut set = set;
+            while set != 0 {
+                let bit = 63 - set.leading_zeros() as u64;
+                ids.push(id(word as u64 * 64 + bit));
+                set &= !(1 << bit);
+            }
         }
     }
 }
 impl Inner {
+    /// Drop what effect `id` made while it ran, with no borrow held: a
+    /// resource's drop (a script's cleanup) may run effects and make more.
+    #[cold]
+    #[inline(never)]
+    fn release(&self, id: EffectId) {
+        let made = self.owned.borrow_mut().remove(&id);
+        drop(made);
+    }
+    /// [`Inner::release`] before effect `id` runs again: untracked, so a
+    /// cleanup's reads don't become the effect's dependencies.
+    #[cold]
+    #[inline(never)]
+    fn release_before_run(&self, id: EffectId) {
+        struct Restore<'a>(&'a Cell<Option<EffectId>>, Option<EffectId>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(&self.active, self.active.replace(None));
+        self.release(id);
+    }
+    /// Queue effect `id` again, in a flush's heap if one is running: it
+    /// was asked to run (`Refresh::refresh`) while it ran.
+    #[cold]
+    #[inline(never)]
+    fn run_again(&self, id: EffectId) {
+        let queued = match self.effects.borrow_mut().get_mut(&id) {
+            Some(record) if !record.stopped => !std::mem::replace(&mut record.queued, true),
+            _ => false,
+        };
+        // Not `queue`: a second caller would stop it inlining in
+        // `effect_callback`.
+        if queued {
+            match self.flushing.get() {
+                true => self.pending.borrow_mut().push(Reverse(id)),
+                false => self.queued.borrow_mut().push(id),
+            }
+        }
+    }
     /// Queue effect `id` to run: in a flush's heap if one is running.
     fn queue(&self, id: EffectId) {
         match self.flushing.get() {
@@ -156,6 +493,7 @@ impl Inner {
     /// Run effect `id` if it is queued. Its heap entry may outlive the
     /// queueing (`Refresh::refresh` ran it early), so an effect that isn't
     /// queued is left alone. Returns whether it ran.
+    #[inline(always)]
     fn run(&self, id: EffectId) -> bool {
         let callback = {
             let mut effects = self.effects.borrow_mut();
@@ -167,7 +505,7 @@ impl Inner {
             record.callback.clone()
         };
         #[cfg(feature = "trace")]
-        let traced = crate::trace::enabled().then(std::time::Instant::now);
+        let traced = crate::trace::enabled().then(crate::time::Instant::now);
         {
             let _active = Active::run(&self.active, id);
             (*callback.borrow_mut())();
@@ -240,33 +578,72 @@ impl Runtime {
         };
         callback()
     }
-    /// A signal in this runtime holding `value`.
+    /// A signal in this runtime holding `value`. Traced, it is named by the
+    /// line that made it until a maker names it better (a script's line).
+    #[cfg_attr(feature = "trace", track_caller)]
     pub fn signal<T: 'static>(&self, value: T) -> Signal<T> {
-        Signal {
+        let signal = Signal {
             inner: Rc::new(SignalInner {
                 value: RefCell::new(value),
                 version: Cell::new(0),
                 subscribers: RefCell::default(),
                 runtime: Rc::downgrade(&self.inner),
             }),
+        };
+        #[cfg(feature = "trace")]
+        if crate::trace::enabled() {
+            crate::trace::made(signal.addr(), std::panic::Location::caller());
         }
+        signal
     }
     /// Runs immediately. Keep the returned handle alive to keep the subscription.
+    /// Traced, it is named by the line that made it until a maker names it
+    /// better (`@12 binding`, a script's line).
+    #[cfg_attr(feature = "trace", track_caller)]
     pub fn effect(&self, callback: impl FnMut() + 'static) -> Effect {
-        let id = self.inner.next.get();
-        self.inner
-            .next
-            .set(id.checked_add(1).expect("effect identifiers exhausted"));
-        self.inner.effects.borrow_mut().insert(
-            id,
+        self.effect_marked(false, callback)
+    }
+    /// [`Runtime::effect`], `mount_pure` if it reads no layout.
+    #[cfg_attr(feature = "trace", track_caller)]
+    pub(crate) fn effect_marked(
+        &self,
+        mount_pure: bool,
+        callback: impl FnMut() + 'static,
+    ) -> Effect {
+        self.effect_callback(mount_pure, Rc::new(RefCell::new(callback)))
+    }
+    /// [`Runtime::effect_marked`] with its callback already allocated: a
+    /// large closure moves into its allocation once.
+    /// Room for `effects` more effects made together (a long list's rows'):
+    /// the table grows once rather than doubling as they come.
+    pub(crate) fn reserve_effects(&self, effects: usize) {
+        self.inner.effects.borrow_mut().reserve(effects);
+    }
+    /// A host at rest (`idle::trim`): what its effects' table holds beyond
+    /// the effects there are.
+    pub(crate) fn rest(&self) {
+        self.inner.effects.borrow_mut().rest();
+    }
+    #[cfg_attr(feature = "trace", track_caller)]
+    pub(crate) fn effect_callback(&self, mount_pure: bool, callback: Callback) -> Effect {
+        let born = self.inner.next.get();
+        self.inner.next.set(born + 1);
+        let id = self.inner.effects.borrow_mut().insert(
+            born,
             EffectRecord {
-                callback: Rc::new(RefCell::new(callback)),
+                callback,
                 dependencies: Default::default(),
                 run: 0,
                 queued: true,
                 stopped: false,
+                mount_pure,
+                owns: false,
             },
         );
+        #[cfg(feature = "trace")]
+        if crate::trace::enabled() {
+            crate::trace::made_effect(id, std::panic::Location::caller());
+        }
         self.inner.queue(id);
         let effect = Effect {
             id,
@@ -279,25 +656,30 @@ impl Runtime {
     /// even inside a batch or a flush, where `effect` queues it behind what
     /// is running: a value derived by it is readable at once (a computed
     /// made while a component builds, which `on_mount` then reads).
+    #[cfg_attr(feature = "trace", track_caller)]
     pub fn effect_now(&self, callback: impl FnMut() + 'static) -> Effect {
         if self.inner.batch_depth.get() == 0 && !self.inner.flushing.get() {
             return self.effect(callback);
         }
-        let id = self.inner.next.get();
-        self.inner
-            .next
-            .set(id.checked_add(1).expect("effect identifiers exhausted"));
+        let born = self.inner.next.get();
+        self.inner.next.set(born + 1);
         let callback: Callback = Rc::new(RefCell::new(callback));
-        self.inner.effects.borrow_mut().insert(
-            id,
+        let id = self.inner.effects.borrow_mut().insert(
+            born,
             EffectRecord {
                 callback: callback.clone(),
                 dependencies: Default::default(),
                 run: 1,
                 queued: false,
                 stopped: false,
+                mount_pure: false,
+                owns: false,
             },
         );
+        #[cfg(feature = "trace")]
+        if crate::trace::enabled() {
+            crate::trace::made_effect(id, std::panic::Location::caller());
+        }
         // Made before it runs: a first run that panics drops it, so
         // nothing is left subscribed with no handle to dispose of it.
         let effect = Effect {
@@ -309,6 +691,57 @@ impl Runtime {
             (*callback.borrow_mut())();
         }
         effect
+    }
+    /// The effect running now, if one is: a computed's or an effect's run.
+    /// A host compares it with the one that ran as it began building
+    /// something, to tell which of the two made what it is given.
+    pub fn running(&self) -> Option<Running> {
+        self.inner.active.get().map(Running)
+    }
+    /// Give `resource` to the effect running now: it is dropped before that
+    /// effect runs again and when the effect goes, as a React effect's
+    /// cleanup runs between runs. Given back when no effect is running.
+    pub fn own(&self, resource: Box<dyn Any>) -> Result<(), Box<dyn Any>> {
+        let Some(id) = self.inner.active.get() else {
+            return Err(resource);
+        };
+        match self.inner.effects.borrow_mut().get_mut(&id) {
+            Some(record) if !record.owns => {
+                record.owns = true;
+                record.callback = self.releasing(id, record.callback.clone());
+            }
+            Some(_) => {}
+            None => return Err(resource),
+        }
+        self.inner
+            .owned
+            .borrow_mut()
+            .entry(id)
+            .or_default()
+            .push(resource);
+        Ok(())
+    }
+    /// Effect `id`'s `callback`, dropping what its last run made before it
+    /// runs: wrapped the first time it owns something, so a run (in
+    /// `flush`) of an effect that never does costs what it did.
+    #[cold]
+    #[inline(never)]
+    fn releasing(&self, id: EffectId, callback: Callback) -> Callback {
+        let inner = Rc::downgrade(&self.inner);
+        Rc::new(RefCell::new(move || {
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            // Wrapped while it ran: a refresh then sees this wrapper free,
+            // though the run it wraps isn't over. It runs once that is.
+            let Ok(mut run) = callback.try_borrow_mut() else {
+                inner.run_again(id);
+                return;
+            };
+            inner.release_before_run(id);
+            drop(inner);
+            run();
+        }))
     }
     /// Whether a write now runs no effects before returning: inside a batch,
     /// or a flush, which run them once they end.
@@ -327,6 +760,11 @@ impl Runtime {
     pub(crate) fn before_flush(&self, f: impl FnOnce() + 'static) {
         self.inner.pre_flush.borrow_mut().push(Box::new(f));
     }
+    /// Whether effects are running: some queued ones may still hold what a
+    /// subtree that just mounted looks like.
+    pub(crate) fn flushing(&self) -> bool {
+        self.inner.flushing.get()
+    }
     /// Defers effects until the outermost batch finishes; mutations remain visible.
     pub fn batch<R>(&self, f: impl FnOnce() -> R) -> R {
         self.inner.batch_depth.set(self.inner.batch_depth.get() + 1);
@@ -337,7 +775,7 @@ impl Runtime {
                     .inner
                     .batch_depth
                     .set(self.0.inner.batch_depth.get() - 1);
-                if !std::thread::panicking() {
+                if !unwinding() {
                     self.0.flush();
                 }
             }
@@ -403,6 +841,155 @@ impl Runtime {
         let _guard = Guard(self);
         f()
     }
+    /// Holds the effects writes wake until the returned guard drops, as a
+    /// batch does, with no flush at all when none woke; nothing (`None`)
+    /// inside a batch or a flush, where writes already wait. For a removal,
+    /// whose destructors may write state its own effects read: those are
+    /// gone when the guard drops.
+    #[inline(always)]
+    pub(crate) fn hold_effects(&self) -> Option<HeldEffects> {
+        if self.deferring() {
+            return None;
+        }
+        self.inner.batch_depth.set(self.inner.batch_depth.get() + 1);
+        Some(HeldEffects(self.clone()))
+    }
+    /// The effect whose reads subscribe it now.
+    pub(crate) fn active_effect(&self) -> Option<EffectId> {
+        self.inner.active.get()
+    }
+    /// Run `f` with its reads subscribing effect `id`, as if it were part of
+    /// its last run: a draw a mount deferred from an effect.
+    pub(crate) fn run_as(&self, id: EffectId, f: &dyn Fn()) {
+        let _active = Active::run(&self.inner.active, id);
+        f();
+    }
+    /// [`Runtime::batch`], whose flush, if `watched` says it once `f` has
+    /// returned, tells `watch` of each observer that isn't `mount_pure` as
+    /// it starts (`true`) and ends (`false`, a panic's unwinding included).
+    /// For a mount, which keeps what they read of its geometry.
+    pub(crate) fn batch_watched<R>(
+        &self,
+        f: impl FnOnce() -> R,
+        mut watch: impl FnMut(EffectId, bool),
+        watched: impl Fn() -> bool,
+    ) -> R {
+        self.inner.batch_depth.set(self.inner.batch_depth.get() + 1);
+        struct Guard<'a, F: FnMut(EffectId, bool), P: Fn() -> bool>(&'a Runtime, &'a mut F, P);
+        impl<F: FnMut(EffectId, bool), P: Fn() -> bool> Drop for Guard<'_, F, P> {
+            fn drop(&mut self) {
+                self.0
+                    .inner
+                    .batch_depth
+                    .set(self.0.inner.batch_depth.get() - 1);
+                if !unwinding() {
+                    if (self.2)() {
+                        self.0.flush_watched(&mut self.1);
+                        self.0.finish_deferred();
+                    } else {
+                        self.0.flush();
+                    }
+                }
+            }
+        }
+        let _guard = Guard(self, &mut watch, watched);
+        f()
+    }
+    /// Run observers `ids` again, oldest first, and what they queue, telling
+    /// `watch` as `batch_watched` does. One stopped or gone is left alone.
+    pub(crate) fn rerun_watched(&self, ids: &[EffectId], mut watch: impl FnMut(EffectId, bool)) {
+        self.requeue(ids);
+        self.flush_watched(&mut watch);
+        self.finish_deferred();
+    }
+    /// Queue observers `ids` to run again at the next flush, not now.
+    pub(crate) fn requeue(&self, ids: &[EffectId]) {
+        let mut effects = self.inner.effects.borrow_mut();
+        for id in ids {
+            if let Some(record) = effects.get_mut(id).filter(|record| !record.stopped)
+                && !std::mem::replace(&mut record.queued, true)
+            {
+                self.inner.queued.borrow_mut().push(*id);
+            }
+        }
+    }
+    /// [`Runtime::flush`], with `watch` told of each observer that isn't
+    /// `mount_pure`. Apart, so that `flush` stays as it is.
+    #[inline(never)]
+    fn flush_watched(&self, watch: &mut impl FnMut(EffectId, bool)) {
+        if self.inner.batch_depth.get() != 0 || self.inner.flushing.replace(true) {
+            return;
+        }
+        struct Guard<'a>(&'a Inner);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.active.set(None);
+                self.0.flushing.set(false);
+            }
+        }
+        let _guard = Guard(&self.inner);
+        self.run_before_flush();
+        let _span = (crate::profile::enabled()
+            && !(self.inner.queued.borrow().is_empty() && self.inner.pending.borrow().is_empty()))
+        .then(|| crate::profile::span(crate::profile::Phase::Update));
+        // As `flush`'s: left unrun by a panic, they are queued again.
+        struct Sorted<'a>(&'a Inner, Vec<EffectId>);
+        impl Drop for Sorted<'_> {
+            fn drop(&mut self) {
+                let mut queued = self.0.queued.borrow_mut();
+                match queued.is_empty() {
+                    true => std::mem::swap(&mut *queued, &mut self.1),
+                    false => queued.append(&mut self.1),
+                }
+            }
+        }
+        let mut sorted = Sorted(
+            &self.inner,
+            std::mem::take(&mut *self.inner.queued.borrow_mut()),
+        );
+        newest_first::<false>(&mut sorted.1, &mut self.inner.order.borrow_mut());
+        // Its end told even when it panics.
+        struct Watched<'a, F: FnMut(EffectId, bool)>(&'a mut F, EffectId);
+        impl<F: FnMut(EffectId, bool)> Drop for Watched<'_, F> {
+            fn drop(&mut self) {
+                (self.0)(self.1, false);
+            }
+        }
+        loop {
+            // The oldest waiting, and whether it is `pending`'s: taken off
+            // once `watch` has been told, so that a panic there leaves it
+            // queued.
+            let (id, from_pending) = {
+                let pending = self.inner.pending.borrow();
+                match (sorted.1.last(), pending.peek()) {
+                    (Some(&old), Some(&Reverse(new))) if new < old => (new, true),
+                    (Some(&old), _) => (old, false),
+                    (None, Some(&Reverse(new))) => (new, true),
+                    (None, None) => break,
+                }
+            };
+            let pure = self
+                .inner
+                .effects
+                .borrow()
+                .get(&id)
+                .is_some_and(|record| record.mount_pure);
+            if !pure {
+                watch(id, true);
+            }
+            if from_pending {
+                self.inner.pending.borrow_mut().pop();
+            } else {
+                sorted.1.pop();
+            }
+            if pure {
+                self.inner.run(id);
+                continue;
+            }
+            let _watched = Watched(watch, id);
+            self.inner.run(id);
+        }
+    }
     /// Run queued observers now, even inside a batch, as React's
     /// `flushSync` does: for code about to read what an observer writes (a
     /// field's text synced from a state a handler just set, before it
@@ -418,12 +1005,38 @@ impl Runtime {
         // Effects only: deferred work still waits for the batch.
         self.flush_effects();
     }
+    /// Whether a flush now would find nothing to run: no observer queued, no
+    /// write waiting to queue one, and nothing asked to run before them
+    /// (`before_flush`). `settle` then does nothing.
+    #[doc(hidden)]
+    pub fn nothing_due(&self) -> bool {
+        self.inner.queued.borrow().is_empty()
+            && self.inner.pending.borrow().is_empty()
+            && self.inner.pre_flush.borrow().is_empty()
+    }
     /// Run queued observers, then what was deferred outside a hold.
     /// Reentrant writes join the current flush.
+
     pub fn flush(&self) {
         self.flush_effects();
+        self.finish_deferred();
+    }
+    /// After a flush: what waited for it (`defer`), if anything did.
+    #[inline]
+    fn finish_deferred(&self) {
         if !self.inner.deferred.borrow().is_empty() {
             self.run_deferred();
+        }
+    }
+    /// Publishes a batch held back (`before_flush`) settle ahead of the
+    /// effects a flush is about to run; one may leave another queued.
+    #[inline]
+    fn run_before_flush(&self) {
+        while !self.inner.pre_flush.borrow().is_empty() {
+            let callbacks = std::mem::take(&mut *self.inner.pre_flush.borrow_mut());
+            for callback in callbacks {
+                callback();
+            }
         }
     }
     fn flush_effects(&self) {
@@ -438,17 +1051,7 @@ impl Runtime {
             }
         }
         let _guard = Guard(&self.inner);
-        // Publishes a batch held back (`before_flush`) settle ahead of the
-        // effects about to run; one may leave another queued.
-        loop {
-            let callbacks = std::mem::take(&mut *self.inner.pre_flush.borrow_mut());
-            if callbacks.is_empty() {
-                break;
-            }
-            for callback in callbacks {
-                callback();
-            }
-        }
+        self.run_before_flush();
         // Only a flush with work: most find nothing queued.
         let _span = (crate::profile::enabled()
             && !(self.inner.queued.borrow().is_empty() && self.inner.pending.borrow().is_empty()))
@@ -469,7 +1072,7 @@ impl Runtime {
             &self.inner,
             std::mem::take(&mut *self.inner.queued.borrow_mut()),
         );
-        newest_first(&mut sorted.1, &mut self.inner.order.borrow_mut());
+        newest_first::<true>(&mut sorted.1, &mut self.inner.order.borrow_mut());
         loop {
             let id = {
                 let mut pending = self.inner.pending.borrow_mut();
@@ -507,9 +1110,83 @@ impl Runtime {
         }
         self.inner.stopped.set(self.inner.stopped.get() + stopped);
     }
+    /// The runtime's lines of a memory report: its effects (each closure's
+    /// captures and what it reads), the signals they read (without their
+    /// values, which their holders count), and the values effects own.
+    /// Worked out only as a report asks; none if a run holds the tables.
+    #[cold]
+    pub fn memory(&self, report: &mut crate::memory::Report) {
+        use crate::memory::{map_bytes, vec_bytes};
+        let (Ok(effects), Ok(owned)) = (
+            self.inner.effects.try_borrow(),
+            self.inner.owned.try_borrow(),
+        ) else {
+            return;
+        };
+        let mut bytes = vec_bytes(&effects.slots) + vec_bytes(&effects.free);
+        let mut callbacks = rustc_hash::FxHashSet::default();
+        let mut signals = rustc_hash::FxHashSet::default();
+        let mut signal_bytes = 0;
+        for record in effects
+            .slots
+            .iter()
+            .filter_map(|(_, record)| record.as_ref())
+        {
+            // A callback shared by effects counts once.
+            if callbacks.insert(Rc::as_ptr(&record.callback) as *const () as usize) {
+                bytes += 2 * size_of::<usize>() + size_of_val(&*record.callback);
+            }
+            if record.dependencies.spilled() {
+                bytes += record.dependencies.capacity() * size_of::<Subscription>();
+            }
+            for dependency in &record.dependencies {
+                if signals.insert(dependency.key as usize)
+                    && let Some(source) = dependency.source.upgrade()
+                {
+                    signal_bytes += source.bytes();
+                }
+            }
+        }
+        bytes += self
+            .inner
+            .queued
+            .try_borrow()
+            .map_or(0, |queued| vec_bytes(&queued));
+        if let Ok(order) = self.inner.order.try_borrow() {
+            bytes += vec_bytes(&order.bits) + vec_bytes(&order.slots);
+        }
+        report.add("reactive", "effects", Some(effects.len()), Some(bytes));
+        report.add(
+            "reactive",
+            "signals read",
+            Some(signals.len()),
+            Some(signal_bytes),
+        );
+        let values = owned.values().map(Vec::len).sum();
+        let owned_bytes = map_bytes(&owned)
+            + owned
+                .values()
+                .map(|values| {
+                    vec_bytes(values)
+                        + values
+                            .iter()
+                            .map(|value| size_of_val(&**value))
+                            .sum::<usize>()
+                })
+                .sum::<usize>();
+        report.add("reactive", "owned values", Some(values), Some(owned_bytes));
+    }
     /// How many effects are alive (not stopped).
     pub fn effect_count(&self) -> usize {
         self.inner.effects.borrow().len() - self.inner.stopped.get()
+    }
+    /// What `idle::on_idle` registered.
+    pub(crate) fn idle_trims(&self) -> &RefCell<Vec<std::rc::Weak<dyn Fn()>>> {
+        &self.inner.idle
+    }
+    /// Whether a host's idle trim is asked for (`idle::request`).
+    pub(crate) fn idle_requested(&self) -> &Cell<bool> {
+        &self.inner.idle_requested
     }
     /// The runtime's one value of type `T`, made by `init` the first time
     /// it is asked for, so that independent parts of an application (its
@@ -533,6 +1210,18 @@ impl Runtime {
             .borrow_mut()
             .push((id, value.clone() as Rc<dyn Any>));
         value
+    }
+    /// The runtime's value of type `T`, if something made it
+    /// ([`Runtime::extension`]); none is made.
+    #[doc(hidden)]
+    pub fn existing_extension<T: 'static>(&self) -> Option<Rc<T>> {
+        let id = TypeId::of::<T>();
+        self.inner
+            .extensions
+            .borrow()
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map(|(_, value)| value.clone().downcast().expect("extension type"))
     }
     /// A handle that does not keep the runtime alive.
     pub fn downgrade(&self) -> WeakRuntime {
@@ -609,11 +1298,20 @@ impl Refresh {
 }
 impl Drop for Effect {
     fn drop(&mut self) {
+        // While tracing, its name and pending cause go with it.
+        #[cfg(feature = "trace")]
+        if crate::trace::enabled() {
+            crate::trace::forget(self.id);
+        }
         if let Some(runtime) = self.runtime.upgrade() {
             let record = runtime.effects.borrow_mut().remove(&self.id);
             if let Some(record) = record {
                 if record.stopped {
                     runtime.stopped.set(runtime.stopped.get() - 1);
+                }
+                // What it made goes with it.
+                if record.owns {
+                    runtime.release(self.id);
                 }
                 for dependency in record.dependencies {
                     if let Some(dependency) = dependency.source.upgrade() {
@@ -629,12 +1327,40 @@ struct SignalInner<T> {
     value: RefCell<T>,
     /// Writes that changed the value (`Signal::version`).
     version: Cell<u64>,
-    subscribers: RefCell<IdSet>,
+    subscribers: RefCell<Subscribers>,
     runtime: Weak<Inner>,
+}
+// A traced signal's maker goes with it: its address may be another's next.
+#[cfg(feature = "trace")]
+impl<T> Drop for SignalInner<T> {
+    fn drop(&mut self) {
+        if crate::trace::enabled() {
+            crate::trace::forget_signal((self as *const Self).cast::<()>() as usize);
+        }
+    }
 }
 impl<T> Dependency for SignalInner<T> {
     fn unsubscribe(&self, id: EffectId) {
-        self.subscribers.borrow_mut().remove(&id);
+        self.subscribers.borrow_mut().remove(id);
+    }
+    fn bytes(&self) -> usize {
+        2 * size_of::<usize>()
+            + size_of::<Self>()
+            + self
+                .subscribers
+                .try_borrow()
+                .map_or(0, |subscribers| subscribers.bytes())
+    }
+}
+/// Effects held by [`Runtime::hold_effects`] until it drops.
+pub(crate) struct HeldEffects(Runtime);
+impl Drop for HeldEffects {
+    fn drop(&mut self) {
+        let inner = &self.0.inner;
+        inner.batch_depth.set(inner.batch_depth.get() - 1);
+        if !unwinding() && !(self.0.nothing_due() && inner.deferred.borrow().is_empty()) {
+            self.0.flush();
+        }
     }
 }
 /// A reactive value. Reading it in an effect subscribes the effect, and a write
@@ -705,17 +1431,33 @@ impl<T: 'static> Signal<T> {
                 existing.run = run;
             }
         } else if self.inner.subscribers.borrow_mut().insert(id) {
-            let dependency: Rc<dyn Dependency> = self.inner.clone();
-            record.dependencies.push(Subscription {
-                source: Rc::downgrade(&dependency),
-                key,
-                run,
-            });
+            // Downgraded as it is, unsized as a weak: no strong count to
+            // raise and drop again.
+            let source: Weak<SignalInner<T>> = Rc::downgrade(&self.inner);
+            record.dependencies.push(Subscription { source, key, run });
         }
     }
     /// Whether any effect reads it: for a host dropping data nothing shows.
     pub fn is_observed(&self) -> bool {
         !self.inner.subscribers.borrow().is_empty()
+    }
+    /// The handle as one pointer, for a caller in another language
+    /// (zgx-c): it keeps the signal until [`Signal::from_raw`] takes it back.
+    #[doc(hidden)]
+    pub fn into_raw(self) -> *const () {
+        Rc::into_raw(self.inner).cast()
+    }
+    /// The handle [`Signal::into_raw`] gave, taken back.
+    ///
+    /// # Safety
+    /// `raw` came from `into_raw` of a `Signal<T>` of this `T`, and is taken
+    /// back once.
+    #[doc(hidden)]
+    pub unsafe fn from_raw(raw: *const ()) -> Self {
+        // SAFETY: the caller's: an `Rc` this type gave up, once.
+        Self {
+            inner: unsafe { Rc::from_raw(raw.cast()) },
+        }
     }
     /// Whether both handles are the same signal.
     pub fn same(&self, other: &Self) -> bool {
@@ -730,6 +1472,7 @@ impl<T: 'static> Signal<T> {
         WeakSignal(Rc::downgrade(&self.inner))
     }
     /// Call `f` with the value, subscribing the running effect.
+    #[inline(always)]
     pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
         self.track();
         f(&self.inner.value.borrow())
@@ -750,33 +1493,23 @@ impl<T: 'static> Signal<T> {
     {
         self.with(Clone::clone)
     }
+    /// Queue its subscribers, then flush. Inline in each `set`: no
+    /// subscriber asks nothing, and one is queued in place; more go to one
+    /// loop every signal's type shares (`queue_subscribers`).
     fn notify(&self) {
         if let Some(inner) = self.inner.runtime.upgrade() {
             {
-                let mut effects = inner.effects.borrow_mut();
-                let flushing = inner.flushing.get();
-                let (mut queued, mut pending) =
-                    (inner.queued.borrow_mut(), inner.pending.borrow_mut());
+                let subscribers = self.inner.subscribers.borrow();
                 #[cfg(feature = "trace")]
-                let mut caused: Option<Vec<EffectId>> = crate::trace::enabled().then(Vec::new);
-                for id in self.inner.subscribers.borrow().iter() {
-                    if let Some(record) = effects.get_mut(id)
-                        && !record.stopped
-                        && !std::mem::replace(&mut record.queued, true)
-                    {
-                        #[cfg(feature = "trace")]
-                        if let Some(caused) = &mut caused {
-                            caused.push(*id);
-                        }
-                        match flushing {
-                            true => pending.push(Reverse(*id)),
-                            false => queued.push(*id),
-                        }
-                    }
-                }
-                #[cfg(feature = "trace")]
-                if let Some(caused) = caused {
-                    crate::trace::wrote(self.addr(), &caused);
+                let traced = crate::trace::enabled();
+                #[cfg(not(feature = "trace"))]
+                let traced = false;
+                if traced {
+                    queue_subscribers(&inner, &subscribers, self.addr());
+                } else if let Some(id) = subscribers.single() {
+                    queue_one(&inner, id);
+                } else if !subscribers.is_empty() {
+                    queue_subscribers(&inner, &subscribers, self.addr());
                 }
             }
             Runtime { inner }.flush();
@@ -825,10 +1558,14 @@ impl<T: 'static> Signal<T> {
 }
 
 /// Lexically scoped, typed service storage for a future compiler's `provide` nodes.
+///
+/// A copy shares this scope's values until either provides one (they're
+/// copied then), so a copy costs two counts, and a scope that provides
+/// nothing holds no map.
 #[derive(Clone, Default)]
 pub struct ServiceScope {
     parent: Option<Rc<ServiceScope>>,
-    values: HashMap<TypeId, Rc<dyn Any>>,
+    values: Option<Rc<HashMap<TypeId, Rc<dyn Any>>>>,
 }
 impl ServiceScope {
     /// An empty scope with no parent.
@@ -840,30 +1577,104 @@ impl ServiceScope {
     pub fn child(&self) -> Self {
         Self {
             parent: Some(Rc::new(self.clone())),
-            values: HashMap::new(),
+            values: None,
         }
     }
     /// Store `value` as this scope's `T`, replacing any; returns it shared.
     pub fn provide<T: 'static>(&mut self, value: T) -> Rc<T> {
         let value = Rc::new(value);
-        self.values.insert(TypeId::of::<T>(), value.clone());
+        Rc::make_mut(self.values.get_or_insert_with(Default::default))
+            .insert(TypeId::of::<T>(), value.clone());
         value
     }
     /// The nearest `T`: this scope's, else its parent's, and so on up.
     pub fn get<T: 'static>(&self) -> Option<Rc<T>> {
         self.values
-            .get(&TypeId::of::<T>())
+            .as_ref()
+            .and_then(|values| values.get(&TypeId::of::<T>()))
             .cloned()
             .and_then(|value| value.downcast().ok())
             .or_else(|| self.parent.as_ref().and_then(|parent| parent.get()))
     }
 }
 
+/// Whether a panic is unwinding through this frame, so a guard's clean-up
+/// (a flush, a gesture's end) would act on half-made state: where panics
+/// unwind, `std::thread::panicking` itself.
+#[cfg(panic = "unwind")]
+pub(crate) use std::thread::panicking as unwinding;
+/// Where panics abort (wasm32), nothing unwinds, so no guard is ever
+/// dropped by one; `std::thread::panicking` stays true after a panic a host
+/// caught (a trap the page's JS carried on past), and trusting it would
+/// leave every later effect unrun.
+#[cfg(not(panic = "unwind"))]
+#[inline(always)]
+pub(crate) fn unwinding() -> bool {
+    false
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A copy of a scope shares its values until one provides, and then
+    /// neither sees what the other provided after the copy, either way; a
+    /// child sees its parent's as they were, under what it provides itself.
+    #[test]
+    fn a_copied_scope_never_sees_what_the_other_provides_after() {
+        let mut scope = ServiceScope::new();
+        assert!(scope.get::<u32>().is_none());
+        scope.provide(1_u32);
+        let mut copy = scope.clone();
+        assert!(Rc::ptr_eq(
+            scope.values.as_ref().unwrap(),
+            copy.values.as_ref().unwrap()
+        ));
+        assert_eq!(copy.get::<u32>().as_deref(), Some(&1));
+        // The copy provides: the original doesn't see it.
+        copy.provide(2_u32);
+        copy.provide("copy");
+        assert_eq!(copy.get::<u32>().as_deref(), Some(&2));
+        assert_eq!(scope.get::<u32>().as_deref(), Some(&1));
+        assert!(scope.get::<&str>().is_none());
+        // The original provides: the copy doesn't see it.
+        scope.provide(3_u64);
+        scope.provide(4_u32);
+        assert!(copy.get::<u64>().is_none());
+        assert_eq!(copy.get::<u32>().as_deref(), Some(&2));
+        assert_eq!(scope.get::<u32>().as_deref(), Some(&4));
+        // A child sees its parent's, under its own.
+        let mut child = scope.child();
+        assert_eq!(child.get::<u64>().as_deref(), Some(&3));
+        child.provide(5_u64);
+        assert_eq!(child.get::<u64>().as_deref(), Some(&5));
+        assert_eq!(scope.get::<u64>().as_deref(), Some(&3));
+        assert!(
+            ServiceScope::new().values.is_none(),
+            "an empty scope holds no map"
+        );
+    }
     /// Queued ids come out newest first, as a sort leaves them, whether
     /// they are close together (a bitmap orders them) or far apart.
+    /// `settle` skips its clocks on this: true only when it would run nothing.
+    #[test]
+    fn nothing_is_due_only_when_a_flush_would_run_nothing() {
+        let runtime = Runtime::new();
+        let value = runtime.signal(0);
+        let seen = Rc::new(Cell::new(0));
+        let (read, wrote) = (value.clone(), seen.clone());
+        let _effect = runtime.effect(move || wrote.set(read.get()));
+        runtime.flush();
+        assert!(runtime.nothing_due());
+        runtime.batch(|| {
+            value.set(1);
+            assert!(!runtime.nothing_due(), "a write waits in the batch");
+            assert_eq!(seen.get(), 0);
+            runtime.settle();
+            assert_eq!(seen.get(), 1, "settling runs it");
+            assert!(runtime.nothing_due());
+        });
+        assert!(runtime.nothing_due());
+    }
+
     #[test]
     fn queued_effects_are_ordered_newest_first() {
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
@@ -873,26 +1684,28 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let mut bits = Vec::new();
+        let mut order = Order::default();
         for (count, spread) in [(0, 1), (1, 1), (31, 40), (32, 32), (900, 1000), (900, 5000)]
             .into_iter()
-            .chain([(64, 64 * 33), (500, 1 << 40)])
+            .chain([(64, 64 * 33), (500, 1 << 38)])
         {
             let base = next() % 1_000_000;
             let mut ids: Vec<EffectId> = Vec::new();
             while ids.len() < count {
-                let id = base + next() % spread;
-                if !ids.contains(&id) {
+                // Born close together or far apart, in any slot.
+                let born = base + next() % spread;
+                let id = born << SLOT_BITS | next() & SLOT_MASK;
+                if !ids.iter().any(|&other| other >> SLOT_BITS == born) {
                     ids.push(id);
                 }
             }
             let mut sorted = ids.clone();
             sorted.sort_unstable_by(|a, b| b.cmp(a));
-            newest_first(&mut ids, &mut bits);
+            newest_first::<true>(&mut ids, &mut order);
             assert_eq!(ids, sorted, "{count} ids over {spread}");
             // Queued as they were made: oldest first.
             ids.reverse();
-            newest_first(&mut ids, &mut bits);
+            newest_first::<false>(&mut ids, &mut order);
             assert_eq!(ids, sorted, "{count} ascending ids over {spread}");
         }
     }
@@ -1012,6 +1825,94 @@ mod tests {
         before.set(1);
         after.set(1);
         assert_eq!(runs.get(), 3);
+    }
+
+    /// Logs its name when it goes, as a script's cleanup runs.
+    struct Made(
+        &'static str,
+        Rc<RefCell<Vec<&'static str>>>,
+        Option<Signal<i32>>,
+    );
+    impl Drop for Made {
+        fn drop(&mut self) {
+            if let Some(read) = &self.2 {
+                read.get();
+            }
+            self.1.borrow_mut().push(self.0);
+        }
+    }
+
+    /// What an effect's run owns goes before its next run, and with it; a
+    /// cleanup's reads aren't the effect's, and outside a run nothing owns.
+    #[test]
+    fn what_a_run_owns_goes_before_the_next_run_and_with_the_effect() {
+        let runtime = Runtime::new();
+        let input = runtime.signal(0);
+        let other = runtime.signal(0);
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let runs = Rc::new(Cell::new(0));
+        let effect = runtime.effect({
+            let (runtime, input, other) = (runtime.clone(), input.clone(), other.clone());
+            let (log, runs) = (log.clone(), runs.clone());
+            move || {
+                let n = input.get();
+                runs.set(runs.get() + 1);
+                let name = ["zero", "one", "two"][n as usize];
+                let owned = Made(name, log.clone(), Some(other.clone()));
+                assert!(runtime.own(Box::new(owned)).is_ok());
+            }
+        });
+        assert!(log.borrow().is_empty());
+        input.set(1);
+        assert_eq!(*log.borrow(), ["zero"]);
+        // The cleanup read `other`: not the effect's dependency.
+        other.set(1);
+        assert_eq!(runs.get(), 2);
+        input.set(2);
+        assert_eq!(*log.borrow(), ["zero", "one"]);
+        drop(effect);
+        assert_eq!(*log.borrow(), ["zero", "one", "two"]);
+        let given = runtime.own(Box::new(Made("loose", log.clone(), None)));
+        assert!(given.is_err(), "no effect running: given back");
+        drop(given);
+        assert_eq!(log.borrow().last(), Some(&"loose"));
+    }
+
+    /// A refresh during the run that first owns something (its callback
+    /// wrapped while it runs) doesn't run it inside itself: it runs after.
+    #[test]
+    fn a_refresh_during_the_first_owning_run_waits_for_it() {
+        let runtime = Runtime::new();
+        let input = runtime.signal(0);
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let runs = Rc::new(Cell::new(0));
+        let refresh: Rc<RefCell<Option<Refresh>>> = Rc::default();
+        let effect = runtime.effect({
+            let (runtime, input) = (runtime.clone(), input.clone());
+            let (log, runs, refresh) = (log.clone(), runs.clone(), refresh.clone());
+            move || {
+                let n = input.get();
+                runs.set(runs.get() + 1);
+                if n == 0 {
+                    return;
+                }
+                let _ = runtime.own(Box::new(Made("run", log.clone(), None)));
+                if n == 1 {
+                    // Asked to run again while it runs, then refreshed.
+                    input.set(2);
+                    if let Some(refresh) = &*refresh.borrow() {
+                        assert!(refresh.refresh(), "queued: it runs, once this run is over");
+                    }
+                    assert_eq!(runs.get(), 2, "not inside this run");
+                }
+            }
+        });
+        *refresh.borrow_mut() = Some(effect.refresher());
+        input.set(1);
+        assert_eq!(runs.get(), 3, "the second write's run came after the first");
+        assert_eq!(*log.borrow(), ["run"], "the first owning run's went first");
+        drop(effect);
+        assert_eq!(*log.borrow(), ["run", "run"]);
     }
 
     #[test]
@@ -1167,6 +2068,83 @@ mod tests {
     }
 
     #[test]
+    fn two_subscribers_stay_inline_and_a_third_takes_a_set() {
+        assert!(size_of::<Subscribers>() <= size_of::<IdSet>());
+        let runtime = Runtime::new();
+        let value = runtime.signal(0);
+        let runs = Rc::new(Cell::new(0));
+        let reader = || {
+            let (value, runs) = (value.clone(), runs.clone());
+            runtime.effect(move || {
+                value.get();
+                runs.set(runs.get() + 1);
+            })
+        };
+        let inline = |value: &Signal<i32>| {
+            matches!(*value.inner.subscribers.borrow(), Subscribers::Inline(_))
+        };
+        let (first, second) = (reader(), reader());
+        assert!(inline(&value));
+        assert_eq!(value.inner.subscribers.borrow().bytes(), 0);
+        value.set(1);
+        assert_eq!(runs.get(), 4);
+        // One goes, and the next takes its place: still inline.
+        drop(first);
+        value.set(2);
+        assert_eq!(runs.get(), 5);
+        let third = reader();
+        assert!(inline(&value));
+        let fourth = reader();
+        assert!(!inline(&value));
+        assert!(value.inner.subscribers.borrow().bytes() > 0);
+        value.set(3);
+        assert_eq!(runs.get(), 10);
+        drop((second, third, fourth));
+        assert!(!value.is_observed());
+        value.set(4);
+        assert_eq!(runs.get(), 10);
+    }
+
+    #[test]
+    fn an_inline_subscriber_reading_twice_is_one_subscriber() {
+        let mut subscribers = Subscribers::default();
+        assert!(subscribers.is_empty());
+        assert_eq!(subscribers.single(), None);
+        assert!(subscribers.insert(7));
+        assert_eq!(subscribers.single(), Some(7));
+        assert!(!subscribers.insert(7));
+        assert!(subscribers.insert(9));
+        assert_eq!(subscribers.single(), None, "two");
+        assert!(!subscribers.insert(9));
+        subscribers.remove(7);
+        assert_eq!(
+            subscribers.single(),
+            Some(9),
+            "the one left, in the second slot"
+        );
+        assert!(subscribers.insert(7));
+        assert!(subscribers.insert(11));
+        assert_eq!(subscribers.single(), None, "a set");
+        assert!(!subscribers.insert(7));
+        let mut ids = Vec::new();
+        subscribers.for_each(|id| ids.push(id));
+        ids.sort_unstable();
+        assert_eq!(ids, [7, 9, 11]);
+        subscribers.remove(9);
+        subscribers.remove(9);
+        let mut ids = Vec::new();
+        subscribers.for_each(|id| ids.push(id));
+        ids.sort_unstable();
+        assert_eq!(ids, [7, 11]);
+        let mut subscribers = Subscribers::default();
+        subscribers.insert(3);
+        subscribers.remove(5);
+        subscribers.remove(3);
+        assert!(subscribers.is_empty());
+        subscribers.for_each(|id| panic!("{id} left"));
+    }
+
+    #[test]
     fn effects_run_oldest_first_whether_queued_before_or_during_a_flush() {
         let runtime = Runtime::new();
         let order = Rc::new(RefCell::new(Vec::new()));
@@ -1289,5 +2267,67 @@ mod tests {
         assert!(result.is_err());
         value.set(2);
         assert_eq!(observed.get(), 2);
+    }
+}
+
+#[cfg(test)]
+mod watched_tests {
+    use super::*;
+    #[test]
+    fn a_watched_flush_tells_of_each_observer_as_it_starts_and_ends() {
+        let runtime = Runtime::new();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let value = runtime.signal(0);
+        let read = value.clone();
+        let out = log.clone();
+        let watched = runtime.effect(move || {
+            read.get();
+            out.borrow_mut().push("ran");
+        });
+        let read = value.clone();
+        let out = log.clone();
+        let pure = runtime.effect_marked(true, move || {
+            read.get();
+            out.borrow_mut().push("pure");
+        });
+        log.borrow_mut().clear();
+        let id = watched.number();
+        runtime.batch_watched(
+            || value.set(1),
+            |effect, starts| {
+                assert_eq!(effect, id);
+                log.borrow_mut()
+                    .push(if starts { "starts" } else { "ends" });
+            },
+            || true,
+        );
+        assert_eq!(*log.borrow(), ["starts", "ran", "ends", "pure"]);
+        log.borrow_mut().clear();
+        runtime.rerun_watched(&[id], |_, starts| {
+            log.borrow_mut()
+                .push(if starts { "starts" } else { "ends" });
+        });
+        assert_eq!(*log.borrow(), ["starts", "ran", "ends"]);
+        drop((watched, pure));
+    }
+    #[test]
+    fn a_panicking_watch_keeps_the_selected_observer_queued() {
+        let runtime = Runtime::new();
+        let runs = Rc::new(Cell::new(0));
+        let value = runtime.signal(0);
+        let read = value.clone();
+        let count = runs.clone();
+        let _effect = runtime.effect(move || {
+            read.get();
+            count.set(count.get() + 1);
+        });
+        assert_eq!(runs.get(), 1);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.batch_watched(|| value.set(1), |_, _| panic!("watch probe"), || true);
+        }));
+        assert!(failed.is_err());
+        assert_eq!(runs.get(), 1);
+        runtime.flush();
+        assert_eq!(runs.get(), 2);
     }
 }

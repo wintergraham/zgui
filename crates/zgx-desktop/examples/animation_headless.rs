@@ -118,6 +118,9 @@ fn main() {
         let updated = Instant::now();
         ui.prepare_frame();
         let report = ui.scene.borrow_mut().flush();
+        if zgx_fingerprint::on() {
+            zgx_fingerprint::frame(&ui.scene.borrow(), &report);
+        }
         let laid = Instant::now();
         if let Some(gpu) = &mut gpu {
             gpu.render(&ui.scene.borrow(), &report.damage).unwrap();
@@ -142,7 +145,7 @@ fn main() {
     if let Some(gpu) = &gpu {
         gpu.readback().unwrap();
     }
-    let measured = (frames - warmup).max(1) as f64;
+    let measured = frames.saturating_sub(warmup).max(1) as f64;
     let cpu = (cpu_end - cpu_start).as_secs_f64() * 1e6 / measured;
     let us = |d: Duration| d.as_secs_f64() * 1e6 / measured;
     println!(

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Exercise a native Wayland client across live Sway output scale 1 -> 2 -> 1."""
-from sway_host import wait_for_openbox
+from sway_host import openbox_command, wait_for_openbox, sway_config
 import argparse
+import font_pitch
 import json
 import math
 import os
@@ -26,7 +27,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="zgx-live-dpi-") as runtime:
         os.chmod(runtime, 0o700)
         config = pathlib.Path(runtime, "sway.conf")
-        config.write_text('xwayland disable\nseat seat0 fallback true\noutput * mode 1200x800\ndefault_border none\nfor_window [title="zgx live DPI probe"] fullscreen enable\n')
+        sway_config(config, 'xwayland disable\nseat seat0 fallback true\noutput * mode 1200x800\ndefault_border none\nfor_window [title="zgx live DPI probe"] fullscreen enable\n')
         (args.output / "sway.conf").write_text(config.read_text())
         env = dict(os.environ, XDG_RUNTIME_DIR=runtime, WLR_BACKENDS="x11", WLR_X11_OUTPUTS="1", WLR_RENDERER="pixman")
         for name in ("DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK", "I3SOCK"):
@@ -34,11 +35,11 @@ def main():
         try:
             with (args.output / "xvfb.log").open("w") as log:
                 xvfb = subprocess.Popen(["Xvfb", "-r", "-noreset", "-displayfd", "1", "-screen", "0", "1400x1000x24", "-ac"], stdout=subprocess.PIPE, stderr=log, text=True)
-                if not select.select([xvfb.stdout], [], [], 8)[0]:
+                if not select.select([xvfb.stdout], [], [], 30)[0]:
                     raise RuntimeError("owned Xvfb startup timed out")
                 env["DISPLAY"] = ":" + xvfb.stdout.readline().strip()
             with (args.output / "openbox.log").open("w") as log:
-                wm = subprocess.Popen(["openbox"], env=env, stdout=log, stderr=log)
+                wm = subprocess.Popen(openbox_command(args.output), env=env, stdout=log, stderr=log)
             wait_for_openbox(env, args.output, wm)
             with (args.output / "sway.log").open("w") as log:
                 compositor = subprocess.Popen(["sway", "--unsupported-gpu", "--config", str(config)], env=env, stdout=log, stderr=log)
@@ -91,20 +92,53 @@ def main():
                     time.sleep(.4)
                     state = ipc("-t", "get_outputs")[0]
                     assert state["scale"] == scale
+                    heard = (args.output / "protocol.log").stat().st_size
                     click(29, 70)
                     xdo("type", "--clearmodifiers", character)
-                    time.sleep(.15)
-                    subprocess.run(["grim", "-o", output_name, str((args.output / f"dpi-{stage}.png").resolve())], env=env, check=True)
-                    picture = Image.open(args.output / f"dpi-{stage}.png").convert("RGB")
                     # Sway's logical output is whole points: 533 at 1.5 makes 799.
                     height = int(math.floor(800 / scale) * scale)
-                    assert picture.size == (1200, height), picture.size
-                    # Solid editor fill below glyphs and above rounded corners:
-                    # one logical border pixel surrounds a 398-pixel interior.
-                    fill = [x for x in range(picture.width)
-                            if picture.getpixel((x, round(90 * scale))) == (32, 48, 80)]
                     # An edge between pixels blends the one it crosses.
-                    first, last = 21 * scale, 419 * scale - 1
+                    first, last = 22 * scale, 418 * scale - 1
+                    # A shot shows what the client last committed. On a
+                    # loaded runner a fixed wait shot the frame before the
+                    # click and key, and the editor's focus, kept from the
+                    # stage before, can't tell the two apart: so wait for
+                    # the client's own log (WAYLAND_DEBUG) to show a commit
+                    # after the key's release. Once (CI, lavapipe) a shot
+                    # held zgx's frame copied 1024 pixels a row into the
+                    # 1200-pixel buffers lavapipe's software swap chain
+                    # declared (docs/validation.md): shoot again for a few
+                    # seconds while the editor's fill is missing, keeping the
+                    # first shot as dpi-N-early.png. One still scrambled at
+                    # the end fails.
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        with (args.output / "protocol.log").open() as log:
+                            log.seek(heard)
+                            since = log.read()
+                        releases = [m.end() for m in re.finditer(r"wl_keyboard#\d+\.key\(\d+, \d+, \d+, 0\)", since)]
+                        if releases and re.search(r"wl_surface#\d+\.commit\(\)", since[releases[-1]:]):
+                            break
+                        time.sleep(.05)
+                    shot = args.output / f"dpi-{stage}.png"
+                    deadline = time.monotonic() + 5
+                    while True:
+                        time.sleep(.05)
+                        subprocess.run(["grim", "-o", output_name, str(shot.resolve())], env=env, check=True)
+                        picture = Image.open(shot).convert("RGB")
+                        # Solid editor fill below glyphs and above rounded
+                        # corners: the focused editor's ring, GNOME's outline
+                        # 2 logical pixels wide inset over its border,
+                        # surrounds a 396-pixel interior.
+                        fill = [x for x in range(picture.width)
+                                if picture.getpixel((x, round(90 * scale))) == (32, 48, 80)]
+                        if fill or time.monotonic() > deadline:
+                            break
+                        early = shot.with_name(f"dpi-{stage}-early.png")
+                        if not early.exists():
+                            shot.replace(early)
+                    assert picture.size == (1200, height), picture.size
+                    assert fill, (stage, "no editor fill on its row")
                     assert fill == list(range(fill[0], fill[-1] + 1)), (stage, "gaps", fill[:3], fill[-3:])
                     assert math.floor(first) <= fill[0] <= math.ceil(first) and math.floor(last) <= fill[-1] <= math.ceil(last), (stage, fill[:3], fill[-3:])
                     click(60, 125)
@@ -119,16 +153,30 @@ def main():
             output = (args.output / "probe.log").read_text()
             reports = [line for line in output.splitlines() if line.startswith("DPI ")]
             assert len(reports) == 4, output
-            for report, expected_viewport, model in zip(reports, ["(1200.0, 800.0)", "(600.0, 400.0)", "(800.0, 533.33", "(1200.0, 800.0)"], ["A0123456789", "BA0123456789", "DBA0123456789", "CDBA0123456789"]):
+            for report, expected_viewport, scale, model in zip(reports, ["(1200.0, 800.0)", "(600.0, 400.0)", "(800.0, 533.33", "(1200.0, 800.0)"], [1, 2, 1.5, 1], ["A0123456789", "BA0123456789", "DBA0123456789", "CDBA0123456789"]):
                 assert "viewport=" + expected_viewport in report, report
                 assert 'model="' + model + '"' in report and "selection=1 " in report, report
                 assert "editor=Rect { x: 20.0, y: 54.0, width: 400.0, height: 44.0 }" in report, report
-                # The single line is centred in the 44-pixel box: (44 - 23) / 2 below its top.
-                assert re.search(r"caret=Rect \{ x: [\d.]+, y: 64\.5, width: 1\.0, height: 23\.0 \}", report), report
+                # The single line, the own pitch at 16 px of the face zgx
+                # draws monospace in (`font_pitch.py`), its metrics rounded
+                # in device pixels at the window's scale (28 at 1.5x of
+                # DejaVu Sans Mono's 19 at 1x), is centred in the 44-pixel
+                # box. (Reported once the Report button took the focus: the
+                # field's caret is hidden, where layout puts it. A shown
+                # one's top lands on device pixels, as Chrome's:
+                # `caret_place.rs`.)
+                line = font_pitch.pitch(font_pitch.zgx_monospace(), 16, scale)
+                caret = re.search(r"caret=Rect \{ x: [\d.]+, y: ([\d.]+), width: 1\.0, height: ([\d.]+) \}", report)
+                assert caret and all(math.isclose(float(got), want, abs_tol=1e-3) for got, want in zip(caret.groups(), (54 + (44 - line) / 2, line))), (line, report)
             # One 16px monospace advance (0.55-0.65 em, whichever system face
-            # answers) past the 28px text origin, unmoved by scale changes.
-            carets = {float(re.search(r"caret=Rect \{ x: ([\d.]+)", report)[1]) for report in reports}
-            assert len(carets) == 1 and 28 + 8.8 <= min(carets) <= 28 + 10.4, reports
+            # answers) past the 28px text origin: one place at every scale,
+            # each report that place rounded onto its scale's device pixels,
+            # so some place lies within half a device pixel of every one.
+            carets = [(float(re.search(r"caret=Rect \{ x: ([\d.]+)", report)[1]),
+                       1200 / float(re.search(r"viewport=\(([\d.]+)", report)[1])) for report in reports]
+            low = max(x - .5 / scale for x, scale in carets) - 1e-3
+            high = min(x + .5 / scale for x, scale in carets) + 1e-3
+            assert low < high and low <= 28 + 10.4 and 28 + 8.8 <= high, reports
             protocol = (args.output / "protocol.log").read_text()
             scales = re.findall(r"preferred_scale\((\d+)\)", protocol)
             assert scales == ["120", "240", "180", "120"], scales

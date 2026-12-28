@@ -100,6 +100,9 @@ fn main() {
         let at_update = ALLOCATIONS.load(Relaxed);
         ui.prepare_frame();
         let report = ui.scene.borrow_mut().flush();
+        if zgx_fingerprint::on() {
+            zgx_fingerprint::frame(&ui.scene.borrow(), &report);
+        }
         let laid = Instant::now();
         let at_layout = ALLOCATIONS.load(Relaxed);
         let stats = gpu.render(&ui.scene.borrow(), &report.damage).unwrap();
@@ -124,7 +127,7 @@ fn main() {
     }
     // The run ends with its submitted frames done.
     gpu.readback().unwrap();
-    let measured = (ticks - 60).max(1) as f64;
+    let measured = ticks.saturating_sub(60).max(1) as f64;
     let ms = |d: Duration| d.as_secs_f64() * 1e3 / measured;
     let mb = |bytes: usize| bytes as f64 / 1048576.;
     let caches = gpu.debug_cache_stats();
@@ -189,6 +192,9 @@ fn without_rendering(mut ui: Ui, mut work: Heavy, ticks: usize) {
         }
         ui.prepare_frame();
         let report = ui.scene.borrow_mut().flush();
+        if zgx_fingerprint::on() {
+            zgx_fingerprint::frame(&ui.scene.borrow(), &report);
+        }
         rects += report.damage.len();
         nodes += report.layout_nodes;
         zgx::profile::frame();

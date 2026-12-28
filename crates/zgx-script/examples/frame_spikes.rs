@@ -65,13 +65,13 @@ fn main() {
     let only = std::env::var("ONLY").ok();
     let wanted = |name: &str| only.as_deref().is_none_or(|only| only == name);
     let limits = Limits {
-        load: Duration::from_secs(5),
+        load: Some(Duration::from_secs(5)),
         // `MEM_MB` caps a VM's heap so the memory watch's collection runs
         // in the measured frames: its in-frame cost shows in the tail.
         memory: std::env::var("MEM_MB")
             .ok()
             .and_then(|mb| mb.parse().ok())
-            .map_or(1 << 30, |mb: usize| mb << 20),
+            .map(|mb: usize| mb << 20),
         ..Limits::default()
     };
     if wanted("dashboard") {

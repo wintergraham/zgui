@@ -18,21 +18,33 @@ mod composition_layer_effects;
 mod composition_local_transform;
 #[path = "../composition_transform_normalization.rs"]
 mod composition_transform_normalization;
+#[path = "../damage_grid_limits.rs"]
+mod damage_grid_limits;
 #[path = "../decorations.rs"]
 mod decorations;
+#[path = "../gpu_views.rs"]
+mod gpu_views;
+#[path = "../group_opacity.rs"]
+mod group_opacity;
 #[path = "../hidden_blur_damage.rs"]
 mod hidden_blur_damage;
 #[path = "../image_cache.rs"]
 mod image_cache;
+#[path = "../image_on_demand.rs"]
+mod image_on_demand;
 #[path = "../image_updates.rs"]
 mod image_updates;
 #[path = "../moving_layers.rs"]
 mod moving_layers;
 #[path = "../progressive_blur.rs"]
 mod progressive_blur;
+#[path = "../reactive_outline_width.rs"]
+mod reactive_outline_width;
 #[path = "../repaints.rs"]
 mod repaints;
 #[path = "../rounded_clip.rs"]
 mod rounded_clip;
+#[path = "../scroll_jump_damage.rs"]
+mod scroll_jump_damage;
 #[path = "../svg.rs"]
 mod svg;

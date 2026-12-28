@@ -170,10 +170,59 @@ pub struct FontFeatures {
 }
 
 impl FontFeatures {
+    /// zgx: the tag that asks for hyphenation: words may break at their
+    /// hyphenation points, a hyphen drawn where they do (CSS's `hyphens:
+    /// auto`), from `FontSystem::set_hyphenator`'s. No font can have it:
+    /// OpenType's registered tags are lowercase letters and digits, its
+    /// vendors' private ones uppercase letters, neither with an underscore.
+    pub const HYPHENS: FeatureTag = FeatureTag::new(b"_hyp");
+
+    /// zgx: the language a line's Han characters are in, by its own kana
+    /// (1, Japanese) or hangul (2, Korean), or by an app's language (3,
+    /// `FontSystem::set_language`): `ShapeLine::build` sets it on
+    /// such a line's copy of its attributes, so its Han characters take that
+    /// language's fallback fonts and the run cache keeps its runs apart. A
+    /// text's own language (HTML's `lang`) sets it on its attributes, which
+    /// the line's kana then leave as they are: 1 or 2 for Japanese or
+    /// Korean, 4 simplified Chinese, 5 traditional (Taiwan's), 6 Hong
+    /// Kong's, 3 another language (the app's fonts, no hint). No font can
+    /// have it, as `HYPHENS`.
+    pub const HAN: FeatureTag = FeatureTag::new(b"_han");
+
+    /// zgx: `HAN` taken from a line's kana or hangul or the app's language
+    /// (`ShapeLine::build`'s hint), not said by the text itself: only a
+    /// text's own `lang` picks its script's standard font
+    /// (`said_language`). As `HAN`, no font has it.
+    pub const HAN_HINTED: FeatureTag = FeatureTag::new(b"_hhn");
+
     pub const fn new() -> Self {
         Self {
             features: Vec::new(),
         }
+    }
+
+    /// zgx: the language these say their Han characters are in (`HAN`): 0
+    /// none, 1 Japanese, 2 Korean, 3 the app's, 4 to 6 simplified,
+    /// traditional and Hong Kong Chinese.
+    pub fn han(&self) -> u32 {
+        (self.features.iter())
+            .find(|feature| feature.tag == Self::HAN)
+            .map_or(0, |feature| feature.value)
+    }
+
+    /// zgx: the language these say their text is in, as `HAN` gives it,
+    /// where the text says it (`lang`) rather than a hint (`HAN_HINTED`):
+    /// 0 for none.
+    pub fn said_language(&self) -> u32 {
+        match (self.features.iter()).any(|feature| feature.tag == Self::HAN_HINTED) {
+            true => 0,
+            false => self.han(),
+        }
+    }
+
+    /// zgx: whether these ask for hyphenation (`HYPHENS`).
+    pub fn hyphens(&self) -> bool {
+        (self.features.iter()).any(|feature| feature.tag == Self::HYPHENS && feature.value != 0)
     }
 
     pub fn set(&mut self, tag: FeatureTag, value: u32) -> &mut Self {
@@ -193,16 +242,151 @@ impl FontFeatures {
 }
 
 /// A wrapper for letter spacing to get around that f32 doesn't implement Eq and Hash
+///
+/// zgx: or a grid of cells (`LetterSpacing::grid`, `Attrs::cell_grid`), kept in
+/// `padding_opt` as a NaN's payload, which no padding is: an attribute no
+/// bigger for it, and read only where a run has padding.
 #[derive(Clone, Copy, Debug)]
 pub struct LetterSpacing(pub f32);
 
+/// zgx: a grid's bits, a positive quiet NaN whose payload is the cell in EM,
+/// `GRID_SCALE` to one.
+const GRID: u32 = 0x7fc0_0000;
+const GRID_UNITS: u32 = 0x003f_ffff;
+const GRID_SCALE: f32 = (1 << 20) as f32;
+
+impl LetterSpacing {
+    /// zgx: a grid of cells `cell` EM wide (up to 4 EM; none at zero or below):
+    /// each cluster takes its characters' cells (`shape::snap_to_cells`).
+    pub fn grid(cell: f32) -> Option<Self> {
+        let units = (cell * GRID_SCALE).round();
+        if units.is_nan() || units < 1.0 {
+            return None;
+        }
+        Some(Self(f32::from_bits(GRID | units.min(GRID_UNITS as f32) as u32)))
+    }
+
+    /// zgx: the grid's cell in EM, if it is one.
+    pub fn cell(self) -> Option<f32> {
+        let bits = self.0.to_bits();
+        (bits & !GRID_UNITS == GRID && bits & GRID_UNITS != 0)
+            .then(|| (bits & GRID_UNITS) as f32 / GRID_SCALE)
+    }
+
+    /// zgx: the mark of an inline box's span (`Attrs::inline_box`), a
+    /// negative quiet NaN: no padding or grid is one.
+    pub const INLINE_BOX: Self = Self(f32::from_bits(INLINE_BOX));
+
+    /// zgx: whether this marks an inline box's span (`INLINE_BOX`).
+    pub fn is_inline_box(self) -> bool {
+        self.0.to_bits() == INLINE_BOX
+    }
+
+    /// zgx: asymmetric inline padding (`before` and `after` the span, in EM,
+    /// up to ~8 EM each at 1/256 EM resolution): a negative quiet NaN with a
+    /// non-zero 22-bit payload, disjoint from `GRID` (positive) and
+    /// `INLINE_BOX` (zero payload).
+    pub fn edges(before: f32, after: f32) -> Option<Self> {
+        let enc = |v: f32| {
+            if !v.is_finite() || v <= 0. {
+                0u32
+            } else {
+                (v * EDGES_SCALE).round().min(EDGES_MAX as f32) as u32
+            }
+        };
+        let b = enc(before);
+        let a = enc(after);
+        let payload = (b << 11) | a;
+        (payload != 0).then(|| Self(f32::from_bits(INLINE_BOX | payload)))
+    }
+
+    /// zgx: asymmetric inline padding `(before, after)` in EM, if set.
+    pub fn as_edges(self) -> Option<(f32, f32)> {
+        let bits = self.0.to_bits();
+        let payload = bits & EDGES_PAYLOAD;
+        (bits & !EDGES_PAYLOAD == INLINE_BOX && payload != 0)
+            .then(|| ((payload >> 11) as f32 / EDGES_SCALE, (payload & EDGES_MAX) as f32 / EDGES_SCALE))
+    }
+}
+
+/// zgx: an inline box's mark, a negative quiet NaN (`LetterSpacing::INLINE_BOX`).
+const INLINE_BOX: u32 = 0xffc0_0000;
+const EDGES_PAYLOAD: u32 = 0x003f_ffff;
+const EDGES_MAX: u32 = 0x07ff;
+const EDGES_SCALE: f32 = 256.0;
+
+/// zgx: an inline box's size and alignment, in its span's features
+/// (`Attrs::inline_box`): its width, height and baseline (`f32` bits), how it
+/// aligns (0 to 6, in `InlineAlign`'s order) and what it is raised by.
+const BOX_WIDTH: FeatureTag = FeatureTag::new(b"_ibw");
+const BOX_HEIGHT: FeatureTag = FeatureTag::new(b"_ibh");
+const BOX_BASELINE: FeatureTag = FeatureTag::new(b"_ibb");
+const BOX_ALIGN: FeatureTag = FeatureTag::new(b"_iba");
+const BOX_RAISE: FeatureTag = FeatureTag::new(b"_ibr");
+
+/// zgx: a box laid out in a line as one atomic glyph (CSS's inline-block, an
+/// atomic inline): `width` across, `height` down, its own baseline
+/// `baseline` below its top, placed in the line as `align` says. A span
+/// marked with one (`Attrs::inline_box`) is never shaped: each of its
+/// characters is one such glyph, drawing nothing, whose room in the line is
+/// the box's. Its line grows to hold it, as CSS's line box does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InlineBox {
+    /// Its width, in pixels.
+    pub width: f32,
+    /// Its height, in pixels.
+    pub height: f32,
+    /// Its baseline, in pixels below its top (its height if it has none).
+    pub baseline: f32,
+    /// How it sits in its line.
+    pub align: InlineAlign,
+}
+
+/// zgx: how an inline box sits in its line (CSS's `vertical-align`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum InlineAlign {
+    /// Its baseline on the line's.
+    #[default]
+    Baseline,
+    /// Its middle half the run font's x-height above the baseline.
+    Middle,
+    /// Its top at the run font's ascent.
+    TextTop,
+    /// Its bottom at the run font's descent.
+    TextBottom,
+    /// Its top at the line's top.
+    Top,
+    /// Its bottom at the line's bottom.
+    Bottom,
+    /// Its baseline this many pixels above the line's (below, if negative).
+    Raise(f32),
+}
+
+// Sizes are finite: zgx gives none other.
+impl Eq for InlineBox {}
+impl Eq for InlineAlign {}
+
+impl InlineBox {
+    /// Its extents above and below the baseline, in pixels, for a run font
+    /// `ascent` above it and `descent` below with `x_height`; zero for a box
+    /// placed at the line's top or bottom, which waits for the line's.
+    pub fn extents(&self, ascent: f32, descent: f32, x_height: f32) -> (f32, f32) {
+        let h = self.height;
+        match self.align {
+            InlineAlign::Baseline => (self.baseline, h - self.baseline),
+            InlineAlign::Middle => ((h + x_height) / 2., (h - x_height) / 2.),
+            InlineAlign::TextTop => (ascent, h - ascent),
+            InlineAlign::TextBottom => (h - descent, descent),
+            InlineAlign::Raise(by) => (self.baseline + by, h - self.baseline - by),
+            InlineAlign::Top | InlineAlign::Bottom => (0., 0.),
+        }
+    }
+}
+
 impl PartialEq for LetterSpacing {
     fn eq(&self, other: &Self) -> bool {
-        if self.0.is_nan() {
-            other.0.is_nan()
-        } else {
-            self.0 == other.0
-        }
+        // zgx: a NaN (a grid) by its bits, so grids of other cells differ.
+        self.0 == other.0 || (self.0.is_nan() && self.0.to_bits() == other.0.to_bits())
     }
 }
 
@@ -213,7 +397,12 @@ impl Hash for LetterSpacing {
         const CANONICAL_NAN_BITS: u32 = 0x7fc0_0000;
 
         let bits = if self.0.is_nan() {
-            CANONICAL_NAN_BITS
+            // zgx: a grid's payload is its cell; an inline box has its own.
+            if self.cell().is_some() || self.is_inline_box() || self.as_edges().is_some() {
+                self.0.to_bits()
+            } else {
+                CANONICAL_NAN_BITS
+            }
         } else {
             // Add +0.0 to canonicalize -0.0 to +0.0
             (self.0 + 0.0).to_bits()
@@ -302,6 +491,12 @@ pub struct Attrs<'a> {
     /// `opsz` axis), in pixels: CSS's `font-optical-sizing: auto` sets it to
     /// the font size. 0 leaves the font's default.
     pub optical: u16,
+    /// zgx: the size (pixels) the platform's fallback is asked for a face
+    /// at (`FontSystem::set_platform_fallback`): the text's size on the
+    /// device, where Core Text gives a size its own face (PingFang's
+    /// Display cut from 20 px). 0: `optical`.
+    #[cfg(target_os = "macos")]
+    pub platform_size: u16,
     /// zgx: shown masked, a bullet for each character (a password), each
     /// bullet keeping its character's place in the text.
     pub masked: bool,
@@ -326,6 +521,8 @@ impl<'a> Attrs<'a> {
             letter_spacing_opt: None,
             padding_opt: None,
             optical: 0,
+            #[cfg(target_os = "macos")]
+            platform_size: 0,
             masked: false,
             font_features: FontFeatures::new(),
             text_decoration: TextDecoration::new(),
@@ -392,16 +589,120 @@ impl<'a> Attrs<'a> {
         self
     }
 
+    /// zgx: take the ascent and descent of the face `index` names
+    /// (`FontSystem::strut_index`; 0 the span's own face's), in the
+    /// attributes' spare flag bits (`CacheKeyFlags::STRUT`): kept out of a
+    /// field of their own, which every span's attributes would copy, compare
+    /// and hash.
+    pub const fn strut(mut self, index: u16) -> Self {
+        let kept = self.cache_key_flags.bits() & !CacheKeyFlags::STRUT.bits();
+        self.cache_key_flags = CacheKeyFlags::from_bits_retain(kept | (index as u32) << 16);
+        self
+    }
+
     /// zgx: set the optical size (pixels; 0 for the font's default)
     pub const fn optical(mut self, optical: u16) -> Self {
         self.optical = optical;
         self
     }
 
+    /// zgx: set the size the platform's fallback is asked for faces at
+    /// (pixels; 0 for `optical`)
+    #[cfg(target_os = "macos")]
+    pub const fn platform_size(mut self, size: u16) -> Self {
+        self.platform_size = size;
+        self
+    }
+
+    /// zgx: the size the platform's fallback is asked for faces at
+    /// (`platform_size`, else `optical`)
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) const fn fallback_size(&self) -> u16 {
+        if self.platform_size != 0 {
+            self.platform_size
+        } else {
+            self.optical
+        }
+    }
+
     /// zgx: set the span's inline padding (in EM)
     pub const fn padding(mut self, padding: f32) -> Self {
         self.padding_opt = Some(LetterSpacing(padding));
         self
+    }
+
+    /// zgx: set asymmetric inline padding before and after the span (in EM)
+    pub fn padding_edges(mut self, before: f32, after: f32) -> Self {
+        self.padding_opt = LetterSpacing::edges(before, after);
+        self
+    }
+
+    /// zgx: set a grid of cells this wide (in EM, a terminal's) each cluster
+    /// takes its characters' cells on, its glyphs centred in them, whichever
+    /// font draws it; kept in `padding_opt` (`LetterSpacing::grid`, a NaN no
+    /// padding is), so text without padding (most) reads nothing more for it,
+    /// and no padding with it.
+    pub fn cell_grid(mut self, cell: f32) -> Self {
+        self.padding_opt = LetterSpacing::grid(cell);
+        self
+    }
+
+    /// zgx: make the span inline box `inline`: marked in `padding_opt` as a
+    /// NaN no padding is (`LetterSpacing::INLINE_BOX`), its size and
+    /// alignment in its features as private tags (`_ibw` and the like, as
+    /// `_hyp`), which no font is given: a box's span is never shaped. Its
+    /// lines are marked as holding one with `Buffer::find_inline_boxes`.
+    /// Nothing else is bigger: a box lives in its run.
+    pub fn inline_box(mut self, inline: InlineBox) -> Self {
+        let (align, raise) = match inline.align {
+            InlineAlign::Baseline => (0, 0.),
+            InlineAlign::Middle => (1, 0.),
+            InlineAlign::TextTop => (2, 0.),
+            InlineAlign::TextBottom => (3, 0.),
+            InlineAlign::Top => (4, 0.),
+            InlineAlign::Bottom => (5, 0.),
+            InlineAlign::Raise(by) => (6, by),
+        };
+        let mut features = FontFeatures::new();
+        features
+            .set(BOX_WIDTH, inline.width.to_bits())
+            .set(BOX_HEIGHT, inline.height.to_bits())
+            .set(BOX_BASELINE, inline.baseline.to_bits())
+            .set(BOX_ALIGN, align)
+            .set(BOX_RAISE, f32::to_bits(raise));
+        self.padding_opt = Some(LetterSpacing::INLINE_BOX);
+        self.font_features = features;
+        self
+    }
+
+    /// zgx: the inline box this span is (`inline_box`), if it is one.
+    #[cold]
+    #[inline(never)]
+    pub fn inline_box_of(&self) -> Option<InlineBox> {
+        if !self.padding_opt?.is_inline_box() {
+            return None;
+        }
+        let read = |tag: FeatureTag| {
+            (self.font_features.features.iter())
+                .find(|feature| feature.tag == tag)
+                .map_or(0, |feature| feature.value)
+        };
+        let float = |tag| f32::from_bits(read(tag));
+        Some(InlineBox {
+            width: float(BOX_WIDTH),
+            height: float(BOX_HEIGHT),
+            baseline: float(BOX_BASELINE),
+            align: match read(BOX_ALIGN) {
+                1 => InlineAlign::Middle,
+                2 => InlineAlign::TextTop,
+                3 => InlineAlign::TextBottom,
+                4 => InlineAlign::Top,
+                5 => InlineAlign::Bottom,
+                6 => InlineAlign::Raise(float(BOX_RAISE)),
+                _ => InlineAlign::Baseline,
+            },
+        })
     }
 
     /// Set [`FontFeatures`]
@@ -495,6 +796,8 @@ pub struct AttrsOwned {
     pub letter_spacing_opt: Option<LetterSpacing>,
     pub padding_opt: Option<LetterSpacing>,
     pub optical: u16,
+    #[cfg(target_os = "macos")]
+    pub platform_size: u16,
     pub masked: bool,
     pub font_features: FontFeatures,
     pub text_decoration: TextDecoration,
@@ -514,6 +817,8 @@ impl AttrsOwned {
             letter_spacing_opt: attrs.letter_spacing_opt,
             padding_opt: attrs.padding_opt,
             optical: attrs.optical,
+            #[cfg(target_os = "macos")]
+            platform_size: attrs.platform_size,
             masked: attrs.masked,
             font_features: attrs.font_features.clone(),
             text_decoration: attrs.text_decoration,
@@ -533,6 +838,8 @@ impl AttrsOwned {
             letter_spacing_opt: self.letter_spacing_opt,
             padding_opt: self.padding_opt,
             optical: self.optical,
+            #[cfg(target_os = "macos")]
+            platform_size: self.platform_size,
             masked: self.masked,
             font_features: self.font_features.clone(),
             text_decoration: self.text_decoration,
@@ -555,6 +862,26 @@ impl AttrsList {
             defaults: AttrsOwned::new(defaults),
             spans: RangeMap::new(),
         }
+    }
+
+    /// zgx: whether a span has room before it only (a negative padding, an
+    /// editor atom's leading icon): a line may break before it.
+    #[cold]
+    #[inline(never)]
+    pub fn holds_leads(&self) -> bool {
+        self.spans_iter().any(|(_, attrs)| {
+            attrs
+                .padding_opt
+                .is_some_and(|padding| padding.0 < 0. || padding.as_edges().is_some_and(|(b, _)| b > 0.))
+        })
+    }
+
+    /// zgx: whether a span is an inline box (`Attrs::inline_box`).
+    #[cold]
+    #[inline(never)]
+    pub fn holds_inline_boxes(&self) -> bool {
+        self.spans_iter()
+            .any(|(_, attrs)| attrs.padding_opt.is_some_and(LetterSpacing::is_inline_box))
     }
 
     /// Get the default [Attrs]
@@ -591,6 +918,18 @@ impl AttrsList {
     pub fn has_padding(&self) -> bool {
         self.defaults.padding_opt.is_some()
             || self.spans.iter().any(|(_, attrs)| attrs.padding_opt.is_some())
+    }
+
+    /// zgx: whether the text at `index` is on a grid of cells (a
+    /// terminal's, `Attrs::cell_grid`), read where its attributes are held:
+    /// `get_span` copies them out.
+    #[inline]
+    pub(crate) fn on_grid(&self, index: usize) -> bool {
+        self.spans
+            .get(&index)
+            .unwrap_or(&self.defaults)
+            .padding_opt
+            .is_some_and(|padding| padding.cell().is_some())
     }
 
     /// zgx: the defaults, borrowed (`defaults` copies them out).

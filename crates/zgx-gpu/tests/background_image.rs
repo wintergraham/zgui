@@ -188,3 +188,171 @@ fn background_images_round_with_their_box_under_border_and_children() {
         assert_eq!(pixel(&p, 178, 42), [0; 4]);
     }
 }
+
+/// `bg_radial`: its stops at its centre and its edge, the middle one where it
+/// was asked for, an off-centre centre, and a fade that stays its own colour
+/// (mixed premultiplied, as CSS's are) rather than going through black.
+#[test]
+fn a_radial_gradient_lies_where_css_puts_it() {
+    use zgx::{canvas::GradientStop, compose::prelude::*, widgets::Ui};
+    let stop = |offset: f32, color: Color| GradientStop { offset, color };
+    let (red, blue) = (Color(255, 0, 0, 255), Color(0, 0, 255, 255));
+    let render = |view: View| {
+        let mut gpu = GpuRenderer::new(200, 200).unwrap();
+        let mut ui = Ui::new(200., 200.);
+        ui.mount(view);
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        gpu.render(&ui.scene.borrow(), &damage).unwrap();
+        gpu.readback().unwrap()
+    };
+    let at = |pixels: &[u8], x: usize, y: usize| -> [u8; 4] {
+        pixels[(y * 200 + x) * 4..][..4].try_into().unwrap()
+    };
+    let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4);
+    let two = render(div().size(200., 200.).bg_radial(
+        (0.5, 0.5),
+        1.,
+        [stop(0., red), stop(1., blue)],
+    ));
+    assert!(
+        near(at(&two, 100, 100), [255, 0, 0, 255]),
+        "{:?}",
+        at(&two, 100, 100)
+    );
+    assert!(
+        near(at(&two, 199, 199), [0, 0, 255, 255]),
+        "{:?}",
+        at(&two, 199, 199)
+    );
+    // On the farthest corner's ellipse: halfway out along an axis is 0.354
+    // of the way to it.
+    let along = at(&two, 150, 100);
+    assert!(
+        along[0] > 150 && along[0] < 180 && along[2] > 75 && along[2] < 105,
+        "{along:?}"
+    );
+    // Off centre: its first stop there.
+    let corner = render(div().size(200., 200.).bg_radial(
+        (0., 0.),
+        1.,
+        [stop(0., red), stop(1., blue)],
+    ));
+    assert!(
+        near(at(&corner, 1, 1), [255, 0, 0, 255]),
+        "{:?}",
+        at(&corner, 1, 1)
+    );
+    // Three stops: all of the middle one by its offset.
+    let three = render(div().size(200., 200.).bg_radial(
+        (0.5, 0.5),
+        1.,
+        [
+            stop(0., red),
+            stop(0.25, Color(0, 255, 0, 255)),
+            stop(1., blue),
+        ],
+    ));
+    let middle = at(&three, 100 + 50, 100);
+    assert!(middle[1] > 215, "{middle:?}");
+    // Fading out over white: red all the way, never darker.
+    let fade = render(div().size(200., 200.).bg(rgb(0xffffff)).child(
+        div().size(200., 200.).bg_radial(
+            (0.5, 0.5),
+            1.,
+            [stop(0., red), stop(1., Color(0, 0, 0, 0))],
+        ),
+    ));
+    let halfway = at(&fade, 150, 100);
+    assert!(
+        halfway[0] > 245 && halfway[1] > 60,
+        "stays red over white: {halfway:?}"
+    );
+}
+
+/// A background picture between device pixels lies on the ones Blink
+/// snaps its rect to, placed from where its box is laid out: at 1.25x, a
+/// 20 by 10 picture centred in a 38 by 30 box 10 points in spans 23.75 to
+/// 48.75 pixels across and 25 to 37.5 down, painted on 24 to 49 and 25 to
+/// 38, as a box filled with it at exactly those pixels paints it. (Placed
+/// from the box's snapped corner, 13, it lay at 24.25 and 25.5,
+/// resampled.)
+#[test]
+fn a_background_picture_between_pixels_lies_where_blink_snaps_it() {
+    let _gpu_fixture = gpu_fixture();
+    let scale = 1.25;
+    let side = (SIZE as f32 * scale) as u32;
+    let texels: Vec<[u8; 4]> = (0..10)
+        .flat_map(|y| (0..20).map(move |x| [x * 12, y * 25, 128, 255]))
+        .collect();
+    let picture = image(20, 10, &texels);
+    // A box of `size` at (`x`, `y`) by its parent's padding, under
+    // `picture` placed by `fit`.
+    let draw = |at: (f32, f32), size: (f32, f32), fit: ObjectFit| {
+        let mut scene = Scene::new(SIZE as f32, SIZE as f32);
+        scene.set_pixel_scale(scale);
+        let root = scene.root();
+        scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+        let mut style = scene.style(root);
+        style.padding_edges = Some(Insets {
+            top: at.1,
+            right: 0.,
+            bottom: 0.,
+            left: at.0,
+        });
+        scene.set_style(root, style);
+        let quad = QuadStyle {
+            fill: GREY,
+            decoration: Some(Arc::new(Decoration {
+                background: Some(Background::Image {
+                    image: picture.clone(),
+                    fit,
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        scene.append(
+            root,
+            NodeKind::Panel {
+                layout: Layout::Overlay,
+                quad,
+            },
+            Style {
+                width: Some(size.0),
+                height: Some(size.1),
+                ..Default::default()
+            },
+        );
+        let mut gpu = GpuRenderer::new(side, side).unwrap();
+        gpu.set_scale_factor(scale);
+        scene.flush();
+        gpu.render(&scene, &[Rect::new(0., 0., SIZE as f32, SIZE as f32)])
+            .unwrap();
+        gpu.readback().unwrap()
+    };
+    let centred = draw((10., 10.), (38., 30.), ObjectFit::None);
+    let exact = draw((19.2, 20.), (20., 10.4), ObjectFit::Fill);
+    let at = |pixels: &[u8], x: u32, y: u32| -> [u8; 4] {
+        pixels[((y * side + x) * 4) as usize..][..4]
+            .try_into()
+            .unwrap()
+    };
+    let differs: Vec<(u32, u32)> = (25..38)
+        .flat_map(|y| (24..49).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            at(&centred, x, y)
+                .iter()
+                .zip(at(&exact, x, y))
+                .any(|(a, b)| a.abs_diff(b) > 2)
+        })
+        .collect();
+    assert!(
+        differs.is_empty(),
+        "{} pixels differ, first {:?}: {:?} against {:?}",
+        differs.len(),
+        differs.first(),
+        differs.first().map(|&(x, y)| at(&centred, x, y)),
+        differs.first().map(|&(x, y)| at(&exact, x, y)),
+    );
+}

@@ -14,6 +14,7 @@ use crate::{
     anime::{
         Engine, Key,
         ease::{Ease, Spring},
+        param::ClipOwner,
         target::Target,
         value::V,
     },
@@ -132,6 +133,59 @@ pub(crate) fn each_motion(t: &Table) -> mlua::Result<Option<Rc<EachMotion>>> {
     })))
 }
 
+/// Whose layout moves play: a script's (its VM's engine and `layout_id`s),
+/// or an app's interface (native: its engine and its own ids).
+#[derive(Clone)]
+pub(crate) enum Mover {
+    /// A script's, made by the script's side alone (`lower`). Behind a thin
+    /// pointer: a fat one's vtable half, unset in `App`, is a slot LLVM fills
+    /// with the one vtable it knows (`Vm`'s), which linked Luau into every
+    /// app that animates its layout.
+    Script(Rc<Weak<dyn ScriptMover>>),
+    /// The interface shown's (`native::areas::anim::layout`).
+    #[cfg(feature = "native")]
+    App,
+}
+/// What layout moves need of a script.
+pub(crate) trait ScriptMover {
+    /// Its engine, and the owner its moves are.
+    fn engine(self: Rc<Self>) -> Option<(Rc<Engine>, ClipOwner)>;
+    fn layout_ids(&self) -> &LayoutIds;
+}
+impl ScriptMover for Vm {
+    fn engine(self: Rc<Self>) -> Option<(Rc<Engine>, ClipOwner)> {
+        let engine = engine_of(&self)?;
+        let weak: Weak<Vm> = Rc::downgrade(&self);
+        Some((engine, ClipOwner::Script(weak)))
+    }
+    fn layout_ids(&self) -> &LayoutIds {
+        &self.layout_ids
+    }
+}
+impl Mover {
+    /// A script's.
+    pub(crate) fn script(vm: &Rc<Vm>) -> Mover {
+        let weak: Weak<Vm> = Rc::downgrade(vm);
+        Mover::Script(Rc::new(weak))
+    }
+    /// The engine moves play on, and whose they are.
+    pub(crate) fn engine(&self) -> Option<(Rc<Engine>, ClipOwner)> {
+        match self {
+            Mover::Script(weak) => weak.upgrade()?.engine(),
+            #[cfg(feature = "native")]
+            Mover::App => crate::native::areas::anim::anime::engine().ok(),
+        }
+    }
+    /// `f` on the mounted `layout_id`s.
+    fn ids<R>(&self, f: impl FnOnce(&LayoutIds) -> R) -> Option<R> {
+        match self {
+            Mover::Script(vm) => Some(f(vm.upgrade()?.layout_ids())),
+            #[cfg(feature = "native")]
+            Mover::App => Some(crate::native::areas::anim::layout::with_ids(f)),
+        }
+    }
+}
+
 fn engine_of(vm: &Vm) -> Option<Rc<Engine>> {
     vm.lua
         .app_data_ref::<crate::node::Env>()
@@ -140,7 +194,12 @@ fn engine_of(vm: &Vm) -> Option<Rc<Engine>> {
 
 /// Starts the moves `writes` describe, from their values now: each holds
 /// its node where it was, then eases to where it belongs.
-fn start(engine: &Rc<Engine>, vm: Weak<Vm>, writes: Vec<(Target, Key, f64, f64)>, timing: &Timing) {
+fn start(
+    engine: &Rc<Engine>,
+    owner: ClipOwner,
+    writes: Vec<(Target, Key, f64, f64)>,
+    timing: &Timing,
+) {
     if writes.is_empty() {
         return;
     }
@@ -154,7 +213,7 @@ fn start(engine: &Rc<Engine>, vm: Weak<Vm>, writes: Vec<(Target, Key, f64, f64)>
         .collect();
     engine.set_now(from);
     let (ease, duration) = timing.resolve();
-    engine.tween(vm, to, duration, ease, Default::default());
+    engine.tween(owner, to, duration, ease, Default::default());
 }
 
 /// Moves `element` holds its node by: from where it was laid out (`dx`,
@@ -221,6 +280,25 @@ fn play(
 
 // `ui.each` ------------------------------------------------------------------
 
+/// The hasher of this module's maps, keyed by a list's row keys (an app's
+/// data): zgx's, seeded once per process, where std's default (SipHash)
+/// took 3% of a list animating its rows.
+#[derive(Clone)]
+struct Keyed(zgx::KeyHasher);
+impl Default for Keyed {
+    fn default() -> Self {
+        Keyed(zgx::key_hasher())
+    }
+}
+impl std::hash::BuildHasher for Keyed {
+    type Hasher = <zgx::KeyHasher as std::hash::BuildHasher>::Hasher;
+    fn build_hasher(&self) -> Self::Hasher {
+        self.0.build_hasher()
+    }
+}
+type KeyMap<K, V> = HashMap<K, V, Keyed>;
+type KeySet<K> = HashSet<K, Keyed>;
+
 /// A row: its identity in the list, and which time it came in under it (a
 /// row leaving can still be on screen as one with its key comes back).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -230,19 +308,19 @@ struct RowKey(Rc<str>, u64);
 struct Rows {
     /// What is mounted, in order: the list's rows and those still leaving.
     shown: Vec<RowKey>,
-    exiting: HashSet<RowKey>,
+    exiting: KeySet<RowKey>,
     /// Each identity in the list, and the row it has now.
-    live: HashMap<Rc<str>, u64>,
+    live: KeyMap<Rc<str>, u64>,
     /// Each identity's index in the list, for building its row.
-    indices: HashMap<Rc<str>, usize>,
+    indices: KeyMap<Rc<str>, usize>,
     next: u64,
     /// Rows from before this generation were there from the start.
     first_end: Option<u64>,
-    elements: HashMap<RowKey, Rc<Element>>,
+    elements: KeyMap<RowKey, Rc<Element>>,
     region: Option<NodeHandle>,
     /// Where each row was (from the region's corner) before a change whose
     /// layout pass has not run yet.
-    before: Option<HashMap<RowKey, (f32, f32)>>,
+    before: Option<KeyMap<RowKey, (f32, f32)>>,
 }
 
 /// Where layout put `node`, from `origin`'s corner.
@@ -261,7 +339,12 @@ fn placed(scene: &Scene, node: zgx::scene::NodeId, origin: Rect) -> Option<(f32,
 /// script gives it (a tab following the pointer along its strip), a move's
 /// hold left out. A row whose script moves it to make up for the move (the
 /// dragged tab, still under the pointer) has nowhere to slide from.
-fn shown_at(scene: &Scene, element: &Element, node: zgx::scene::NodeId, origin: Rect) -> Option<(f32, f32)> {
+fn shown_at(
+    scene: &Scene,
+    element: &Element,
+    node: zgx::scene::NodeId,
+    origin: Rect,
+) -> Option<(f32, f32)> {
     let (x, y) = placed(scene, node, origin)?;
     let (tx, ty) = element.translate();
     Some((x + tx, y + ty))
@@ -274,7 +357,9 @@ fn identities(
     item_keys: &mut crate::lower::ItemKeys,
     vm: &Vm,
 ) -> Vec<Rc<str>> {
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    // Sized for the list: grown otherwise, rehashing as it goes.
+    let mut seen: KeyMap<String, usize> =
+        KeyMap::with_capacity_and_hasher(list.list().len(), Keyed::default());
     let keys = key.as_ref().map(|f| item_keys.of(list.list(), f, vm));
     list.list()
         .iter()
@@ -339,20 +424,23 @@ pub(crate) fn each(
                             return None;
                         }
                         let origin = scene.layout_bounds(region.node());
-                        let before = st
-                            .elements
-                            .iter()
-                            .filter(|(k, _)| !st.exiting.contains(k))
-                            .filter_map(|(k, e)| {
-                                let node = e.node().filter(|n| scene.contains(*n))?;
-                                Some((k.clone(), shown_at(&scene, e, node, origin)?))
-                            })
-                            .collect();
+                        // Sized for the rows: grown otherwise, rehashing.
+                        let mut before =
+                            KeyMap::with_capacity_and_hasher(st.elements.len(), Keyed::default());
+                        before.extend(
+                            st.elements
+                                .iter()
+                                .filter(|(k, _)| !st.exiting.contains(k))
+                                .filter_map(|(k, e)| {
+                                    let node = e.node().filter(|n| scene.contains(*n))?;
+                                    Some((k.clone(), shown_at(&scene, e, node, origin)?))
+                                }),
+                        );
                         st.before = Some(before);
                         Some(region)
                     });
-                let mut live = HashMap::with_capacity(ids.len());
-                let mut indices = HashMap::with_capacity(ids.len());
+                let mut live = KeyMap::with_capacity_and_hasher(ids.len(), Keyed::default());
+                let mut indices = KeyMap::with_capacity_and_hasher(ids.len(), Keyed::default());
                 let mut keys = Vec::with_capacity(ids.len());
                 for (i, id) in ids.into_iter().enumerate() {
                     let generation = st.live.remove(&id).unwrap_or_else(|| {
@@ -381,6 +469,12 @@ pub(crate) fn each(
                                 let origin = scene.layout_bounds(region.node());
                                 (offset(scene, node, origin), scene.layout_bounds(node))
                             });
+                            // Never laid out (made in the mount laying it
+                            // out), so never shown: it just goes.
+                            if placed.is_some_and(|(_, b)| b == Rect::default()) {
+                                st.elements.remove(&row);
+                                continue;
+                            }
                             if let Some(((x, y), b)) = placed {
                                 let px = |v: f32| Lit::Len(Length::Px(v));
                                 for (prop, lit) in [
@@ -405,9 +499,9 @@ pub(crate) fn each(
                 }
                 // Leaving rows keep their place in the order (it decides
                 // what paints over what), after the row they followed.
-                let staying: HashSet<&RowKey> = keys.iter().collect();
+                let staying: KeySet<&RowKey> = keys.iter().collect();
                 let mut head = Vec::new();
-                let mut after: HashMap<RowKey, Vec<RowKey>> = HashMap::new();
+                let mut after: KeyMap<RowKey, Vec<RowKey>> = KeyMap::default();
                 let mut anchor: Option<&RowKey> = None;
                 for k in &st.shown {
                     if st.exiting.contains(k) {
@@ -440,6 +534,7 @@ pub(crate) fn each(
             shown.set(list);
             if let Some(exit) = &motion.exit {
                 for (row, element) in leaving_out {
+                    element.leave();
                     let then = remove.clone();
                     let done: Rc<dyn Fn()> = {
                         let row = row.clone();
@@ -472,11 +567,12 @@ pub(crate) fn each(
                 let first = st.first_end.is_none_or(|end| row.1 < end);
                 (index, motion.enter.is_some() && (!first || motion.initial))
             };
-            let item = items.with_untracked(|list| list.list().get(index).cloned());
+            let item = items.with_untracked(|list| list.item(index).cloned());
             let content = build_scoped(
                 &vm,
                 cx,
                 &low,
+                crate::lower::EACH_ROW,
                 &builder,
                 (item.unwrap_or_default(), index + 1),
             );
@@ -584,7 +680,8 @@ fn slide_rows(rows: &RefCell<Rows>, region: &NodeHandle, motion: &EachMotion, vm
             writes.extend(hold(element, dx, dy));
         }
     }
-    start(&engine, Rc::downgrade(vm), writes, timing);
+    let weak: Weak<Vm> = Rc::downgrade(vm);
+    start(&engine, ClipOwner::Script(weak), writes, timing);
 }
 
 // `layout = "position"` and `layout_id` --------------------------------------
@@ -626,7 +723,7 @@ impl Tracker {
             base.height * sy,
         ))
     }
-    fn laid_out(&self, vm: &Weak<Vm>) {
+    fn laid_out(&self, mover: &Mover) {
         let Some(scene) = self.handle.scene() else {
             return;
         };
@@ -679,17 +776,17 @@ impl Tracker {
         if writes.is_empty() {
             return;
         }
-        let Some(engine) = vm.upgrade().and_then(|vm| engine_of(&vm)) else {
+        let Some((engine, owner)) = mover.engine() else {
             return;
         };
-        start(&engine, vm.clone(), writes, &self.timing);
+        start(&engine, owner, writes, &self.timing);
     }
 }
 
 /// A script's mounted `layout_id` nodes, and those just unmounted (until
 /// the next layout pass): what a node mounting with the same id starts from.
 #[derive(Default)]
-pub(crate) struct LayoutIds(RefCell<HashMap<Rc<str>, Rc<Tracker>>>);
+pub(crate) struct LayoutIds(RefCell<KeyMap<Rc<str>, Rc<Tracker>>>);
 
 /// Tracks a mounted node's layout moves (`layout = "position"`, a
 /// `layout_id`) until it is removed.
@@ -699,7 +796,7 @@ pub(crate) fn track(
     layout_id: Option<Rc<str>>,
     timing: Timing,
     depth: usize,
-    vm: &Rc<Vm>,
+    mover: Mover,
 ) {
     let tracker = Rc::new(Tracker {
         element: element.clone(),
@@ -711,23 +808,20 @@ pub(crate) fn track(
         from: Cell::new(None),
     });
     if let Some(id) = layout_id {
-        let previous = vm
-            .layout_ids
-            .0
-            .borrow_mut()
-            .insert(id.clone(), tracker.clone());
+        let previous = mover
+            .ids(|ids| ids.0.borrow_mut().insert(id.clone(), tracker.clone()))
+            .flatten();
         if let Some(previous) = previous {
             tracker.from.set(previous.visual());
         }
         handle.retain(Departure {
             id,
             tracker: Rc::downgrade(&tracker),
-            vm: Rc::downgrade(vm),
+            mover: mover.clone(),
             handle: handle.clone(),
         });
     }
-    let vm = Rc::downgrade(vm);
-    handle.on_layout(move || tracker.laid_out(&vm));
+    handle.on_layout(move || tracker.laid_out(&mover));
 }
 
 /// Unmounting a `layout_id` node: a successor mounting before the next
@@ -735,21 +829,22 @@ pub(crate) fn track(
 struct Departure {
     id: Rc<str>,
     tracker: Weak<Tracker>,
-    vm: Weak<Vm>,
+    mover: Mover,
     handle: NodeHandle,
 }
 impl Drop for Departure {
     fn drop(&mut self) {
-        let (id, tracker, vm) = (self.id.clone(), self.tracker.clone(), self.vm.clone());
+        let (id, tracker, mover) = (self.id.clone(), self.tracker.clone(), self.mover.clone());
         self.handle.after_layout(move || {
-            let Some(vm) = vm.upgrade() else { return };
-            let mut ids = vm.layout_ids.0.borrow_mut();
-            if ids
-                .get(&id)
-                .is_some_and(|t| std::ptr::eq(Rc::as_ptr(t), tracker.as_ptr()))
-            {
-                ids.remove(&id);
-            }
+            mover.ids(|ids| {
+                let mut ids = ids.0.borrow_mut();
+                if ids
+                    .get(&id)
+                    .is_some_and(|t| std::ptr::eq(Rc::as_ptr(t), tracker.as_ptr()))
+                {
+                    ids.remove(&id);
+                }
+            });
         });
     }
 }

@@ -9,8 +9,8 @@
 //! run without calling the script.
 //!
 //! State is Rust-owned and keyed, so a hot reload keeps it. Each script gets
-//! its own sandboxed VM with a memory limit and a time budget per call, which
-//! makes plugins safe to load next to the application script.
+//! its own VM, with optional memory and time limits its host may set, so one
+//! failing or stopped leaves the others running.
 //!
 //! ```lua
 //! local count = ui.state("count", 0)
@@ -33,18 +33,55 @@ macro_rules! eprintln {
     }};
 }
 mod ahead;
+
+/// The commit this crate was built from: its full 40-hex id, or `"unknown"`
+/// when it was built from no git checkout and no packaged crate saying one
+/// (a tarball, say). Read from git's own files when it builds, so a cargo
+/// git checkout, a worktree and a path build each say what they hold.
+#[doc(hidden)]
+pub const BUILD_REV: &str = env!("ZGX_BUILD_REV");
+
+mod actions;
+/// Composition: native owners adding at the app's elements. Its `Place`
+/// is here alone (`zgx_script::Place` is a store's).
+#[doc(hidden)]
+pub mod composition;
+mod gc_paths;
+mod points;
+mod registry;
+mod script_only;
+#[doc(hidden)]
+pub use composition::{ComposeError, Composition, Owner, Ranked, StyleValue};
+pub use gc_paths::{GcFound, GcHolder, GcQuery};
+#[doc(hidden)]
 mod anim;
 mod anime;
+pub mod app_config;
+pub mod app_types;
+#[cfg(feature = "audio")]
+mod audio;
+mod b64;
 mod bundle;
 mod calls;
 mod canvas;
 pub mod check;
 mod command;
+mod controls;
+mod counted;
 mod ctype;
 mod data;
+mod derived;
 mod design;
 pub mod driver;
 mod element;
+mod elements_report;
+mod estimate;
+mod frames;
+mod journal;
+mod json;
+pub use elements_report::{ElementGroup, ElementsReport, ListedElement};
+mod atoms;
+mod errors;
 #[cfg(target_os = "macos")]
 mod file_events;
 #[cfg(windows)]
@@ -53,87 +90,199 @@ mod file_events;
 #[cfg(target_os = "linux")]
 #[path = "file_events_linux.rs"]
 mod file_events;
+mod folder;
 mod form;
+mod gpu;
+mod handlers;
+mod hook_targets;
+mod host_views;
+mod i18n;
 #[cfg(feature = "inspect")]
 pub mod inspect;
 pub mod inspect_client;
 mod interrupt;
 mod io;
+mod lazy;
 #[cfg(feature = "components")]
 mod library;
 pub mod lint;
 mod lower;
 pub mod markdown;
 mod meter;
+mod modifiers;
+#[cfg(feature = "modules")]
+mod modules;
+#[cfg(feature = "native")]
+#[doc(hidden)]
+pub mod native;
+mod native_highlight;
+#[cfg(feature = "modules")]
+#[doc(hidden)]
+pub use modules::{RegisteredAction, RegisteredFunction};
+/// Without native modules, no call of a host's function fails as a
+/// module's can, and `ui.module` finds none.
+#[cfg(not(feature = "modules"))]
+mod modules {
+    #[inline(always)]
+    pub(crate) fn failure() -> Option<mlua::Error> {
+        None
+    }
+    pub(crate) fn forget_host(_: &crate::Functions) {}
+    pub(crate) fn install(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<()> {
+        ui.set(
+            "module",
+            lua.create_function(|_, name: String| -> mlua::Result<()> {
+                Err(mlua::Error::runtime(format!(
+                    "no module named `{name}`: this app's runtime loads no native modules"
+                )))
+            })?,
+        )
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod app_bundle;
+mod checked_files;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod module_build;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod module_types;
+/// In the browser, which loads no library: no module, and none typed.
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub mod module_types {
+    use std::path::{Path, PathBuf};
+    const NONE: &str = "native modules don't load in the browser";
+    pub fn manifest_of_library(_: &Path) -> Result<String, String> {
+        Err(NONE.into())
+    }
+    pub fn of_app(_: &Path) -> (Vec<(PathBuf, String)>, Vec<String>) {
+        (Vec::new(), Vec::new())
+    }
+    pub fn name_of(_: &str) -> Option<String> {
+        None
+    }
+    pub fn module_definitions(_: &str) -> Result<String, String> {
+        Err(NONE.into())
+    }
+    pub fn typed(text: String, _: &[String]) -> (String, Vec<String>) {
+        (text, Vec::new())
+    }
+    pub fn notes(_: &[String]) -> Vec<String> {
+        Vec::new()
+    }
+}
 mod motion;
 mod node;
 mod opens;
+mod paged;
 mod persist;
+mod real_paths;
+mod reloads;
+mod reorder;
+mod router;
+mod routes;
+pub mod scaffold;
+#[cfg(feature = "scene3d")]
+mod scene3d;
+pub use host_views::host_view;
+mod socket;
 mod sorted;
+mod sources;
 mod term;
+pub mod test_runner;
 pub mod testing;
 mod theme;
+mod time;
 mod timers;
+mod token_lint;
 mod transform;
 mod value;
 mod variants;
+#[cfg(target_arch = "wasm32")]
+mod web;
+pub mod window_look;
 mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+mod work;
+mod zip;
 
 pub use ahead::precompile;
-pub use bundle::{Bundle, BundleFile, build};
+pub use bundle::{Bundle, BundleFile, MemoryFiles, build};
 pub use calls::{Body, Request, Response};
-pub use command::Command;
+#[doc(hidden)]
+pub use calls::{Part, Upload, with_upload};
+#[doc(hidden)]
+pub use calls::{ServerEvent, TextStream};
+pub use command::{Command, DroppedShortcut};
 pub use design::DesignLint;
 #[cfg(target_os = "macos")]
 pub use file_events::FileEvents;
 pub use persist::app_data_dir;
-pub use value::{ElementHandle, PathKey, Shared, Store, Value, tables_converted, values_converted};
-pub use windows::Window;
+pub use socket::{Message, Socket, SocketRequest};
+#[doc(hidden)]
+pub use socket::{OpenSocket, SocketHandlers, SocketOptions, Transport};
+pub use windows::WindowState;
+/// zgx-audio, as `ScriptHost::set_audio` takes its engine (the `audio`
+/// feature).
+#[cfg(feature = "audio")]
+pub use zgx_audio;
+/// A window's size as `ui.window.size` and `win.size` hold it.
+pub fn window_size_value(width: f32, height: f32) -> Value {
+    windows::size(width, height)
+}
+pub use value::{
+    ElementHandle, Field, Folded, List, Map, PathKey, Place, Shared, Slice, Store, Str, Unfold,
+    Value, WeakSlice, tables_converted, values_converted, values_filed,
+};
+pub use windows::{Window, WindowExtras};
 
+use crate::time::Instant;
 use mlua::Lua;
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 use zgx::{
-    compose::{View, prelude::*, switch},
+    compose::{NodeHandle, View, prelude::*, switch},
     reactive::{Runtime, Signal},
 };
 
-/// Resource limits for each script.
-#[derive(Clone, Copy, Debug)]
+/// What a script may use, as its host sets it: unbounded unless explicitly set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
-    /// Heap limit for each of the app's own script VMs: generous, since an
-    /// app holds its data there (100,000 table rows take some 60 MB); it
-    /// stops a runaway allocation before the process runs out.
-    pub memory: usize,
-    /// Heap limit for each plugin's VM, which the app needn't trust, with
-    /// what its state holds (values Rust keeps, outside the VM) counted in.
-    pub plugin_memory: usize,
-    /// Budget for evaluating a script on load.
-    pub load: Duration,
-    /// Budget for one handler or computed property call. Budgets count the
-    /// CPU time from a reading up to 1 ms old, so a script may be stopped up
-    /// to 1 ms short of one, never past it.
-    pub call: Duration,
+    /// Its VM's heap, in bytes: past it an allocation fails as a script
+    /// error. What its states hold (values Rust keeps, outside the VM) is
+    /// counted in only with `count_state`. Unbounded (`None`) by default.
+    pub memory: Option<usize>,
+    /// How long evaluating the script as it loads may take. Unbounded
+    /// (`None`) by default.
+    pub load: Option<Duration>,
+    /// How long one handler or computed call may take. Budgets count the CPU
+    /// time from a reading up to 1 ms old, so a script may be stopped up to
+    /// 1 ms short of one, never past it. Unbounded (`None`) by default.
+    pub call: Option<Duration>,
+    /// How many sounds it plays at once (`audio.play`, `audio.music`, a
+    /// control's sound), streams among them: past them a play is a voice
+    /// that never plays.
+    pub voices: Option<usize>,
+    /// Whether what the script's states hold in Rust counts against
+    /// `memory` too (the meter): each state write is then weighed, which
+    /// costs every write. Off unless set; nothing without `memory`.
+    pub count_state: bool,
 }
-impl Default for Limits {
-    /// In a debug build the time budgets are ten times longer: the same
-    /// script runs several times slower there (the dashboard's sort of
-    /// 100,000 rows, 128 ms of a 50 ms budget, with zgx-script's Rust
-    /// unoptimized, as `cargo run` builds it), and a budget is to stop a
-    /// runaway script, which half a second still does.
-    fn default() -> Self {
-        let scale = if cfg!(debug_assertions) { 10 } else { 1 };
-        Self {
-            memory: 1 << 30,
-            plugin_memory: 32 << 20,
-            load: Duration::from_millis(500 * scale),
-            call: Duration::from_millis(50 * scale),
-        }
+impl Limits {
+    /// Default limits for apps (`zgx run`, `zgx test`, `zgx audit`):
+    /// unbounded memory and no scene-aborting time budgets. Hosts that want
+    /// hard bounds set explicit [`Limits`] fields.
+    #[doc(hidden)]
+    pub fn app_budgets() -> Self {
+        Self::default()
     }
 }
 
@@ -164,7 +313,7 @@ impl Natives {
 
 /// One script's VM.
 /// `.luaurc`'s `aliases` in `dir`, resolved against it.
-fn read_aliases(dir: &std::path::Path, files: Files) -> HashMap<String, PathBuf> {
+fn read_aliases(dir: &std::path::Path, files: &Files) -> HashMap<String, PathBuf> {
     let Ok(text) = files.read_to_string(&dir.join(".luaurc")) else {
         return HashMap::new();
     };
@@ -185,76 +334,17 @@ fn read_aliases(dir: &std::path::Path, files: Files) -> HashMap<String, PathBuf>
         })
         .unwrap_or_default()
 }
-/// Whether `path` is in `root` (a canonical directory): by its name, and,
-/// where it exists, by what it is, so a symbolic link inside the root to a
-/// file outside it (a plugin shipping one to `~/.ssh`) is outside too.
+/// Whether `path` is in `root`: by its name, and, where it exists, by what
+/// it is, so a symbolic link inside the root to a file outside it (one
+/// pointing at `~/.ssh`) is outside too.
 pub(crate) fn within(root: &std::path::Path, path: &std::path::Path) -> bool {
     path.starts_with(root)
-        && path
-            .canonicalize()
-            .map_or(true, |real| real.starts_with(root))
+        && path.canonicalize().map_or(true, |real| {
+            // Where it really is, against where the root really is: the root
+            // itself may lie under a link (macOS's temporary directory does).
+            real.starts_with(root) || root.canonicalize().is_ok_and(|root| real.starts_with(root))
+        })
 }
-/// Per-load-pass cache of `canonicalize()` results for script roots, module
-/// parent directories, and checked module files so `require()` does not repeat
-/// full path canonicalization across hundreds of modules.
-#[derive(Default)]
-struct CanonicalCache {
-    dirs: HashMap<PathBuf, Option<PathBuf>>,
-    within_files: HashMap<(PathBuf, PathBuf), bool>,
-}
-impl CanonicalCache {
-    fn canonical_dir(&mut self, dir: &std::path::Path) -> PathBuf {
-        if let Some(cached) = self.dirs.get(dir) {
-            return cached.clone().unwrap_or_else(|| dir.to_path_buf());
-        }
-        let real = dir.canonicalize().ok();
-        let resolved = real.clone().unwrap_or_else(|| dir.to_path_buf());
-        self.dirs.insert(dir.to_path_buf(), real.clone());
-        if let Some(real) = real {
-            self.dirs.entry(real.clone()).or_insert(Some(real));
-        }
-        resolved
-    }
-    fn within(&mut self, root: &std::path::Path, path: &std::path::Path, files: Files) -> bool {
-        if !path.starts_with(root) {
-            return false;
-        }
-        if matches!(files, Files::Bundle(_)) {
-            return true;
-        }
-        let key = (root.to_path_buf(), path.to_path_buf());
-        if let Some(&allowed) = self.within_files.get(&key) {
-            return allowed;
-        }
-        let Some(parent) = path.parent() else {
-            return within(root, path);
-        };
-        let real_parent = if let Some(cached) = self.dirs.get(parent) {
-            cached.clone()
-        } else {
-            let real = parent.canonicalize().ok();
-            self.dirs.insert(parent.to_path_buf(), real.clone());
-            real
-        };
-        let Some(real_parent) = real_parent else {
-            return true;
-        };
-        if !real_parent.starts_with(root) {
-            self.within_files.insert(key, false);
-            return false;
-        }
-        let allowed = match std::fs::symlink_metadata(path) {
-            Ok(meta) if !meta.file_type().is_symlink() => true,
-            Ok(_) => path.canonicalize().map_or(true, |real| real.starts_with(root)),
-            Err(_) => return true,
-        };
-        self.within_files.insert(key, allowed);
-        allowed
-    }
-}
-/// Timestamps captured from `File::metadata()` while reading scripts during a
-/// load pass (`None` once the load pass finishes).
-type StampCache = Rc<RefCell<Option<HashMap<PathBuf, Option<SystemTime>>>>>;
 /// `path` with `.` and `..` resolved in place, without touching the disk.
 pub(crate) fn normalize(path: &std::path::Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -278,6 +368,13 @@ pub(crate) struct Deadline {
     wall: Instant,
     cpu: Duration,
     budget: Duration,
+    /// In the browser, an outermost call's budget starts at the first check
+    /// that looks (`interrupt::check`), not as the call does: reading the
+    /// clock (`performance.now`, through JS) cost more than most calls, and
+    /// a call that ends before that check never reads it. Until then `wall`
+    /// and `cpu` mean nothing.
+    #[cfg(target_arch = "wasm32")]
+    lazy: bool,
 }
 /// How old a CPU-time reading an outermost call's budget may start from:
 /// reading the thread's CPU clock costs more than a short call itself, and a
@@ -286,18 +383,22 @@ pub(crate) struct Deadline {
 /// past it. Starts that shift another budget (a nested call, work off the
 /// clock) read the clock afresh: an early start there would give the outer
 /// call back more than it spent, every time.
+#[cfg(any(unix, windows))]
 const CPU_READING_AGE: Duration = Duration::from_millis(1);
+#[cfg(any(unix, windows))]
 thread_local! {
-    /// The thread's last CPU-time reading, and when it was taken.
-    static CPU_READING: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+    /// The thread's last CPU-time reading, and the last instant it is fresh.
+    /// An unrepresentable expiry is beyond every representable instant.
+    static CPU_READING: Cell<Option<(Option<Instant>, Duration)>> = const { Cell::new(None) };
 }
 /// The thread's CPU time, or a reading of it at most `CPU_READING_AGE` old.
+#[cfg(any(unix, windows))]
 fn recent_thread_cpu(now: Instant) -> Duration {
     CPU_READING.with(|reading| match reading.get() {
-        Some((at, cpu)) if now.saturating_duration_since(at) <= CPU_READING_AGE => cpu,
+        Some((until, cpu)) if until.is_none_or(|until| now <= until) => cpu,
         _ => {
             let cpu = thread_cpu();
-            reading.set(Some((now, cpu)));
+            reading.set(Some((now.checked_add(CPU_READING_AGE), cpu)));
             cpu
         }
     })
@@ -305,24 +406,85 @@ fn recent_thread_cpu(now: Instant) -> Duration {
 impl Deadline {
     /// A budget from now, its CPU start a recent reading (`CPU_READING_AGE`).
     fn start_recent(budget: Duration) -> Self {
-        let wall = Instant::now();
-        Self {
-            wall,
-            cpu: recent_thread_cpu(wall),
+        // Started at the first check that looks (`lazy`).
+        #[cfg(target_arch = "wasm32")]
+        return Self {
+            wall: clock_start(),
+            cpu: Duration::ZERO,
             budget,
+            lazy: true,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let wall = Instant::now();
+            Self {
+                wall,
+                #[cfg(any(unix, windows))]
+                cpu: recent_thread_cpu(wall),
+                // Wall time stands in for the CPU's (`thread_cpu`): read once.
+                #[cfg(not(any(unix, windows)))]
+                cpu: thread_cpu_at(wall),
+                budget,
+            }
         }
     }
     /// A budget from now, read exactly: one that will shift another.
     fn start(budget: Duration) -> Self {
+        // One reading: the CPU's stand-in is the wall's (`thread_cpu`).
+        #[cfg(not(any(unix, windows)))]
+        {
+            let now = Instant::now();
+            Self {
+                wall: now,
+                cpu: thread_cpu_at(now),
+                budget,
+                #[cfg(target_arch = "wasm32")]
+                lazy: false,
+            }
+        }
+        #[cfg(any(unix, windows))]
         Self {
             wall: Instant::now(),
             cpu: thread_cpu(),
             budget,
         }
     }
+    /// Whether its clock has yet to start (`lazy`).
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn lazy(&self) -> bool {
+        self.lazy
+    }
+    /// The same budget, its clock started at `now` (a reading just made).
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn started_at(self, now: Instant) -> Self {
+        Self {
+            wall: now,
+            cpu: thread_cpu_at(now),
+            budget: self.budget,
+            lazy: false,
+        }
+    }
     /// The same budget with the time `other` has run since it started
     /// taken off the clock.
     fn shifted(self, other: &Deadline) -> Self {
+        // Not started: nothing has been counted to take off.
+        #[cfg(target_arch = "wasm32")]
+        if self.lazy {
+            return self;
+        }
+        // One reading: the CPU's stand-in is the wall's (`thread_cpu`).
+        #[cfg(not(any(unix, windows)))]
+        {
+            let now = Instant::now();
+            Self {
+                wall: self.wall + now.saturating_duration_since(other.wall),
+                cpu: self.cpu + thread_cpu_at(now).saturating_sub(other.cpu),
+                budget: self.budget,
+                #[cfg(target_arch = "wasm32")]
+                lazy: false,
+            }
+        }
+        #[cfg(any(unix, windows))]
         Self {
             wall: self.wall + other.wall.elapsed(),
             cpu: self.cpu + thread_cpu().saturating_sub(other.cpu),
@@ -331,12 +493,82 @@ impl Deadline {
     }
     /// When its wall time passes its budget: it is exceeded from then on,
     /// once its CPU time has too (the watchdog sets the interrupt then).
-    pub(crate) fn due(&self) -> Instant {
-        self.wall + self.budget
+    /// `None` if adding the budget overflows `Instant`.
+    pub(crate) fn due(&self) -> Option<Instant> {
+        self.wall.checked_add(self.budget)
     }
+    /// The CPU time it has used.
+    pub(crate) fn cpu_used(&self) -> Duration {
+        thread_cpu().saturating_sub(self.cpu)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn exceeded(&self) -> bool {
-        self.wall.elapsed() > self.budget && thread_cpu().saturating_sub(self.cpu) > self.budget
+        #[cfg(any(unix, windows))]
+        let (wall, cpu) = (self.wall.elapsed(), thread_cpu().saturating_sub(self.cpu));
+        // Wall time stands in for the CPU's (`thread_cpu`): read once.
+        #[cfg(not(any(unix, windows)))]
+        let (wall, cpu) = {
+            let now = Instant::now();
+            (now - self.wall, thread_cpu_at(now).saturating_sub(self.cpu))
+        };
+        past_budget(wall, cpu, self.budget, CPU_GRAIN)
     }
+    /// `exceeded` as of `now`, a reading of the wall clock just made.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn exceeded_at(&self, now: Instant) -> bool {
+        let (wall, cpu) = (now - self.wall, thread_cpu_at(now).saturating_sub(self.cpu));
+        past_budget(wall, cpu, self.budget, CPU_GRAIN)
+    }
+}
+/// How coarse the thread's CPU clock is (`thread_cpu`): exact on Unix; a
+/// scheduler tick on Windows, whose CPU time moves a tick at a time.
+#[cfg(not(windows))]
+const CPU_GRAIN: Duration = Duration::ZERO;
+#[cfg(windows)]
+const CPU_GRAIN: Duration = Duration::from_micros(15_625);
+/// Whether a call that has run `wall` and used `cpu` (as the thread's CPU
+/// clock reads it, `grain` at a time) is past `budget`. Two readings a
+/// grain apart can differ by up to a grain more than the CPU time between
+/// them (25 ms read as two 15.6 ms ticks), so the CPU time counts as past
+/// only beyond a grain over: a script is never stopped short of its
+/// budget, and a runaway one stops up to a grain late.
+#[inline]
+fn past_budget(wall: Duration, cpu: Duration, budget: Duration, grain: Duration) -> bool {
+    wall > budget && cpu > budget.saturating_add(grain)
+}
+/// How the last call stopped for its time on this thread was stopped: how
+/// late the watchdog woke, how long the interrupt took after, and the CPU
+/// the call had used (what a test bounding the stop says when it fails).
+/// How many times a size-animated box (`layout`) on this thread has looked
+/// for those inside it: what a test bounding a page of them mounting reads.
+#[doc(hidden)]
+pub fn layout_box_scans() -> u64 {
+    lower::layout_box_scans()
+}
+#[doc(hidden)]
+pub fn last_budget_stop() -> Option<interrupt::BudgetStop> {
+    interrupt::last_stop()
+}
+#[doc(hidden)]
+pub use interrupt::BudgetStop;
+/// In the browser, how the time checks looked for the last call stopped for
+/// its time: the gap and safepoints between the look that stopped it and the
+/// one before, and how many safepoints in its first look was. What a test
+/// bounds the stop by where wall time also counts what the machine took.
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub fn last_budget_looks() -> Option<interrupt::WasmStopLooks> {
+    interrupt::last_looks()
+}
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub use interrupt::WasmStopLooks;
+/// CPU time the calling thread has used, as script budgets count it: what
+/// a test bounds a stopped script by, where wall time also counts what the
+/// machine gave others.
+#[doc(hidden)]
+pub fn thread_cpu_time() -> Duration {
+    thread_cpu()
 }
 /// CPU time this thread has used.
 #[cfg(unix)]
@@ -354,8 +586,9 @@ fn thread_cpu() -> Duration {
     }
 }
 /// CPU time this thread has used. Windows advances it a scheduler tick
-/// (about 15.6 ms) at a time, so it reads up to a tick short: a runaway
-/// script stops that much later.
+/// (about 15.6 ms) at a time, so a difference of two readings is up to a
+/// tick off either way (`CPU_GRAIN`): a runaway script stops up to two
+/// ticks late, and none early.
 #[cfg(windows)]
 fn thread_cpu() -> Duration {
     #[repr(C)]
@@ -401,20 +634,62 @@ fn thread_cpu() -> Duration {
 /// Without a thread CPU clock, wall time stands in.
 #[cfg(not(any(unix, windows)))]
 fn thread_cpu() -> Duration {
+    thread_cpu_at(Instant::now())
+}
+/// [`thread_cpu`] as of `now`, a reading of the wall clock already made.
+#[cfg(not(any(unix, windows)))]
+fn thread_cpu_at(now: Instant) -> Duration {
+    now.saturating_duration_since(clock_start())
+}
+/// When this thread first read the clock for a budget: what its stand-in
+/// CPU time counts from, and a budget not yet started holds.
+#[cfg(not(any(unix, windows)))]
+fn clock_start() -> Instant {
     thread_local! { static START: Instant = Instant::now(); }
-    START.with(|s| s.elapsed())
+    START.with(|start| *start)
+}
+
+/// What a script reads of time and chance, on a virtual clock: Luau's own
+/// clocks are the wall's, and its random numbers seeded from it.
+#[cold]
+fn on_virtual_clock(lua: &Lua) -> mlua::Result<()> {
+    let start = zgx::clock::now();
+    let os: mlua::Table = lua.globals().get("os")?;
+    os.set(
+        "clock",
+        lua.create_function(move |_, ()| Ok((zgx::clock::now() - start).as_secs_f64()))?,
+    )?;
+    let time: mlua::Function = os.get("time")?;
+    os.set(
+        "time",
+        lua.create_function(move |_, date: Option<mlua::Value>| match date {
+            Some(date) => time.call::<mlua::Value>(date),
+            None => Ok(mlua::Value::Number(
+                zgx::clock::system_now()
+                    .duration_since(crate::time::SystemTime::UNIX_EPOCH)
+                    .map_or(0., |date| date.as_secs() as f64),
+            )),
+        })?,
+    )?;
+    let math: mlua::Table = lua.globals().get("math")?;
+    math.get::<mlua::Function>("randomseed")?.call::<()>(1)?;
+    Ok(())
 }
 
 pub(crate) struct Vm {
     name: String,
-    /// The time budget and memory watch (see `interrupt`).
-    interrupt: interrupt::Installed,
+    /// The time budget and memory watch (see `interrupt`): `None` when the VM
+    /// has no memory limit, no large-heap goal and no load/call budget, so
+    /// calls run without watchdog or interrupt overhead.
+    interrupt: Option<interrupt::Installed>,
     /// Keeps the state alive: script values only hold weak references to it.
     pub(crate) lua: Lua,
     /// Where relative image and SVG paths resolve from.
     pub(crate) base: Option<PathBuf>,
-    deadline: Rc<Cell<Option<Deadline>>>,
-    pub(crate) budget: Duration,
+    /// Active call deadline, allocated only when a load or call time budget is
+    /// configured.
+    deadline: Option<Rc<Cell<Option<Deadline>>>>,
+    pub(crate) budget: Option<Duration>,
     pub(crate) runtime: Runtime,
     errors: Signal<Option<String>>,
     /// The script's mounted `layout_id` nodes: ids are scoped per script.
@@ -427,6 +702,10 @@ pub(crate) struct Vm {
     /// What the running call spent on state writes that stay on its clock
     /// (a batch's or a flush's), for the budget error to say.
     stats: Cell<CallStats>,
+    /// Makes a pointer event's table (`point_table`), compiled once.
+    pub(crate) point: std::cell::OnceCell<mlua::Function>,
+    /// The objects at the last `zgx inspect gc --mark` (their heap addresses).
+    gc_mark: RefCell<Option<std::collections::HashSet<String>>>,
 }
 /// State writes on one call's clock: in a batch or a flush they run no
 /// updates, so they stay on the script's budget, and a long list written
@@ -439,45 +718,71 @@ struct CallStats {
 /// The time budget's error, as the interrupt raises it.
 const OUT_OF_TIME: &str = "script exceeded its time budget";
 impl Vm {
-    /// Runs `f` with its own budget. A nested call (a component built
-    /// while a handler runs) stops the outer call's clock meanwhile.
+    /// A pointer event's table for a handler: `x`, `y`, `local_x`,
+    /// `local_y` and the keys held, and a move's `dx`, `dy` (and `locked`,
+    /// while the pointer is). Built in one call into the state: field by
+    /// field from Rust, each `set` (and each key's string) was a protected
+    /// call of its own while a memory limit is set, and a pointer move
+    /// makes one of these for every handler on its way. One maker for
+    /// every event, compiled once: an event that isn't a move leaves the
+    /// move's arguments off, and its table has no such fields.
+    pub(crate) fn point_table(
+        &self,
+        (x, y, local_x, local_y): (f32, f32, f32, f32),
+        (shift, ctrl, alt, meta, cmd): (bool, bool, bool, bool, bool),
+        motion: Option<(f32, f32, bool)>,
+    ) -> mlua::Result<mlua::Table> {
+        let make = match self.point.get() {
+            Some(make) => make,
+            None => {
+                let made = self
+                    .lua
+                    .load(
+                        "local x, y, local_x, local_y, shift, ctrl, alt, meta, cmd, dx, dy, locked = ...\n\
+                         return { x = x, y = y, local_x = local_x, local_y = local_y, shift = shift, \
+                         ctrl = ctrl, alt = alt, meta = meta, cmd = cmd, dx = dx, dy = dy, \
+                         locked = locked }",
+                    )
+                    .set_name("=zgx pointer event")
+                    .into_function()?;
+                self.point.get_or_init(|| made)
+            }
+        };
+        match motion {
+            None => make.call((x, y, local_x, local_y, shift, ctrl, alt, meta, cmd)),
+            Some((dx, dy, false)) => {
+                make.call((x, y, local_x, local_y, shift, ctrl, alt, meta, cmd, dx, dy))
+            }
+            Some((dx, dy, true)) => make.call((
+                x, y, local_x, local_y, shift, ctrl, alt, meta, cmd, dx, dy, true,
+            )),
+        }
+    }
+    /// Runs `f` with its own time budget, if one is set. A nested call (a
+    /// component built while a budgeted handler runs) stops the outer call's
+    /// clock meanwhile. When no budget or watch is configured, calls run
+    /// directly without reading clocks or waking the watchdog.
+    #[inline]
     pub(crate) fn guard<R>(
         &self,
-        budget: Duration,
+        budget: Option<Duration>,
         f: impl FnOnce() -> mlua::Result<R>,
     ) -> mlua::Result<R> {
         let _span = zgx::profile::span(zgx::profile::Phase::Script);
         self.warnings.calls.set(self.warnings.calls.get() + 1);
-        // Outermost, nothing shifts by this start: a recent reading will do.
-        let started = match self.deadline.get() {
-            None => Deadline::start_recent(budget),
-            Some(_) => Deadline::start(budget),
-        };
-        let outer = self.deadline.replace(Some(started));
-        let outer_stats = self.stats.replace(CallStats::default());
-        // The watchdog hears of outermost calls alone: nested calls (and
-        // work off the clock) only move the budget's end later, and an
-        // interrupt set early just checks it sooner.
-        if outer.is_none() {
-            self.interrupt.publish(Some(started));
+        if budget.is_none() && self.interrupt.is_none() && self.deadline.is_none() {
+            return f();
         }
-        // Ended as the call returns or a host function's panic unwinds out
-        // of it (caught by the app's turn or an effect): no call is left
-        // running, with its budget passing for good.
-        let _end = CallEnd {
-            vm: self,
-            outer,
-            outer_stats,
-            started,
-        };
-        match f() {
-            Err(error) => Err(self.explain_budget(error, budget)),
-            ok => ok,
+        let _end = self.enter_guard(budget);
+        match (f(), budget) {
+            (Err(error), Some(budget)) => Err(self.explain_budget(error, budget)),
+            (done, _) => done,
         }
     }
     /// The budget's error with what this call's time went on, said once (by
     /// the call that ran out; the calls around it pass it on as it is): the
     /// traceback shows where the clock stopped, not what spent it.
+    #[cold]
     fn explain_budget(&self, error: mlua::Error, budget: Duration) -> mlua::Error {
         let text = error.to_string();
         if !text.contains(OUT_OF_TIME) || text.contains(&format!("{OUT_OF_TIME} (")) {
@@ -500,14 +805,109 @@ impl Vm {
         let text = text.strip_prefix("runtime error: ").unwrap_or(&text);
         mlua::Error::RuntimeError(text.replacen(OUT_OF_TIME, &detail, 1))
     }
+    /// Non-generic setup for [`guard`] when a time budget, outer deadline, or
+    /// memory watch (`large_heap_goal`) is active on this VM.
+    fn enter_guard(&self, budget: Option<Duration>) -> CallEnd<'_> {
+        if let Some(interrupt) = &self.interrupt {
+            interrupt.enter_call();
+        }
+        let outer_stats = self.stats.replace(CallStats::default());
+        let outer = self.deadline.as_ref().and_then(|d| d.get());
+        let kind = match (outer, budget) {
+            (None, None) => CallEndKind::Unbudgeted,
+            (None, Some(budget)) => {
+                // Outermost, nothing shifts by this start: a recent reading will do.
+                let started = Deadline::start_recent(budget);
+                if let Some(due) = started.due() {
+                    if let Some(slot) = &self.deadline {
+                        slot.set(Some(started));
+                    }
+                    // The watchdog hears of outermost calls alone: nested calls (and
+                    // work off the clock) only move the budget's end later, and an
+                    // interrupt set early just checks it sooner.
+                    if let Some(interrupt) = &self.interrupt {
+                        interrupt.publish(Some(due));
+                    }
+                    CallEndKind::Published
+                } else {
+                    // A budget whose deadline overflows `Instant` can never
+                    // expire: leave the deadline slot empty so any finite nested
+                    // call (e.g. a synchronous `ui.task` during load) arms and
+                    // disarms its own alarm.
+                    CallEndKind::Unbudgeted
+                }
+            }
+            (Some(outer), Some(budget)) => {
+                let started = Deadline::start(budget);
+                let due = started.due();
+                if let Some(slot) = &self.deadline {
+                    slot.set(due.map(|_| started));
+                }
+                let restore = match (&self.interrupt, due) {
+                    (Some(interrupt), Some(due)) => {
+                        if interrupt.publish_if_earlier(due) {
+                            interrupt::AlarmRestore::Advanced
+                        } else {
+                            interrupt::AlarmRestore::Unchanged
+                        }
+                    }
+                    (Some(interrupt), None) => interrupt.suspend_time_alarm(),
+                    (None, _) => interrupt::AlarmRestore::Unchanged,
+                };
+                CallEndKind::Nested {
+                    outer,
+                    started,
+                    restore,
+                }
+            }
+            (Some(outer), None) => {
+                // Unbudgeted call nested inside a budgeted one (for example a
+                // `call: None` callback invoked during a budgeted `load`):
+                // pause the outer call's clock and suspend its time alarm
+                // meanwhile so the unbudgeted child pays no safepoint hook.
+                let started = Deadline::start(Duration::ZERO);
+                if let Some(slot) = &self.deadline {
+                    slot.set(None);
+                }
+                let restore = match &self.interrupt {
+                    Some(interrupt) => interrupt.suspend_time_alarm(),
+                    None => interrupt::AlarmRestore::Unchanged,
+                };
+                CallEndKind::Nested {
+                    outer,
+                    started,
+                    restore,
+                }
+            }
+        };
+        // Ended as the call returns or a host function's panic unwinds out
+        // of it (caught by the app's turn or an effect): no call is left
+        // running, with its budget passing for good.
+        CallEnd {
+            vm: self,
+            kind,
+            outer_stats,
+        }
+    }
     /// Runs Rust work a script asked for (a state write and the interface
     /// it rebuilds) off the script's clock: the budget stops runaway
-    /// scripts, not the updates they cause.
+    /// scripts, not the updates they cause. With no active budget, runs `f`
+    /// directly without reading any clocks.
     pub(crate) fn off_clock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let Some(slot) = &self.deadline else {
+            return f();
+        };
+        match slot.get() {
+            None => return f(),
+            // A budget not yet started has nothing to take off.
+            #[cfg(target_arch = "wasm32")]
+            Some(d) if d.lazy() => return f(),
+            Some(_) => {}
+        }
         let started = Deadline::start(Duration::ZERO);
         let result = f();
-        if let Some(d) = self.deadline.get() {
-            self.deadline.set(Some(d.shifted(&started)));
+        if let Some(d) = slot.get() {
+            slot.set(Some(d.shifted(&started)));
         }
         result
     }
@@ -516,6 +916,9 @@ impl Vm {
     /// then nothing is taken off, and the thread's CPU time (read twice,
     /// which costs more than the write) is not read.
     pub(crate) fn write_off_clock<R>(&self, write: impl FnOnce() -> R) -> R {
+        if self.deadline.is_none() {
+            return write();
+        }
         if self.runtime.deferring() {
             // Wall time: the CPU clock costs more than the write.
             let started = Instant::now();
@@ -568,37 +971,255 @@ impl Vm {
         );
         Ok((value::convert(kept.clone(), old)?, kept))
     }
+    /// `call`, for `f` as `role` ("the row function of ui.each"): an error
+    /// it raises, or one in what it returned, says which function it was
+    /// and where it is defined (`in_role`). Always inlined: its caller
+    /// calls `call` as it would without the role (no instance of its own
+    /// to pull `guard` in), and the naming is a cold call in the error arm.
+    #[inline(always)]
+    pub(crate) fn call_as<R: mlua::FromLuaMulti>(
+        &self,
+        role: &'static str,
+        f: &mlua::Function,
+        args: impl mlua::IntoLuaMulti,
+    ) -> mlua::Result<R> {
+        match self.call(f, args) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(in_role(error, role, f)),
+        }
+    }
+    /// `report`, for an error `f` raised as `role` (`in_role`): for a call
+    /// made with `call` on a hot path, named in its error arm alone.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn report_as(&self, error: mlua::Error, role: &str, f: &mlua::Function) {
+        self.report(in_role(error, role, f));
+    }
     pub(crate) fn report(&self, error: mlua::Error) {
         let message = describe(&self.name, &error);
         eprintln!("{message}");
-        self.errors.set(Some(message));
+        report(&self.errors, message);
     }
 }
 
+/// The `file:line` a line of an error starts with (`app.luau:12: …`), if
+/// it does.
+fn starts_located(line: &str) -> bool {
+    let mut parts = line.splitn(3, ':');
+    let (Some(file), Some(number), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !file.is_empty()
+        && !file.contains(char::is_whitespace)
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// An error's text saying where in the script it was raised: a Rust
+/// function's error (an argument it refused) names no line as Luau's own
+/// errors do (`app.luau:12: attempt to …`), only its traceback does. Its
+/// first line naming no line then takes the traceback's first script
+/// frame, after the kind (`runtime error: app.luau:12: …`), as Luau's sit.
+/// Lines saying which function it was in (`in …:`, `in_role`) stay above.
+fn located(text: &str) -> String {
+    let Some((head, trace)) = text.split_once("\nstack traceback:") else {
+        return text.to_string();
+    };
+    // The first frame in the script, not a Rust function's (`[C]`).
+    let Some(at) = trace.lines().map(str::trim).find_map(|frame| {
+        let (at, rest) = frame.split_once(": ")?;
+        (starts_located(&format!("{at}: ")) && !at.starts_with('[') && rest.starts_with("in "))
+            .then_some(at)
+    }) else {
+        return text.to_string();
+    };
+    let mut lines: Vec<String> = head.lines().map(str::to_string).collect();
+    let Some(first) = lines
+        .iter_mut()
+        .find(|line| !(line.starts_with("in ") && line.ends_with(':')))
+    else {
+        return text.to_string();
+    };
+    const KINDS: [&str; 3] = ["runtime error: ", "memory error: ", "callback error: "];
+    let (kind, message) = KINDS
+        .iter()
+        .find_map(|kind| {
+            first
+                .strip_prefix(kind)
+                .map(|rest| (*kind, rest.to_string()))
+        })
+        .unwrap_or(("", first.clone()));
+    if starts_located(&message) {
+        return text.to_string();
+    }
+    *first = format!("{kind}{at}: {message}");
+    format!("{}\nstack traceback:{trace}", lines.join("\n"))
+}
+
+/// Where script function `f` is defined, as `app.luau:40`: `None` for a
+/// Rust function, or one with no line.
+pub(crate) fn defined_at(f: &mlua::Function) -> Option<String> {
+    let info = f.info();
+    if info.what == "C" {
+        return None;
+    }
+    let source = info.short_src?;
+    let line = info.line_defined?;
+    Some(format!("{source}:{line}"))
+}
+
+/// `role` and where `f` is defined, as an error names a function: "the row
+/// function of ui.each (defined at app.luau:40)".
+pub(crate) fn named(role: &str, f: &mlua::Function) -> String {
+    match defined_at(f) {
+        Some(at) => format!("{role} (defined at {at})"),
+        None => role.to_string(),
+    }
+}
+
+/// `error`, raised calling `f` as `role`, saying first which function it
+/// was: "in the row function of ui.each (defined at app.luau:40):", above
+/// the error and its traceback. An error a function raised in what it
+/// returned (a value of the wrong type) has no traceback: this is where it
+/// was. Cold: success never comes here.
+#[cold]
+#[inline(never)]
+pub(crate) fn in_role(error: mlua::Error, role: &str, f: &mlua::Function) -> mlua::Error {
+    // mlua's own context error: its `Arc`, though `Error` isn't `Send`
+    // here (the VM never leaves its thread).
+    #[allow(clippy::arc_with_non_send_sync)]
+    let cause = std::sync::Arc::new(error);
+    mlua::Error::WithContext {
+        context: format!("in {}:", named(role, f)),
+        cause,
+    }
+}
+
+/// What `f`, called as `role`, returned (`got`) that zgx can't take, at
+/// `f`'s definition as Luau places an error (`file:line: …`), since nothing
+/// else is left to point at once it has returned: "app.luau:40: the row
+/// function of ui.each returned nothing; return a ui node". `wanted` is
+/// what to return.
+#[cold]
+#[inline(never)]
+pub(crate) fn returned(
+    role: &str,
+    f: &mlua::Function,
+    got: &mlua::Value,
+    wanted: &str,
+) -> mlua::Error {
+    let what = match got {
+        mlua::Value::Nil => "nothing".to_string(),
+        // Luau's numbers are one type, whatever mlua reads them as.
+        mlua::Value::Integer(_) | mlua::Value::Number(_) => "a number".to_string(),
+        other => {
+            let name = other.type_name();
+            let article = if name.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                "an"
+            } else {
+                "a"
+            };
+            format!("{article} {name}")
+        }
+    };
+    let at = defined_at(f)
+        .map(|at| format!("{at}: "))
+        .unwrap_or_default();
+    mlua::Error::runtime(format!("{at}{role} returned {what}; return {wanted}"))
+}
+
+/// Make `message` the error shown, telling what follows the error (the
+/// banner, `ScriptHost::on_error`) even when it repeats the last one: the
+/// same error raised twice is two errors, reported twice. The banner,
+/// keyed by its message, stays as it is.
+fn report(errors: &Signal<Option<String>>, message: String) {
+    errors.mutate(|error| {
+        *error = Some(message);
+        true
+    });
+}
+
+/// How [`CallEnd`] finishes a guarded call.
+enum CallEndKind {
+    /// An unbudgeted outermost call on a VM with a memory watch (`large_heap_goal`).
+    Unbudgeted,
+    /// A call that published a finite deadline to the interrupt watchdog.
+    Published,
+    /// A call nested inside an outer budgeted call: restore `outer` shifted by
+    /// the time `started` ran, and restore its published alarm if the nested
+    /// frame suspended or advanced it.
+    Nested {
+        outer: Deadline,
+        started: Deadline,
+        restore: interrupt::AlarmRestore,
+    },
+}
 /// A call's end (`Vm::guard`): the outer call's clock runs again, shifted
-/// by the time this one took; with none, the watchdog hears the call ended.
+/// by the time this one took; with none, the watchdog hears the call ended,
+/// or a large-heap goal tightens if the heap crossed its threshold.
 struct CallEnd<'a> {
     vm: &'a Vm,
-    outer: Option<Deadline>,
+    kind: CallEndKind,
+    /// What the call around it had spent on state writes (`Vm::stats`).
     outer_stats: CallStats,
-    started: Deadline,
 }
 impl Drop for CallEnd<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.vm
-            .deadline
-            .set(self.outer.map(|d| d.shifted(&self.started)));
         self.vm.stats.set(self.outer_stats);
-        if self.outer.is_none() {
-            self.vm.interrupt.publish(None);
+        match self.kind {
+            CallEndKind::Unbudgeted => {
+                if let Some(interrupt) = &self.vm.interrupt
+                    && interrupt.exit_call()
+                {
+                    interrupt.finish_unbudgeted_call();
+                }
+            }
+            CallEndKind::Published => {
+                if let Some(slot) = &self.vm.deadline {
+                    slot.set(None);
+                }
+                if let Some(interrupt) = &self.vm.interrupt {
+                    let outermost = interrupt.exit_call();
+                    interrupt.finish_published(outermost);
+                }
+            }
+            CallEndKind::Nested {
+                outer,
+                started,
+                restore,
+            } => {
+                let shifted = outer.shifted(&started);
+                let paused = shifted.wall.saturating_duration_since(outer.wall);
+                let due = shifted.due();
+                if let Some(slot) = &self.vm.deadline {
+                    slot.set(due.map(|_| shifted));
+                }
+                if let Some(interrupt) = &self.vm.interrupt {
+                    let _ = interrupt.exit_call();
+                    match (due, restore) {
+                        (Some(due), interrupt::AlarmRestore::Unchanged) => {
+                            let _ = interrupt.publish_if_earlier(due);
+                        }
+                        (Some(due), restore) => interrupt.restore_alarm(due, restore, paused),
+                        (None, interrupt::AlarmRestore::Advanced) => {
+                            let _ = interrupt.suspend_time_alarm();
+                        }
+                        (
+                            None,
+                            interrupt::AlarmRestore::Unchanged
+                            | interrupt::AlarmRestore::Suspended { .. },
+                        ) => {}
+                    }
+                }
+            }
         }
     }
 }
 
 /// An error with Rust-side frames removed from its traceback.
 fn describe(name: &str, error: &mlua::Error) -> String {
-    let text = error.to_string();
+    let text = located(&error.to_string());
     let lines: Vec<_> = text
         .lines()
         .filter(|line| line.trim() != "[C]: in ?")
@@ -613,15 +1234,46 @@ fn describe(name: &str, error: &mlua::Error) -> String {
         message.push_str(
             "\n(state values are read-only: change state with state:set_key(key, value), \
              state:patch({ … }), state:update(function(t) … end), state:insert(i, v) \
-             or state:set(value))",
+             or state:set(value); ui.json.data's parts are read-only too: \
+             ui.json.decode(text) gives tables a script can change)",
         );
     }
     // Luau says only "not enough memory": say which limit and its knob.
     if text.contains("not enough memory") {
         message.push_str(
-            "\n(the script's VM reached its memory limit: `Limits::memory` for the app's \
-             scripts, 1 GiB by default, or `Limits::plugin_memory` for a plugin's, 32 MiB; \
-             a host raises them with `ScriptHost::limits`)",
+            "\n(the script's VM reached its memory limit, `Limits::memory`, which its host \
+             sets: `ScriptHost::limits` for the root script, `Script::limits` for the others)",
+        );
+    }
+    message
+}
+
+/// A script that failed calling `ui.scene3d` (or one of its objects) in a
+/// host built without the `scene3d` feature: `message`, saying so. Luau
+/// names no field in "attempt to call a nil value", so the line its
+/// message points at is read from the script (`code`).
+#[cfg(not(feature = "scene3d"))]
+fn without_scene3d(mut message: String, code: &[u8]) -> String {
+    let line = message
+        .lines()
+        .find(|line| line.contains("attempt to call a nil value"))
+        .and_then(|line| {
+            line.split(':')
+                .find_map(|part| part.trim().parse::<usize>().ok())
+        });
+    let calls = line
+        .and_then(|n| code.split(|&b| b == b'\n').nth(n.wrapping_sub(1)))
+        .map(String::from_utf8_lossy)
+        .is_some_and(|line| {
+            ["ui.scene3d", "ui.mesh", "ui.light", "ui.group", "ui.model"]
+                .iter()
+                .any(|call| line.contains(call))
+        });
+    if calls {
+        message.push_str(
+            "\n(ui.scene3d, ui.mesh, ui.light, ui.group and ui.model are zgx-script's `scene3d` \
+             feature, which this host was built without: zgx-run has it, and a Rust host \
+             turns it on with `features = [\"scene3d\"]`)",
         );
     }
     message
@@ -647,6 +1299,9 @@ pub(crate) struct Warnings {
 pub(crate) struct Diagnostics {
     calls: Cell<u64>,
     warnings: RefCell<Warnings>,
+    /// What the app's runner said as it started it (`ScriptHost::notice`),
+    /// made by the first notice: a host given none has none.
+    notice: RefCell<Option<Signal<Option<String>>>>,
 }
 impl Diagnostics {
     pub(crate) fn borrow(&self) -> std::cell::Ref<'_, Warnings> {
@@ -657,6 +1312,43 @@ impl Diagnostics {
     }
 }
 pub(crate) type SharedWarnings = Rc<Diagnostics>;
+/// What a host registers by name (`ScriptHost::action`, `function`,
+/// `async_action`): each kind its own names.
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Registration {
+    Action,
+    Function,
+    AsyncAction,
+}
+#[cfg(debug_assertions)]
+impl Registration {
+    fn describe(self) -> (&'static str, &'static str) {
+        match self {
+            Registration::Action => ("action", "replace_action"),
+            Registration::Function => ("function", "replace_function"),
+            Registration::AsyncAction => ("async action", "replace_async_action"),
+        }
+    }
+}
+/// A place in the host's code a name was registered from.
+#[cfg(debug_assertions)]
+type Site = &'static std::panic::Location<'static>;
+/// Where a debug build's host registered each name from (`#[track_caller]`):
+/// a name registered again from a site it hasn't been registered from
+/// replaces the earlier handler silently, which apps have shipped as bugs
+/// (two handlers named alike, the later one answering both), so it warns.
+/// Sites a name was registered from before (a host rebuilt, a reload)
+/// don't, nor does `replace_*`. A release build records nothing.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct Registrations {
+    /// Each name's sites so far, and the latest of them.
+    sites: HashMap<(Registration, String), (Vec<Site>, Site)>,
+    /// What those warnings said, for the debug strip (`lint_findings`): the
+    /// scripts' lint, run at each load, shows them first.
+    findings: Vec<String>,
+}
 /// Where script warnings go: stderr and the host's list
 /// ([`ScriptHost::warnings`]). Everything that warns comes through here, so
 /// a host can show them elsewhere too.
@@ -711,6 +1403,61 @@ pub(crate) fn check_duration(lua: &Lua, what: &str, ms: f64, looping: bool) {
         );
     }
 }
+/// A duration a script gives in milliseconds (`what` names where): an
+/// error for one that is no number of milliseconds (NaN, infinite), none
+/// for a negative one, and at most [`zgx::timer::MAX_SLEEP`] (a year).
+pub(crate) fn duration_ms(what: &str, ms: f64) -> mlua::Result<Duration> {
+    if !ms.is_finite() {
+        return Err(mlua::Error::runtime(format!(
+            "`{what}` takes milliseconds, not {ms}"
+        )));
+    }
+    let seconds = (ms / 1000.).clamp(0., zgx::timer::MAX_SLEEP.as_secs_f64());
+    Ok(Duration::from_secs_f64(seconds))
+}
+thread_local! {
+    /// The script calling into the host now (`ScriptHost::calling_script`).
+    static CALLING: RefCell<Option<Rc<str>>> = const { RefCell::new(None) };
+}
+/// Runs `f`, a host action, function or async action's start, as script
+/// `who`'s call: `ScriptHost::calling_script` says so while it runs.
+pub(crate) fn calling<R>(who: Option<Rc<str>>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Rc<str>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALLING.set(self.0.take());
+        }
+    }
+    let _restore = Restore(CALLING.replace(who));
+    f()
+}
+/// The script whose VM `lua` is.
+pub(crate) fn script_of(lua: &Lua) -> Option<Rc<str>> {
+    lua.app_data_ref::<node::Env>().map(|env| env.owner.clone())
+}
+
+/// Errors unless the VM's memory limit leaves room for `bytes` more: what a
+/// builtin checks before it builds, in Rust, a string as long as the script
+/// asked (`anime.utils.padStart('x', 1e18)` would abort the process).
+pub(crate) fn room_for(lua: &Lua, what: &str, bytes: usize) -> mlua::Result<()> {
+    let limit = lua.app_data_ref::<MemoryLimit>().map_or(0, |limit| limit.0);
+    // With no limit, what a Luau string can hold at most: past it the
+    // string could never be made anyway.
+    let room = match limit {
+        0 => LUAU_STRING_MAX,
+        limit => limit.saturating_sub(lua.used_memory()),
+    };
+    if bytes > room {
+        return Err(mlua::Error::runtime(format!(
+            "{what}: {bytes} bytes is more than the script's memory leaves"
+        )));
+    }
+    Ok(())
+}
+/// The longest string Luau makes (its `MAXSSIZE`).
+const LUAU_STRING_MAX: usize = 1 << 30;
+/// A VM's memory limit in bytes (0: none), for builtins (`room_for`).
+struct MemoryLimit(usize);
 
 /// A script error, split for the banner: where it happened (`app.luau:12`),
 /// what happened, and the lines after (the traceback).
@@ -777,7 +1524,8 @@ fn locate(line: &str) -> Option<(usize, usize)> {
 
 /// The error banner: small and dark over the bottom of the window, the
 /// location in monospace, then the message and as much of the traceback
-/// as fits; × dismisses it.
+/// as fits; × dismisses it. It shows in a layer of its own over the
+/// interface (`error_layer`).
 fn banner(text: &str, dismiss: impl Fn() + 'static) -> View {
     let parts = split_error(text);
     let mono = |line: String| {
@@ -790,6 +1538,7 @@ fn banner(text: &str, dismiss: impl Fn() + 'static) -> View {
         headline = headline.child(
             mono(location)
                 .id("script-error-location")
+                .untargeted()
                 .text_size(12.)
                 .text_color(rgb(0xff8f8f)),
         );
@@ -798,6 +1547,7 @@ fn banner(text: &str, dismiss: impl Fn() + 'static) -> View {
         .child(
             zgx::compose::text(parts.message)
                 .id("script-error")
+                .untargeted()
                 .text_size(12.5)
                 .text_color(rgb(0xf1f2f5))
                 .text_wrap(true)
@@ -825,10 +1575,7 @@ fn banner(text: &str, dismiss: impl Fn() + 'static) -> View {
         .map(|line| mono(line).text_color(rgb(0x9aa0ab)).truncate());
     column()
         .id("script-error-banner")
-        .absolute()
-        .left(12.)
-        .right(12.)
-        .bottom(12.)
+        .w_full()
         .max_h(200.)
         .overflow_hidden()
         .px(12.)
@@ -842,100 +1589,280 @@ fn banner(text: &str, dismiss: impl Fn() + 'static) -> View {
         .children(details)
 }
 
+/// `banner` in a non-modal layer at the bottom of the window, as toasts
+/// show: over any modal or popover, its × taking its own clicks while a
+/// dialog holds focus (a click there reached the dialog's backdrop), and
+/// the pointer passing through the rest. Made only while an error shows.
+/// The lint strip's text: `zgx lint: 3 findings`, then each, a line apiece.
+fn lint_text(found: &[String]) -> String {
+    format!(
+        "zgx lint: {} finding{}\n{}",
+        found.len(),
+        if found.len() == 1 { "" } else { "s" },
+        found.join("\n")
+    )
+}
+/// A debug build's lint findings (`zgx lint: 3 findings` and the first of
+/// them), in the window's lower corner with a dismiss button: no modal, no
+/// error, and only its own area takes the pointer. The rest are in
+/// `ScriptHost::warnings` and on stderr.
+fn lint_strip(text: &str, dismiss: impl Fn() + 'static) -> View {
+    let mut lines = text.lines();
+    let count = lines.next().unwrap_or_default().to_owned();
+    let first = lines.next().unwrap_or_default().to_owned();
+    row()
+        .id("lint-findings")
+        .absolute()
+        .left(12.)
+        .bottom(12.)
+        .max_w(480.)
+        .gap(8.)
+        .items_center()
+        .px(10.)
+        .py(6.)
+        .rounded(6.)
+        .bg(rgba(0x1d2027e6))
+        .child(
+            zgx::compose::text(count)
+                .text_size(11.5)
+                .text_color(rgb(0xf5c26b)),
+        )
+        .child(
+            zgx::compose::text(first)
+                .font_family(FontFamily::Monospace)
+                .text_size(11.)
+                .text_color(rgb(0xc9ccd3))
+                .flex_shrink(1.)
+                .min_w(0.),
+        )
+        .child(
+            button()
+                .id("lint-dismiss")
+                .on_click(dismiss)
+                .w(16.)
+                .h(16.)
+                .rounded(4.)
+                .items_center()
+                .justify_center()
+                .text_color(rgb(0x9aa0ab))
+                .hover(|s| s.bg(rgba(0xffffff1a)).text_color(rgb(0xf1f2f5)))
+                .child(zgx::compose::text("×").text_size(12.)),
+        )
+}
+
+fn error_layer(banner: View, cx: &mut zgx::compose::Context) -> View {
+    let open = cx.runtime().signal(true);
+    zgx::compose::modal("Script error", open)
+        .layer()
+        .autofocus(false)
+        .modal_placement(zgx::compose::ModalPlacement {
+            x: zgx::compose::PlacementEdge::Start,
+            y: zgx::compose::PlacementEdge::End,
+            insets: [0., 0., 12., 0.],
+        })
+        .w_full()
+        .p(0.)
+        .px(12.)
+        .bg(zgx::scene::Color(0, 0, 0, 0))
+        .border(0.)
+        .shadow_none()
+        .child(banner)
+}
+
+/// A script a host loads, as it loads it.
 #[derive(Clone)]
-enum Script {
+enum Entry {
+    /// From a file, named by it: the root script, or one in the folder
+    /// `scripts_in` gives.
     File(PathBuf),
-    Inline {
-        name: String,
-        code: String,
-    },
-    /// A plugin the app manages (`set_plugins`): named by the app, read
-    /// from the disk.
-    Plugin {
-        name: String,
-        path: PathBuf,
-    },
-}
-/// What a plugin may do beyond its sandbox, if its host grants it
-/// (`ScriptHost::grant`). The application's own scripts may do all of it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Capability {
-    /// `ui.fetch`: the network, through the host's fetcher.
-    Fetch,
-    /// `ui.clipboard`: read and write the clipboard.
-    Clipboard,
-    /// `ui.open_files`, `ui.save_file` and reading and writing what the
-    /// user picks in them.
-    Files,
-    /// `ui.term`: terminal sessions, to read and to type into.
-    Terminals,
-    /// `ui.web` and `ui.webview`: web pages.
-    Web,
-    /// `ui.window`: windows of its own, which could pose as the app's or
-    /// the system's (asking for a password).
-    Windows,
-    /// What the app defines (`expose_action`, `expose_shared`): a host
-    /// action or shared state a plugin reaches only if granted it.
-    Named(String),
+    /// From source held in memory.
+    Inline { name: String, code: String },
+    /// From a file, named by the host (`set_scripts`).
+    Named { name: String, path: PathBuf },
 }
 
-/// A plugin an app loads (`ScriptHost::set_plugins`): its name (what errors
-/// and grants say), its entry script on the disk, and what it may do.
+/// A script a host loads beside its root script (`ScriptHost::set_scripts`),
+/// in a VM of its own: reloaded with the others, and its errors its own. It
+/// adds to the interface where it likes (`ui.contribute`, `ui.filter`,
+/// `ui.override`) and reaches everything the root script does.
+#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
-pub struct Plugin {
-    /// What errors and grants call it.
+pub struct Script {
+    /// What its errors, its saved state and the reports call it.
     pub name: String,
-    /// Its entry script.
-    pub entry: PathBuf,
-    /// What it may do beyond its sandbox.
-    pub grants: Vec<Capability>,
+    /// Where its code is.
+    pub source: Source,
+    /// What it may use (none of them limited unless set).
+    pub limits: Limits,
+}
+/// Where a script's code is.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    /// A file, which hot reloading watches.
+    File(PathBuf),
+    /// Source held in memory.
+    Code(String),
+}
+impl Script {
+    /// A script from a file, with no limits.
+    pub fn file(name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            name: name.into(),
+            source: Source::File(path.into()),
+            limits: Limits::default(),
+        }
+    }
+    /// A script from source, with no limits.
+    pub fn code(name: impl Into<String>, code: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            source: Source::Code(code.into()),
+            limits: Limits::default(),
+        }
+    }
+    /// The same, within `limits`.
+    pub fn limits(self, limits: Limits) -> Self {
+        Self { limits, ..self }
+    }
+    fn entry(self) -> (Entry, Limits) {
+        let entry = match self.source {
+            Source::File(path) => Entry::Named {
+                name: self.name,
+                path,
+            },
+            Source::Code(code) => Entry::Inline {
+                name: self.name,
+                code,
+            },
+        };
+        (entry, self.limits)
+    }
 }
 
-/// What a script may do beyond its sandbox: everything (the application's
-/// own scripts) or what its host granted it (a plugin).
-#[derive(Clone, Debug)]
-pub(crate) enum Grants {
-    All,
-    Only(Vec<Capability>),
+/// What a host offers its scripts, by name (`ScriptHost::registry`), each
+/// list sorted.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Registry {
+    /// Its actions (`ScriptHost::action`).
+    pub actions: Vec<String>,
+    /// Its functions (`ScriptHost::function`).
+    pub functions: Vec<String>,
+    /// Its async actions (`ScriptHost::async_action`).
+    pub async_actions: Vec<String>,
+    /// Its shared keys: the host's (`ScriptHost::shared`) and those its
+    /// scripts made (`ui.shared`).
+    pub shared: Vec<String>,
 }
-impl Grants {
-    pub(crate) fn allows(&self, capability: &Capability) -> bool {
-        match self {
-            Grants::All => true,
-            Grants::Only(granted) => granted.contains(capability),
+/// Where a host's files come from: the disk, or a bundle compiled into the
+/// app (which reads nothing from the disk), with what its scripts may be.
+#[derive(Clone)]
+pub(crate) enum Files {
+    Disk,
+    Bundle(&'static Bundle, Code),
+    /// Files held in memory (`ScriptHost::from_files`).
+    Memory(std::sync::Arc<MemoryFiles>, Code),
+    /// A bundle's folder on the disk (`zgx build`'s `ui/`), read file by
+    /// file as asked, each checked against its manifest as it is read, and
+    /// loaded as its `Code` allows.
+    Folder(checked_files::Checked, Code),
+}
+// Every host holds one, and each `require` clones it: a pointer and a word,
+// whatever its kind (a larger one moved the heap's layout under every
+// scene of the perf gate).
+const _: () = assert!(std::mem::size_of::<Files>() <= 16);
+/// Why a reload in place (`ScriptHost::retarget`) or a trial load
+/// (`ScriptHost::validate`) failed.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadError {
+    /// What went wrong, as a reload reports it.
+    pub message: String,
+    /// Whether the load was stopped for running past its time budget
+    /// (`Limits::load`), rather than failing.
+    pub timed_out: bool,
+}
+impl std::fmt::Display for ReloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ReloadError {}
+impl ReloadError {
+    /// `message` from a load that began with the last budget stop at
+    /// `mark` (`interrupt::stop_mark`): timed out if one came since.
+    fn of(message: String, mark: Option<u64>) -> Self {
+        Self {
+            timed_out: interrupt::stop_mark() != mark,
+            message,
         }
     }
 }
-/// The host actions and shared keys plugins reach (`expose_*`), and what
-/// capability each needs, if any. A plugin reaches nothing else of the
-/// app's; the app's own scripts reach all of it.
-pub(crate) type Exposed = Rc<RefCell<HashMap<String, Option<Capability>>>>;
-
-/// Where a host's files come from: the disk, or a bundle compiled into the
-/// app (which reads nothing from the disk).
-#[derive(Clone, Copy)]
-pub(crate) enum Files {
-    Disk,
+/// Where an app's scripts come from, other than the disk
+/// (`ScriptHost::from_files`).
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum ScriptFiles {
+    /// A bundle the app's build compiled into it (`include_bundle!`).
     Bundle(&'static Bundle),
+    /// Files held in memory: an update downloaded, say.
+    Memory(std::sync::Arc<MemoryFiles>),
+    /// A bundle's folder on the disk, `zgx build`'s, as `app_bundle::open`
+    /// found it (`Opened::files`): read as its files are asked for, each
+    /// checked against the bundle's manifest as it is read.
+    Folder(checked_files::Checked),
+}
+impl ScriptFiles {
+    fn with(self, code: Code) -> Files {
+        match self {
+            ScriptFiles::Bundle(bundle) => Files::Bundle(bundle, code),
+            ScriptFiles::Memory(memory) => Files::Memory(memory, code),
+            ScriptFiles::Folder(checked) => Files::Folder(checked, code),
+        }
+    }
+}
+/// What a bundle's scripts may be (`ScriptHost::code`). Luau checks no
+/// bytecode it loads: bytecode crafted to corrupt the VM steps out of the
+/// sandbox, so only bytecode the app's own build compiled may load.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Code {
+    /// Source text only, as from the disk: a script in bytecode form is
+    /// refused (it fails to load). For scripts that came from elsewhere
+    /// (an update downloaded), compiled where they run.
+    Source,
+    /// Bytecode or source: a bundle the app's build compiled
+    /// (`build::bundle`, `include_bundle!`), part of the app itself.
+    #[default]
+    VerifiedBytecode,
 }
 impl Files {
     /// A chunk read from here, loading as the files allow: an app's bundle
     /// holds the bytecode its build compiled from its own scripts; what
     /// comes from the disk is source, always. Luau checks no bytecode it
-    /// loads, so a file of crafted bytecode (a plugin's, or a module one
-    /// requires) would corrupt the VM and step out of the sandbox: read as
-    /// source, it just fails to parse.
-    fn chunk(self, chunk: mlua::chunk::Chunk<'_>) -> mlua::chunk::Chunk<'_> {
+    /// loads, so a file of crafted bytecode (a script's, or a module one
+    /// requires) would corrupt the VM: read as source, it just fails to
+    /// parse.
+    fn chunk<'a>(&self, chunk: mlua::chunk::Chunk<'a>) -> mlua::chunk::Chunk<'a> {
         match self {
-            Files::Bundle(_) => chunk,
-            Files::Disk => chunk.set_mode(mlua::chunk::ChunkMode::Text),
+            Files::Bundle(_, Code::VerifiedBytecode)
+            | Files::Memory(_, Code::VerifiedBytecode)
+            | Files::Folder(_, Code::VerifiedBytecode) => chunk,
+            Files::Bundle(_, Code::Source)
+            | Files::Memory(_, Code::Source)
+            | Files::Folder(_, Code::Source)
+            | Files::Disk => chunk.set_mode(mlua::chunk::ChunkMode::Text),
         }
     }
-    pub(crate) fn read(self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    pub(crate) fn read(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
         match self {
             Files::Disk => std::fs::read(path),
-            Files::Bundle(bundle) => bundle.get(path).map(<[u8]>::to_vec).ok_or_else(|| {
+            Files::Folder(checked, _) => checked.read(path),
+            Files::Memory(files, _) => files.get(path).map(<[u8]>::to_vec).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "not in the app's files")
+            }),
+            Files::Bundle(bundle, _) => bundle.get(path).map(<[u8]>::to_vec).ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "not in the app's bundle")
             }),
         }
@@ -943,7 +1870,10 @@ impl Files {
     /// Read `path` and, for disk files, capture its modification time from the
     /// same open file descriptor (`fstat`) so the load pass needs no extra
     /// `fs::metadata` pass over every loaded file.
-    fn read_stamped(self, path: &std::path::Path) -> std::io::Result<(Vec<u8>, Option<SystemTime>)> {
+    fn read_stamped(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<(Vec<u8>, Option<SystemTime>)> {
         match self {
             Files::Disk => {
                 use std::io::Read as _;
@@ -955,103 +1885,143 @@ impl Files {
                 file.read_to_end(&mut bytes)?;
                 Ok((bytes, modified))
             }
-            Files::Bundle(_) => self.read(path).map(|bytes| (bytes, None)),
+            Files::Bundle(..) | Files::Memory(..) | Files::Folder(..) => {
+                self.read(path).map(|bytes| (bytes, None))
+            }
         }
     }
-    fn read_to_string(self, path: &std::path::Path) -> std::io::Result<String> {
+    /// The root its files seem to be under, unless they're the disk's.
+    fn root(&self) -> Option<PathBuf> {
+        match self {
+            Files::Disk => None,
+            Files::Bundle(bundle, _) => Some(PathBuf::from(bundle.root)),
+            Files::Memory(memory, _) => Some(PathBuf::from(memory.root_path())),
+            Files::Folder(checked, _) => Some(checked.dir().to_path_buf()),
+        }
+    }
+    /// The packages it holds (none on the disk: `ScriptHost::package`).
+    fn packages(&self) -> Vec<String> {
+        match self {
+            Files::Disk => Vec::new(),
+            Files::Bundle(bundle, _) => bundle.packages(),
+            Files::Memory(memory, _) => memory.packages(),
+            // As `build::bundle` stores them: `.packages/<name>/`.
+            Files::Folder(checked, _) => {
+                let mut names: Vec<String> =
+                    std::fs::read_dir(checked.dir().join(bundle::build::PACKAGES))
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter(|entry| entry.path().is_dir())
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect();
+                names.sort();
+                names
+            }
+        }
+    }
+    fn read_to_string(&self, path: &std::path::Path) -> std::io::Result<String> {
         String::from_utf8(self.read(path)?).map_err(std::io::Error::other)
     }
-    fn is_dir(self, path: &std::path::Path) -> bool {
+    fn is_dir(&self, path: &std::path::Path) -> bool {
         match self {
-            Files::Disk => path.is_dir(),
-            Files::Bundle(bundle) => bundle.is_dir(path),
+            Files::Disk | Files::Folder(..) => path.is_dir(),
+            Files::Bundle(bundle, _) => bundle.is_dir(path),
+            Files::Memory(files, _) => files.is_dir(path),
         }
     }
     /// The files in directory `dir`.
-    fn list(self, dir: &std::path::Path) -> Vec<PathBuf> {
+    fn list(&self, dir: &std::path::Path) -> Vec<PathBuf> {
         match self {
-            Files::Disk => std::fs::read_dir(dir)
+            Files::Disk | Files::Folder(..) => std::fs::read_dir(dir)
                 .into_iter()
                 .flatten()
                 .filter_map(|entry| entry.ok().map(|e| e.path()))
                 .collect(),
-            Files::Bundle(bundle) => bundle.list(dir),
+            Files::Bundle(bundle, _) => bundle.list(dir),
+            Files::Memory(files, _) => files.list(dir),
         }
     }
 }
-impl Script {
+impl Entry {
     /// Shown in errors and tracebacks.
     fn name(&self) -> String {
         match self {
-            Script::File(path) => path
+            Entry::File(path) => path
                 .file_name()
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy()
                 .into_owned(),
-            Script::Inline { name, .. } | Script::Plugin { name, .. } => name.clone(),
+            Entry::Inline { name, .. } | Entry::Named { name, .. } => name.clone(),
+        }
+    }
+    /// What the composition registry keys its additions by: a file
+    /// script's path from the app's folder (`app`), forward slashes, else
+    /// the name given. Two plugins' `init.luau` are two scripts; one script
+    /// is one key in every load, whole or partial.
+    fn identity(&self, app: Option<&std::path::Path>) -> String {
+        match self {
+            Entry::File(path) | Entry::Named { path, .. } => {
+                let from_app = app.and_then(|dir| path.strip_prefix(dir).ok());
+                from_app
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            }
+            Entry::Inline { name, .. } => name.clone(),
         }
     }
     /// The directory a file script is in.
     fn dir(&self) -> Option<PathBuf> {
         match self {
-            Script::File(path) | Script::Plugin { path, .. } => path.parent().map(PathBuf::from),
-            Script::Inline { .. } => None,
+            Entry::File(path) | Entry::Named { path, .. } => path.parent().map(PathBuf::from),
+            Entry::Inline { .. } => None,
         }
     }
     /// Keys the script's state across reloads.
     fn key(&self) -> String {
         match self {
-            Script::File(path) => path.display().to_string(),
-            Script::Inline { name, .. } => format!("inline:{name}"),
-            Script::Plugin { name, .. } => format!("plugin:{name}"),
-        }
-    }
-    /// Its path on disk, if loaded from a file.
-    fn path(&self) -> Option<&std::path::Path> {
-        match self {
-            Script::File(path) | Script::Plugin { path, .. } => Some(path),
-            Script::Inline { .. } => None,
+            Entry::File(path) => path.display().to_string(),
+            Entry::Inline { name, .. } => format!("inline:{name}"),
+            Entry::Named { name, .. } => format!("script:{name}"),
         }
     }
     /// Its source (or bytecode from a bundle), and its disk modification time
     /// when read from disk.
-    fn code_stamped(&self, files: Files) -> Result<(Vec<u8>, Option<SystemTime>), String> {
+    fn code_stamped(&self, files: &Files) -> Result<(Vec<u8>, Option<SystemTime>), String> {
         match self {
-            Script::File(path) | Script::Plugin { path, .. } => files
+            Entry::File(path) | Entry::Named { path, .. } => files
                 .read_stamped(path)
                 .map_err(|e| format!("{}: {e}", path.display())),
-            Script::Inline { code, .. } => Ok((code.clone().into_bytes(), None)),
+            Entry::Inline { code, .. } => Ok((code.clone().into_bytes(), None)),
         }
     }
 }
 
-/// Evaluate `code` as a chunk named `name`. With a [`bytecode_cache`]
-/// the source's compiled form is kept on disk and later loads call the
-/// cached function instead of compiling again; any miss, stale or
-/// unreadable entry falls back to loading the source as usual (which is
-/// also where parse errors are reported from).
-fn eval_chunk(
+/// `code`, read from the disk, as the function to call without compiling it
+/// here: compiled ahead from this very source ([`precompile`]), or kept in
+/// `cache` ([`ScriptHost::bytecode_cache`]). `None` leaves the caller to load
+/// the source as usual, which is also where parse errors are reported from.
+fn precompiled(
     lua: &Lua,
-    files: Files,
+    files: &Files,
     cache: Option<&std::path::Path>,
-    name: String,
-    code: Vec<u8>,
-) -> mlua::Result<mlua::Value> {
-    // Compiled ahead from this very source (`precompile`).
-    if let Files::Disk = files
-        && let Some(bytecode) = ahead::take(&code)
-        && let Ok(function) = lua.load(bytecode).set_name(name.clone()).into_function()
-    {
-        return function.call(());
+    name: &str,
+    code: &[u8],
+) -> Option<mlua::Function> {
+    if !matches!(files, Files::Disk) {
+        return None;
     }
-    if let (Files::Disk, Some(dir)) = (files, cache)
-        && let Some(function) = bytecode_cached(lua, dir, &name, &code)
+    if let Some(bytecode) = ahead::take(code)
+        && let Ok(function) = lua
+            .load(bytecode)
+            .set_mode(mlua::chunk::ChunkMode::Binary)
+            .set_name(name)
+            .into_function()
     {
-        return function.call(());
+        return Some(function);
     }
-    files
-        .chunk(lua.load(code).set_name(name))
-        .eval::<mlua::Value>()
+    bytecode_cached(lua, cache?, name, code)
 }
 
 /// The function `code` compiles to, from `dir`'s cache or freshly compiled
@@ -1097,72 +2067,675 @@ fn bytecode_cached(
     Some(function)
 }
 
+/// What `require` resolves with: a VM's root, the root script's directory
+/// (`@app/…`), aliases and packages, its modules so far, and whether the host
+/// records its requires (the root script's alone).
+struct Require {
+    host: std::rc::Weak<Inner>,
+    modules: Rc<RefCell<HashMap<PathBuf, Option<mlua::Value>>>>,
+    root: Option<PathBuf>,
+    app: Option<PathBuf>,
+    aliases: HashMap<String, PathBuf>,
+    packages: Vec<(String, PathBuf)>,
+    files: Files,
+    recorded: bool,
+    /// The paths asked for (before their extension or `init.luau`) whose
+    /// modules have run, and what each resolved to.
+    requests: RefCell<HashMap<PathBuf, (PathBuf, Files)>>,
+    /// Where the disk's modules keep their bytecode (`bytecode_cache`).
+    cache: Option<PathBuf>,
+}
+
+/// `require(name)` from a VM.
+fn require_module(state: &Require, lua: &Lua, name: String) -> mlua::Result<mlua::Value> {
+    let fail = |why: String| mlua::Error::runtime(format!("require(\"{name}\"): {why}"));
+    let (path, files) = resolve(state, lua, &name, false, &fail)?;
+    let Require {
+        host,
+        modules,
+        root,
+        packages,
+        recorded,
+        ..
+    } = state;
+    let Some(root) = &root else {
+        unreachable!("resolved from a root");
+    };
+    // While the host watches its files: who requires what (`reloads`).
+    let tracker = if !recorded || !reloads::recording() {
+        None
+    } else {
+        host.upgrade().and_then(|host| tracking(&host))
+    };
+    if let Some(tracker) = &tracker {
+        tracker.required(&path);
+    }
+    match modules.borrow().get(&path) {
+        Some(Some(value)) => return Ok(value.clone()),
+        Some(None) => return Err(fail("a require cycle".into())),
+        None => {}
+    }
+    // A module loaded after startup is read, compiled and run in the
+    // middle of whatever needed it: with ZGX_PROFILE, slow ones say so.
+    let loading = zgx::profile::enabled().then(std::time::Instant::now);
+    let (code, modified) = files
+        .read_stamped(&path)
+        .map_err(|e| fail(format!("{}: {e}", path.display())))?;
+    if let Some(host) = host.upgrade() {
+        host.required.borrow_mut().push(path.clone());
+        if matches!(files, Files::Disk) {
+            host.stamped(&path, modified);
+        }
+    }
+    modules.borrow_mut().insert(path.clone(), None);
+    // Named by its path in the root: errors show it, and its own
+    // requires resolve from it.
+    let chunk = path
+        .strip_prefix(root)
+        .unwrap_or(&path)
+        .to_string_lossy()
+        .into_owned();
+    // Otherwise compiled once while its bytes stay the same (a
+    // hot-reloading host's): a reload compiles only the files that changed.
+    // A package's module: compiled once for every host and VM until
+    // the next idle trim. A hot-reloading host keeps its own by path (its
+    // `sources`), as for its other files: a trim between edits would
+    // otherwise compile them again at each reload.
+    let in_package =
+        matches!(files, Files::Disk) && packages.iter().any(|(_, dir)| path.starts_with(dir));
+    let package = in_package
+        .then(|| host.upgrade())
+        .flatten()
+        .filter(|h| !h.sources.hot())
+        .map(|h| {
+            let (entry, now) = sources::package_compiled(&code);
+            let count = if now {
+                &h.package_compiles
+            } else {
+                &h.package_hits
+            };
+            count.set(count.get().saturating_add(1));
+            entry
+        });
+    let compiled = match files {
+        _ if package.is_some() => None,
+        Files::Disk => host
+            .upgrade()
+            .and_then(|h| h.sources.compiled(&path, &code))
+            // Compiled ahead while the app's window was made (`compile_ahead`).
+            .or_else(|| sources::prefetched(&code)),
+        Files::Bundle(..) | Files::Memory(..) | Files::Folder(..) => None,
+    };
+    let bytecode = match package.as_deref() {
+        Some(package) => package.bytecode(),
+        None => compiled.as_deref().and_then(sources::Compiled::bytecode),
+    };
+    let name = format!("@{chunk}");
+    let ready = match bytecode {
+        Some(_) => None,
+        None => precompiled(lua, &files, state.cache.as_deref(), &name, &code),
+    };
+    // Its top level's registrations are its own, and so are the globals it
+    // sets (the sandbox's one table: every chunk's).
+    let globals_before = tracker.as_ref().map(|tracker| entered(tracker, &path, lua));
+    let evaluated = node::at_top_level(lua, || match (ready, bytecode) {
+        (Some(function), _) => function.call::<mlua::Value>(()),
+        (None, Some(bytecode)) => lua
+            .load(bytecode)
+            .set_mode(mlua::chunk::ChunkMode::Binary)
+            .set_name(name)
+            .eval::<mlua::Value>(),
+        (None, None) => files
+            .chunk(lua.load(code))
+            .set_name(name)
+            .eval::<mlua::Value>(),
+    });
+    if let (Some(tracker), Some(before)) = (&tracker, globals_before) {
+        left(tracker, lua, before);
+    }
+    let value = match evaluated {
+        Ok(mlua::Value::Nil) => mlua::Value::Boolean(true),
+        Ok(value) => value,
+        Err(e) => {
+            modules.borrow_mut().remove(&path);
+            return Err(e);
+        }
+    };
+    modules.borrow_mut().insert(path, Some(value.clone()));
+    if let Some(took) = loading
+        .map(|at| at.elapsed())
+        .filter(|t| t.as_millis() >= 5)
+    {
+        eprintln!(
+            "profile require {chunk}: {:.1} ms (its own requires included)",
+            took.as_secs_f64() * 1e3
+        );
+    }
+    Ok(value)
+}
+
+/// `ui.json.load(name)`: the JSON file `name` names, found as `require`
+/// finds a module (`.json` when it has no extension), with its sandbox, as
+/// `ui.json.data` reads it. Read once per load, and watched as modules are.
+fn load_json(state: &Require, lua: &Lua, name: String) -> mlua::Result<mlua::Value> {
+    let fail = |why: String| mlua::Error::runtime(format!("ui.json.load(\"{name}\"): {why}"));
+    let (path, files) = resolve(state, lua, &name, true, &fail)?;
+    let Require {
+        host,
+        modules,
+        recorded,
+        ..
+    } = state;
+    if *recorded
+        && reloads::recording()
+        && let Some(tracker) = host.upgrade().and_then(|host| tracking(&host))
+    {
+        tracker.required(&path);
+    }
+    if let Some(Some(value)) = modules.borrow().get(&path) {
+        return Ok(value.clone());
+    }
+    let text = files
+        .read(&path)
+        .map_err(|e| fail(format!("{}: {e}", path.display())))?;
+    if let Some(host) = host.upgrade() {
+        host.required.borrow_mut().push(path.clone());
+    }
+    let value = json::parse_bytes(&text).map_err(|e| fail(format!("{}: {e}", path.display())))?;
+    let data = json::data(lua, &value)?;
+    modules.borrow_mut().insert(path, Some(data.clone()));
+    Ok(data)
+}
+
+/// Where `require(name)` (or `ui.json.load(name)`, `json`) finds its file,
+/// and how it reads it: the sandbox's checks passed.
+fn resolve(
+    state: &Require,
+    lua: &Lua,
+    name: &str,
+    json: bool,
+    fail: &dyn Fn(String) -> mlua::Error,
+) -> mlua::Result<(PathBuf, Files)> {
+    // (As `within` has it, each folder followed once a load.)
+    use real_paths::within;
+    let Require {
+        host,
+        root,
+        app,
+        aliases,
+        packages,
+        files,
+        modules,
+        requests,
+        ..
+    } = state;
+    let files = files.clone();
+    let Some(root) = &root else {
+        return Err(mlua::Error::runtime(if json {
+            "ui.json.load needs a script loaded from a file"
+        } else {
+            "require needs a script loaded from a file"
+        }));
+    };
+    // The requiring file, from its chunk name (its path in the root).
+    let caller = lua
+        .inspect_stack(1, |d| d.source().source.map(|s| s.into_owned()))
+        .flatten()
+        .and_then(|s| s.strip_prefix('@').map(|rel| root.join(rel)));
+    let here = caller
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .unwrap_or(root)
+        .to_path_buf();
+    // `@app/…`: the root script's module, or the module a script replaced
+    // it with (`ui.override`); `@app-original/…`: the root script's own.
+    let app_dir = app.as_ref().unwrap_or(root);
+    let mut overridden = None;
+    let joined = if let Some(rest) = name
+        .strip_prefix("@app/")
+        .or_else(|| name.strip_prefix("@app-original/"))
+    {
+        let module = node::module_name(rest);
+        let replacement = host
+            .upgrade()
+            .and_then(|host| host.overrides.borrow().get(&module).cloned());
+        if name.starts_with("@app-original/") {
+            app_dir.join(rest)
+        } else if let Some(replacement) = replacement {
+            let with = replacement.with.clone();
+            overridden = Some(replacement);
+            with
+        } else {
+            app_dir.join(rest)
+        }
+    } else if let Some(rest) = name.strip_prefix("@self") {
+        here.join(rest.trim_start_matches('/'))
+    } else if let Some(rest) = name.strip_prefix('@') {
+        let (alias, rest) = rest.split_once('/').unwrap_or((rest, ""));
+        let base = aliases
+            .get(alias)
+            .or_else(|| {
+                packages
+                    .iter()
+                    .find(|(name, _)| name == alias)
+                    .map(|(_, dir)| dir)
+            })
+            .ok_or_else(|| {
+                fail(format!(
+                    "no alias `@{alias}` in .luaurc, nor a package of that name"
+                ))
+            })?;
+        base.join(rest)
+    } else if name.starts_with("./") || name.starts_with("../") {
+        // An `init.luau` is its directory as a module: its relative
+        // requires start beside that directory (as Luau's and
+        // luau-lsp's do); `@self` reaches inside it.
+        let is_init = caller
+            .as_deref()
+            .and_then(std::path::Path::file_stem)
+            .is_some_and(|stem| stem == "init");
+        let base = if is_init {
+            here.parent().unwrap_or(&here)
+        } else {
+            &here
+        };
+        base.join(name)
+    } else {
+        root.join(name)
+    };
+    let mut path = normalize(&joined);
+    // The same request can run on every render: once its module has run it
+    // is answered here, before `is_dir` and `within`, which can block on the
+    // disk. A module a partial reload runs again is looked for again.
+    let request = (!json && !name.starts_with("@app/")).then(|| path.clone());
+    if let Some(request) = &request
+        && let Some((found, files)) = requests.borrow().get(request)
+        && matches!(modules.borrow().get(found), Some(Some(_)))
+    {
+        return Ok((found.clone(), files.clone()));
+    }
+    if json {
+        if files.is_dir(&path) {
+            return Err(fail("names a folder, not a JSON file".into()));
+        }
+        if path.extension().is_none() {
+            path.set_extension("json");
+        }
+    } else if files.is_dir(&path) {
+        path = path.join("init.luau");
+    } else if path.extension().is_none() {
+        path.set_extension("luau");
+    }
+    // A replacement and what it requires come from its script's
+    // directory; the others' from their own, or the root script's.
+    let replacements: Vec<node::ModuleOverride> = host
+        .upgrade()
+        .map(|host| host.overrides.borrow().values().cloned().collect())
+        .unwrap_or_default();
+    let replacing = replacements
+        .iter()
+        .find(|r| overridden.as_ref() == Some(*r) || within(&r.dir, &path));
+    let in_app = app.as_ref().is_some_and(|app| within(app, &path));
+    if !within(root, &path)
+        && !in_app
+        && replacing.is_none()
+        && !packages.iter().any(|(_, dir)| within(dir, &path))
+    {
+        return Err(fail(
+            "modules come from the script's directory or below, the root script's, or \
+             a package (ScriptHost::package, zgx.json's \"packages\")"
+                .into(),
+        ));
+    }
+    // A replacement's files are on the disk, whatever the root script's are.
+    let files = if replacing.is_some() && !within(root, &path) {
+        Files::Disk
+    } else {
+        files
+    };
+    // A module of the app's own checked bundle (a package it lends, its
+    // design system, say) is the bundle's bytecode whichever VM requires
+    // it, and can't change it. (A
+    // VM reading the bundle already, the root script's, asks nothing more: `within`
+    // costs each require a walk of its path.)
+    let files = match files {
+        Files::Folder(..) => files,
+        files => match host.upgrade().map(|h| h.files.borrow().clone()) {
+            Some(app @ Files::Folder(_, Code::VerifiedBytecode)) if matches!(&app, Files::Folder(checked, _) if within(checked.dir(), &path)) => {
+                app
+            }
+            _ => files,
+        },
+    };
+    if let Some(request) = request {
+        requests
+            .borrow_mut()
+            .insert(request, (path.clone(), files.clone()));
+    }
+    Ok((path, files))
+}
+
+/// `path` as `require` keys the modules it ran: canonical (a temporary
+/// folder's `/var` is `/private/var` on macOS), or as written once the file
+/// is gone.
+fn module_key(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| normalize(path))
+}
+
+/// `path`'s top level begins to run, while the host records its loads:
+/// the globals set before it. Out of line, as `left`: `require` keeps the
+/// shape it has when nothing records.
+#[cold]
+#[inline(never)]
+fn entered(tracker: &reloads::Tracker, path: &std::path::Path, lua: &Lua) -> HashSet<String> {
+    tracker.enter(path);
+    global_names(lua)
+}
+/// It ended: the globals it set, but for those zgx makes as they're first
+/// read (`anime`), which aren't the module's to set.
+#[cold]
+#[inline(never)]
+fn left(tracker: &reloads::Tracker, lua: &Lua, before: HashSet<String>) {
+    let set = global_names(lua)
+        .into_iter()
+        .filter(|name| !before.contains(name) && !lazy::is_global(lua, name))
+        .collect();
+    tracker.leave(set);
+}
+
+/// The names a VM's scripts have set as globals (the sandbox's table holds
+/// only those; the libraries are behind it).
+fn global_names(lua: &Lua) -> HashSet<String> {
+    lua.globals()
+        .pairs::<mlua::Value, mlua::Value>()
+        .filter_map(|pair| match pair.ok()?.0 {
+            mlua::Value::String(name) => Some(name.to_string_lossy()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The tracker of `host`'s load, while it records its loads (`reloads`).
+fn tracking(host: &Rc<Inner>) -> Option<Rc<reloads::Tracker>> {
+    reloads::of(host).and_then(|r| r.tracking())
+}
+
+/// Compile `script` (an app's `app.luau`, or its directory) and the modules
+/// it requires, on worker threads, before a [`ScriptHost`] loads it: call
+/// it first thing, before the app's window is made, and the first load's
+/// `require`s find them compiled rather than compiling each on the main
+/// thread. `packages` are the packages the host will lend (`@name/…`), as
+/// `ScriptHost::package` takes them; `.luaurc` aliases are read. Call it
+/// again for another window's script: it joins the same session.
+///
+/// Only what the script reaches is read, files of at most 16 MB: what it
+/// requires with a string literal, and what a string in it names under an
+/// alias (`"@app/page"`, however it is then required), in the folders
+/// `require` takes modules from. (No tests, type files or modules nothing
+/// names.) Compiled from the text, in memory, and used only for the very
+/// bytes `require` reads; no bytecode is written or read from a file. Up to
+/// four workers, at most half the machine's processors, take the files about
+/// in the order the load requires them. A file not ready in time compiles as
+/// it always has, and nothing waits for a worker; they go, and what no load
+/// used, as the first load ends.
+pub fn compile_ahead(script: &std::path::Path, packages: &[(&str, &std::path::Path)]) {
+    let entry = if script.is_dir() {
+        script.join("app.luau")
+    } else {
+        script.to_owned()
+    };
+    let packages = packages
+        .iter()
+        .map(|(name, dir)| (name.to_string(), dir.to_path_buf()))
+        .collect();
+    sources::prefetch(&entry, packages);
+}
+
+/// What [`compile_ahead`] did: its latest session's files compiled, whether
+/// its worker is done, whether the session is still open (no load has ended
+/// since), `require`s that found their file compiled ahead (all sessions),
+/// How many packages' modules are kept compiled for hosts to share, until
+/// the next idle trim. For tests.
+#[doc(hidden)]
+pub fn packages_kept() -> usize {
+    sources::packages_kept()
+}
+/// and the compiled entries this thread holds from it. For tests.
+#[doc(hidden)]
+pub fn compile_ahead_counts() -> (usize, bool, bool, usize, usize) {
+    sources::ahead_counts()
+}
+
+/// Let animation tracks still at what their property holds skip their
+/// frames (the default), or write every frame as before. For tests: what
+/// an app shows is the same either way.
+#[doc(hidden)]
+pub fn still_tracks_skip(skip: bool) {
+    anime::engine::set_still_skips(skip);
+}
+/// Frames animation tracks skipped this way on this thread. For tests.
+#[doc(hidden)]
+pub fn still_tracks_skipped() -> u64 {
+    anime::engine::still_skipped()
+}
+
+/// Hold [`compile_ahead`]'s workers before their next file, or let them go.
+/// For tests: a `require` meanwhile compiles its own.
+#[doc(hidden)]
+pub fn compile_ahead_pause(paused: bool) {
+    sources::pause_prefetch(paused);
+}
+
 struct Loaded {
     _vms: Vec<Rc<Vm>>,
     /// The scripts' `ui.on_mount`s outside components, run as the app's
     /// interface mounts.
     mounted: Vec<(Rc<Vm>, mlua::Function)>,
-    /// Plugins left out because they failed, and why.
+    /// Scripts beside the root left out because they failed, and why.
     broken: Vec<String>,
     root: Rc<node::Node>,
     lowering: Rc<lower::Lowering>,
 }
 
+/// Script owner `hook`'s node at a mount point outside the scripts' trees,
+/// built by the host that loaded its script (`registry::SCRIPT_PIECE`).
+fn script_piece_at_point(
+    runtime: &zgx::reactive::Runtime,
+    hook: &Rc<node::HookContribution>,
+    applied: Rc<registry::Applied>,
+    inner: Option<lower::Make>,
+) -> Option<zgx::compose::View> {
+    let Some(registry::OwnerKey::Script { host, .. }) = &hook.by else {
+        return None;
+    };
+    let registry = registry::Registry::existing(runtime)?;
+    let host = registry::hosts_of(&registry)
+        .into_iter()
+        .find(|inner| inner.id == *host)?;
+    let loaded = host.current.borrow().clone()?;
+    match inner {
+        Some(inner) => Some(lower::wrap_layer(hook, inner, &loaded.lowering, applied)),
+        None => lower::piece_at_point(hook, applied, &loaded.lowering),
+    }
+}
+/// A reload as `ScriptHost::reload_report` says it: what keeping the
+/// modules a save didn't change would have done (#1369, phase a1).
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReloadReport {
+    /// Which reload, counting from the host's first while watching.
+    pub number: u64,
+    /// The files whose bytes changed.
+    pub changed: Vec<PathBuf>,
+    /// `"partial"`: the modules in `ran` run again, `kept` kept; `"full"`:
+    /// everything loads again, for `why`.
+    pub path: &'static str,
+    pub ran: Vec<PathBuf>,
+    pub kept: usize,
+    pub why: Option<String>,
+    /// Whether the reload took the partial path; else (without
+    /// `ZGX_RELOAD=partial`) it is what the reload would have done.
+    pub taken: bool,
+}
+
+/// A script's contribution at the app's elements (or at what other owners
+/// added), as `ScriptHost::contributions` reports it.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ContributionReport {
+    /// The script that made it.
+    pub script: String,
+    /// Its target, as a selector reads it: `#save`, `hook:toolbar.save`.
+    pub target: String,
+    /// What it does there: "before", "after", "replace", "prepend",
+    /// "append", "remove", "wrap" (the element inside what it makes) or
+    /// "filter"; or
+    /// "shortcut", a command's shortcut dropped
+    /// (`ScriptHost::dropped_shortcuts`), its target the command's id.
+    pub place: &'static str,
+    /// The elements it applies at, mounted now.
+    pub matches: usize,
+    /// Its latest error, if any.
+    pub error: Option<String>,
+}
+
+/// The framework's issues a host heard (`ScriptHost::issues`), and who
+/// hears them by kind (`ScriptHost::on_issue`).
+#[derive(Default)]
+struct IssueLog {
+    last: std::collections::VecDeque<(zgx::issues::IssueKind, String)>,
+    hooks: Vec<IssueHook>,
+}
+type IssueHook = Rc<dyn Fn(zgx::issues::IssueKind, &str)>;
+impl IssueLog {
+    /// Keep `issue`; the hooks to tell, outside the borrow.
+    fn hear(&mut self, kind: zgx::issues::IssueKind, issue: &str) -> Vec<IssueHook> {
+        if self.last.len() == 16 {
+            self.last.pop_front();
+        }
+        self.last.push_back((kind, issue.to_string()));
+        self.hooks.clone()
+    }
+}
 type ErrorHooks = Rc<RefCell<Vec<Rc<dyn Fn(&str)>>>>;
 struct Inner {
     runtime: Runtime,
-    app: Script,
-    files: Files,
+    /// The app's script, and where its files come from: what `retarget`
+    /// moves to another app's. Shared, so reading it copies no inline
+    /// script's code.
+    app: RefCell<Rc<Entry>>,
+    files: RefCell<Files>,
     /// `async_action`s, which `ui.call` runs.
     async_actions: calls::AsyncActions,
     /// The transport `ui.fetch` and remote images use (`fetcher`).
     fetcher: calls::SharedFetcher,
-    /// Told of each `image` the app sets (`on_image`), for a host that relays them to another process.
+    /// Told of each `image` the app sets (`on_image`), for a host that
+    /// relays them to another process.
     image_observer: RefCell<Option<ImageObserver>>,
-    /// What each plugin may do beyond its sandbox (`grant`), by name.
-    grants: RefCell<HashMap<String, Vec<Capability>>>,
-    /// The plugins the app manages (`set_plugins`).
-    managed: RefCell<Vec<Script>>,
-    /// Host actions and shared keys plugins reach (`expose_*`).
-    exposed_actions: Exposed,
-    exposed_shared: Exposed,
+    /// The transport `ui.socket` connects through (`socket_connector`).
+    connector: socket::SharedConnector,
+    /// The scripts the host loads beside the root (`set_scripts`), with
+    /// their limits.
+    managed: RefCell<Vec<(Entry, Limits)>>,
+    /// The host among the runtime's, as its scripts' owners in the
+    /// composition registry name it (`registry::OwnerKey::Script`): given
+    /// as it is made, by a count of the thread's hosts, never twice.
+    id: u64,
+    /// Its place among the thread's hosts that have loaded, which a
+    /// registry's change reaches (`registry::hosts_of`).
+    link: registry::HostLink,
     /// Tells `watch` to look at what it watches again (after a reload).
     rewatch: RefCell<Option<zgx::task::LatestSender<()>>>,
     /// The window's clipboard and dialogs, once the view mounts in one.
     platform: io::SharedPlatform,
     /// The files the user picked in this host's dialogs.
     picked: io::Picked,
+    /// Where `d:save_temp` saves (`download_dir`).
+    downloads: Rc<io::Downloads>,
+    /// What scripts may have of folders, and the ones kept past a run.
+    folders: Rc<folder::Access>,
     /// `ui.args` and `ui.on_open` (`ScriptHost::args`, `open`).
     opens: Rc<opens::Opens>,
     /// Whether errors show over the interface (`error_banner`).
     show_errors: bool,
+    /// Whether lint findings show in the window's corner (`lint_strip`).
+    show_lint: Cell<bool>,
     /// What hears each script error (`on_error`), and what follows them.
     error_hooks: ErrorHooks,
+    /// The framework's last issues, with their kinds (`ScriptHost::issues`),
+    /// and who hears each (`ScriptHost::on_issue`).
+    issues: Rc<RefCell<IssueLog>>,
+    /// Tells `error_hooks` of what the framework reports (`zgx::issues`).
+    _issues: zgx::issues::IssueListener,
     error_watch: RefCell<Option<Box<dyn std::any::Any>>>,
-    plugin_dir: Option<PathBuf>,
-    plugins: Vec<Script>,
+    /// A folder whose every script loads beside the root (`scripts_in`),
+    /// and their limits.
+    scripts_dir: Option<(PathBuf, Limits)>,
+    /// Module folders outside the script's directory the app may require,
+    /// by name (`package`): `@name/…`.
+    packages: Vec<(String, PathBuf)>,
     /// Where scripts read from the disk keep their compiled bytecode
     /// ([`ScriptHost::bytecode_cache`]).
     bytecode_cache: Option<PathBuf>,
     limits: Cell<Limits>,
+    /// The collector's goal for a large heap (`ScriptHost::large_heap_goal`),
+    /// in percent: none, Luau's own at every size.
+    large_heap_goal: Option<u16>,
     stores: RefCell<HashMap<String, Rc<Store>>>,
     shared: Rc<Store>,
     /// Keeps `ui.window.titlebar_area` and `controls` as the window's
     /// (`window_chrome`).
     chrome: RefCell<Option<zgx::reactive::Effect>>,
+    window_size: RefCell<Option<zgx::reactive::Effect>>,
+    /// The host's view as it's mounted: what `ui.focus_snapshot` asks of
+    /// its window.
+    root: Rc<RefCell<Option<NodeHandle>>>,
+    /// `ui.window.full_screen` and `full_screen_transition` kept as the
+    /// window says (`ScriptHost::window_full_screen`).
+    full_screen: RefCell<Option<zgx::reactive::Effect>>,
     /// Keeps the window's zoom and `ui.window.zoom` the same (`window_zoom`).
     zoom: RefCell<Option<zgx::reactive::Effect>>,
+    visible: RefCell<Option<zgx::reactive::Effect>>,
+    hold: RefCell<Option<zgx::reactive::Effect>>,
+    /// What publishes the window's state: `window_maximized`'s (true) and
+    /// `window_state`'s, each starting only its own anew.
+    window_state: RefCell<Vec<(bool, zgx::reactive::Effect)>>,
     elements: Rc<element::Elements>,
     engine: Rc<anime::Engine>,
     assets: Rc<lower::Assets>,
+    /// The scripts' catalog of messages (`ui.i18n`), kept across reloads.
+    locales: Rc<i18n::Locales>,
     actions: Actions,
     functions: Functions,
+    /// Its modules' line highlighters (`ui.highlighter`), by name: freed
+    /// with it, once no textarea or script holds one.
+    #[cfg_attr(not(feature = "modules"), allow(dead_code))]
+    highlighters: native_highlight::Owned,
     current: RefCell<Option<Rc<Loaded>>>,
     generation: Signal<u64>,
+    /// Where focus was as a reload began, before its scripts ran.
+    focus: zgx::compose::FocusHold,
     error: Signal<Option<String>>,
     stamps: RefCell<Vec<(PathBuf, Option<SystemTime>)>>,
+    /// While a load runs: when each script file it read had last changed,
+    /// from the file as it was open, so stamping the load asks the disk for
+    /// none of them again (and an edit made during it isn't missed).
+    read_stamps: RefCell<Option<HashMap<PathBuf, Option<SystemTime>>>>,
     /// Files scripts `require`d in the last load: watched with the scripts.
     required: RefCell<Vec<PathBuf>>,
+    /// What a load writes to state that outlives it, undone if it fails.
+    journal: Rc<journal::Journal>,
+    /// Packages' modules it compiled, and found compiled by another host
+    /// (`sources::package_compiled`): each saturates at `u32::MAX`.
+    package_compiles: Cell<u32>,
+    package_hits: Cell<u32>,
+    /// The scripts' bytecode by what their files held, once the host
+    /// hot-reloads: a reload compiles only what changed.
+    sources: sources::Sources,
+    /// The root script's modules scripts replace (`ui.override`), by module
+    /// name (`components/card` for `@app/components/card`): gathered as the
+    /// other scripts load, before the root, and read by every `require`.
+    overrides: RefCell<HashMap<String, node::ModuleOverride>>,
     /// Terminal sessions (`ui.term`): they outlive reloads.
     terms: Rc<term::Terms>,
     /// Web pages by id (`ui.web(id)`): they outlive reloads too.
@@ -1197,10 +2770,56 @@ struct Inner {
     /// findings on the main thread held it for tens of milliseconds, so the
     /// scan runs on a thread of its own and `poll_lint` applies it.
     linter: RefCell<Option<LintJob>>,
+    /// Where each name was registered from (debug builds).
+    #[cfg(debug_assertions)]
+    registrations: RefCell<Registrations>,
     /// The theme file error shown, if any (cleared when the file reads).
-    theme_error: RefCell<Option<String>>,
+    theme_error: RefCell<Option<Box<str>>>,
     /// Host-provided native views (`ui.native`): they outlive reloads.
     natives: Rc<Natives>,
+    /// Collects the VMs' garbage as the host goes idle (`zgx::idle`).
+    idle: RefCell<Option<zgx::idle::IdleTrim>>,
+    /// The scripts' `audio`: the host's engine, made at their first call.
+    #[cfg(feature = "audio")]
+    audio: Rc<audio::AudioHost>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // First: no registry's change reaches it from now on.
+        registry::unlink(self);
+        // Its modules' tables go with it (`modules::forget_host`).
+        modules::forget_host(&self.functions);
+        // And its scripts' additions (the functions they hold).
+        if let Some(registry) = registry::Registry::existing(&self.runtime) {
+            registry.forget_host(self.id);
+        }
+    }
+}
+
+/// The host on `registry`'s runtime a script's VM is of (its `Env`'s
+/// `journal`, the host's own), by its number, with its root script's
+/// identity as its scripts' owners in `registry` name it (`Entry::identity`).
+pub(crate) fn live_host(
+    registry: &registry::Registry,
+    journal: &Rc<journal::Journal>,
+) -> Option<(u64, Rc<str>)> {
+    let inner = registry::hosts_of(registry)
+        .into_iter()
+        .find(|inner| Rc::ptr_eq(&inner.journal, journal))?;
+    let id = inner.id;
+    let app = ScriptHost(inner).app();
+    Some((id, app.identity(app.dir().as_deref()).into()))
+}
+
+impl Inner {
+    /// `path`, read as a load runs, had last changed at `modified`
+    /// (`read_stamps`).
+    fn stamped(&self, path: &std::path::Path, modified: Option<SystemTime>) {
+        if let Some(read) = self.read_stamps.borrow_mut().as_mut() {
+            read.insert(path.to_path_buf(), modified);
+        }
+    }
 }
 
 /// A wake-up for one waiting task: `notify` before or during the wait ends it.
@@ -1238,43 +2857,43 @@ fn diagnostics_requested() -> bool {
 
 type ImageObserver = Rc<dyn Fn(&str, Option<&std::sync::Arc<zgx::image::ImageData>>)>;
 
-/// Loads an application script and its plugins and mounts what they describe.
+/// A declared window's smallest and largest size in points, each a width
+/// and height or none (`ScriptHost::window_size_limits`).
+pub type WindowSizeLimits = (Option<(f64, f64)>, Option<(f64, f64)>);
+
+/// Loads an application's root script and the scripts beside it, and mounts
+/// what they describe.
 #[derive(Clone)]
 pub struct ScriptHost(Rc<Inner>);
-/// A lint running on its own thread (`lint_loaded`): what it found is taken
-/// once it finishes. A reload replaces the slot, so a stale scan's findings
+/// A lint running on its own thread (`lint_loaded`), and what it finds. A reload replaces the slot, so a stale scan's findings
 /// never show.
-struct LintJob {
-    result: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
-}
-impl LintJob {
-    fn take(&self) -> Option<Vec<String>> {
-        self.result.lock().unwrap_or_else(|e| e.into_inner()).take()
-    }
-}
+struct LintJob(std::thread::JoinHandle<Vec<String>>);
 /// A script run: its VM, the view it returned and its slot contributions.
 type Ran = (
     Rc<Vm>,
     Option<Rc<node::Node>>,
     Vec<(String, Rc<str>, Rc<node::Node>)>,
+    Vec<node::HookContribution>,
 );
 
 impl ScriptHost {
     /// A host for the application script at `path`.
     pub fn new(runtime: &Runtime, path: impl Into<PathBuf>) -> Self {
-        Self::with(runtime, Script::File(path.into()))
+        Self::with(runtime, Entry::File(path.into()))
     }
     /// A host for script source held in memory.
     pub fn inline(runtime: &Runtime, name: impl Into<String>, code: impl Into<String>) -> Self {
         Self::with(
             runtime,
-            Script::Inline {
+            Entry::Inline {
                 name: name.into(),
                 code: code.into(),
             },
         )
     }
-    fn with(runtime: &Runtime, app: Script) -> Self {
+    fn with(runtime: &Runtime, app: Entry) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        web::start();
         let elements = Rc::new(element::Elements::default());
         let warnings = SharedWarnings::default();
         if let Some(mode) = DesignLint::from_env() {
@@ -1282,28 +2901,57 @@ impl ScriptHost {
             w.design = mode;
             w.design_forced = true;
         }
+        let error_hooks = ErrorHooks::default();
+        let issues: Rc<RefCell<IssueLog>> = Rc::default();
+        let persist = persist::Persist::new(runtime, warnings.clone());
         let host = Self(Rc::new(Inner {
             runtime: runtime.clone(),
-            app,
-            files: Files::Disk,
+            app: RefCell::new(Rc::new(app)),
+            files: RefCell::new(Files::Disk),
             async_actions: Rc::default(),
             fetcher: Rc::default(),
             image_observer: RefCell::default(),
-            grants: RefCell::default(),
+            connector: Rc::default(),
             managed: RefCell::default(),
-            exposed_actions: Rc::default(),
-            exposed_shared: Rc::default(),
+            id: {
+                thread_local!(static HOSTS: Cell<u64> = const { Cell::new(0) });
+                HOSTS.with(|n| {
+                    n.set(n.get() + 1);
+                    n.get()
+                })
+            },
+            link: registry::HostLink::default(),
             rewatch: RefCell::default(),
             platform: Rc::default(),
             picked: Rc::default(),
+            downloads: Rc::default(),
+            folders: Rc::new(folder::Access::new(persist.clone())),
             opens: Rc::default(),
             show_errors: cfg!(debug_assertions),
-            error_hooks: Rc::default(),
+            show_lint: Cell::new(true),
+            error_hooks: error_hooks.clone(),
+            issues: issues.clone(),
+            _issues: zgx::issues::on_issue_kind(runtime, move |kind, issue| {
+                // Degradations (unsettled layout feedback, skipped frames,
+                // coarser layers) are engine diagnostics for `on_issue` and
+                // `issues()`, not script errors for `on_error`.
+                if kind != zgx::issues::IssueKind::Degraded {
+                    let hooks: Vec<_> = error_hooks.borrow().clone();
+                    for hook in hooks {
+                        hook(issue);
+                    }
+                }
+                let heard = issues.borrow_mut().hear(kind, issue);
+                for hook in heard {
+                    hook(kind, issue);
+                }
+            }),
             error_watch: RefCell::default(),
-            plugin_dir: None,
-            plugins: Vec::new(),
+            scripts_dir: None,
+            packages: Vec::new(),
             bytecode_cache: None,
             limits: Cell::new(Limits::default()),
+            large_heap_goal: None,
             stores: RefCell::default(),
             elements: elements.clone(),
             engine: {
@@ -1317,21 +2965,36 @@ impl ScriptHost {
                 engine
             },
             assets: Rc::default(),
+            locales: Rc::default(),
             shared: Rc::new(Store::new(runtime)),
             chrome: RefCell::default(),
+            window_size: RefCell::default(),
+            root: Rc::default(),
+            full_screen: RefCell::default(),
             zoom: RefCell::default(),
+            visible: RefCell::default(),
+            hold: RefCell::default(),
+            window_state: RefCell::default(),
             actions: Actions::default(),
             functions: Functions::default(),
+            highlighters: Default::default(),
             current: RefCell::default(),
             generation: runtime.signal(0),
+            focus: zgx::compose::FocusHold::default(),
             error: runtime.signal(None),
             stamps: RefCell::default(),
+            read_stamps: RefCell::default(),
             required: RefCell::default(),
+            journal: Rc::default(),
+            package_compiles: Cell::new(0),
+            package_hits: Cell::new(0),
+            sources: sources::Sources::default(),
+            overrides: RefCell::default(),
             terms: Rc::default(),
             webs: Rc::default(),
             commands: Rc::new(command::Commands::new(runtime)),
             windows: Rc::new(windows::Windows::new(runtime)),
-            persist: persist::Persist::new(runtime, warnings.clone()),
+            persist,
             timers: Rc::default(),
             warnings,
             locate: Rc::new(Cell::new(diagnostics_requested())),
@@ -1347,32 +3010,179 @@ impl ScriptHost {
             type_errors: runtime.signal(None),
             lint: runtime.signal(None),
             linter: RefCell::default(),
+            #[cfg(debug_assertions)]
+            registrations: RefCell::default(),
             theme_error: RefCell::default(),
             natives: Rc::new(Natives::new(runtime)),
+            idle: RefCell::default(),
+            #[cfg(feature = "audio")]
+            audio: audio::AudioHost::new(runtime),
         }));
         host.0
             .assets
             .connect(host.0.timers.clone(), host.0.fetcher.clone());
+        #[cfg(feature = "audio")]
+        host.0.audio.set_timers(host.0.timers.clone());
+        // No files in the browser: a sound's are fetched, through the host's
+        // transport.
+        #[cfg(all(feature = "audio", target_arch = "wasm32"))]
+        host.0.audio.set_fetch(host.0.fetcher.clone());
+        host.trim_when_idle();
         host
     }
     /// The scripts compiled into the app (`include_bundle!`), starting at
     /// `entry` (`"app.luau"`): what ships. Nothing is read from the disk,
-    /// `require`, `.luaurc` aliases, theme files, images and plugins
+    /// `require`, `.luaurc` aliases, packages, theme files and images
     /// included, and `watch` watches nothing.
     pub fn bundled(runtime: &Runtime, bundle: &'static Bundle, entry: &str) -> Self {
-        let root = PathBuf::from(bundle.root);
-        let host = Self::with(runtime, Script::File(root.join(entry)))
-            .configure(|inner| inner.files = Files::Bundle(bundle));
-        host.0.assets.set_files(Files::Bundle(bundle));
-        // Theme files from the bundle; other hosts' still from the disk.
-        zgx::theme::Themes::of(runtime).set_reader(Some(Rc::new(move |path: &std::path::Path| {
-            if path.starts_with(&root) {
-                Files::Bundle(bundle).read_to_string(path)
-            } else {
-                std::fs::read_to_string(path)
-            }
-        })));
+        Self::from_files(
+            runtime,
+            ScriptFiles::Bundle(bundle),
+            entry,
+            Code::VerifiedBytecode,
+        )
+    }
+    /// The scripts in `files` (a bundle, or files held in memory, as an
+    /// update brought them), starting at `entry`, loading as `code` allows:
+    /// as `bundled`, nothing read from the disk and nothing watched. Files
+    /// in memory go with the last host holding them.
+    #[doc(hidden)]
+    pub fn from_files(runtime: &Runtime, files: ScriptFiles, entry: &str, code: Code) -> Self {
+        let files = files.with(code);
+        let root = files.root().expect("a bundle or files in memory");
+        let mut host = Self::with(runtime, Entry::File(root.join(entry)));
+        // Its packages, as `build::bundle` stored them.
+        for name in files.packages() {
+            let dir = root.join(bundle::build::PACKAGES).join(&name);
+            host = host.package(name, dir);
+        }
+        let host = host.configure(|inner| *inner.files.get_mut() = files);
+        host.read_through_files();
         host
+    }
+    /// The scripts in `files`, starting at `entry`, loaded in place of the
+    /// app's: as a reload, the interface built again with its state kept
+    /// (`ui.state`, `ui.persist`, `ui.shared`, web views), images and theme
+    /// files read from `files` from now on, and what was compiled of the
+    /// old scripts let go. Loads as the host's scripts do (`Code`). If the
+    /// load fails, nothing changes: the app keeps its scripts, files,
+    /// interface and state (writes the failed scripts made undone).
+    #[doc(hidden)]
+    pub fn retarget(&self, files: ScriptFiles, entry: &str) -> Result<(), ReloadError> {
+        let files = files.with(self.code_mode());
+        let root = files.root().expect("a bundle or files in memory");
+        let before = (self.app(), self.files());
+        let app = Entry::File(root.join(entry));
+        // Its state, kept by the app's script: the new one's.
+        let keys = (before.0.key(), app.key());
+        self.move_store(&keys.0, &keys.1);
+        // The catalog read anew from the new files, its directory moved to
+        // their root: memory files have no times to tell an edit by, and a
+        // script's `ui.i18n` naming the same directory keeps the one loaded.
+        // Both the app script's directory, which `ui.i18n`'s `dir` is from.
+        let roots = (before.0.dir(), app.dir().unwrap_or_else(|| root.clone()));
+        *self.0.app.borrow_mut() = Rc::new(app);
+        *self.0.files.borrow_mut() = files;
+        self.read_through_files();
+        let catalog = self.0.locales.take();
+        if let (Some(kept), (Some(from), to)) = (&catalog, &roots) {
+            kept.load_in(&self.0.locales, &self.0.runtime, &self.files(), (from, to));
+        }
+        let mark = interrupt::stop_mark();
+        match self.reload_with(None) {
+            Ok(()) => {
+                // The old scripts' bytecode, kept to reload them faster.
+                self.0.sources.keep_only(std::iter::empty());
+                Ok(())
+            }
+            Err(message) => {
+                self.0.locales.put_back(catalog);
+                self.move_store(&keys.1, &keys.0);
+                *self.0.app.borrow_mut() = before.0;
+                *self.0.files.borrow_mut() = before.1;
+                self.read_through_files();
+                *self.0.stamps.borrow_mut() = self.stamps();
+                Err(ReloadError::of(message, mark))
+            }
+        }
+    }
+    /// Whether the scripts in `files`, starting at `entry`, load: run in a
+    /// host of their own, on a runtime of their own, and dropped. Nothing
+    /// of this host is touched (its state, shared and persisted values,
+    /// themes, web views). That host reaches nothing outside: no transport
+    /// for `ui.fetch` or `ui.socket` is given it, no folder, no saved
+    /// state, so a script that asks for them as it loads meets the same
+    /// refusal it would in any host without them (the load goes on, or
+    /// fails, as the script handles it). Same limits and `Code` as this
+    /// host's.
+    #[doc(hidden)]
+    pub fn validate(&self, files: ScriptFiles, entry: &str) -> Result<(), ReloadError> {
+        let runtime = Runtime::new();
+        let limits = self.0.limits.get();
+        let trial = Self::from_files(&runtime, files, entry, self.code_mode())
+            .limits(limits)
+            .error_banner(false);
+        let mark = interrupt::stop_mark();
+        let loaded = trial.load().map(drop);
+        loaded.map_err(|message| ReloadError::of(message, mark))
+    }
+    /// The state script `from` holds (`ui.state`), held by script `to`.
+    fn move_store(&self, from: &str, to: &str) {
+        let mut stores = self.0.stores.borrow_mut();
+        if let Some(store) = stores.remove(from) {
+            stores.insert(to.to_owned(), store);
+        }
+    }
+    /// How its scripts may load (`Code`): its files', or `Code::Source`
+    /// for the disk's (always read as source).
+    fn code_mode(&self) -> Code {
+        match &*self.0.files.borrow() {
+            Files::Bundle(_, code) | Files::Memory(_, code) | Files::Folder(_, code) => *code,
+            Files::Disk => Code::Source,
+        }
+    }
+    /// Its images and theme files read from its files: a bundle's or those
+    /// in memory (other hosts' still from the disk).
+    fn read_through_files(&self) {
+        let files = self.files();
+        self.0.assets.set_files(files.clone());
+        let Some(root) = files.root() else {
+            return;
+        };
+        zgx::theme::Themes::of(&self.0.runtime).set_reader(Some(Rc::new(
+            move |path: &std::path::Path| {
+                if path.starts_with(&root) {
+                    files.read_to_string(path)
+                } else {
+                    std::fs::read_to_string(path)
+                }
+            },
+        )));
+    }
+    /// What the scripts of its bundle may be (`Code`): `bundled`'s are the
+    /// app's own build's, bytecode included (`Code::VerifiedBytecode`);
+    /// with `Code::Source`, a script in bytecode form is refused, as from
+    /// the disk. Files from the disk are always read as source.
+    #[doc(hidden)]
+    pub fn code(self, code: Code) -> Self {
+        self.configure(|inner| {
+            let files = inner.files.get_mut();
+            match files {
+                Files::Bundle(bundle, _) => *files = Files::Bundle(bundle, code),
+                Files::Memory(memory, _) => *files = Files::Memory(memory.clone(), code),
+                Files::Folder(checked, _) => *files = Files::Folder(checked.clone(), code),
+                Files::Disk => {}
+            }
+        })
+    }
+    /// The folder a page's downloads are saved into with no dialog
+    /// (Luau's `d:save_temp`), each under its suggested name made unique:
+    /// one of the app's own, temporary, which the app clears. Until it
+    /// names one, `d:save_temp` raises.
+    #[doc(hidden)]
+    pub fn download_dir(self, dir: impl Into<PathBuf>) -> Self {
+        *self.0.downloads.dir.borrow_mut() = Some(dir.into());
+        self
     }
     /// Whether a script error shows over the interface, with where it
     /// happened (development), or not (what ships: the last good interface
@@ -1380,6 +3190,183 @@ impl ScriptHost {
     /// builds, off in release ones.
     pub fn error_banner(self, show: bool) -> Self {
         self.configure(|inner| inner.show_errors = show)
+    }
+    /// Whether a debug build's lint findings show as a strip in the window's
+    /// corner, its count and a dismiss button (on), or only where they are
+    /// kept: [`warnings`](Self::warnings), `lint_findings` and stderr (off).
+    /// Findings never show as an error, nor over a modal. A test host turns
+    /// the strip off (`testing::TestApp` does), so a finding never lies over
+    /// what a test clicks.
+    pub fn lint_strip(&self, show: bool) {
+        if self.0.show_lint.replace(show) != show {
+            // What shows the findings reads them again.
+            self.0.lint.mutate(|_| true);
+        }
+    }
+    /// Calls `hook` with each issue the framework reports (`zgx::issues`),
+    /// with its kind: an error (which `on_error` hears too, untagged), or the
+    /// engine going on with less (`IssueKind::Degraded`: a glyph left out, a
+    /// layout that didn't settle, a frame skipped), which reaches `on_issue`
+    /// and `issues()` alone.
+    pub fn on_issue(&self, hook: impl Fn(zgx::issues::IssueKind, &str) + 'static) {
+        self.0.issues.borrow_mut().hooks.push(Rc::new(hook));
+    }
+    /// The framework's last issues (at most 16), oldest first, with their
+    /// kinds: what `zgx inspect errors` lists.
+    pub fn issues(&self) -> Vec<(zgx::issues::IssueKind, String)> {
+        self.0.issues.borrow().last.iter().cloned().collect()
+    }
+    /// Where a script can put something and what it can read there: the
+    /// root script's named elements (ids, classes, hooks) by the elements
+    /// that `provide` context, as mounted under `handle` in `ui`, with names
+    /// the source declares that aren't showing (`mounted: false`). The
+    /// mounted tree is kept only while scripts beside the root are loaded;
+    /// without, it lists the source (`live: false`).
+    pub fn elements(
+        &self,
+        ui: &zgx::widgets::Ui,
+        handle: &zgx::compose::ViewHandle,
+    ) -> ElementsReport {
+        let current = self.0.current.borrow();
+        let Some(loaded) = current.as_ref() else {
+            return ElementsReport {
+                live: false,
+                root: ElementGroup {
+                    selector: String::new(),
+                    provides: Vec::new(),
+                    inherited: Vec::new(),
+                    elements: Vec::new(),
+                    groups: Vec::new(),
+                    count: 1,
+                },
+            };
+        };
+        let sources: Vec<(PathBuf, String)> = match &*self.app() {
+            Entry::Inline { name, code } => vec![(PathBuf::from(name), code.clone())],
+            script => script
+                .dir()
+                .map(|dir| check::scripts(&dir))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|file| Some((file.clone(), std::fs::read_to_string(file).ok()?)))
+                .collect(),
+        };
+        let hooks = loaded.lowering.hooks.as_deref();
+        let mounted = hooks.map(|hooks| hooks.mounted.borrow().clone());
+        elements_report::report(ui, handle, &loaded.root, mounted.as_ref(), &sources)
+    }
+    /// Let targets (`driver::find`'s `.class`) read the classes of this
+    /// host's elements mounted: for tests and devtools, which ask by
+    /// selector, so an app pays nothing for it.
+    pub(crate) fn expose_classes(&self) {
+        element::Classes::register(&self.0.runtime, &self.0.elements);
+    }
+    /// Where what `script` adds shows in the window now, in points, through
+    /// whatever transforms and zooms it lies under: a box for each mounted
+    /// `ui.contribute` into a slot or before, after or in place of an
+    /// element. What a `ui.filter` changes stays the root's own element, and
+    /// a box with no area is left out. For a host to say what is whose (a
+    /// click on a script's control, a preview outlining it).
+    pub fn contribution_bounds(&self, script: &str) -> Vec<zgx::scene::Rect> {
+        let current = self.0.current.borrow();
+        let Some(loaded) = current.as_ref() else {
+            return Vec::new();
+        };
+        let lowering = &loaded.lowering;
+        let all = lowering
+            .hooks
+            .as_deref()
+            .map(|hooks| hooks.all())
+            .unwrap_or_default();
+        let added = all
+            .iter()
+            .filter(|hook| &*hook.owner == script && matches!(hook.adds, node::Adds::Node(..)))
+            .map(|hook| &hook.stats);
+        let slotted = lowering
+            .slots
+            .as_deref()
+            .into_iter()
+            .flat_map(|slots| slots.values())
+            .flatten()
+            .filter(|(owner, _, _)| &**owner == script)
+            .map(|(_, _, stats)| stats);
+        added
+            .chain(slotted)
+            .flat_map(|stats| stats.mounted.borrow().clone())
+            .filter_map(|handle| handle.window_bounds())
+            .filter(|bounds| bounds.width > 0. && bounds.height > 0.)
+            .collect()
+    }
+    /// Forgets a script's state: its `ui.state` and `ui.persist` values held
+    /// here, what waits to be saved, and its saved files, gone by the time
+    /// this returns. `script` is its name (`Script::name`, or the root
+    /// script's). For removing a script for good: call it once the script is
+    /// no longer loaded (a VM still running keeps what it holds until it
+    /// goes); the next load that asks starts from its `initial`.
+    pub fn forget_state(&self, script: &str) {
+        let kept = [
+            script.to_owned(),
+            format!("script:{script}"),
+            format!("inline:{script}"),
+        ];
+        for kept in kept {
+            self.0.stores.borrow_mut().remove(&kept);
+            self.0.persist.forget(&kept);
+        }
+        // Saved before scripts were kept by `script:<name>`.
+        self.0.persist.forget(&format!("plugin:{script}"));
+    }
+    /// What each script adds at the root's elements (`ui.contribute {
+    /// target }`, `ui.filter`), in the order they made them: its target,
+    /// where it goes, how many elements it applies at now, and its latest
+    /// error. A target matching nothing shows `matches: 0`. Then each other
+    /// script's command's dropped shortcut (`dropped_shortcuts`), as place
+    /// "shortcut" and its error saying why. Empty with no contribution.
+    pub fn contributions(&self) -> Vec<ContributionReport> {
+        let current = self.0.current.borrow();
+        let hooks = current
+            .as_ref()
+            .and_then(|loaded| loaded.lowering.hooks.as_deref());
+        let mut reports: Vec<ContributionReport> = hooks
+            .map(|hooks| hooks.all())
+            .unwrap_or_default()
+            .iter()
+            .map(|hook| ContributionReport {
+                script: hook.owner.to_string(),
+                target: hook.target_text(),
+                place: hook.place_name(),
+                matches: hook.stats.live.get(),
+                error: hook.stats.error.borrow().clone(),
+            })
+            .collect();
+        reports.extend(
+            self.dropped_shortcuts()
+                .into_iter()
+                .filter(|drop| !drop.script.is_empty())
+                .map(|drop| ContributionReport {
+                    error: Some(format!(
+                        "its shortcut `{}` was dropped: {} (`{}`)",
+                        drop.key, drop.reason, drop.holder
+                    )),
+                    script: drop.script,
+                    target: drop.command,
+                    place: "shortcut",
+                    matches: 0,
+                }),
+        );
+        reports
+    }
+    /// The shortcuts the last publish dropped, in declaration order: a
+    /// command's key that the root script's commands (or an earlier
+    /// script's) hold, spelled the same or not, stays theirs, and a root
+    /// command's key an earlier root command holds (one rebound to it, `key`
+    /// following a state) stays the earlier's (its `script` empty): the
+    /// command is published (`commands`) without it, so the menu bar never
+    /// has a key twice. Each says the key, why and the command that holds
+    /// it, for the app to tell the script's author or the person rebinding.
+    /// Read it as `commands` changes.
+    pub fn dropped_shortcuts(&self) -> Vec<DroppedShortcut> {
+        self.0.commands.dropped.borrow().clone()
     }
     /// Call `hook` with each script error (a failed load, an error in a
     /// handler): for an app's log or crash reports.
@@ -1399,24 +3386,92 @@ impl ScriptHost {
         });
         *self.0.error_watch.borrow_mut() = Some(Box::new(watch));
     }
+    /// The app's script (`app`), as it is now.
+    fn app(&self) -> Rc<Entry> {
+        self.0.app.borrow().clone()
+    }
+    /// Where its files come from (`files`), as it is now.
+    fn files(&self) -> Files {
+        self.0.files.borrow().clone()
+    }
     fn configure(self, f: impl FnOnce(&mut Inner)) -> Self {
+        // Its place moves with it: linked again as it loads.
+        registry::unlink(&self.0);
         let mut inner = Rc::try_unwrap(self.0)
             .unwrap_or_else(|_| panic!("configure a ScriptHost before cloning it"));
         f(&mut inner);
-        Self(Rc::new(inner))
+        let host = Self(Rc::new(inner));
+        // The host is a new `Rc`: what goes idle with it follows it.
+        host.trim_when_idle();
+        host
     }
-    /// Loads every `.luau` file in `dir` as a plugin.
-    pub fn plugins(self, dir: impl Into<PathBuf>) -> Self {
+    /// Gives back what it can as its host goes idle (`zgx::idle`).
+    fn trim_when_idle(&self) {
+        let weak = Rc::downgrade(&self.0);
+        let trim = zgx::idle::on_idle(&self.0.runtime, move || {
+            if let Some(inner) = weak.upgrade() {
+                trim_idle(&inner);
+            }
+        });
+        *self.0.idle.borrow_mut() = Some(trim);
+    }
+    /// Loads every `.luau` file in `dir` beside the root script, each in a
+    /// VM of its own within `limits`, by name, before those `set_scripts`
+    /// gives. A file added to the folder loads as the host hot-reloads.
+    #[doc(hidden)]
+    pub fn scripts_in(self, dir: impl Into<PathBuf>, limits: Limits) -> Self {
         let dir = dir.into();
-        self.configure(|inner| inner.plugin_dir = Some(dir))
+        self.configure(|inner| inner.scripts_dir = Some((dir, limits)))
     }
-    /// Adds a plugin from source held in memory.
-    pub fn plugin(self, name: impl Into<String>, code: impl Into<String>) -> Self {
-        let script = Script::Inline {
-            name: name.into(),
-            code: code.into(),
-        };
-        self.configure(|inner| inner.plugins.push(script))
+    /// Lets the app `require` modules from `dir`, outside its own directory,
+    /// as `"@name/…"` (`require("@kit/button")`), and lets its `.luaurc`
+    /// aliases point into it: a folder of modules several apps share. They
+    /// are read, never written, and every script requires from them.
+    /// zgx-run gives zgx.json's `"packages"` here.
+    pub fn package(self, name: impl Into<String>, dir: impl Into<PathBuf>) -> Self {
+        let package = (name.into().to_lowercase(), dir.into());
+        self.configure(|inner| inner.packages.push(package))
+    }
+    /// Loads the catalog of locale files in `dir` (`en.json`, `ar.json`,
+    /// …), its keys written in `source`, before any script runs: `ui.t` and
+    /// `ui.locale` work in every script as after
+    /// `ui.i18n { dir, source }`, with no script calling it. Watched as the
+    /// host hot-reloads: an edited locale file sets the messages whose text
+    /// changed, without reloading the scripts. A script's `ui.i18n` naming
+    /// the same directory and source keeps it; another replaces it. A
+    /// directory with no locale file warns (`ScriptHost::warnings`).
+    pub fn i18n(self, dir: impl Into<PathBuf>, source: &str) -> Self {
+        let dir = dir.into();
+        let dir = normalize(&dir.canonicalize().unwrap_or(dir));
+        let inner = &self.0;
+        if let Err(dir) = i18n::load_dir(
+            &inner.locales,
+            &inner.runtime,
+            &inner.files.borrow(),
+            dir,
+            source,
+            &inner.warnings,
+        ) {
+            warning(
+                Some(&inner.warnings),
+                format!(
+                    "ScriptHost::i18n: no locale files (<locale>.json) in {}",
+                    dir.display()
+                ),
+            );
+        }
+        self
+    }
+    /// The catalog of messages scripts read (`ui.t`, `ui.locale`): loaded
+    /// by [`i18n`](Self::i18n) or a script's `ui.i18n`, `None` before any.
+    /// A host's own text takes messages from it as scripts do
+    /// (`catalog.t("inbox.count").arg("n", 3).get()`), and they follow its
+    /// locale, as a `set_locale` here does the scripts'. A catalog another
+    /// `ui.i18n` (another directory or source) or a `retarget` loads is
+    /// another one: ask again.
+    #[doc(hidden)]
+    pub fn i18n_catalog(&self) -> Option<zgx::i18n::I18n> {
+        self.0.locales.handle()
     }
     /// `ui.args`: what the app was launched with after its script (a
     /// command line's `notes.txt`).
@@ -1432,6 +3487,31 @@ impl ScriptHost {
     /// dialog's would. Before a script registers a handler, they wait for it.
     pub fn open(&self, files: Vec<std::path::PathBuf>, urls: Vec<String>) {
         self.0.opens.open(&self.0.picked, files, urls);
+    }
+    /// How many bytes of decoded images and SVGs that no node shows the
+    /// host keeps, the most recently shown first, so a reload or a page
+    /// shown again is instant (48 MiB by default). What a mounted node
+    /// shows is always kept; the rest go as nodes showing pictures unmount,
+    /// and all of them once the window goes idle (`zgx::idle`). The host's
+    /// own images (`ScriptHost::image`) are not counted.
+    pub fn image_cache(self, bytes: usize) -> Self {
+        self.0.assets.set_budget(bytes);
+        self
+    }
+    /// The pictures cached, their bytes, and how many were decoded so far
+    /// (for tests).
+    #[doc(hidden)]
+    pub fn image_cache_stats(&self) -> (usize, usize, usize) {
+        self.0.assets.stats()
+    }
+    /// Makes every `ui` module the app's script has not named, checking
+    /// that each sets exactly the names it is made for (for tests).
+    #[doc(hidden)]
+    pub fn check_lazy_modules(&self) -> Result<(), String> {
+        let current = self.0.current.borrow().clone();
+        let current = current.ok_or("no script loaded")?;
+        let vm = current._vms.first().ok_or("no VM")?;
+        lazy::check(&vm.lua)
     }
     /// Run scripts within `limits`: heap, and time to load and per call.
     pub fn limits(self, limits: Limits) -> Self {
@@ -1452,6 +3532,20 @@ impl ScriptHost {
     /// as bytecode, which Luau does not check.
     pub fn bytecode_cache(self, dir: impl Into<PathBuf>) -> Self {
         self.configure(|inner| inner.bytecode_cache = Some(dir.into()))
+    }
+    /// Once a VM's heap passes 32 MB, its collector aims for `percent` of
+    /// the heap in use (Luau's own is 200: the heap may double before a
+    /// cycle); it goes back once the heap settles below 24 MB. The collector
+    /// can't see what a script's objects hold in Rust (a node's userdata, far
+    /// more than its own bytes), so a large heap left to double keeps rows
+    /// long gone and all they hold. A lower peak for more collection work: a
+    /// heap of 100 MB churned peaks about 23% lower at 150, for about 9% more
+    /// instructions in the script, and rests where it would. Off by default.
+    ///
+    /// No call pays to look: the VM's allocator notices the heap crossing,
+    /// and the goal changes as that call ends.
+    pub fn large_heap_goal(self, percent: u16) -> Self {
+        self.configure(|inner| inner.large_heap_goal = Some(percent))
     }
     /// Names the application: `ui.persist` saves under its data directory
     /// ([`app_data_dir`]), in `script-state`.
@@ -1476,12 +3570,70 @@ impl ScriptHost {
         self.0.persist.save();
     }
 
+    /// What the host offers its scripts, by name, each list sorted: its
+    /// actions (`action`), functions (`function`), async actions
+    /// (`async_action`) and shared keys (`shared`), those scripts made as
+    /// they ran included. For an app to keep a record of what its scripts
+    /// can reach (a checked-in list that a change shows in review).
+    #[doc(hidden)]
+    pub fn registry(&self) -> Registry {
+        fn sorted<V>(map: &HashMap<String, V>) -> Vec<String> {
+            let mut names: Vec<String> = map.keys().cloned().collect();
+            names.sort();
+            names
+        }
+        Registry {
+            actions: sorted(&self.0.actions.borrow()),
+            functions: sorted(&self.0.functions.borrow()),
+            async_actions: sorted(&self.0.async_actions.borrow()),
+            shared: self
+                .0
+                .shared
+                .entries()
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect(),
+        }
+    }
     /// Registers a Rust function scripts can bind with `ui.action(name, arg)`.
+    /// A name registered again replaces the first; in a debug build, from
+    /// a place in the code it wasn't registered from before, that warns
+    /// (stderr, [`warnings`](Self::warnings), the lint strip): use
+    /// `replace_action` to replace one on purpose.
+    #[track_caller]
     pub fn action(&self, name: impl Into<String>, action: impl Fn(Value) + 'static) {
-        self.0
-            .actions
-            .borrow_mut()
-            .insert(name.into(), Rc::new(action));
+        let name = name.into();
+        #[cfg(debug_assertions)]
+        self.registered(
+            Registration::Action,
+            &name,
+            std::panic::Location::caller(),
+            false,
+        );
+        let at = std::panic::Location::caller();
+        self.0.actions.borrow_mut().insert(
+            name,
+            Rc::new(move |arg| zgx::callback_site::run(HOST_ACTION, at, || action(arg))),
+        );
+    }
+    /// `action`, replacing one already registered under `name` on
+    /// purpose: never a warning.
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn replace_action(&self, name: impl Into<String>, action: impl Fn(Value) + 'static) {
+        let name = name.into();
+        #[cfg(debug_assertions)]
+        self.registered(
+            Registration::Action,
+            &name,
+            std::panic::Location::caller(),
+            true,
+        );
+        let at = std::panic::Location::caller();
+        self.0.actions.borrow_mut().insert(
+            name,
+            Rc::new(move |arg| zgx::callback_site::run(HOST_ACTION, at, || action(arg))),
+        );
     }
     /// The names of the actions registered with [`ScriptHost::action`], for a
     /// host that relays them from another process.
@@ -1511,12 +3663,12 @@ impl ScriptHost {
         let function = self.0.functions.borrow().get(name).cloned();
         function.map(|function| function(arg))
     }
-    /// Every `ui.shared` value now, by key, in key order.
     /// Every shared value's signal, by key: a relay reads `version()` to
     /// skip the values that haven't changed without copying them.
     pub fn shared_signals(&self) -> Vec<(String, Signal<Value>)> {
         self.0.shared.entries()
     }
+    /// Every `ui.shared` value now, by key, in key order.
     pub fn shared_values(&self) -> Vec<(String, Value)> {
         self.0
             .shared
@@ -1532,29 +3684,135 @@ impl ScriptHost {
     /// `ui.call_sync(name, arg)`: a read of data the host keeps (the rows a
     /// virtualized list shows of a large diff), so the data never has to
     /// be copied into the script whole. It runs on the UI thread: keep it
-    /// quick (no I/O; `async_action` is for that). Plugins reach it as
-    /// they reach actions (`expose_action`).
+    /// quick (no I/O; `async_action` is for that). A name registered twice warns
+    /// as [`action`](Self::action)'s does (`replace_function` doesn't).
+    #[track_caller]
     pub fn function(&self, name: impl Into<String>, function: impl Fn(Value) -> Value + 'static) {
-        self.0
-            .functions
-            .borrow_mut()
-            .insert(name.into(), Rc::new(function));
+        let name = name.into();
+        #[cfg(debug_assertions)]
+        self.registered(
+            Registration::Function,
+            &name,
+            std::panic::Location::caller(),
+            false,
+        );
+        self.0.functions.borrow_mut().insert(
+            name,
+            sited_function(function, std::panic::Location::caller()),
+        );
+    }
+    /// `function`, replacing one already registered under `name` on
+    /// purpose: never a warning.
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn replace_function(
+        &self,
+        name: impl Into<String>,
+        function: impl Fn(Value) -> Value + 'static,
+    ) {
+        let name = name.into();
+        #[cfg(debug_assertions)]
+        self.registered(
+            Registration::Function,
+            &name,
+            std::panic::Location::caller(),
+            true,
+        );
+        self.0.functions.borrow_mut().insert(
+            name,
+            sited_function(function, std::panic::Location::caller()),
+        );
     }
     /// Registers an async Rust function scripts call with `ui.call(name,
     /// arg)`, getting a promise of its result: `Ok` settles it with the
     /// value, `Err` rejects it with the message. The future runs on the
     /// window's tasks (the main thread, so it need not be `Send`), woken by
     /// what it waits for; hand blocking work to a thread and await its
-    /// answer (`zgx::task::latest`).
+    /// answer (`zgx::task::latest`). A name registered twice warns as
+    /// [`action`](Self::action)'s does (`replace_async_action` doesn't).
+    #[track_caller]
     pub fn async_action<F, Fut>(&self, name: impl Into<String>, action: F)
     where
         F: Fn(Value) -> Fut + 'static,
         Fut: std::future::Future<Output = Result<Value, String>> + 'static,
     {
-        self.0.async_actions.borrow_mut().insert(
-            name.into(),
-            Rc::new(move |arg| -> calls::Call { Box::pin(action(arg)) }),
+        let name = name.into();
+        #[cfg(debug_assertions)]
+        self.registered(
+            Registration::AsyncAction,
+            &name,
+            std::panic::Location::caller(),
+            false,
         );
+        self.0
+            .async_actions
+            .borrow_mut()
+            .insert(name, sited_async(action, std::panic::Location::caller()));
+    }
+    /// `async_action`, replacing one already registered under `name` on
+    /// purpose: never a warning.
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn replace_async_action<F, Fut>(&self, name: impl Into<String>, action: F)
+    where
+        F: Fn(Value) -> Fut + 'static,
+        Fut: std::future::Future<Output = Result<Value, String>> + 'static,
+    {
+        let name = name.into();
+        #[cfg(debug_assertions)]
+        self.registered(
+            Registration::AsyncAction,
+            &name,
+            std::panic::Location::caller(),
+            true,
+        );
+        self.0
+            .async_actions
+            .borrow_mut()
+            .insert(name, sited_async(action, std::panic::Location::caller()));
+    }
+    /// A debug build's record of `name` registered from `site`: from a site
+    /// it wasn't registered from before, and not on purpose (`replace`),
+    /// it warns, naming that site and the one it replaces. Each site once.
+    #[cfg(debug_assertions)]
+    #[cold]
+    #[inline(never)]
+    fn registered(&self, kind: Registration, name: &str, site: Site, replace: bool) {
+        let warned = {
+            let mut registrations = self.0.registrations.borrow_mut();
+            let (sites, latest) = registrations
+                .sites
+                .entry((kind, name.to_owned()))
+                .or_insert_with(|| (Vec::new(), site));
+            let new = !sites.contains(&site);
+            let earlier = *latest;
+            *latest = site;
+            if new {
+                sites.push(site);
+            }
+            if !new || replace || sites.len() < 2 {
+                return;
+            }
+            let (what, replace) = kind.describe();
+            let message = format!(
+                "{what} \"{name}\" registered again at {site} replaces the one registered at \
+                 {earlier}: only the later one runs (`{replace}` replaces one on purpose)"
+            );
+            registrations.findings.push(message.clone());
+            message
+        };
+        warning(Some(&self.0.warnings), warned.clone());
+        // Shown with the lint's findings, until the next load lists both.
+        self.0.lint.mutate(|text| {
+            let lines: Vec<&str> = match text.as_deref() {
+                Some(text) => text.lines().skip(1).collect(),
+                None => Vec::new(),
+            };
+            let mut lines: Vec<String> = lines.into_iter().map(str::to_owned).collect();
+            lines.push(warned.clone());
+            *text = Some(lint_text(&lines));
+            true
+        });
     }
     /// An image the app made (a picture it decoded, rendered or processed),
     /// shown by `ui.image { src = "host:<name>" }` and `bg_image =
@@ -1567,21 +3825,55 @@ impl ScriptHost {
         }
         self.0.assets.set_hosted(name, image, &self.0.runtime);
     }
-    /// `observer` hears of every `image` set from here on (a host relaying a window's scripts to another process).
-    pub fn on_image(&self, observer: impl Fn(&str, Option<&std::sync::Arc<zgx::image::ImageData>>) + 'static) {
+    /// `observer` hears of every `image` set from here on (a host relaying a
+    /// window's scripts to another process).
+    pub fn on_image(
+        &self,
+        observer: impl Fn(&str, Option<&std::sync::Arc<zgx::image::ImageData>>) + 'static,
+    ) {
         *self.0.image_observer.borrow_mut() = Some(Rc::new(observer));
+    }
+    /// The image `host:<name>` shows now ([`ScriptHost::image`]'s, or a
+    /// native module's), if any.
+    #[doc(hidden)]
+    pub fn hosted_image(&self, name: &str) -> Option<std::sync::Arc<zgx::image::ImageData>> {
+        self.0.assets.hosted_image(name)
+    }
+    /// A frame the app shows as it is (a video's, as its decoder or
+    /// renderer made it), for `ui.image { src = "host:<name>" }`: drawn
+    /// from its own storage, with no bytes read back or uploaded, and
+    /// followed as it's replaced. Its `host:<name>` image, if the app sets
+    /// one too, is what reads its pixels (`bg_image`, `dither`,
+    /// `characters`) and what shows once this is `None`.
+    #[cfg(target_os = "macos")]
+    pub fn surface(
+        &self,
+        name: &str,
+        surface: Option<std::rc::Rc<zgx::native_surface::NativeSurface>>,
+    ) {
+        self.0.assets.set_surface(name, surface, &self.0.runtime);
+    }
+    /// The frame set as `host:<name>` ([`ScriptHost::surface`]), if any.
+    #[cfg(target_os = "macos")]
+    pub fn hosted_surface(
+        &self,
+        name: &str,
+    ) -> Option<std::rc::Rc<zgx::native_surface::NativeSurface>> {
+        self.0.assets.hosted_surface(name)
     }
     /// The transport for `ui.fetch` (and remote images): the app owns the
     /// HTTP stack, headers and credentials (a token minted per request), and
     /// answers each `Request` with a `Response`, or an error message that
     /// rejects the script's promise. Without one, `ui.fetch` is an error.
+    #[track_caller]
     pub fn fetcher<F, Fut>(&self, fetch: F)
     where
         F: Fn(Request) -> Fut + 'static,
         Fut: std::future::Future<Output = Result<Response, String>> + 'static,
     {
+        let at = std::panic::Location::caller();
         *self.0.fetcher.borrow_mut() = Some(Rc::new(move |request, _| -> calls::Fetch {
-            Box::pin(fetch(request))
+            Box::pin(Sited::new(FETCHER, at, || fetch(request)))
         }));
     }
     /// A transport that streams: `fetch` writes the response's body to
@@ -1591,58 +3883,49 @@ impl ScriptHost {
     /// reading the body whole gets it all. Once `Body::is_open` is false the
     /// script has cancelled (or reloaded): the future is dropped at its next
     /// await, and the transport may stop at once. It replaces `fetcher`.
+    #[track_caller]
     pub fn streaming_fetcher<F, Fut>(&self, fetch: F)
     where
         F: Fn(Request, Body) -> Fut + 'static,
         Fut: std::future::Future<Output = Result<Response, String>> + 'static,
     {
+        let at = std::panic::Location::caller();
         *self.0.fetcher.borrow_mut() = Some(Rc::new(move |request, body| -> calls::Fetch {
-            Box::pin(fetch(request, body))
+            Box::pin(Sited::new(FETCHER, at, || fetch(request, body)))
         }));
     }
-    /// Let plugin `plugin` (its file name, `stats.luau`, or `plugin`'s
-    /// name) do `capability`. Plugins get none unless granted; the
-    /// application's scripts have every one.
-    pub fn grant(self, plugin: impl Into<String>, capability: Capability) -> Self {
-        let plugin = plugin.into();
-        self.configure(|inner| {
-            inner
-                .grants
-                .get_mut()
-                .entry(plugin)
-                .or_default()
-                .push(capability)
-        })
+    /// The transport for `ui.socket`: a connection the script keeps open
+    /// (a WebSocket). `connect` opens `request`'s connection and runs it
+    /// until it ends (`Ok`) or fails (`Err`, its message the script's
+    /// error): it tells the `Socket` once it is open, hands it each message
+    /// that arrives, and sends what `Socket::next` gives until that answers
+    /// `None` (the script closed it), then closes. The script opens it
+    /// again after a wait, as its `reconnect` says. Without one,
+    /// `ui.socket` stays closed, its error saying so.
+    pub fn socket_connector<F, Fut>(&self, connect: F)
+    where
+        F: Fn(SocketRequest, Socket) -> Fut + 'static,
+        Fut: std::future::Future<Output = Result<(), String>> + 'static,
+    {
+        *self.0.connector.borrow_mut() = Some(Rc::new(move |request, socket| -> socket::Connect {
+            Box::pin(connect(request, socket))
+        }));
     }
-    /// The plugins the app loads, each with what it may do, from the next
-    /// `reload` on (an app that asks its user what to allow loads a plugin
-    /// once they have). Plugins read from the disk, a bundled app's too. A
-    /// plugin that fails to load is left out and its error reported.
-    pub fn set_plugins(&self, plugins: Vec<Plugin>) {
-        let mut grants = self.0.grants.borrow_mut();
-        let mut managed = self.0.managed.borrow_mut();
-        for old in managed.drain(..) {
-            if let Script::Plugin { name, .. } = old {
-                grants.remove(&name);
-            }
-        }
-        for plugin in plugins {
-            grants.insert(plugin.name.clone(), plugin.grants);
-            managed.push(Script::Plugin {
-                name: plugin.name,
-                path: plugin.entry,
-            });
-        }
+    /// Keep no folder past a run: `ui.open_folder { remember }` picks as
+    /// without it, and `ui.remembered_folder` is always nil.
+    pub fn refuse_remembered_folders(self) -> Self {
+        self.0.folders.forgetful.set(true);
+        self
     }
-    /// Let plugins bind, invoke and call host action `name` (`action`,
-    /// `async_action`): all of them, or (`Some`) those granted
-    /// `capability`. Plugins reach no host action the app does not expose;
-    /// the app's own scripts reach every one.
-    pub fn expose_action(&self, name: impl Into<String>, capability: Option<Capability>) {
-        self.0
-            .exposed_actions
-            .borrow_mut()
-            .insert(name.into(), capability);
+    /// The scripts the host loads beside its root script, each in a VM of
+    /// its own and within its own limits, from the next `reload`: in this
+    /// order, after those in the folder `scripts_in` gives. One that fails
+    /// to load is left out and its error reported; one no longer given is
+    /// unloaded, and nothing of it runs once the next load is in (its
+    /// effects, timers, windows, sockets and calls ended first).
+    #[doc(hidden)]
+    pub fn set_scripts(&self, scripts: Vec<Script>) {
+        *self.0.managed.borrow_mut() = scripts.into_iter().map(Script::entry).collect();
     }
     /// Provides a native view under `key`, for scripts to place with
     /// `ui.native { key = key, … }`: laid out, clipped, rounded and faded as
@@ -1667,14 +3950,13 @@ impl ScriptHost {
         }
         removed
     }
-    /// Let plugins read and write shared state `key` (`ui.shared`): all of
-    /// them, or (`Some`) those granted `capability`. Plugins reach no shared
-    /// state the app does not expose.
-    pub fn expose_shared(&self, key: impl Into<String>, capability: Option<Capability>) {
-        self.0
-            .exposed_shared
-            .borrow_mut()
-            .insert(key.into(), capability);
+    /// The script calling the host now: its name, inside a host action,
+    /// function or async action it called (`ui.action`, `ui.invoke`,
+    /// `ui.call_sync`, `ui.call`), and `None` outside one. For a host whose
+    /// actions answer each script in its own way.
+    #[doc(hidden)]
+    pub fn calling_script(&self) -> Option<Rc<str>> {
+        CALLING.with_borrow(Clone::clone)
     }
     /// State shared by the application and every script (`ui.shared`). Rust
     /// can publish model data here and observe what scripts write.
@@ -1696,11 +3978,11 @@ impl ScriptHost {
         fn rect(rect: Option<zgx::scene::Rect>) -> Value {
             rect.map_or(Value::Nil, |r| {
                 let n = |v: f32| Value::Num(f64::from(v));
-                Value::Map(Rc::from([
-                    (Rc::from("height"), n(r.height)),
-                    (Rc::from("width"), n(r.width)),
-                    (Rc::from("x"), n(r.x)),
-                    (Rc::from("y"), n(r.y)),
+                Value::Map(crate::Map::from_iter([
+                    (Str::from("height"), n(r.height)),
+                    (Str::from("width"), n(r.width)),
+                    (Str::from("x"), n(r.x)),
+                    (Str::from("y"), n(r.y)),
                 ]))
             })
         }
@@ -1711,6 +3993,109 @@ impl ScriptHost {
             buttons.set(rect(controls.get()));
         });
         *self.0.chrome.borrow_mut() = Some(effect);
+    }
+    /// Publish whether `ui`'s window is the active one and whether it
+    /// shows (`Ui::observe_window_active`, `Ui::observe_shown`), as
+    /// `ui.window.active` and `ui.window.shown`: an app tells someone of
+    /// what arrives while they are away (a system notification, a badge).
+    pub fn window_state(&self, ui: &zgx::widgets::Ui) {
+        (self.0.window_state.borrow_mut()).retain(|(maximized, _)| *maximized);
+        for (key, source) in [
+            (windows::ACTIVE, ui.observe_window_active()),
+            (windows::SHOWN, ui.observe_shown()),
+        ] {
+            let state = self
+                .0
+                .shared
+                .state(key, Value::Bool(source.with_untracked(|now| *now)));
+            let effect = self.0.runtime.effect(move || {
+                let now = Value::Bool(source.get());
+                if state.with_untracked(|was| *was != now) {
+                    state.set(now);
+                }
+            });
+            self.0.window_state.borrow_mut().push((false, effect));
+        }
+        let popups = ui.observe_popups();
+        let state = self.0.shared.state(
+            windows::POPUPS,
+            popup_value(&popups.with_untracked(Clone::clone)),
+        );
+        let effect = self.0.runtime.effect(move || {
+            let now = popup_value(&popups.get());
+            if state.with_untracked(|was| *was != now) {
+                state.set(now);
+            }
+        });
+        self.0.window_state.borrow_mut().push((false, effect));
+    }
+    /// Keep `ui.window.full_screen` as whether the window is in full
+    /// screen (pass its `WindowInfo::fullscreen`), and
+    /// `ui.window.full_screen_transition` as the transition `transition`
+    /// reads while one runs (macOS's animation: going in, `true`, or out,
+    /// and its duration in seconds; `None` otherwise, as it always is on
+    /// Linux and Windows): `{ phase = "entering" | "leaving", duration }`
+    /// or nil. A title bar laid out around the traffic lights moves over
+    /// as they go (`ui.window.controls` is nil in full screen).
+    pub fn window_full_screen(
+        &self,
+        full_screen: Signal<bool>,
+        transition: impl Fn() -> Option<(bool, f64)> + 'static,
+    ) {
+        let full = self.0.shared.state(
+            windows::FULL_SCREEN,
+            Value::Bool(full_screen.with_untracked(|now| *now)),
+        );
+        let moving = self
+            .0
+            .shared
+            .state(windows::FULL_SCREEN_TRANSITION, Value::Nil);
+        let effect = self.0.runtime.effect(move || {
+            let now = Value::Bool(full_screen.get());
+            if full.with_untracked(|was| *was != now) {
+                full.set(now);
+            }
+            let now = windows::full_screen_transition(transition());
+            if moving.with_untracked(|was| *was != now) {
+                moving.set(now);
+            }
+        });
+        *self.0.full_screen.borrow_mut() = Some(effect);
+    }
+    /// Keep `ui.window.maximized` as whether the window is maximized: pass
+    /// its `WindowContext::maximized`.
+    pub fn window_maximized(&self, maximized: Signal<bool>) {
+        let state = self.0.shared.state(
+            windows::MAXIMIZED,
+            Value::Bool(maximized.with_untracked(|now| *now)),
+        );
+        let effect = self.0.runtime.effect(move || {
+            let now = Value::Bool(maximized.get());
+            if state.with_untracked(|was| *was != now) {
+                state.set(now);
+            }
+        });
+        let mut effects = self.0.window_state.borrow_mut();
+        effects.retain(|(maximized, _)| !*maximized);
+        effects.push((true, effect));
+    }
+    /// Keep `ui.window.size` as the window's size in points: pass its
+    /// `WindowContext::viewport`. For what layout can't say (a sidebar
+    /// collapsing below a width); sizes themselves are layout's.
+    pub fn window_size(&self, viewport: Signal<(f32, f32)>) {
+        let (width, height) = viewport.with_untracked(|size| *size);
+        let state = self
+            .0
+            .shared
+            .state(windows::SIZE, windows::size(width, height));
+        let effect = self.0.runtime.effect(move || {
+            let (width, height) = viewport.get();
+            let now = windows::size(width, height);
+            if state.with_untracked(|was| *was != now) {
+                state.set(now);
+            }
+        });
+        *self.0.window_size.borrow_mut() = Some(effect);
     }
     /// Keep `ui.window.zoom` and `ui.window.zoomable` as window `ui` has
     /// them, and its zoom as a script sets them: the zoom's keys and menu
@@ -1751,10 +4136,66 @@ impl ScriptHost {
         });
         *self.0.zoom.borrow_mut() = Some(effect);
     }
+    /// Hold the window's frame as its script asks (`ui.window.hold_frames`
+    /// and `ui.window.release_frames`, `Ui::hold_frames`): a page whose
+    /// content is on its way keeps the frame before it showing, and shows
+    /// whole once it has come.
+    #[doc(hidden)]
+    pub fn window_hold(&self, ui: &zgx::widgets::Ui) {
+        let hold = self.0.shared.state(windows::HOLD, Value::Nil);
+        let weak = ui.downgrade();
+        let effect = self.0.runtime.effect_now(move || {
+            let asked = hold.get();
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if let Value::List(asked) = asked
+                && let Some(Value::Num(ms)) = asked.get(1)
+            {
+                match *ms > 0. {
+                    true => ui.hold_frames(std::time::Duration::from_secs_f64(ms / 1e3)),
+                    false => ui.release_frames(),
+                }
+            }
+        });
+        *self.0.hold.borrow_mut() = Some(effect);
+    }
+    /// Lets `ui.controls()` list what window `ui` shows and `ui.press(handle)`
+    /// press it, as a person would: nothing is built until a script asks.
+    /// With several windows, the active one answers (else the last given).
+    #[doc(hidden)]
+    pub fn window_controls(&self, ui: &zgx::widgets::Ui) {
+        controls::Windows::of(&self.0.runtime).add(&self.0.shared, ui);
+    }
+    /// Keep `ui.window.visible` as the app's window shows, `visible` at
+    /// first (as it opened), and `show` it as a script sets it: an app that
+    /// opens its window hidden (`WindowOptions::visible`) shows it with
+    /// `ui.window.visible:set(true)`, drawn whole as it appears.
+    pub fn window_visible(&self, visible: bool, show: impl Fn(bool) + 'static) {
+        let state = self.0.shared.state(windows::VISIBLE, Value::Bool(visible));
+        if state.with_untracked(|was| *was != Value::Bool(visible)) {
+            state.set(Value::Bool(visible));
+        }
+        let shown = std::cell::Cell::new(visible);
+        let effect = self.0.runtime.effect_now(move || {
+            let wanted = state.get().truthy();
+            if shown.replace(wanted) != wanted {
+                show(wanted);
+            }
+        });
+        *self.0.visible.borrow_mut() = Some(effect);
+    }
     /// The app commands scripts declare (`ui.command`), in declaration
     /// order, as of the last successful load: show them as menu items.
     pub fn commands(&self) -> Signal<Vec<Command>> {
         self.0.commands.list.clone()
+    }
+    /// The shortcuts of the commands scripts declare `reserved` (`ui.command
+    /// { key = "cmd+t", reserved = true }`), as of the last successful load:
+    /// the app's whatever has the keyboard, before a focused web page or
+    /// terminal (`WindowFactory::set_reserved_shortcuts`).
+    pub fn reserved_keys(&self) -> Signal<Vec<String>> {
+        self.0.commands.reserved.clone()
     }
     /// The windows the scripts declare (`ui.window`), as of the last good
     /// load: open each while its `open` state is true, showing
@@ -1768,28 +4209,87 @@ impl ScriptHost {
         let host = self.0.clone();
         let generation = self.0.generation.clone();
         let id = id.to_owned();
-        switch(
+        let content = switch(
             move || generation.get(),
             move |_, _| {
+                let _hold = registry::Hold::new();
                 let current = host.current.borrow().clone();
                 let content = host.windows.content.borrow().get(&id).cloned();
                 match (current, content) {
-                    (Some(loaded), Some(node)) => {
-                        lower::lower(&node, &loaded.lowering).takes_unfocused_keys()
+                    (Some(loaded), Some(content)) => {
+                        let view = match loaded.lowering.hooks.as_deref() {
+                            Some(hooks) => {
+                                lower::no_siblings(hooks, &content.node, "a window's root");
+                                lower::plugged(&content.node, &loaded.lowering)
+                            }
+                            None => lower::lower(&content.node, &loaded.lowering),
+                        };
+                        view.takes_unfocused_keys()
                     }
                     _ => div(),
                 }
             },
-        )
+        );
+        // As the app's own window does: across it fills, as a block fills its
+        // parent; down, it takes what it holds, and `h_full` asks for the rest.
+        overlay()
+            .w_full()
+            .h_full()
+            .child(content.items_stretch().w_full().h_full())
+    }
+    /// Window `id`'s smallest and largest size in points (`ui.window {
+    /// min_width, min_height, max_width, max_height }`), as the last load
+    /// declared them: each a width and height, or none. The same for both,
+    /// a window of fixed size the person can't resize but a window manager
+    /// can still move.
+    pub fn window_size_limits(&self, id: &str) -> WindowSizeLimits {
+        self.0
+            .windows
+            .content
+            .borrow()
+            .get(id)
+            .map_or((None, None), |content| content.limits)
+    }
+    /// Where window `id` opens, whether it shows and its own state
+    /// (`ui.window { under_pointer, visible }`, `win`), as the last load
+    /// declared them; the default while no load declares it.
+    pub fn window_extras(&self, id: &str) -> WindowExtras {
+        self.0
+            .windows
+            .content
+            .borrow()
+            .get(id)
+            .map(|content| content.extras.clone())
+            .unwrap_or_default()
     }
     /// Run the command `id` (a menu item was chosen); whether one ran.
     pub fn run_command(&self, id: &str) -> bool {
         self.0.commands.run(id)
     }
+    /// Every route the app's routers declare (`ui.router { routes }`), as
+    /// `(name, path)` by name: where an agent or `zgx audit` can go
+    /// ([`open_route`](Self::open_route)).
+    pub fn routes(&self) -> Vec<(String, String)> {
+        let current = self.0.current.borrow().clone();
+        current
+            .and_then(|current| current._vms.first().map(|vm| router::routes(&vm.lua)))
+            .unwrap_or_default()
+    }
+    /// Open `path` (`"/thread/42"`) in the app's router with a route
+    /// matching it, as following a link would; whether one did.
+    pub fn open_route(&self, path: &str) -> bool {
+        let current = self.0.current.borrow().clone();
+        let Some(vm) = current.as_ref().and_then(|current| current._vms.first()) else {
+            return false;
+        };
+        vm.guard(vm.budget, || router::open(&vm.lua, path))
+            .unwrap_or(false)
+    }
     /// The warnings scripts have caused (a duration that reads as seconds,
     /// a saved value that is not JSON), each once, oldest first. They also
     /// go to stderr.
     pub fn warnings(&self) -> Vec<String> {
+        self.finish_lint();
         self.0.warnings.borrow().list.clone()
     }
     /// How strictly the scripts' styles must use theme tokens: hard-coded
@@ -1803,6 +4303,50 @@ impl ScriptHost {
             w.design = mode;
         }
     }
+    /// The engine scripts' `audio` plays through (the `audio` feature):
+    /// `make` is called the first time a script calls `audio`, so a script
+    /// that never does makes none. A desktop host hands every script host
+    /// the application's one engine; a headless one an offline engine,
+    /// whose renders it runs (`zgx_audio::Audio::offline`). Without it,
+    /// scripts' calls of `audio` are errors saying so.
+    #[cfg(feature = "audio")]
+    pub fn set_audio(&self, make: impl Fn() -> zgx_audio::Audio + 'static) {
+        self.0.audio.set_make(Rc::new(make));
+    }
+    /// The engine, if a script has called `audio` (`set_audio`'s).
+    #[cfg(feature = "audio")]
+    pub fn audio_engine(&self) -> Option<zgx_audio::Audio> {
+        self.0.audio.made()
+    }
+    /// Voices that ended (`zgx_audio::Audio::take_ended`'s ids): their
+    /// `playing` states turn false, and what followed state into them
+    /// stops. A desktop host calls it as the engine wakes it
+    /// (`Audio::on_voices_ended`); an offline one after rendering.
+    #[cfg(feature = "audio")]
+    pub fn voices_ended(&self, ids: &[u64]) {
+        self.0.audio.voices_ended(ids);
+    }
+    /// Holds finished decodes back from the plays waiting on them, until
+    /// called again with `false`: for a test that places how long a play
+    /// waited on a clock of its own, whatever the decode took.
+    #[doc(hidden)]
+    #[cfg(feature = "audio")]
+    pub fn hold_sound_loads(&self, held: bool) {
+        self.0.audio.hold_loads(held);
+    }
+    /// How many sounds the host keeps decoded for its app's scripts
+    /// (`audio.sound`): what a test reads to see a sound let go.
+    #[cfg(feature = "audio")]
+    pub fn sounds_held(&self) -> usize {
+        self.0.audio.sounds_held()
+    }
+    /// The user's interface-sound setting, as the host passes it to the
+    /// engine (`Audio::set_ui_sounds`): what `audio.ui_sounds_enabled`
+    /// reads.
+    #[cfg(feature = "audio")]
+    pub fn set_ui_sounds_enabled(&self, enabled: bool) {
+        self.0.audio.set_ui_sounds(enabled);
+    }
     /// How many times Rust has called into the scripts (a prop, an effect,
     /// a handler, a component built), counting from the host's start: what
     /// a test reads before and after an interaction to check that it runs
@@ -1810,20 +4354,123 @@ impl ScriptHost {
     pub fn script_calls(&self) -> u64 {
         self.0.warnings.calls.get()
     }
+    /// Collects the loaded scripts' garbage now, a full cycle in each VM.
+    /// The host does it as its window goes idle (`zgx::idle`): Luau's
+    /// collector runs only as scripts allocate and counts only its heap, so
+    /// a node a script let go of (a small userdata holding a large node)
+    /// would otherwise stay until the scripts next ran a while.
+    pub fn collect_garbage(&self) {
+        collect_garbage(&self.0);
+    }
+    /// A full collection in each VM (`collect_garbage`'s, the conversion cache
+    /// let go of too), and what each held before and after, with what is left
+    /// by object type, userdata type and the chunk each function's code came
+    /// from: to tell garbage a collection frees from what scripts keep.
+    #[doc(hidden)]
+    pub fn gc_report(&self, query: &GcQuery) -> Vec<GcVm> {
+        let loaded = self.0.current.borrow().clone();
+        let vms: Vec<Rc<Vm>> = loaded.iter().flat_map(|l| l._vms.iter().cloned()).collect();
+        let before: Vec<usize> = vms.iter().map(|vm| vm.lua.used_memory()).collect();
+        collect_garbage(&self.0);
+        vms.iter()
+            .zip(before)
+            .map(|(vm, before)| gc_vm(vm, before, query))
+            .collect()
+    }
+    /// A full collection in each VM and nothing else: one the scripts'
+    /// allocations bring on as they run, with none of what the host does as
+    /// it goes idle (`collect_garbage`). For tests: what scripts are given
+    /// must not depend on when one came.
+    #[doc(hidden)]
+    pub fn collect_luau_only(&self) {
+        let loaded = self.0.current.borrow().clone();
+        for vm in loaded.iter().flat_map(|loaded| loaded._vms.iter()) {
+            collect_fully(&vm.lua);
+        }
+    }
+    /// Bytes the loaded scripts' VMs hold now, garbage included (for tests:
+    /// what a collection frees).
+    #[doc(hidden)]
+    pub fn script_heap(&self) -> usize {
+        let loaded = self.0.current.borrow().clone();
+        loaded.map_or(0, |l| l._vms.iter().map(|vm| vm.lua.used_memory()).sum())
+    }
     /// Bytes the loaded scripts' VMs hold after a full collection (each is
-    /// capped at `Limits::memory` or `Limits::plugin_memory`): what a test reads over many updates to
-    /// check that nothing keeps what it no longer needs.
+    /// capped at its `Limits::memory`, if set): what a test reads over many updates to
+    /// check that nothing keeps what it no longer needs. The conversion
+    /// cache's tables count until the host next goes idle (`collect_garbage`
+    /// lets go of what no script holds), so a number here is no leak until
+    /// it survives that.
     pub fn script_memory(&self) -> usize {
         let loaded = self.0.current.borrow().clone();
         loaded.map_or(0, |l| {
             l._vms
                 .iter()
                 .map(|vm| {
-                    let _ = vm.lua.gc_collect();
+                    collect_fully(&vm.lua);
                     vm.lua.used_memory()
                 })
                 .sum()
         })
+    }
+    /// The scripts' lines of a memory report: each VM's heap as it stands
+    /// (no collection), of it the pages pooled outside the program's heap
+    /// (every VM's together), and the pictures they show and keep.
+    pub fn memory(&self, report: &mut zgx::memory::Report) {
+        if let Some(loaded) = self.0.current.borrow().clone() {
+            for vm in &loaded._vms {
+                report.add("luau", vm.name.clone(), None, Some(vm.lua.used_memory()));
+            }
+        }
+        report.add(
+            "luau",
+            "of which pooled pages (every VM)",
+            None,
+            Some(mlua::pooled_page_bytes()),
+        );
+        self.0.engine.memory(report);
+        self.0.assets.memory(report);
+        self.states_memory(report);
+    }
+    /// The named states' values, each part counted once however many share
+    /// it: the largest one by one with their text and folded rows, the rest
+    /// together. Worked out only as a report asks.
+    #[cold]
+    fn states_memory(&self, report: &mut zgx::memory::Report) {
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut each: Vec<(String, Option<usize>, value::Holding)> = self
+            .named_states()
+            .into_iter()
+            .map(|(name, signal)| {
+                let mut holding = value::Holding::default();
+                let rows = signal.with_untracked(|value| {
+                    value.holding(&mut seen, &mut holding);
+                    match value {
+                        Value::List(items) => Some(items.len()),
+                        _ => None,
+                    }
+                });
+                (name, rows, holding)
+            })
+            .collect();
+        let all: usize = each.iter().map(|(.., held)| held.bytes).sum();
+        report.add("state", "all named states", Some(each.len()), Some(all));
+        each.sort_by_key(|(.., held)| std::cmp::Reverse(held.bytes));
+        for (name, rows, held) in each.into_iter().take(STATES_LISTED) {
+            if held.bytes < STATE_LISTED_FROM {
+                break;
+            }
+            report.add("state", name.clone(), rows, Some(held.bytes));
+            report.add("state", format!("{name}: text"), None, Some(held.text));
+            if held.folded > 0 {
+                report.add(
+                    "state",
+                    format!("{name}: folded rows"),
+                    Some(held.folded),
+                    None,
+                );
+            }
+        }
     }
     /// How many converted values the loaded scripts' VMs keep (each with
     /// its table, until nothing else holds the value): with
@@ -1890,10 +4537,30 @@ impl ScriptHost {
     }
     /// The application script's file, if it was loaded from one.
     pub fn script_path(&self) -> Option<PathBuf> {
-        match &self.0.app {
-            Script::File(path) => Some(path.clone()),
+        match &*self.app() {
+            Entry::File(path) => Some(path.clone()),
             _ => None,
         }
+    }
+    /// A line for the person running the app, from what runs it rather
+    /// than its scripts (`zgx run`'s "module `words` changed: restarted"):
+    /// on stderr, and in the banner while no error is shown, until it is
+    /// dismissed or another notice replaces it. Loads don't clear it. Give
+    /// it before `view`: a view built before a host's first notice shows
+    /// none.
+    #[doc(hidden)]
+    pub fn notice(&self, message: impl Into<String>) {
+        let message = message.into();
+        eprintln!("{message}");
+        let mut notice = self.0.warnings.notice.borrow_mut();
+        let signal = notice.get_or_insert_with(|| self.0.runtime.signal(None));
+        signal.set(Some(message));
+    }
+    /// The notice shown (`notice`), if any.
+    #[doc(hidden)]
+    pub fn notice_shown(&self) -> Option<String> {
+        let notice = self.0.warnings.notice.borrow();
+        notice.as_ref().and_then(|n| n.with_untracked(Clone::clone))
     }
     /// The latest load or script error, shown over the interface until fixed.
     pub fn error(&self) -> Signal<Option<String>> {
@@ -1905,9 +4572,10 @@ impl ScriptHost {
         self.0.type_errors.clone()
     }
     /// What `zgx lint` found in the scripts at the last load, in a debug
-    /// build (see `docs/scripting.md`), shown over the interface while there
-    /// is no error or type error.
+    /// build (see `docs/scripting.md`), shown in the window's corner
+    /// (`lint_strip`).
     pub fn lint_findings(&self) -> Signal<Option<String>> {
+        self.finish_lint();
         self.0.lint.clone()
     }
     /// Turns the window's layout inspector on or off (`zgx::inspect`):
@@ -1998,7 +4666,10 @@ impl ScriptHost {
     /// `poll_lint` applies what it found.
     fn lint_loaded(&self) {
         if !cfg!(debug_assertions)
-            || matches!(self.0.files, Files::Bundle(_))
+            || matches!(
+                *self.0.files.borrow(),
+                Files::Bundle(..) | Files::Memory(..) | Files::Folder(..)
+            )
             || zgx::env::var_os("ZGX_LINT").is_some_and(|v| v == "0")
         {
             return;
@@ -2013,65 +4684,104 @@ impl ScriptHost {
             .collect();
         files.sort();
         files.dedup();
-        let job = LintJob {
-            result: std::sync::Arc::default(),
+        let app = (*self.app()).clone();
+        let scan = move || {
+            let mut sources: Vec<(PathBuf, String)> = files
+                .iter()
+                .filter_map(|file| Some((file.clone(), std::fs::read_to_string(file).ok()?)))
+                .collect();
+            // An app written inline is no file, but its scripts target what it
+            // declares (`unknown-target`): read with them, its own findings left
+            // as an inline app's always were.
+            let inline = match &app {
+                Entry::Inline { name, code } if !files.is_empty() => {
+                    let path = PathBuf::from(format!("<inline {name}>"));
+                    sources.push((path.clone(), code.clone()));
+                    Some(path)
+                }
+                _ => None,
+            };
+            // The app's tokens' types, where its editor reads them (`zgx types`
+            // or `zgx check` wrote them), as the names change: from every script
+            // in its directory, as `zgx types` writes them, not only those this
+            // run has loaded (a module not yet required declares tokens too).
+            if let Some(dir) = app.dir()
+                && app_types::types_file(&dir).is_file()
+            {
+                let _ = app_types::write_types(&dir);
+            }
+            lint::lint_app(&sources)
+                .into_iter()
+                .filter(|d| inline.as_ref() != Some(&d.file))
+                .map(|d| {
+                    let name = d.file.file_name().unwrap_or(d.file.as_os_str());
+                    format!(
+                        "{}:{}:{}: lint[{}]: {}",
+                        name.to_string_lossy(),
+                        d.line,
+                        d.column,
+                        d.code,
+                        d.message
+                    )
+                })
+                .collect::<Vec<String>>()
         };
-        let slot = job.result.clone();
+        // Without threads it runs here.
+        if cfg!(target_family = "wasm") {
+            self.linted(scan());
+            return;
+        }
         *self.0.linter.borrow_mut() = std::thread::Builder::new()
             .name("zgx-lint".into())
-            .spawn(move || {
-                let mut found = Vec::new();
-                for file in &files {
-                    let Ok(source) = std::fs::read_to_string(file) else {
-                        continue;
-                    };
-                    for d in lint::lint_source(file, &source) {
-                        let name = d.file.file_name().unwrap_or(d.file.as_os_str());
-                        found.push(format!(
-                            "{}:{}:{}: lint[{}]: {}",
-                            name.to_string_lossy(),
-                            d.line,
-                            d.column,
-                            d.code,
-                            d.message
-                        ));
-                    }
-                }
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
-            })
+            .spawn(scan)
             .ok()
-            .map(|_| job);
+            .map(LintJob);
     }
     /// Applies a finished background lint (`lint_loaded`): each finding once
     /// on stderr and in `warnings`, and over the interface while there is no
     /// error. Called where `poll_check` is, and on each reload at the latest.
     pub fn poll_lint(&self) {
-        let result = self.0.linter.borrow().as_ref().and_then(|job| job.take());
-        let Some(found) = result else {
-            return;
-        };
-        *self.0.linter.borrow_mut() = None;
+        let done = (self.0.linter.borrow().as_ref()).is_some_and(|job| job.0.is_finished());
+        if done {
+            self.finish_lint();
+        }
+    }
+    /// Applies the lint of the last load, waiting for one still running:
+    /// what asks for its findings gets that load's.
+    fn finish_lint(&self) {
+        let job = self.0.linter.borrow_mut().take();
+        if let Some(found) = job.and_then(|job| job.0.join().ok()) {
+            self.linted(found);
+        }
+    }
+    /// What a load's lint found, said and shown.
+    fn linted(&self, found: Vec<String>) {
         for line in &found {
             warning(Some(&self.0.warnings), line.clone());
         }
-        self.0.lint.set((!found.is_empty()).then(|| {
-            format!(
-                "zgx lint: {} finding{}\n{}",
-                found.len(),
-                if found.len() == 1 { "" } else { "s" },
-                found.join("\n")
-            )
-        }));
+        #[allow(unused_mut)]
+        let mut found = found;
+        // The host's own (a name registered twice), first.
+        #[cfg(debug_assertions)]
+        found.splice(0..0, self.0.registrations.borrow().findings.iter().cloned());
+        self.0
+            .lint
+            .set((!found.is_empty()).then(|| lint_text(&found)));
     }
     fn start_check(&self) {
         if self.0.check.get() != Some(true) {
             return;
         }
-        let Script::File(app) = &self.0.app else {
+        let script = self.app();
+        let Entry::File(app) = &*script else {
             return;
         };
         let mut paths = vec![app.clone()];
-        paths.extend(self.0.plugin_dir.iter().filter(|d| d.is_dir()).cloned());
+        paths.extend(
+            (self.0.scripts_dir.iter())
+                .map(|(d, _)| d.clone())
+                .filter(|d| d.is_dir()),
+        );
         *self.0.checker.borrow_mut() =
             Some(check::Background::start(paths, check::Options::default()));
     }
@@ -2107,22 +4817,64 @@ impl ScriptHost {
     /// Evaluates every script again and remounts the interface. State is kept.
     /// On failure the previous interface stays mounted and the error is shown.
     pub fn reload(&self) -> Result<(), String> {
+        // Recorded as the host asked: `zgx inspect reloads` lists it too.
+        if let Some(reloads) = reloads::of(&self.0)
+            && reloads.on.get()
+        {
+            reloads.asked();
+        }
+        self.reload_with(None)
+    }
+    /// Loads the scripts again: everything, or with `ran`, in the app's VM
+    /// kept, those modules alone run again (`load_kept`).
+    fn reload_with(&self, ran: Option<Vec<PathBuf>>) -> Result<(), String> {
+        #[cfg(feature = "audio")]
+        self.0.audio.begin_load();
         self.0.commands.begin();
         self.0.windows.begin();
-        let (loaded, stamps) = self.load();
-        // After loading: the files it required are watched too (stamped from
-        // the `fstat`s already taken while reading them, with no extra
-        // `fs::metadata` pass).
-        *self.0.stamps.borrow_mut() = stamps;
+        let reports = self.0.error.version();
+        // Before the scripts run: what they set can move focus in the
+        // interface shown (a `ui.presence` keyed by it ending), and what is
+        // built again keeps focus where it was before.
+        self.0.focus.take();
+        *self.0.read_stamps.borrow_mut() = Some(HashMap::new());
+        let loaded = match ran {
+            Some(ran) => self.load_kept(&ran),
+            None => self.load(),
+        };
+        // After loading: the files it required are watched too.
+        let read = self.0.read_stamps.take().unwrap_or_default();
+        *self.0.stamps.borrow_mut() = self.stamps_from(&read);
+        if self.0.sources.hot() {
+            let stamps = self.0.stamps.borrow();
+            self.0
+                .sources
+                .keep_only(stamps.iter().map(|(path, _)| path.as_path()));
+        }
         match loaded {
-            Ok(loaded) => {
-                let broken = (!loaded.broken.is_empty()).then(|| loaded.broken.join("\n"));
-                if let Some(broken) = &broken {
-                    eprintln!("{broken}");
+            Ok(mut loaded) => {
+                // What the load reported as it ran (a task's error, a
+                // dialog that can't open) stays shown: its success doesn't
+                // clear it.
+                if self.0.error.version() != reports
+                    && let Some(reported) = self.0.error.with_untracked(Clone::clone)
+                    && !loaded.broken.contains(&reported)
+                {
+                    loaded.broken.push(reported);
                 }
                 *self.0.current.borrow_mut() = Some(Rc::new(loaded));
                 self.0.commands.publish();
-                self.0.windows.publish();
+                let mut problems = self
+                    .0
+                    .current
+                    .borrow()
+                    .as_ref()
+                    .map_or_else(Vec::new, |l| l.broken.clone());
+                problems.extend(self.0.windows.publish());
+                let broken = (!problems.is_empty()).then(|| problems.join("\n"));
+                if let Some(broken) = &broken {
+                    eprintln!("{broken}");
+                }
                 // What the system asked to open before a script could take it.
                 self.0.opens.deliver_waiting(&self.0.picked);
                 self.0.runtime.batch(|| {
@@ -2131,6 +4883,9 @@ impl ScriptHost {
                 });
                 // The replaced scripts' animations end with them.
                 self.0.engine.drop_orphans();
+                // And their sounds, with their fades.
+                #[cfg(feature = "audio")]
+                self.0.audio.end_load(true);
                 if let Some(rewatch) = &*self.0.rewatch.borrow() {
                     rewatch.send(());
                 }
@@ -2140,8 +4895,11 @@ impl ScriptHost {
                 Ok(())
             }
             Err(error) => {
+                self.0.focus.release();
                 eprintln!("{error}");
-                self.0.error.set(Some(error.clone()));
+                report(&self.0.error, error.clone());
+                #[cfg(feature = "audio")]
+                self.0.audio.end_load(false);
                 self.start_check();
                 Err(error)
             }
@@ -2152,14 +4910,124 @@ impl ScriptHost {
     /// changed are read again without reloading the scripts: what their new
     /// values change restyles in place.
     pub fn reload_if_changed(&self) -> bool {
-        let themes = self.reload_themes();
+        // Locale files, as theme files: what changed shows in place.
+        let themes = self.0.locales.reload_if_changed(&self.files()) | self.reload_themes();
         // `changed` forgets edited images, so the reload reads them again.
         let assets = self.0.assets.changed();
-        if self.stamps() == *self.0.stamps.borrow() && !assets {
+        // From the first call on, loads keep their files' bytecode.
+        self.0.sources.hot_reload();
+        let stamps = self.stamps();
+        if stamps == *self.0.stamps.borrow() && !assets {
             return themes;
         }
-        let _ = self.reload();
+        // Files whose times moved but whose bytes are what is loaded (an
+        // editor saving the same text, a checkout, a reload the host asked
+        // for that read them already): nothing to reload, and the app
+        // keeps its state.
+        let changed = self.changed(&stamps);
+        if !assets && changed.is_empty() {
+            *self.0.stamps.borrow_mut() = stamps;
+            return themes;
+        }
+        // Whether this reload keeps what didn't change, or loads it all.
+        let ran = if reloads::of(&self.0).is_some_and(|r| r.on.get()) {
+            self.judge_reload(changed, assets)
+        } else {
+            None
+        };
+        // What a reload mounts can panic, and `watch` calls this: a panic
+        // shows as a script error does, and the next save is still heard.
+        if let Err(panic) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.reload_with(ran)))
+        {
+            *self.0.stamps.borrow_mut() = self.stamps();
+            let message = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a panic".into());
+            self.0
+                .error
+                .set(Some(format!("The reload panicked: {message}")));
+        }
         true
+    }
+    /// Decides this reload (`reloads`), from the files whose bytes changed
+    /// against the last load's modules: the modules to run again in the
+    /// app's VM kept, or none (everything loads again). Either way recorded.
+    fn judge_reload(&self, changed: Vec<PathBuf>, assets: bool) -> Option<Vec<PathBuf>> {
+        let mut changed: Vec<PathBuf> = changed.iter().map(|p| module_key(p)).collect();
+        if assets {
+            changed.push(PathBuf::from("(an image or SVG file it shows)"));
+        }
+        // The root script's VM alone, its modules' cache reached: it can be
+        // kept.
+        let can_keep = self.0.scripts_dir.is_none()
+            && self.0.managed.borrow().is_empty()
+            && self.0.current.borrow().as_ref().is_some_and(|l| {
+                l._vms.len() == 1
+                    && l._vms[0]
+                        .lua
+                        .app_data_ref::<reloads::Tracked>()
+                        .is_some_and(|t| t.cache.borrow().is_some())
+            });
+        reloads::of(&self.0)?.judge(self.app_key().as_deref(), changed, can_keep)
+    }
+    /// The app script's path as `require` keys modules (`module_key`).
+    fn app_key(&self) -> Option<PathBuf> {
+        match &*self.app() {
+            Entry::File(path) => Some(module_key(path)),
+            _ => None,
+        }
+    }
+    /// Whether a watching host's reloads keep what a save didn't change
+    /// when they can (#1369), as `ZGX_RELOAD=partial` asks; off, each loads
+    /// everything again and says what it would have kept. For tests and
+    /// hosts trying it: it is off until proven on real apps.
+    #[doc(hidden)]
+    pub fn reload_partially(&self, on: bool) {
+        reloads::start(&self.0).keep.set(on);
+    }
+    /// The app script's folder, where its modules' paths start.
+    #[doc(hidden)]
+    pub fn app_dir(&self) -> Option<PathBuf> {
+        self.app_key()
+            .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+    }
+    /// What each reload since the host began watching would have kept
+    /// (#1369's first phase: nothing is kept yet): its number, the files
+    /// that changed, and the path a reload keeping what didn't change would
+    /// have taken (`partial`, the modules run again and how many kept) or
+    /// why everything loads again (`full`). For `zgx inspect reloads`.
+    #[doc(hidden)]
+    pub fn reload_report(&self) -> Vec<ReloadReport> {
+        reloads::of(&self.0)
+            .map(|r| r.history())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                let (path, ran, kept, why) = match r.verdict {
+                    reloads::Verdict::Partial { ran, kept } => ("partial", ran, kept, None),
+                    reloads::Verdict::Full(why) => ("full", Vec::new(), 0, Some(why)),
+                };
+                ReloadReport {
+                    number: r.number,
+                    changed: r.changed,
+                    path,
+                    ran,
+                    kept,
+                    why,
+                    taken: r.taken,
+                }
+            })
+            .collect()
+    }
+    /// The script files a hot-reloading host keeps compiled, and how many
+    /// it has compiled since it began hot-reloading (for tests: a reload
+    /// compiles only what changed, and keeps no file it no longer loads).
+    #[doc(hidden)]
+    pub fn compiled_sources(&self) -> (usize, u64) {
+        self.0.sources.counts()
     }
     /// Read again the theme files that changed; whether any did. An error
     /// shows over the interface until the file reads again.
@@ -2180,8 +5048,8 @@ impl ScriptHost {
             Err(error) => {
                 let message = error.to_string();
                 eprintln!("{message}");
-                self.0.error.set(Some(message.clone()));
-                *self.0.theme_error.borrow_mut() = Some(message);
+                report(&self.0.error, message.clone());
+                *self.0.theme_error.borrow_mut() = Some(message.into_boxed_str());
                 true
             }
         }
@@ -2193,6 +5061,10 @@ impl ScriptHost {
     /// `check_on_reload`) when luau-lsp is installed and nothing chose
     /// otherwise.
     pub fn watch(&self, every: Duration) -> impl std::future::Future<Output = ()> + 'static {
+        // From the next load on, loads record their modules: what a reload
+        // would keep (`zgx inspect reloads`). A host that never watches
+        // records nothing.
+        reloads::start(&self.0);
         if self.0.check.get().is_none()
             && cfg!(debug_assertions)
             && check::find_luau_lsp().is_some()
@@ -2205,12 +5077,12 @@ impl ScriptHost {
         }
         let host = self.clone();
         async move {
-            // A bundle never changes; the plugins beside it (on the disk)
+            // A bundle never changes; the scripts beside it (on the disk)
             // are watched as any file is.
             // The kernel says when a file changes; nothing runs meanwhile.
             #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
             if let Some(mut events) = file_events::FileEvents::new() {
-                // A reload (new plugins) has the watched files looked at again.
+                // A reload (new scripts) has the watched files looked at again.
                 let (rewatch, mut rewatched) = zgx::task::latest::<()>();
                 *host.0.rewatch.borrow_mut() = Some(rewatch);
                 let mut heard = false;
@@ -2251,7 +5123,11 @@ impl ScriptHost {
                     host.poll_lint();
                 }
             }
-            if matches!(host.0.files, Files::Bundle(_)) && host.0.managed.borrow().is_empty() {
+            if matches!(
+                *host.0.files.borrow(),
+                Files::Bundle(..) | Files::Memory(..) | Files::Folder(..)
+            ) && host.0.managed.borrow().is_empty()
+            {
                 return;
             }
             loop {
@@ -2269,19 +5145,82 @@ impl ScriptHost {
         allow(dead_code)
     )]
     fn watched_files(&self) -> Vec<PathBuf> {
-        let mut files = self.disk_paths(None);
+        let mut files = self.disk_paths();
         files.extend(self.0.assets.files());
         files.extend(zgx::theme::Themes::of(&self.0.runtime).files());
+        files.extend(self.0.locales.files());
         files
     }
-    /// The directories whose every entry a reload depends on: the plugins',
-    /// so the first plugin dropped into an empty one loads.
+    /// The directories whose every entry a reload depends on: the scripts'
+    /// folder's, so the first script dropped into an empty one loads.
     #[cfg_attr(
         not(any(target_os = "macos", windows, target_os = "linux")),
         allow(dead_code)
     )]
     fn watched_dirs(&self) -> Vec<PathBuf> {
-        self.0.plugin_dir.iter().cloned().collect()
+        self.0.scripts_dir.iter().map(|(d, _)| d.clone()).collect()
+    }
+
+    /// What the host's code adds at the app's elements, as owners of its
+    /// own that add and take back while the app shows
+    /// ([`Composition`]).
+    #[doc(hidden)]
+    pub fn composition(&self) -> Composition {
+        let registry = registry::Registry::of(&self.0.runtime);
+        registry::link(&self.0);
+        // Native owners made before it was told apply now.
+        self.composition_changed();
+        Composition::new(registry)
+    }
+    /// The registry changed outside a load (an owner of the host's code
+    /// added or took back): the mount points whose targets it changes
+    /// follow; the interface builds again, once, where it needs what it was
+    /// built without (the first contribution, a target naming neither an
+    /// id nor a hook, a new `>>` part).
+    fn composition_changed(&self) {
+        let Some(loaded) = self.0.current.borrow().clone() else {
+            return;
+        };
+        let Some(registry) = registry::Registry::existing(&self.0.runtime) else {
+            return;
+        };
+        let (slots, index) = registry.snapshot(self.0.id);
+        match loaded.lowering.hooks.as_deref() {
+            Some(hooks) if hooks.takes(&index) => hooks.update(&self.0.runtime, index),
+            None if index.is_empty() => {}
+            _ => {
+                let low = &loaded.lowering;
+                let hooks = (!index.is_empty())
+                    .then(|| Rc::new(lower::Hooks::new(index, loaded._vms.last())));
+                let lowering = Rc::new(lower::Lowering {
+                    slots: lower::held_slots(slots),
+                    hooks,
+                    applied: None,
+                    actions: low.actions.clone(),
+                    elements: low.elements.clone(),
+                    natives: low.natives.clone(),
+                    runtime: low.runtime.clone(),
+                    assets: low.assets.clone(),
+                    inspector: low.inspector.clone(),
+                    depth: Default::default(),
+                    #[cfg(feature = "components")]
+                    commands: low.commands.clone(),
+                });
+                if let Some(hooks) = lowering.hooks.as_deref() {
+                    lower::no_siblings(hooks, &loaded.root, "the app's root");
+                }
+                // The same scripts, their `on_mount`s run already.
+                let rebuilt = Loaded {
+                    _vms: loaded._vms.clone(),
+                    mounted: Vec::new(),
+                    broken: loaded.broken.clone(),
+                    root: loaded.root.clone(),
+                    lowering,
+                };
+                *self.0.current.borrow_mut() = Some(Rc::new(rebuilt));
+                self.0.generation.update(|g| *g += 1);
+            }
+        }
     }
 
     /// The mounted interface, with an error banner above it.
@@ -2299,24 +5238,50 @@ impl ScriptHost {
     fn view_mounting(&self, mount: bool) -> View {
         let host = self.0.clone();
         let generation = self.0.generation.clone();
-        let app = switch(
+        // Built again each load: what had the keyboard keeps it (a list's
+        // row included, found by its role and name).
+        let app = zgx::compose::switch_keeping_focus_held(
+            self.0.focus.clone(),
             move || generation.get(),
             move |_, _| {
+                // What the host's code changes in the registry as this
+                // builds applies after it, as one change.
+                let _hold = registry::Hold::new();
                 let current = host.current.borrow().clone();
                 // Its root's `on_key` hears what nothing focused takes.
                 current.map_or_else(div, |loaded| {
-                    let view = if mount {
-                        lower::lower(&loaded.root, &loaded.lowering).takes_unfocused_keys()
-                    } else {
-                        div()
-                    };
+                    let mut view = match loaded.lowering.hooks.is_some() {
+                        // Its scripts run, their interface built only once
+                        // the host mounts it.
+                        _ if !mount => div(),
+                        true => lower::plugged(&loaded.root, &loaded.lowering),
+                        false => lower::lower(&loaded.root, &loaded.lowering),
+                    }
+                    .takes_unfocused_keys();
+                    // With a catalog, the windows' text is in its locale's
+                    // language (Han takes its fonts).
+                    if host.locales.handle().is_some() {
+                        let locales = host.locales.clone();
+                        let (runtime, platform) = (host.runtime.clone(), host.platform.clone());
+                        view = view.on_mount(move |_| locales.follow_language(&runtime, platform));
+                    }
+                    // With a catalog, the script runs the way its locale
+                    // does, unless its root says which way (`dir`).
+                    if host.locales.handle().is_some() && !loaded.root.sets_direction() {
+                        let (locales, runtime) = (host.locales.clone(), host.runtime.clone());
+                        view = view.on_mount(move |root| {
+                            if let Some(scene) = root.scene() {
+                                locales.follow(&runtime, scene, root.node());
+                            }
+                        });
+                    }
                     if loaded.mounted.is_empty() {
                         return view;
                     }
                     let mounted = loaded.mounted.clone();
                     view.on_mount(move |_| {
                         for (vm, f) in mounted {
-                            if let Err(e) = vm.call::<()>(&f, ()) {
+                            if let Err(e) = vm.call_as::<()>("an on_mount function", &f, ()) {
                                 vm.report(e);
                             }
                         }
@@ -2325,18 +5290,26 @@ impl ScriptHost {
             },
         );
         let (error, type_errors) = (self.0.error.clone(), self.0.type_errors.clone());
+        let notice = self.0.warnings.notice.borrow().clone();
+        let dismiss_notice = notice.clone();
         let lint = self.0.lint.clone();
         let (dismiss_error, dismiss_types, dismiss_lint) =
             (error.clone(), type_errors.clone(), lint.clone());
         let show_errors = self.0.show_errors;
+        let lint_host = self.0.clone();
         let engine = self.0.engine.clone();
         let persist = self.0.persist.clone();
         let timers = self.0.timers.clone();
         let host = self.clone();
-        component(move |cx| {
+        let view = component(move |cx| {
             // One frame loop ticks every animation; it idles at rest.
             if let Some(frames) = cx.try_service::<zgx::frame::FrameClock>() {
+                // Bindings driving sound step on the same frames.
+                #[cfg(feature = "audio")]
+                host.0.audio.set_frames((*frames).clone());
                 cx.tasks().spawn(engine.run((*frames).clone()));
+                // `ui.frames` measures on them.
+                timers.set_frames((*frames).clone());
             }
             // `ui.persist` saves on a timer from here, and `ui.every` runs.
             if cx.try_service::<zgx::compose::TaskRunner>().is_some() {
@@ -2365,15 +5338,17 @@ impl ScriptHost {
                 host.attach(&inspector);
             }
             // The banner exists only while there is an error: no node, no
-            // work otherwise. It is absolute, over the interface and taking
-            // none of its room; insets resolve against the window.
-            let (error, type_errors, lint) = (error.clone(), type_errors.clone(), lint.clone());
-            let (dismiss_error, dismiss_types, dismiss_lint) = (
-                dismiss_error.clone(),
-                dismiss_types.clone(),
-                dismiss_lint.clone(),
-            );
-            let root = overlay().w_full().h_full().child(app.w_full().h_full());
+            // work otherwise. It shows in a layer of its own, over the
+            // interface and any modal (`error_layer`).
+            let (error, type_errors) = (error.clone(), type_errors.clone());
+            let (dismiss_error, dismiss_types) = (dismiss_error.clone(), dismiss_types.clone());
+            let (lint, dismiss_lint) = (lint.clone(), dismiss_lint.clone());
+            // The script's root fills across, as a block fills its parent;
+            // down, it takes what it holds, and `h_full` asks for the rest.
+            let root = overlay()
+                .w_full()
+                .h_full()
+                .child(app.items_stretch().w_full().h_full());
             // `ui.toast`'s, while one shows: nothing otherwise.
             #[cfg(feature = "components")]
             let root = root.child_when(
@@ -2383,6 +5358,26 @@ impl ScriptHost {
                 },
                 |_, _| zgx_components::toast_host(),
             );
+            // Lint findings aren't errors: a strip in the corner, under the
+            // error banner and any modal, never one itself. Only a debug
+            // build lints (`lint_loaded`): a release one carries none of it.
+            let root = match cfg!(debug_assertions) {
+                false => root,
+                true => root.child_when(
+                    move || {
+                        let message = lint.get();
+                        (show_errors && lint_host.show_lint.get())
+                            .then_some(message)
+                            .flatten()
+                    },
+                    move |message, _| {
+                        let lint = dismiss_lint.clone();
+                        lint_strip(&message, move || {
+                            lint.set(None);
+                        })
+                    },
+                ),
+            };
             root.child_when(
                 move || {
                     show_errors
@@ -2390,78 +5385,141 @@ impl ScriptHost {
                             error
                                 .get()
                                 .or_else(|| type_errors.get())
-                                .or_else(|| lint.get())
+                                .or_else(|| notice.as_ref().and_then(|n| n.get()))
                         })
                         .flatten()
                 },
-                move |message, _| {
-                    let (error, types, lint) = (
-                        dismiss_error.clone(),
-                        dismiss_types.clone(),
-                        dismiss_lint.clone(),
-                    );
-                    banner(&message, move || {
-                        error.set(None);
-                        types.set(None);
-                        lint.set(None);
-                    })
+                move |message, cx| {
+                    let (error, types) = (dismiss_error.clone(), dismiss_types.clone());
+                    let notice = dismiss_notice.clone();
+                    let banner = banner(&message, move || {
+                        // What it shows: an error first, the notice when
+                        // there is none.
+                        let shown = error.with_untracked(Option::is_some)
+                            || types.with_untracked(Option::is_some);
+                        match &notice {
+                            Some(notice) if !shown => {
+                                notice.set(None);
+                            }
+                            _ => {
+                                error.set(None);
+                                types.set(None);
+                            }
+                        }
+                    });
+                    error_layer(banner, cx)
                 },
             )
-        })
+        });
+        // Its window, for `ui.focus_snapshot`.
+        let root = self.0.root.clone();
+        view.on_mount(move |handle| *root.borrow_mut() = Some(handle))
     }
 
-    fn scripts(&self) -> Vec<Script> {
+    /// The scripts beside the root, in the order they load: those in the
+    /// folder `scripts_in` gives, by name, then those `set_scripts` gives.
+    fn others(&self) -> Vec<(Entry, Limits)> {
         let mut files: Vec<_> = self
             .0
-            .plugin_dir
+            .scripts_dir
             .as_ref()
-            .map(|dir| self.0.files.list(dir))
+            .map(|(dir, _)| self.files().list(dir))
             .into_iter()
             .flatten()
             .filter(|path| path.extension().is_some_and(|ext| ext == "luau"))
             .collect();
         files.sort();
-        files.into_iter().map(Script::File).collect()
+        let limits = self
+            .0
+            .scripts_dir
+            .as_ref()
+            .map(|(_, l)| *l)
+            .unwrap_or_default();
+        let mut others: Vec<_> = files
+            .into_iter()
+            .map(|path| (Entry::File(path), limits))
+            .collect();
+        others.extend(self.0.managed.borrow().iter().cloned());
+        others
     }
-    /// Every disk script and required module path that can change on disk.
-    /// Bundled scripts are excluded since they never change on disk.
-    fn disk_paths(&self, plugin_scripts: Option<&[Script]>) -> Vec<PathBuf> {
-        let bundle_root = match self.0.files {
-            Files::Bundle(bundle) => Some(bundle.root),
-            Files::Disk => None,
-        };
-        let is_disk = |path: &std::path::Path| bundle_root.is_none_or(|r| !path.starts_with(r));
-        let mut paths = Vec::new();
-        if bundle_root.is_none() {
-            let owned;
-            let scripts = match plugin_scripts {
-                Some(scripts) => scripts,
-                None => {
-                    owned = self.scripts();
-                    &owned
-                }
-            };
-            paths.extend(scripts.iter().filter_map(|s| s.path().map(PathBuf::from)));
-            if let Script::File(path) = &self.0.app {
-                paths.push(path.clone());
-            }
+    /// The packages' modules this host compiled, and those it found compiled
+    /// by another host (for tests); each saturates at `u32::MAX`.
+    #[doc(hidden)]
+    pub fn package_compiles(&self) -> (u64, u64) {
+        (
+            self.0.package_compiles.get().into(),
+            self.0.package_hits.get().into(),
+        )
+    }
+    /// Whether `stamps`, read now, name the files of the last load and each
+    /// whose time moved holds what that load read.
+    /// The script files whose bytes differ from what the last load read,
+    /// once each: those whose times moved and whose bytes aren't what is
+    /// loaded, those new to `stamps`, and those it no longer finds.
+    fn changed(&self, stamps: &[(PathBuf, Option<std::time::SystemTime>)]) -> Vec<PathBuf> {
+        let loaded = self.0.stamps.borrow();
+        let before: HashMap<&std::path::Path, Option<std::time::SystemTime>> =
+            loaded.iter().map(|(p, t)| (p.as_path(), *t)).collect();
+        let now: HashSet<&std::path::Path> = stamps.iter().map(|(p, _)| p.as_path()).collect();
+        let mut seen = HashSet::new();
+        stamps
+            .iter()
+            .filter(|(path, time)| {
+                before.get(path.as_path()) != Some(time)
+                    && !self.0.sources.as_loaded(&[path.as_path()])
+            })
+            .map(|(path, _)| path.as_path())
+            .chain(
+                loaded
+                    .iter()
+                    .map(|(p, _)| p.as_path())
+                    .filter(|p| !now.contains(p)),
+            )
+            .filter(|path| seen.insert(*path))
+            .map(std::path::Path::to_path_buf)
+            .collect()
+    }
+    /// `script`'s source, its file's time noted as the load reads it.
+    fn code_of(&self, script: &Entry, files: &Files) -> Result<Vec<u8>, String> {
+        let (code, modified) = script.code_stamped(files)?;
+        if let (Files::Disk, Entry::File(path) | Entry::Named { path, .. }) = (files, script) {
+            self.0.stamped(path, modified);
         }
-        for script in self.0.managed.borrow().iter() {
-            if let Script::Plugin { path, .. } = script
-                && is_disk(path)
-            {
-                paths.push(path.clone());
-            }
+        Ok(code)
+    }
+    /// The scripts' and modules' files that can change on the disk: not
+    /// those compiled into the app or handed to it in memory.
+    fn disk_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = self
+            .others()
+            .into_iter()
+            .filter_map(|(s, _)| match s {
+                Entry::File(path) | Entry::Named { path, .. } => Some(path),
+                Entry::Inline { .. } => None,
+            })
+            .collect();
+        if let Entry::File(path) = &*self.app() {
+            paths.push(path.clone());
         }
         paths.extend(self.0.required.borrow().iter().cloned());
+        match &*self.0.files.borrow() {
+            Files::Bundle(bundle, _) => paths.retain(|p| !p.starts_with(bundle.root)),
+            Files::Memory(memory, _) => paths.retain(|p| !p.starts_with(memory.root_path())),
+            Files::Disk | Files::Folder(..) => {}
+        }
         paths
     }
+    fn stamps(&self) -> Vec<(PathBuf, Option<SystemTime>)> {
+        self.stamps_from(&HashMap::new())
+    }
+    /// `stamps`, with the times in `seen` (what a load read, as it read it)
+    /// in place of asking the disk again: a save during the load is a
+    /// change, not what was loaded.
     fn stamps_from(
         &self,
-        plugin_scripts: &[Script],
         seen: &HashMap<PathBuf, Option<SystemTime>>,
     ) -> Vec<(PathBuf, Option<SystemTime>)> {
-        self.disk_paths(Some(plugin_scripts))
+        self.disk_paths()
             .into_iter()
             .map(|path| {
                 let modified = match seen.get(&path) {
@@ -2472,70 +5530,171 @@ impl ScriptHost {
             })
             .collect()
     }
-    fn stamps(&self) -> Vec<(PathBuf, Option<SystemTime>)> {
-        self.disk_paths(None)
-            .into_iter()
-            .map(|path| {
-                let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-                (path, modified)
-            })
-            .collect()
-    }
 
-    fn load(&self) -> (Result<Loaded, String>, Vec<(PathBuf, Option<SystemTime>)>) {
-        self.0.required.borrow_mut().clear();
-        let canon = Rc::new(RefCell::new(CanonicalCache::default()));
-        let seen: StampCache = Rc::new(RefCell::new(Some(HashMap::new())));
-        let files = self.scripts();
-        let result = self.load_with(&files, &canon, &seen);
-        let seen = seen.borrow_mut().take().unwrap_or_default();
-        let stamps = self.stamps_from(&files, &seen);
-        (result, stamps)
+    /// Loads every script anew. One that fails after one that succeeded
+    /// leaves the state its scripts wrote as they ran (`ui.state`,
+    /// `ui.persist`, `ui.shared`) as it was, keys they made gone (a first
+    /// load has nothing to go back to: `journal`), the overrides the last load found as
+    /// they were, and its required files still watched (with those the
+    /// failed load reached: fixing one reloads).
+    fn load(&self) -> Result<Loaded, String> {
+        let required = std::mem::take(&mut *self.0.required.borrow_mut());
+        let overrides = std::mem::take(&mut *self.0.overrides.borrow_mut());
+        self.0.journal.begin();
+        let loaded = self.load_anew();
+        match loaded {
+            Ok(_) => self.0.journal.keep(),
+            // What its scripts wrote as they ran undone.
+            Err(_) => self.0.journal.undo(),
+        }
+        if loaded.is_err() {
+            let mut now = self.0.required.borrow_mut();
+            let reached = std::mem::replace(&mut *now, required);
+            for path in reached {
+                if !now.contains(&path) {
+                    now.push(path);
+                }
+            }
+            *self.0.overrides.borrow_mut() = overrides;
+        }
+        loaded
     }
-
-    fn load_with(
-        &self,
-        files: &[Script],
-        canon: &Rc<RefCell<CanonicalCache>>,
-        seen: &StampCache,
-    ) -> Result<Loaded, String> {
+    fn load_anew(&self) -> Result<Loaded, String> {
+        // What `compile_ahead` compiled goes as this load ends, and what a
+        // bundle's files read ahead.
+        let _ahead = sources::ReleaseAhead;
+        // Where its folders really are, asked once for the files in each.
+        let _real = real_paths::Load::begin();
+        let _read = checked_files::ReleaseRead(match &*self.0.files.borrow() {
+            Files::Folder(checked, _) => Some(checked.clone()),
+            _ => None,
+        });
+        if let Some(tracker) = tracking(&self.0) {
+            tracker.begin(self.app_key());
+        }
         let mut vms = Vec::new();
-        let mut slots = node::Slots::new();
+        let mut ran = Vec::new();
         let mut broken = Vec::new();
-        let managed = self.0.managed.borrow().clone();
-        for script in self.0.plugins.iter().chain(files).chain(&managed) {
-            // A plugin that fails is left out, not the app: the error is
-            // reported, and the app and the other plugins load.
-            let (vm, root, contributions) = match self.run(script, true, canon, seen) {
+        let others = self.others();
+        // Each script's identity, the root's first: one beside it that is
+        // the same script again (by path, or by name) is left out, said so.
+        // None of it is made for an app without scripts beside it.
+        let app = self.app();
+        let app_dir = match others.is_empty() {
+            true => None,
+            false => app.dir(),
+        };
+        let mut seen: Vec<String> = match others.is_empty() {
+            true => Vec::new(),
+            false => vec![app.identity(app_dir.as_deref())],
+        };
+        for (script, limits) in &others {
+            let identity = script.identity(app_dir.as_deref());
+            if seen.contains(&identity) {
+                broken.push(format!(
+                    "{}: another script loaded is `{identity}` too; this one is left out",
+                    script.name()
+                ));
+                continue;
+            }
+            seen.push(identity.clone());
+            // A script that fails is left out, not the root: the error is
+            // reported, and the root and the other scripts load. What it
+            // declared before it failed goes with it: no command of its
+            // stays in the menu bar unable to run, no window of its opens.
+            let declared = (self.0.commands.mark(), self.0.windows.mark());
+            let discard = || {
+                self.0.commands.discard_since(declared.0);
+                self.0.windows.discard_since(declared.1);
+            };
+            let (vm, root, contributions, added) = match self.run(script, *limits, false) {
                 Ok(ran) => ran,
                 Err(error) => {
+                    discard();
                     broken.push(error);
                     continue;
                 }
             };
             if root.is_some() {
+                discard();
                 broken.push(format!(
-                    "{}: a plugin contributes with ui.contribute; it returns nothing",
+                    "{}: a script beside the root contributes with ui.contribute; it returns \
+                     nothing",
                     script.name()
                 ));
                 continue;
             }
-            for (slot, owner, node) in contributions {
-                slots.entry(slot).or_default().push((owner, node));
+            // What it adds while the app shows goes under its identity.
+            vm.lua
+                .set_app_data(node::Identity(identity.as_str().into()));
+            // Only what added something: a load with none allocates nothing
+            // for the registry.
+            if !contributions.is_empty() || !added.is_empty() {
+                ran.push((identity, contributions, added));
             }
             vms.push(vm);
         }
-        let (vm, root, contributions) = self.run(&self.0.app, false, canon, seen)?;
-        for (slot, owner, node) in contributions {
-            slots.entry(slot).or_default().push((owner, node));
-        }
+        let (vm, root, contributions, added) = self.run(&app, self.0.limits.get(), true)?;
         vms.push(vm);
+        if !contributions.is_empty() || !added.is_empty() {
+            let identity = match seen.first() {
+                Some(root) => root.clone(),
+                None => app.identity(app.dir().as_deref()),
+            };
+            ran.push((identity, contributions, added));
+        }
+        self.finish_load(vms, root, ran, true, broken, !others.is_empty())
+    }
+
+    /// The root script ran in `vms`' last (after the others), returning
+    /// `root`; `ran` is what the scripts that ran added, by identity
+    /// (`Entry::identity`), the root's last (a whole load leaves out those that added nothing). A
+    /// whole load (`all`) holds those alone; a partial one replaces the
+    /// root's. The registry changes only if the load succeeds.
+    #[allow(clippy::type_complexity)]
+    fn finish_load(
+        &self,
+        vms: Vec<Rc<Vm>>,
+        root: Option<Rc<node::Node>>,
+        ran: Vec<(
+            String,
+            Vec<(String, Rc<str>, Rc<node::Node>)>,
+            Vec<node::HookContribution>,
+        )>,
+        all: bool,
+        broken: Vec<String>,
+        others: bool,
+    ) -> Result<Loaded, String> {
         let root = root.ok_or_else(|| {
             format!(
                 "{}: the application script must return a ui node",
-                self.0.app.name()
+                self.app().name()
             )
         })?;
+        // A whole load holds every script's additions anew: what a script
+        // it didn't run (or that added nothing) had added is gone with it.
+        // The runtime's registry, made only by a script adding something.
+        let registry = match ran.is_empty() {
+            true => registry::Registry::existing(&self.0.runtime),
+            false => Some(registry::Registry::of(&self.0.runtime)),
+        };
+        // Told of each change to a registry made later, or now.
+        registry::link(&self.0);
+        let (slots, hooks) = match &registry {
+            None => (node::Slots::new(), None),
+            Some(registry) => {
+                if all {
+                    registry.clear_scripts(self.0.id);
+                }
+                for (owner, contributions, added) in ran {
+                    registry.register(self.0.id, owner.as_str().into(), contributions, added);
+                }
+                let (slots, index) = registry.snapshot(self.0.id);
+                let hooks =
+                    (!index.is_empty()).then(|| Rc::new(lower::Hooks::new(index, vms.last())));
+                (slots, hooks)
+            }
+        };
         let mounted = vms
             .iter()
             .flat_map(|vm| {
@@ -2547,24 +5706,143 @@ impl ScriptHost {
                 mounted.into_iter().map(|f| (vm.clone(), f))
             })
             .collect();
+        let lowering = Rc::new(lower::Lowering {
+            slots: lower::held_slots(slots),
+            // None without scripts adding at the root's elements.
+            hooks,
+            applied: None,
+            actions: self.0.actions.clone(),
+            elements: self.0.elements.clone(),
+            natives: self.0.natives.clone(),
+            runtime: self.0.runtime.clone(),
+            assets: self.0.assets.clone(),
+            inspector: self.0.inspector.clone(),
+            depth: Default::default(),
+            #[cfg(feature = "components")]
+            commands: self.0.commands.clone(),
+        });
+        // From now on what the scripts add applies at once.
+        for vm in &vms {
+            if let Some(env) = vm.lua.app_data_ref::<node::Env>() {
+                env.live.set(true);
+            }
+        }
+        // What scripts add beside the root's root element, which has no siblings:
+        // an error, not nothing.
+        if let Some(hooks) = lowering.hooks.as_deref() {
+            lower::no_siblings(hooks, &root, "the app's root");
+        }
+        // What the next reload is judged by: this load's modules.
+        if let Some(reloads) = reloads::of(&self.0) {
+            reloads.loaded(others);
+        }
         Ok(Loaded {
             _vms: vms,
             mounted,
             broken,
             root,
-            lowering: Rc::new(lower::Lowering {
-                slots,
-                actions: self.0.actions.clone(),
-                elements: self.0.elements.clone(),
-                runtime: self.0.runtime.clone(),
-                assets: self.0.assets.clone(),
-                inspector: self.0.inspector.clone(),
-                depth: Default::default(),
-                #[cfg(feature = "components")]
-                commands: self.0.commands.clone(),
-                natives: self.0.natives.clone(),
-            }),
+            lowering,
         })
+    }
+
+    /// A partial reload (#1369): the app's VM kept, the modules in `ran`
+    /// (the ones a save changed, what requires them, and the app's script)
+    /// run again; the others' values, and what their top levels made, are
+    /// kept. If it fails the VM is left as it was, and the next reload loads
+    /// everything again.
+    fn load_kept(&self, ran: &[PathBuf]) -> Result<Loaded, String> {
+        let missing = |what: &str| format!("a partial reload found no {what}");
+        let reloads = reloads::of(&self.0).ok_or_else(|| missing("record"))?;
+        let vm = self
+            .0
+            .current
+            .borrow()
+            .as_ref()
+            .and_then(|l| l._vms.last().cloned())
+            .ok_or_else(|| missing("script loaded"))?;
+        let (cache, tracker) = {
+            let tracked = vm
+                .lua
+                .app_data_ref::<reloads::Tracked>()
+                .ok_or_else(|| missing("record of the VM"))?;
+            let cache = tracked.cache.borrow().clone();
+            (
+                cache.ok_or_else(|| missing("modules"))?,
+                tracked.tracker.clone(),
+            )
+        };
+        let last = reloads.last().ok_or_else(|| missing("last load"))?;
+        // What it puts back if it fails: the modules' values, the files
+        // watched, and what the modules running again made.
+        let cached = cache.borrow().clone();
+        let required = self.0.required.borrow().clone();
+        let aside = vm
+            .lua
+            .app_data_ref::<reloads::Tracked>()
+            .map(|tracked| tracked.set_aside(ran))
+            .unwrap_or_default();
+        cache.borrow_mut().retain(|path, _| !ran.contains(path));
+        self.0
+            .required
+            .borrow_mut()
+            .retain(|path| !ran.contains(path));
+        self.0.overrides.borrow_mut().clear();
+        tracker.begin_kept(self.app_key(), &last, ran);
+        // Loading again: what it adds is the load's until it is done.
+        if let Some(env) = vm.lua.app_data_ref::<node::Env>() {
+            env.live.set(false);
+        }
+        let (app, files) = (self.app(), self.files());
+        let loaded = self.code_of(&app, &files).and_then(|code| {
+            let load = self.0.limits.get().load;
+            let (root, contributions, added) =
+                self.evaluate(&vm, &app, files.clone(), &code, load)?;
+            self.finish_load(
+                vec![vm.clone()],
+                root,
+                vec![(app.identity(app.dir().as_deref()), contributions, added)],
+                false,
+                Vec::new(),
+                false,
+            )
+        });
+        match loaded {
+            Ok(loaded) => {
+                drop(aside);
+                Ok(loaded)
+            }
+            Err(error) => {
+                *cache.borrow_mut() = cached;
+                *self.0.required.borrow_mut() = required;
+                if let Some(tracked) = vm.lua.app_data_ref::<reloads::Tracked>() {
+                    tracked.put_back(ran, aside);
+                }
+                // What the failed run declared goes with it.
+                if let Some(env) = vm.lua.app_data_ref::<node::Env>() {
+                    drop((
+                        env.contributions.take(),
+                        env.hooks.take(),
+                        env.overrides.take(),
+                        env.mounted.take(),
+                    ));
+                }
+                reloads.failed.set(true);
+                Err(error)
+            }
+        }
+    }
+
+    /// The packages scripts require from (`package`), their folders
+    /// canonical.
+    fn packages(&self) -> Vec<(String, PathBuf)> {
+        self.0
+            .packages
+            .iter()
+            .map(|(name, dir)| {
+                let dir = normalize(dir);
+                (name.clone(), dir.canonicalize().unwrap_or(dir))
+            })
+            .collect()
     }
 
     #[allow(clippy::type_complexity)]
@@ -2580,189 +5858,141 @@ impl ScriptHost {
         lua: &Lua,
         dir: Option<PathBuf>,
         files: Files,
-        canon: Rc<RefCell<CanonicalCache>>,
-        seen: StampCache,
+        root_script: bool,
     ) -> mlua::Result<()> {
         let host = Rc::downgrade(&self.0);
         let cache = self.0.bytecode_cache.clone();
         let modules: Rc<RefCell<HashMap<PathBuf, Option<mlua::Value>>>> = Rc::default();
-        // The same request can run on every render. Remember successful results before
-        // is_dir and within (both can block on disk). A reload creates a fresh VM and cache.
-        let requests = RefCell::new(HashMap::<PathBuf, mlua::Value>::new());
-        let root = dir.map(|d| match files {
-            Files::Disk => canon.borrow_mut().canonical_dir(&d),
-            Files::Bundle(_) => normalize(&d),
-        });
+        // A partial reload runs modules again in this VM: it reaches the
+        // cache of what they returned.
+        if root_script
+            && reloads::recording()
+            && let Some(tracked) = lua.app_data_ref::<reloads::Tracked>()
+        {
+            *tracked.cache.borrow_mut() = Some(modules.clone());
+        }
+        let root = dir.map(|d| d.canonicalize().unwrap_or(d));
         let aliases = root
             .as_deref()
-            .map(|root| read_aliases(root, files))
+            .map(|root| read_aliases(root, &files))
             .unwrap_or_default();
-        let require = lua.create_function(move |lua, name: String| {
-            let Some(root) = &root else {
-                return Err(mlua::Error::runtime(
-                    "require needs a script loaded from a file",
-                ));
-            };
-            let fail = |why: String| mlua::Error::runtime(format!("require(\"{name}\"): {why}"));
-            // The requiring file, from its chunk name (its path in the root).
-            let caller = lua
-                .inspect_stack(1, |d| d.source().source.map(|s| s.into_owned()))
-                .flatten()
-                .and_then(|s| s.strip_prefix('@').map(|rel| root.join(rel)));
-            let here = caller
-                .as_deref()
-                .and_then(std::path::Path::parent)
-                .unwrap_or(root)
-                .to_path_buf();
-            let joined = if let Some(rest) = name.strip_prefix("@self") {
-                here.join(rest.trim_start_matches('/'))
-            } else if let Some(rest) = name.strip_prefix('@') {
-                let (alias, rest) = rest.split_once('/').unwrap_or((rest, ""));
-                let base = aliases
-                    .get(alias)
-                    .ok_or_else(|| fail(format!("no alias `@{alias}` in .luaurc")))?;
-                base.join(rest)
-            } else if name.starts_with("./") || name.starts_with("../") {
-                // An `init.luau` is its directory as a module: its relative
-                // requires start beside that directory (as Luau's and
-                // luau-lsp's do); `@self` reaches inside it.
-                let is_init = caller
-                    .as_deref()
-                    .and_then(std::path::Path::file_stem)
-                    .is_some_and(|stem| stem == "init");
-                let base = if is_init {
-                    here.parent().unwrap_or(&here)
-                } else {
-                    &here
-                };
-                base.join(&name)
-            } else {
-                root.join(&name)
-            };
-            let request = normalize(&joined);
-            if let Some(value) = requests.borrow().get(&request) {
-                return Ok(value.clone());
+        // `@app` and `@app-original` are zgx's own aliases.
+        for reserved in ["app", "app-original"] {
+            if aliases.contains_key(reserved)
+                && let Some(root) = &root
+            {
+                return Err(mlua::Error::runtime(format!(
+                    "{}: `{reserved}` is zgx's own alias (`@app/…` names the root script's \
+                     modules, which scripts may override): rename this one",
+                    root.join(".luaurc").display()
+                )));
             }
-            let mut path = request.clone();
-            let remember = |value: mlua::Value| {
-                requests.borrow_mut().insert(request, value.clone());
-                Ok(value)
-            };
-            if files.is_dir(&path) {
-                path = path.join("init.luau");
-            } else if path.extension().is_none() {
-                path.set_extension("luau");
+        }
+        let packages = self.packages();
+        for (name, dir) in &packages {
+            if matches!(name.as_str(), "app" | "app-original" | "self") {
+                return Err(mlua::Error::runtime(format!(
+                    "package `{name}`: `@{name}` is zgx's own alias: name the package otherwise"
+                )));
             }
-            if !canon.borrow_mut().within(root, &path, files) {
-                return Err(fail(
-                    "modules come from the script's directory or below".into(),
-                ));
+            // A `.luaurc` alias of its name names the same folder.
+            if let Some(alias) = aliases.get(name)
+                && alias.canonicalize().as_ref().unwrap_or(alias) != dir
+            {
+                return Err(mlua::Error::runtime(format!(
+                    "package `{name}` is {}, but .luaurc's alias `{name}` is {}",
+                    dir.display(),
+                    alias.display()
+                )));
             }
-            match modules.borrow().get(&path) {
-                Some(Some(value)) => return remember(value.clone()),
-                Some(None) => return Err(fail("a require cycle".into())),
-                None => {}
-            }
-            // A module loaded after startup is read, compiled and run in the
-            // middle of whatever needed it: with ZGX_PROFILE, slow ones say so.
-            let loading = zgx::profile::enabled().then(std::time::Instant::now);
-            let (code, modified) = files
-                .read_stamped(&path)
-                .map_err(|e| fail(format!("{}: {e}", path.display())))?;
-            if matches!(files, Files::Disk) {
-                if let Some(host) = host.upgrade() {
-                    host.required.borrow_mut().push(path.clone());
-                }
-                if let Some(map) = seen.borrow_mut().as_mut() {
-                    map.insert(path.clone(), modified);
-                }
-            }
-            modules.borrow_mut().insert(path.clone(), None);
-            // Named by its path in the root: errors show it, and its own
-            // requires resolve from it.
-            let chunk = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned();
-            let value = match eval_chunk(lua, files, cache.as_deref(), format!("@{chunk}"), code) {
-                Ok(mlua::Value::Nil) => mlua::Value::Boolean(true),
-                Ok(value) => value,
-                Err(e) => {
-                    modules.borrow_mut().remove(&path);
-                    return Err(e);
-                }
-            };
-            modules.borrow_mut().insert(path.clone(), Some(value.clone()));
-            if let Some(took) = loading.map(|at| at.elapsed()).filter(|t| t.as_millis() >= 5) {
-                eprintln!("profile require {chunk}: {:.1} ms (its own requires included)", took.as_secs_f64() * 1e3);
-            }
-            remember(value)
-        })?;
+        }
+        let app = match root_script {
+            true => None,
+            false => self.app().dir().map(|d| d.canonicalize().unwrap_or(d)),
+        };
+        let state = Require {
+            host,
+            modules,
+            root,
+            app,
+            aliases,
+            packages,
+            files,
+            recorded: root_script,
+            requests: RefCell::default(),
+            cache,
+        };
+        let state = Rc::new(state);
+        let loads = state.clone();
+        let require =
+            lua.create_function(move |lua, name: String| require_module(&state, lua, name))?;
+        // `ui.json.load`, made into a function only when a script first
+        // names `ui.json` (`data::install`).
+        lua.set_app_data(json::Load(Rc::new(move |lua: &Lua, name: String| {
+            load_json(&loads, lua, name)
+        })));
         lua.globals().set("require", require)
     }
 
-    /// Run `script`: the application's, or a `plugin` (sandboxed further:
-    /// only what the host grants it).
-    fn run(
-        &self,
-        script: &Script,
-        plugin: bool,
-        canon: &Rc<RefCell<CanonicalCache>>,
-        seen: &StampCache,
-    ) -> Result<Ran, String> {
+    /// Run `script` within `limits`: the root script (`root`, whose view
+    /// mounts), or another the host loads beside it.
+    fn run(&self, script: &Entry, limits: Limits, root: bool) -> Result<Ran, String> {
         let name = script.name();
         let fail = |error: mlua::Error| describe(&name, &error);
-        // A plugin outside the app's bundle reads from the disk.
-        let files = match (self.0.files, script) {
-            (Files::Bundle(bundle), Script::File(path) | Script::Plugin { path, .. })
-                if plugin && !path.starts_with(bundle.root) =>
+        // A script outside the app's bundle reads from the disk.
+        let files = match (self.files(), script) {
+            (Files::Bundle(bundle, _), Entry::File(path) | Entry::Named { path, .. })
+                if !root && !path.starts_with(bundle.root) =>
+            {
+                Files::Disk
+            }
+            (Files::Memory(memory, _), Entry::File(path) | Entry::Named { path, .. })
+                if !root && !path.starts_with(memory.root_path()) =>
+            {
+                Files::Disk
+            }
+            (Files::Folder(checked, _), Entry::File(path) | Entry::Named { path, .. })
+                if !root && !path.starts_with(checked.dir()) =>
             {
                 Files::Disk
             }
             (files, _) => files,
         };
-        let grants = Rc::new(if plugin {
-            Grants::Only(
-                self.0
-                    .grants
-                    .borrow()
-                    .get(&name)
-                    .cloned()
-                    .unwrap_or_default(),
-            )
-        } else {
-            Grants::All
-        });
-        let (code, modified) = script.code_stamped(files)?;
-        if matches!(files, Files::Disk)
-            && let Some(path) = script.path()
-            && let Some(map) = seen.borrow_mut().as_mut()
-        {
-            map.insert(path.to_path_buf(), modified);
+        if let Entry::Named { name, .. } = script {
+            self.0
+                .persist
+                .adopt(&format!("plugin:{name}"), &script.key());
         }
+        let code = self.code_of(script, &files)?;
         #[cfg(all(luau_asserts, not(debug_assertions)))]
         warning(
             Some(&self.0.warnings),
             "Luau was built with its asserts, which slow scripts by about a fifth: \
-             build with LUAU_CXXFLAGS=-DNDEBUG (docs/scripting.md, Cost)"
+             build it with zgx-mlua-sys, which leaves them out of release builds \
+             (docs/scripting.md, Cost)"
                 .into(),
         );
         ctype::keep_ascii();
         // The handle `Lua::new` returns collects all garbage when it drops,
         // a full pass over everything the script just built; a clone does
         // not, and the VM frees all it holds when the last one goes.
+        mlua::pool_pages(zgx::idle::heap_returns_whole_runs());
         let lua = Lua::new().clone();
-        let limits = self.0.limits.get();
-        let memory = if plugin {
-            limits.plugin_memory
-        } else {
-            limits.memory
-        };
-        lua.set_memory_limit(memory).map_err(fail)?;
-        let deadline: Rc<Cell<Option<Deadline>>> = Rc::default();
-        let interrupt = interrupt::install(&lua, deadline.clone(), memory);
-        let watch = interrupt.watch();
+        // No limit: 0, as Luau and the meter read it. A fresh Luau state
+        // already starts with limit 0 and `unlikely_memory_error = true`.
+        let memory = limits.memory.unwrap_or(0);
+        if memory > 0 {
+            lua.set_memory_limit(memory).map_err(fail)?;
+            lua.set_app_data(MemoryLimit(memory));
+        }
+        let large_goal = self.0.large_heap_goal.map(std::ffi::c_int::from);
+        let has_budget = limits.load.is_some() || limits.call.is_some();
+        let deadline = has_budget.then(Rc::default);
+        let interrupt = (memory > 0 || large_goal.is_some() || has_budget)
+            .then(|| interrupt::install(&lua, deadline.clone(), memory, large_goal));
+        let watch = interrupt.as_ref().map(interrupt::Installed::watch);
+        #[cfg(test)]
+        tests::count_closing(&lua);
         let vm = Rc::new(Vm {
             name: name.clone(),
             lua: lua.clone(),
@@ -2776,6 +6006,8 @@ impl ScriptHost {
             locate: self.0.locate.clone(),
             warnings: self.0.warnings.clone(),
             stats: Cell::default(),
+            point: Default::default(),
+            gc_mark: Default::default(),
         });
         let store = self
             .0
@@ -2787,67 +6019,248 @@ impl ScriptHost {
         value::install_cache(&lua);
         markdown::install(&lua);
         lua.set_app_data(node::Env {
+            journal: self.0.journal.clone(),
             vm: Rc::downgrade(&vm),
             store,
             shared: self.0.shared.clone(),
             contributions: RefCell::default(),
+            hooks: RefCell::default(),
+            overrides: RefCell::default(),
             engine: self.0.engine.clone(),
             runtime: self.0.runtime.clone(),
             scope: RefCell::default(),
             retained: RefCell::default(),
             mounted: RefCell::default(),
             actions: self.0.actions.clone(),
+            platform: self.0.platform.clone(),
+            picked: self.0.picked.clone(),
+            downloads: self.0.downloads.clone(),
             functions: self.0.functions.clone(),
             persist: self.0.persist.clone(),
             warnings: self.0.warnings.clone(),
             timers: self.0.timers.clone(),
-            grants: grants.clone(),
-            exposed_actions: self.0.exposed_actions.clone(),
-            exposed_shared: self.0.exposed_shared.clone(),
+            root,
             owner: name.as_str().into(),
             persist_as: match &script {
-                Script::Plugin { .. } => script.key().into(),
+                Entry::Named { .. } => script.key().into(),
                 _ => name.as_str().into(),
             },
-            meter: plugin.then(|| meter::Meter::new(&lua, memory, watch)),
+            meter: watch
+                .filter(|_| memory > 0 && limits.count_state)
+                .map(|watch| meter::Meter::new(&lua, memory, watch)),
             assets: self.0.assets.clone(),
+            live: Cell::new(false),
         });
+        // A script beside the root always loads again in full: nothing of it
+        // recorded.
+        if root && let Some(tracker) = tracking(&self.0) {
+            lua.set_app_data(reloads::Tracked::new(tracker));
+        }
         node::install(&lua).map_err(fail)?;
         let ui: mlua::Table = lua.globals().get("ui").map_err(fail)?;
-        term::install(&lua, &ui, self.0.terms.clone()).map_err(fail)?;
-        node::install_web(&lua, &ui, self.0.webs.clone()).map_err(fail)?;
-        command::install(&lua, &ui, self.0.commands.clone()).map_err(fail)?;
-        windows::install(&lua, &ui, self.0.windows.clone(), &self.0.shared).map_err(fail)?;
-        let may = |capability: Capability| grants.allows(&capability);
-        let fetch = may(Capability::Fetch).then(|| self.0.fetcher.clone());
-        calls::install(&lua, &ui, self.0.async_actions.clone(), fetch).map_err(fail)?;
-        io::install(
-            &lua,
-            &ui,
-            self.0.platform.clone(),
-            self.0.picked.clone(),
-            may(Capability::Clipboard),
-            may(Capability::Files),
-            may(Capability::Web),
-        )
-        .map_err(fail)?;
-        theme::install(&lua, &ui, script.dir()).map_err(fail)?;
-        form::install(&lua, &ui).map_err(fail)?;
-        opens::install(&lua, &ui, self.0.opens.clone(), plugin).map_err(fail)?;
-        ui.set_readonly(true);
-        anime::api::install(&lua).map_err(fail)?;
-        self.install_require(&lua, script.dir(), files, canon.clone(), seen.clone())
+        // Each module made the first time a script names it (`lazy`).
+        let lazy = lazy::Lazy::default();
+        lazy.ui(
+            &[
+                "path",
+                "linear",
+                "radial",
+                "conic",
+                "render_canvas",
+                "measure_text",
+            ],
+            canvas::install,
+        );
+        lazy.ui(&["glass"], node::install_glass);
+        lazy.ui(&["host_view"], node::install_host_view);
+        lazy.ui(&["frames"], frames::install);
+        // (`@video`'s hidden curves with it: a module more in every VM's
+        // list moved its heap, and every script cell's count.)
+        lazy.ui(&["map", "_interpolate", "_spring", "_number"], |lua, ui| {
+            node::install_map(lua, ui)?;
+            derived::install(lua, ui)
+        });
+        lazy.ui(&["portable"], node::install_portable);
+        #[cfg(feature = "scene3d")]
+        lazy.ui(
+            &["scene3d", "mesh", "light", "group", "model"],
+            scene3d::install,
+        );
+        lazy.ui(&["json", "number", "sort"], data::install);
+        // (A VM whose scripts call no module makes no `ui.module`: one
+        // closure fewer for every VM to hold and its collector to walk.)
+        lazy.ui(&["module"], modules::install);
+        lazy.ui(&["highlighter"], native_highlight::install);
+        let terms = self.0.terms.clone();
+        lazy.ui(&["term"], move |lua, ui| term::install(lua, ui, terms));
+        let webs = self.0.webs.clone();
+        lazy.ui(&["web"], move |lua, ui| node::install_web(lua, ui, webs));
+        let commands = self.0.commands.clone();
+        lazy.ui(&["command", "shortcut_text"], move |lua, ui| {
+            command::install(lua, ui, commands)
+        });
+        let commands = self.0.commands.clone();
+        lazy.ui(&["shortcut_owner"], move |lua, ui| {
+            command::install_owner(lua, ui, commands)
+        });
+        i18n::install(&lazy, self.0.locales.clone(), self.files());
+        let (windows, shared) = (self.0.windows.clone(), self.0.shared.clone());
+        // The window's focus with it: a module of its own costs every VM
+        // made one more entry, and every name a script reads first one more
+        // to pass.
+        let view_root = self.0.root.clone();
+        lazy.ui(
+            &["window", "window_rect", "windows", "focus_snapshot"],
+            move |lua, ui| {
+                windows::install(lua, ui, windows, &shared)?;
+                element::install_focus_snapshot(lua, ui, view_root)
+            },
+        );
+        let fetch = self.0.fetcher.clone();
+        let actions = self.0.async_actions.clone();
+        lazy.ui(
+            &["call", "fetch", "resource", "task", "try"],
+            move |lua, ui| calls::install(lua, ui, actions, fetch),
+        );
+        lazy.ui(&["paged", "debounced"], paged::install);
+        let connector = self.0.connector.clone();
+        lazy.ui(&["socket", "sleep"], move |lua, ui| {
+            socket::install(lua, ui, connector)
+        });
+        let (platform, picked) = (self.0.platform.clone(), self.0.picked.clone());
+        let access = self.0.folders.clone();
+        lazy.ui(
+            &[
+                "badge",
+                "clipboard",
+                "load_font",
+                "notify",
+                "open_files",
+                "open_folder",
+                "read_file",
+                "remembered_folder",
+                "save_file",
+                "window_snapshot",
+                "write_file",
+                "zip",
+            ],
+            move |lua, ui| {
+                folder::install(lua, ui, platform.clone(), access)?;
+                io::install(lua, ui, platform, picked)
+            },
+        );
+        // The packages' tokens too: a package's design system themes it.
+        let (dir, packages) = (script.dir(), self.packages());
+        lazy.ui(&["prefers", "theme", "tokens"], move |lua, ui| {
+            theme::install(lua, ui, dir, packages)
+        });
+        lazy.ui(&["form"], form::install);
+        lazy.ui(&["modifiers"], modifiers::install);
+        lazy.ui(&["editor"], element::install_editor);
+        lazy.ui(&["router"], router::install);
+        lazy.ui(&["async", "optimistic"], handlers::install);
+        let app_actions = self.0.actions.clone();
+        lazy.ui(&["actions"], move |lua, ui| {
+            actions::install(lua, ui, app_actions)
+        });
+        lazy.ui(
+            &["contribute", "filter", "override"],
+            node::install_composition,
+        );
+        // `ui.selector(text)`: a target by role or name
+        // (`'role:button "Save"'`), the text itself at run time; its type
+        // tells it from a target the app declares (`zgx types`).
+        lazy.ui(&["selector"], |lua, ui| {
+            ui.raw_set(
+                "selector",
+                lua.create_function(|_, text: mlua::LuaString| Ok(text))?,
+            )
+        });
+        let opens = self.0.opens.clone();
+        lazy.ui(&["args", "on_open"], move |lua, ui| {
+            opens::install(lua, ui, opens)
+        });
+        lazy.global(&["anime"], |lua, _| anime::api::install(lua));
+        #[cfg(feature = "audio")]
+        {
+            let (audio, owner): (_, Rc<str>) = (self.0.audio.clone(), name.as_str().into());
+            let voices = limits.voices;
+            lazy.global(&["audio"], move |lua, globals| {
+                audio::install(lua, globals, audio, owner, voices)
+            });
+        }
+        // Last: a module's names are looked for in order, and few scripts
+        // name these.
+        lazy.ui(&["controls", "press", "text_of"], controls::install);
+        lazy.ui(&["find_in_page"], controls::install_find);
+        lazy.ui(&["text_selection"], controls::install_selection);
+        self.install_require(&lua, script.dir(), files.clone(), root)
             .map_err(fail)?;
+        lazy::attach(&lua, &ui, lazy).map_err(fail)?;
+        ui.set_readonly(true);
+        if zgx::clock::is_virtual() {
+            on_virtual_clock(&lua).map_err(fail)?;
+        }
         lua.sandbox(true).map_err(fail)?;
+        let load = limits.load;
+        let (root, contributions, hooks) = self.evaluate(&vm, script, files, &code, load)?;
+        Ok((vm, root, contributions, hooks))
+    }
+
+    /// Runs `script`'s chunk in `vm`: the view it returns, and what it
+    /// contributes (`run`, and a partial reload's app script, `load_kept`).
+    #[allow(clippy::type_complexity)]
+    fn evaluate(
+        &self,
+        vm: &Rc<Vm>,
+        script: &Entry,
+        files: Files,
+        code: &[u8],
+        load: Option<Duration>,
+    ) -> Result<
+        (
+            Option<Rc<node::Node>>,
+            Vec<(String, Rc<str>, Rc<node::Node>)>,
+            Vec<node::HookContribution>,
+        ),
+        String,
+    > {
+        let name = &vm.name;
+        let fail = |error: mlua::Error| describe(name, &error);
+        let lua = &vm.lua;
         // Building runs untracked: reading state while describing the tree
         // must not subscribe whatever is currently mounting.
-        let cache = self.0.bytecode_cache.clone();
+        let compiled = match (&files, script) {
+            (Files::Disk, Entry::File(path) | Entry::Named { path, .. }) => self
+                .0
+                .sources
+                .compiled(path, code)
+                .or_else(|| sources::prefetched(code)),
+            _ => None,
+        };
         let result = self.0.runtime.untracked(|| {
-            vm.guard(limits.load, || {
-                eval_chunk(&lua, files, cache.as_deref(), format!("@{name}"), code)
+            vm.guard(load, || {
+                let chunk = format!("@{name}");
+                let loaded = match compiled.as_deref().and_then(sources::Compiled::bytecode) {
+                    Some(bytecode) => lua.load(bytecode).set_mode(mlua::chunk::ChunkMode::Binary),
+                    None => {
+                        let cache = self.0.bytecode_cache.as_deref();
+                        if let Some(function) = precompiled(lua, &files, cache, &chunk, code) {
+                            return function.call::<mlua::Value>(());
+                        }
+                        files.chunk(lua.load(code))
+                    }
+                };
+                loaded.set_name(chunk).eval::<mlua::Value>()
             })
         });
-        let root = match result.map_err(fail)? {
+        let result = result.map_err(|error| {
+            let message = fail(error);
+            #[cfg(not(feature = "scene3d"))]
+            let message = without_scene3d(message, code);
+            message
+        });
+        let root = match result? {
             mlua::Value::Nil => None,
             mlua::Value::UserData(ud) if ud.is::<node::NodeUd>() => {
                 Some(ud.borrow::<node::NodeUd>().map_err(fail)?.0.clone())
@@ -2859,11 +6272,24 @@ impl ScriptHost {
                 ));
             }
         };
-        let contributions = lua
+        let (contributions, hooks, overrides) = lua
             .app_data_ref::<node::Env>()
-            .map(|env| env.contributions.take())
+            .map(|env| {
+                (
+                    env.contributions.take(),
+                    env.hooks.take(),
+                    env.overrides.take(),
+                )
+            })
             .unwrap_or_default();
-        Ok((vm, root, contributions))
+        // A script's module overrides, for every `require` (the last
+        // script's wins, as its `replace` does).
+        let mut gathered = self.0.overrides.borrow_mut();
+        for (module, with) in overrides {
+            gathered.insert(module, with);
+        }
+        drop(gathered);
+        Ok((root, contributions, hooks))
     }
 }
 
@@ -2918,9 +6344,335 @@ async fn wake(
     .await
 }
 
+/// Everything `inner`'s loaded VMs can free, freed: two full collections in
+/// each, as one leaves what a userdata's finalizer held (a node's or an
+/// element's, and the closures and values only they reached) for the next.
+/// `ui.window.popups`: each open popup's window as `{ x, y, w, h, kind }`.
+fn popup_value(popups: &[zgx::widgets::PopupInfo]) -> Value {
+    let n = |v: f32| Value::Num(f64::from(v));
+    let list: Vec<Value> = popups
+        .iter()
+        .map(|popup| {
+            let kind = match popup.role {
+                Some(zgx::scene::PopupRole::Menu) => "menu",
+                Some(zgx::scene::PopupRole::Popover) => "popover",
+                Some(zgx::scene::PopupRole::Tooltip) => "tooltip",
+                None => "popup",
+            };
+            // (In key order already: made as a map, not sorted into one.)
+            Value::Map(crate::Map::from([
+                ("h".into(), n(popup.rect.height)),
+                ("kind".into(), Value::from(kind)),
+                ("w".into(), n(popup.rect.width)),
+                ("x".into(), n(popup.rect.x)),
+                ("y".into(), n(popup.rect.y)),
+            ]))
+        })
+        .collect();
+    Value::List(list.into())
+}
+fn collect_garbage(inner: &Inner) {
+    let loaded = inner.current.borrow().clone();
+    for vm in loaded.iter().flat_map(|loaded| loaded._vms.iter()) {
+        collect_fully(&vm.lua);
+        // The conversion cache's tables weak for one collection: what only
+        // the cache holds goes, then its values too, and what only those
+        // held.
+        value::weaken_cache(&vm.lua);
+        collect_fully(&vm.lua);
+        value::sweep_idle(&vm.lua);
+        collect_fully(&vm.lua);
+        if let Some(interrupt) = &vm.interrupt {
+            interrupt.heap_settled(vm.lua.used_memory());
+        }
+    }
+    // Sounds only the scripts' collected garbage held.
+    #[cfg(feature = "audio")]
+    inner.audio.trim(0);
+}
+/// Full collections until one frees nothing more: a collection finalizes
+/// the garbage's userdata, and what only they held goes in the next.
+fn collect_fully(lua: &mlua::Lua) {
+    let mut held = lua.used_memory();
+    for _ in 0..4 {
+        let _ = lua.gc_collect();
+        let now = lua.used_memory();
+        if now >= held {
+            break;
+        }
+        held = now;
+    }
+}
+/// States a memory report lists one by one (`states_memory`), the largest,
+/// and only from this size.
+const STATES_LISTED: usize = 12;
+const STATE_LISTED_FROM: usize = 64 * 1024;
+/// What the host gives back as it goes idle: its scripts' garbage, then the
+/// pictures no node shows (the image cache keeps up to its budget of them
+/// while the app is in use, so a page shown again is instant).
+fn trim_idle(inner: &Inner) {
+    value::forget_streamed_edits();
+    let loaded = inner.current.borrow().clone();
+    for vm in loaded.iter().flat_map(|loaded| loaded._vms.iter()) {
+        markdown::rest(&vm.lua);
+    }
+    collect_garbage(inner);
+    mlua::release_free_pages();
+    inner.assets.trim();
+    // Packages' compiled modules, every host's: the next host compiles them.
+    sources::release_packages();
+}
+
+/// A unit test's directory in the temp directory, `name` exactly: made
+/// fresh, and removed as the test binary ends (a failing test's too).
+/// Only what the tests made goes, never a sweep of the temp directory.
+#[cfg(test)]
+pub(crate) fn test_dir(name: &str) -> PathBuf {
+    use std::sync::{Mutex, Once, PoisonError};
+    static MADE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static HOOK: Once = Once::new();
+    unsafe extern "C" {
+        fn atexit(hook: extern "C" fn()) -> std::ffi::c_int;
+    }
+    extern "C" fn remove_made() {
+        let made = std::mem::take(&mut *MADE.lock().unwrap_or_else(PoisonError::into_inner));
+        for dir in made {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    // SAFETY: the C runtime's `atexit`, given a function that takes no
+    // arguments and returns, registered once.
+    HOOK.call_once(|| unsafe {
+        atexit(remove_made);
+    });
+    let dir = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    MADE.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(dir.clone());
+    dir
+}
+
+/// What a contained panic calls a host's callback by, with where it was
+/// registered (`zgx::callback_site`).
+const HOST_ACTION: &str = "a host action";
+const HOST_FUNCTION: &str = "a host function";
+const ASYNC_HOST_ACTION: &str = "an async host action";
+const FETCHER: &str = "the host's fetcher";
+
+/// `function`, noting `at` if it panics (`zgx::callback_site`).
+fn sited_function(
+    function: impl Fn(Value) -> Value + 'static,
+    at: &'static std::panic::Location<'static>,
+) -> Rc<dyn Fn(Value) -> Value> {
+    Rc::new(move |arg| zgx::callback_site::run(HOST_FUNCTION, at, || function(arg)))
+}
+/// `action`'s calls and futures, noting `at` if they panic.
+fn sited_async<F, Fut>(action: F, at: &'static std::panic::Location<'static>) -> calls::AsyncAction
+where
+    F: Fn(Value) -> Fut + 'static,
+    Fut: std::future::Future<Output = Result<Value, String>> + 'static,
+{
+    Rc::new(move |arg| -> calls::Call {
+        Box::pin(Sited::new(ASYNC_HOST_ACTION, at, || action(arg)))
+    })
+}
+
+/// A host's future, noting where it was registered if a poll of it (or
+/// the call that made it) panics.
+struct Sited<F> {
+    kind: &'static str,
+    at: &'static std::panic::Location<'static>,
+    inner: F,
+}
+impl<F> Sited<F> {
+    fn new(
+        kind: &'static str,
+        at: &'static std::panic::Location<'static>,
+        make: impl FnOnce() -> F,
+    ) -> Self {
+        let inner = zgx::callback_site::run(kind, at, make);
+        Self { kind, at, inner }
+    }
+}
+impl<F: std::future::Future> std::future::Future for Sited<F> {
+    type Output = F::Output;
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        let (kind, at) = (self.kind, self.at);
+        // SAFETY: `inner` is pinned with `self`, never moved out of it.
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
+        zgx::callback_site::run(kind, at, || inner.poll(cx))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host asked for a large-heap goal tightens its VM's collector once a
+    /// call takes its heap past the line (here, the script's load); a host
+    /// that didn't (the default) leaves Luau's own.
+    #[test]
+    fn a_large_heap_goal_is_the_hosts_choice() {
+        let runtime = zgx::reactive::Runtime::new();
+        let script = "big = {} for i = 1, 1500000 do big[i] = tostring(i) end return ui.column {}";
+        let tight = |host: &ScriptHost| {
+            host.reload().expect("loads");
+            let current = host.0.current.borrow().clone().expect("loaded");
+            current._vms[0]
+                .interrupt
+                .as_ref()
+                .is_some_and(interrupt::Installed::goal_is_tight)
+        };
+        let asked = ScriptHost::inline(&runtime, "large", script).large_heap_goal(150);
+        assert!(tight(&asked), "tightened past the line");
+        let default = ScriptHost::inline(&runtime, "large", script);
+        assert!(!tight(&default), "Luau's own without the option");
+    }
+    /// A directory for one test, under its real path.
+    fn real_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("zgx-within-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn within_holds_through_a_linked_root_and_not_out_of_one() {
+        use std::os::unix::fs::symlink;
+        let dir = real_dir("linked");
+        let (real, outside) = (dir.join("real"), dir.join("outside"));
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(real.join("sub/in.luau"), "").unwrap();
+        std::fs::write(outside.join("secret.luau"), "").unwrap();
+        // A plain root: what's in it, and a link in it reaching out.
+        assert!(within(&real, &real.join("sub/in.luau")));
+        symlink(&outside, real.join("out")).unwrap();
+        assert!(!within(&real, &real.join("out/secret.luau")));
+        symlink(outside.join("secret.luau"), real.join("file")).unwrap();
+        assert!(!within(&real, &real.join("file")));
+        // A root under a link: what's in it is in it...
+        let root = dir.join("link");
+        symlink(&real, &root).unwrap();
+        assert!(within(&root, &root.join("sub/in.luau")));
+        // ...a link in it still reaches out...
+        assert!(!within(&root, &root.join("out/secret.luau")));
+        // ...and a link in it to its own files stays in.
+        symlink(real.join("sub"), real.join("back")).unwrap();
+        assert!(within(&root, &root.join("back/in.luau")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn within_takes_no_way_out_by_its_path_alone() {
+        let dir = real_dir("dots");
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(dir.join("secret.luau"), "").unwrap();
+        std::fs::write(root.join("in.luau"), "").unwrap();
+        assert!(within(&root, &root.join("in.luau")));
+        // Beside it, by its own name or a name that starts the same.
+        assert!(!within(&root, &dir.join("secret.luau")));
+        assert!(!within(&root, &dir.join("root2/in.luau")));
+        // `..` out of it, resolved as a caller resolves it, and as it comes.
+        assert!(!within(&root, &normalize(&root.join("../secret.luau"))));
+        assert!(!within(&root, &root.join("../secret.luau")));
+        // Not there yet: its path says, as before.
+        assert!(within(&root, &root.join("missing.luau")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    thread_local! {
+        /// Scripts' states closed on this thread.
+        static CLOSED: Cell<usize> = const { Cell::new(0) };
+    }
+    /// Held in a state's registry: dropped only as the state closes.
+    struct Closing;
+    impl Drop for Closing {
+        fn drop(&mut self) {
+            CLOSED.set(CLOSED.get() + 1);
+        }
+    }
+    pub(super) fn count_closing(lua: &Lua) {
+        let closing = lua.create_any_userdata(Closing).unwrap();
+        lua.set_named_registry_value("closing", closing).unwrap();
+    }
+
+    /// A clip, a timeline, a draggable and a scroll link live in the script's
+    /// state: a strong handle in any of them would keep the state alive
+    /// after its reload, and everything in it (the app's whole heap, each
+    /// reload).
+    #[test]
+    fn a_reload_closes_the_state_it_replaces() {
+        const SCRIPT: &str = r##"
+            local clip = anime.animate("#t", { x = 100, duration = 1000, loop = true })
+            local timeline = anime.createTimeline({ defaults = { duration = 100 } })
+            timeline:add("#t", { x = 100 }):add("#k", { x = 50 })
+            local draggable = anime.createDraggable("#k", { container = "#scroller",
+                onSettle = function() end })
+            local linked = anime.animate("#t", { opacity = { 0, 1 }, duration = 100,
+                autoplay = anime.onScroll({ container = "#scroller", sync = true }) })
+            return ui.column {
+                on_click = function() return clip, timeline, draggable, linked end,
+                ui.scroll { id = "scroller", w = 100, h = 200,
+                    ui.column { h = 1500, ui.div { id = "t", w = 50, h = 50 },
+                        ui.div { id = "k", w = 20, h = 20 } } },
+            }"##;
+        let h = testing::TestApp::new(|runtime| ScriptHost::inline(runtime, "app", SCRIPT));
+        assert_eq!(h.host.error().get(), None);
+        h.frames(3);
+        let closed = CLOSED.get();
+        for reloads in 1..=5 {
+            h.host.reload().unwrap();
+            h.frames(3);
+            assert_eq!(CLOSED.get(), closed + reloads, "after {reloads} reloads");
+        }
+    }
+
+    /// The CPU reading lasts through the exact one-millisecond boundary;
+    /// a reversed timestamp is still fresh, as with saturating subtraction.
+    #[test]
+    fn the_recent_cpu_reading_expires_after_its_inclusive_boundary() {
+        struct Restore(Option<(Option<Instant>, Duration)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CPU_READING.set(self.0);
+            }
+        }
+        let _restore = Restore(CPU_READING.replace(None));
+        let at = Instant::now();
+        let until = at.checked_add(CPU_READING_AGE).unwrap();
+        let cached = Duration::MAX;
+        for now in [
+            at.checked_sub(Duration::from_secs(1)).unwrap(),
+            at,
+            until.checked_sub(Duration::from_nanos(1)).unwrap(),
+            until,
+        ] {
+            CPU_READING.set(Some((Some(until), cached)));
+            assert_eq!(recent_thread_cpu(now), cached);
+        }
+        CPU_READING.set(Some((Some(until), cached)));
+        let after = until.checked_add(Duration::from_nanos(1)).unwrap();
+        assert_ne!(recent_thread_cpu(after), cached);
+        assert_eq!(
+            CPU_READING.get().unwrap().0,
+            after.checked_add(CPU_READING_AGE)
+        );
+        // An expiry that checked_add could not represent lies after every
+        // possible timestamp, so the reading remains fresh.
+        CPU_READING.set(Some((None, cached)));
+        assert_eq!(recent_thread_cpu(after), cached);
+    }
 
     /// A host function's panic unwinding out of a call (caught by the app's
     /// turn) leaves no call running: none whose budget would pass for good,
@@ -2932,17 +6684,19 @@ mod tests {
         let deadline: Rc<Cell<Option<Deadline>>> = Rc::default();
         let vm = Vm {
             name: "panics".into(),
-            interrupt: interrupt::install(&lua, deadline.clone(), 0),
+            interrupt: Some(interrupt::install(&lua, Some(deadline.clone()), 0, None)),
             lua,
             base: None,
-            deadline,
-            budget: Duration::from_millis(50),
+            deadline: Some(deadline),
+            budget: Some(Duration::from_millis(50)),
             runtime: runtime.clone(),
             errors: runtime.signal(None),
             layout_ids: Default::default(),
             locate: Rc::default(),
             warnings: Rc::default(),
             stats: Cell::default(),
+            point: Default::default(),
+            gc_mark: Default::default(),
         };
         let host = vm
             .lua
@@ -2954,9 +6708,607 @@ mod tests {
         for run in [&call as &dyn Fn() -> mlua::Result<()>, &nested] {
             let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
             assert!(caught.is_err(), "the panic reaches the caller");
-            assert!(vm.deadline.get().is_none(), "no call left running");
-            assert_eq!(vm.interrupt.state(), (false, false));
+            assert!(
+                vm.deadline.as_ref().unwrap().get().is_none(),
+                "no call left running"
+            );
+            assert_eq!(vm.interrupt.as_ref().unwrap().state(), (false, false));
         }
+    }
+
+    /// Default and app limits are unbounded: a VM with no memory cap, no
+    /// large-heap goal and no time budgets installs no interrupt watch,
+    /// allocates no deadline, and never reads the thread CPU clock on calls or
+    /// unbatched state writes.
+    #[test]
+    fn unbounded_defaults_skip_interrupt_watchdog_and_cpu_clock() {
+        assert_eq!(Limits::app_budgets(), Limits::default());
+        assert_eq!(
+            Limits::default(),
+            Limits {
+                memory: None,
+                load: None,
+                call: None,
+                voices: None,
+                count_state: false,
+            }
+        );
+
+        #[cfg(any(unix, windows))]
+        struct Restore(Option<(Option<Instant>, Duration)>);
+        #[cfg(any(unix, windows))]
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CPU_READING.set(self.0);
+            }
+        }
+        #[cfg(any(unix, windows))]
+        let _restore = Restore(CPU_READING.replace(None));
+
+        for limits in [Limits::default(), Limits::app_budgets()] {
+            #[cfg(any(unix, windows))]
+            CPU_READING.set(None);
+            let h = testing::TestApp::new(move |runtime| {
+                ScriptHost::inline(
+                    runtime,
+                    "unbounded",
+                    r#"
+                    local count = ui.state("count", 0)
+                    ui.command { id = "bump", run = function()
+                        for i = 1, 10 do count:set(i) end
+                    end }
+                    return ui.text { "{count}", id = "label" }
+                    "#,
+                )
+                .limits(limits)
+            });
+            let current = h.host.0.current.borrow().clone().expect("loaded");
+            let vm = &current._vms[0];
+            assert!(vm.interrupt.is_none(), "no interrupt watch installed");
+            assert!(vm.deadline.is_none(), "no deadline slot allocated");
+            assert!(vm.budget.is_none(), "no call budget");
+            assert!(
+                vm.lua.app_data_ref::<MemoryLimit>().is_none(),
+                "no MemoryLimit app data retained"
+            );
+            assert!(
+                vm.lua.app_data_ref::<node::Env>().unwrap().meter.is_none(),
+                "no state meter retained"
+            );
+            assert!(h.host.run_command("bump"));
+            h.settle();
+            // Exercise `off_clock` / `write_off_clock` directly too.
+            let ran = vm.off_clock(|| 42);
+            assert_eq!(ran, 42);
+            let wrote = vm.write_off_clock(|| 7);
+            assert_eq!(wrote, 7);
+            #[cfg(any(unix, windows))]
+            assert!(
+                CPU_READING.get().is_none(),
+                "unbounded load, call and state writes must not touch the CPU clock"
+            );
+            assert_eq!(h.host.error().get(), None);
+        }
+    }
+
+    /// Memory limits or a large-heap goal without time budgets install the
+    /// memory watch without attaching a watchdog thread or reading CPU clocks.
+    #[test]
+    fn memory_limit_or_large_heap_goal_without_time_budget_uses_no_watchdog() {
+        #[cfg(any(unix, windows))]
+        struct Restore(Option<(Option<Instant>, Duration)>);
+        #[cfg(any(unix, windows))]
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CPU_READING.set(self.0);
+            }
+        }
+        #[cfg(any(unix, windows))]
+        let _restore = Restore(CPU_READING.replace(None));
+
+        let runtime = Runtime::new();
+        let script = r#"
+            local n = ui.state("n", 0)
+            ui.command { id = "bump", run = function() n:set(n:peek() + 1) end }
+            return ui.text { "{n}" }
+        "#;
+        let mem_only = ScriptHost::inline(&runtime, "mem", script).limits(Limits {
+            memory: Some(64 << 20),
+            ..Limits::default()
+        });
+        mem_only.reload().expect("loads");
+        let current = mem_only.0.current.borrow().clone().expect("loaded");
+        let vm = &current._vms[0];
+        let installed = vm
+            .interrupt
+            .as_ref()
+            .expect("memory limit installs memory watch");
+        assert!(!installed.has_watchdog(), "no watchdog without time budget");
+        assert!(vm.deadline.is_none());
+        assert!(mem_only.run_command("bump"));
+        #[cfg(any(unix, windows))]
+        assert!(
+            CPU_READING.get().is_none(),
+            "memory-only VM must not read the CPU clock"
+        );
+
+        let large = ScriptHost::inline(
+            &runtime,
+            "large",
+            "big = {} for i = 1, 1500000 do big[i] = tostring(i) end return ui.column {}",
+        )
+        .large_heap_goal(150);
+        large.reload().expect("loads");
+        let current = large.0.current.borrow().clone().expect("loaded");
+        let vm = &current._vms[0];
+        let installed = vm
+            .interrupt
+            .as_ref()
+            .expect("large_heap_goal installs memory watch");
+        assert!(!installed.has_watchdog(), "no watchdog without time budget");
+        assert!(installed.goal_is_tight(), "tightened after unbudgeted load");
+        assert!(vm.deadline.is_none());
+        #[cfg(any(unix, windows))]
+        assert!(
+            CPU_READING.get().is_none(),
+            "large_heap_goal-only VM must not read the CPU clock"
+        );
+    }
+
+    /// An unbudgeted call nested inside a budgeted call pauses the outer
+    /// call's deadline while it runs and restores it (shifted) when done,
+    /// including on panic unwind.
+    #[test]
+    fn unbudgeted_call_nested_in_budgeted_call_pauses_and_restores_outer_clock() {
+        let runtime = Runtime::new();
+        let lua = Lua::new();
+        let deadline: Rc<Cell<Option<Deadline>>> = Rc::default();
+        let vm = Vm {
+            name: "nested".into(),
+            interrupt: Some(interrupt::install(&lua, Some(deadline.clone()), 0, None)),
+            lua,
+            base: None,
+            deadline: Some(deadline),
+            budget: None,
+            runtime: runtime.clone(),
+            errors: runtime.signal(None),
+            layout_ids: Default::default(),
+            locate: Rc::default(),
+            warnings: Rc::default(),
+            stats: Cell::default(),
+            point: Default::default(),
+            gc_mark: Default::default(),
+        };
+        let slot = vm.deadline.as_ref().unwrap();
+        vm.guard(Some(Duration::from_secs(5)), || {
+            let before = slot.get().expect("outer deadline active");
+            vm.guard(None, || {
+                assert!(slot.get().is_none(), "outer deadline paused during inner");
+                std::thread::sleep(Duration::from_millis(5));
+                Ok(())
+            })?;
+            let after = slot.get().expect("outer deadline restored");
+            assert!(
+                after.wall >= before.wall,
+                "outer deadline shifted forward after unbudgeted inner call"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(slot.get().is_none());
+        assert_eq!(vm.interrupt.as_ref().unwrap().state(), (false, false));
+
+        // Unwinding from the unbudgeted inner call still cleans up the outer call.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = vm.guard(Some(Duration::from_secs(5)), || {
+                vm.guard(None, || -> mlua::Result<()> { panic!("inner panic") })
+            });
+        }));
+        assert!(caught.is_err());
+        assert!(slot.get().is_none());
+        assert_eq!(vm.interrupt.as_ref().unwrap().state(), (false, false));
+    }
+
+    /// Explicit huge budgets (`Duration::MAX`) do not overflow `Instant` or
+    /// panic during load, call, or budget comparison.
+    #[test]
+    fn huge_explicit_budget_does_not_overflow_or_panic() {
+        assert!(!past_budget(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::MAX,
+            Duration::from_millis(16),
+        ));
+        let h = testing::TestApp::new(|runtime| {
+            ScriptHost::inline(
+                runtime,
+                "huge",
+                r#"
+                local n = ui.state("n", 0)
+                ui.command { id = "bump", run = function() n:set(n:peek() + 1) end }
+                return ui.text { "{n}", id = "label" }
+                "#,
+            )
+            .limits(Limits {
+                load: Some(Duration::MAX),
+                call: Some(Duration::MAX),
+                ..Limits::default()
+            })
+        });
+        assert!(h.host.run_command("bump"));
+        h.settle();
+        assert_eq!(h.host.error().get(), None);
+    }
+
+    /// A finite nested call (such as a synchronous `ui.task` started during
+    /// load) still enforces its configured call budget when the parent load
+    /// budget overflows `Instant` (`Duration::MAX`), and a paused outer
+    /// finite deadline re-arms its watchdog if an inner frame published and
+    /// disarmed its own alarm.
+    #[test]
+    fn finite_nested_task_budget_enforced_when_parent_load_budget_overflows() {
+        let runtime = Runtime::new();
+        let host = ScriptHost::inline(
+            &runtime,
+            "overflow-parent",
+            r#"
+            ui.task(function()
+                while true do end
+            end)
+            return ui.div {}
+            "#,
+        )
+        .limits(Limits {
+            load: Some(Duration::MAX),
+            call: Some(Duration::from_millis(20)),
+            ..Limits::default()
+        });
+        host.reload().expect("load itself completes");
+        let error = host.error().get().expect("finite task call was stopped");
+        assert!(error.contains("time budget"), "{error}");
+
+        // 3-level mixed nesting (`Some(5s) -> None -> Some(5s)`): exiting the
+        // middle unbudgeted frame restores and re-arms the outer alarm.
+        let lua = Lua::new();
+        let deadline: Rc<Cell<Option<Deadline>>> = Rc::default();
+        let vm = Vm {
+            name: "mixed3".into(),
+            interrupt: Some(interrupt::install(&lua, Some(deadline.clone()), 0, None)),
+            lua,
+            base: None,
+            deadline: Some(deadline),
+            budget: Some(Duration::from_secs(5)),
+            runtime: runtime.clone(),
+            errors: runtime.signal(None),
+            layout_ids: Default::default(),
+            locate: Rc::default(),
+            warnings: Rc::default(),
+            stats: Cell::default(),
+            point: Default::default(),
+            gc_mark: Default::default(),
+        };
+        let installed = vm.interrupt.as_ref().unwrap();
+        vm.guard(Some(Duration::from_secs(5)), || {
+            assert!(installed.state().0, "outer alarm published");
+            vm.guard(None, || {
+                vm.guard(Some(Duration::from_secs(5)), || {
+                    assert!(installed.state().0, "inner finite alarm published");
+                    Ok(())
+                })?;
+                assert!(!installed.state().0, "inner finite alarm disarmed");
+                Ok(())
+            })?;
+            assert!(
+                installed.state().0,
+                "outer alarm re-armed when returning from paused middle frame"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(installed.state(), (false, false));
+    }
+
+    /// A shorter finite call nested under a longer finite load (such as a
+    /// synchronous `ui.task` with a 20 ms call budget running during a 10 s
+    /// load) wakes the watchdog for its own earlier deadline rather than
+    /// waiting for the parent's, and restores the parent's shifted alarm
+    /// (with no leftover hook) when it exits.
+    #[test]
+    fn shorter_nested_call_budget_wakes_watchdog_under_longer_finite_load() {
+        let runtime = Runtime::new();
+        let host = ScriptHost::inline(
+            &runtime,
+            "shorter-child-under-longer-load",
+            r#"
+            ui.task(function()
+                while true do end
+            end)
+            return ui.div {}
+            "#,
+        )
+        .limits(Limits {
+            load: Some(Duration::from_secs(10)),
+            call: Some(Duration::from_millis(20)),
+            ..Limits::default()
+        });
+        let started = Instant::now();
+        host.reload().expect("load itself completes");
+        let elapsed = started.elapsed();
+        let error = host
+            .error()
+            .get()
+            .expect("shorter nested task was stopped by its call budget");
+        assert!(error.contains("time budget"), "{error}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "watchdog should wake for the 20 ms child budget, not the 10 s load ({elapsed:?})"
+        );
+
+        // Exiting a shorter nested call restores the parent's later alarm and
+        // leaves no leftover interrupt hook while the parent continues.
+        let lua = Lua::new();
+        let deadline: Rc<Cell<Option<Deadline>>> = Rc::default();
+        let vm = Vm {
+            name: "restore-parent".into(),
+            interrupt: Some(interrupt::install(&lua, Some(deadline.clone()), 0, None)),
+            lua,
+            base: None,
+            deadline: Some(deadline),
+            budget: Some(Duration::from_millis(20)),
+            runtime: runtime.clone(),
+            errors: runtime.signal(None),
+            layout_ids: Default::default(),
+            locate: Rc::default(),
+            warnings: Rc::default(),
+            stats: Cell::default(),
+            point: Default::default(),
+            gc_mark: Default::default(),
+        };
+        let installed = vm.interrupt.as_ref().unwrap();
+        vm.guard(Some(Duration::from_secs(10)), || {
+            // Case 1: shorter child returns quickly -> parent alarm restored
+            // to 10 s (does not fire after 45 ms).
+            vm.guard(Some(Duration::from_millis(20)), || Ok(()))?;
+            std::thread::sleep(Duration::from_millis(45));
+            assert_eq!(
+                installed.state(),
+                (true, false),
+                "restored 10 s parent alarm must not fire at the child's 20 ms mark"
+            );
+
+            // Case 2: shorter child times out (watchdog fired its hook) ->
+            // exiting clears the hook and restores the parent's 10 s alarm.
+            let child_err = vm
+                .guard(Some(Duration::from_millis(20)), || {
+                    vm.lua.load("while true do end").exec()
+                })
+                .expect_err("shorter child must time out");
+            assert!(child_err.to_string().contains("time budget"), "{child_err}");
+            assert_eq!(
+                installed.state(),
+                (true, false),
+                "parent alarm restored without leftover fired hook after timed-out child"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(installed.state(), (false, false));
+    }
+
+    /// An unbudgeted call nested under a finite budgeted parent suspends the
+    /// parent's time alarm while it runs (so the unbudgeted child pays no
+    /// safepoint hook even past the parent's original due time) and restores
+    /// the parent's shifted alarm on normal return or panic unwind.
+    #[test]
+    fn unbudgeted_nested_call_suspends_parent_time_alarm_and_restores_on_exit() {
+        let runtime = Runtime::new();
+        let lua = Lua::new();
+        let deadline: Rc<Cell<Option<Deadline>>> = Rc::default();
+        let vm = Vm {
+            name: "suspend-parent".into(),
+            interrupt: Some(interrupt::install(&lua, Some(deadline.clone()), 0, None)),
+            lua,
+            base: None,
+            deadline: Some(deadline),
+            budget: None,
+            runtime: runtime.clone(),
+            errors: runtime.signal(None),
+            layout_ids: Default::default(),
+            locate: Rc::default(),
+            warnings: Rc::default(),
+            stats: Cell::default(),
+            point: Default::default(),
+            gc_mark: Default::default(),
+        };
+        let installed = vm.interrupt.as_ref().unwrap();
+        let outer_err = vm
+            .guard(Some(Duration::from_millis(25)), || {
+                assert!(installed.state().0, "parent alarm armed");
+                vm.guard(None, || {
+                    assert_eq!(
+                        installed.state(),
+                        (false, false),
+                        "parent time alarm and hook suspended during unbudgeted child"
+                    );
+                    // Wait well past the parent's original 25 ms due time and
+                    // execute Luau loops: neither watchdog nor hook may arm.
+                    std::thread::sleep(Duration::from_millis(60));
+                    vm.lua
+                        .load("local s = 0 for i = 1, 5000 do s += i end")
+                        .exec()?;
+                    assert_eq!(
+                        installed.state(),
+                        (false, false),
+                        "unbudgeted child stays hook-free past parent's original due time"
+                    );
+                    Ok(())
+                })?;
+                assert!(
+                    installed.state().0,
+                    "parent alarm restored after unbudgeted child exits"
+                );
+                // The restored 25 ms parent budget still enforces its timeout.
+                vm.lua.load("while true do end").exec()
+            })
+            .expect_err("restored parent budget must stop runaway loop");
+        assert!(outer_err.to_string().contains("time budget"), "{outer_err}");
+        assert_eq!(installed.state(), (false, false));
+
+        // A panic inside the unbudgeted child caught inside the parent still
+        // restores the parent's alarm via `CallEnd::drop`.
+        vm.guard(Some(Duration::from_secs(5)), || {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = vm.guard(None, || -> mlua::Result<()> {
+                    assert_eq!(installed.state(), (false, false));
+                    panic!("unbudgeted child panic")
+                });
+            }));
+            assert!(panicked.is_err());
+            assert!(
+                installed.state().0,
+                "parent alarm restored even when unbudgeted child unwinds"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(installed.state(), (false, false));
+    }
+
+    /// With unbounded memory (`Limits::default()`), Luau's own GC still
+    /// collects temporary garbage during execution and `collect_garbage`
+    /// (run on idle) returns the heap to baseline without retaining meter or
+    /// watch state.
+    #[test]
+    fn unbounded_vm_runs_gc_and_reclaims_heap_when_idle() {
+        let h = testing::TestApp::new(|runtime| {
+            ScriptHost::inline(
+                runtime,
+                "gc",
+                r#"
+                local held = nil
+                ui.command { id = "alloc", run = function()
+                    local t = {}
+                    for i = 1, 20 do
+                        t[i] = string.rep("a", 1024 * 1024) .. i
+                    end
+                    held = t
+                end }
+                ui.command { id = "drop", run = function()
+                    held = nil
+                end }
+                return ui.div {}
+                "#,
+            )
+        });
+        h.host.collect_garbage();
+        let baseline = h.host.script_heap();
+        assert!(h.host.run_command("alloc"));
+        let peak = h.host.script_heap();
+        assert!(
+            peak >= baseline + (16 << 20),
+            "allocated ~20 MB: baseline={baseline}, peak={peak}"
+        );
+        assert!(h.host.run_command("drop"));
+        h.host.collect_garbage();
+        let idle = h.host.script_heap();
+        assert!(
+            idle < baseline + (2 << 20),
+            "idle GC reclaimed dropped heap: baseline={baseline}, peak={peak}, idle={idle}"
+        );
+        assert_eq!(h.host.error().get(), None);
+    }
+
+    /// On a VM with `large_heap_goal` and no time budgets, a nested guarded
+    /// call exiting mid-parent must not tighten the collector's goal until
+    /// the outermost call finishes (both unbudgeted-in-unbudgeted and
+    /// budgeted-in-unbudgeted).
+    #[test]
+    fn nested_unbudgeted_call_defers_large_heap_goal_tightening_to_outermost() {
+        // Case 1: unbudgeted inside unbudgeted (e.g. synchronous `ui.task`
+        // resume during load when `Limits::default()` + `large_heap_goal`).
+        let runtime = Runtime::new();
+        let lua = Lua::new();
+        let vm = Vm {
+            name: "nested-large".into(),
+            interrupt: Some(interrupt::install(&lua, None, 0, Some(150))),
+            lua,
+            base: None,
+            deadline: None,
+            budget: None,
+            runtime: runtime.clone(),
+            errors: runtime.signal(None),
+            layout_ids: Default::default(),
+            locate: Rc::default(),
+            warnings: Rc::default(),
+            stats: Cell::default(),
+            point: Default::default(),
+            gc_mark: Default::default(),
+        };
+        let installed = vm.interrupt.as_ref().unwrap();
+        vm.guard(None, || {
+            vm.lua
+                .load("big = {} for i = 1, 1500000 do big[i] = tostring(i) end")
+                .exec()?;
+            assert!(vm.lua.used_memory() > interrupt::GC_TIGHT_FROM);
+            assert!(!installed.goal_is_tight(), "not during outer call");
+            // Nested unbudgeted call exits while outer call is still running.
+            vm.guard(None, || vm.lua.load("local x = 1").exec())?;
+            assert!(
+                !installed.goal_is_tight(),
+                "nested unbudgeted exit must not tighten while parent is still active"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            installed.goal_is_tight(),
+            "tightens once the outermost unbudgeted call finishes"
+        );
+
+        // Case 2: budgeted call nested inside an unbudgeted outer call
+        // (`load: None, call: Some(...)` + `large_heap_goal`).
+        let lua = Lua::new();
+        let deadline: Rc<Cell<Option<Deadline>>> = Rc::default();
+        let vm = Vm {
+            name: "nested-mixed".into(),
+            interrupt: Some(interrupt::install(
+                &lua,
+                Some(deadline.clone()),
+                0,
+                Some(150),
+            )),
+            lua,
+            base: None,
+            deadline: Some(deadline),
+            budget: Some(Duration::from_secs(5)),
+            runtime: runtime.clone(),
+            errors: runtime.signal(None),
+            layout_ids: Default::default(),
+            locate: Rc::default(),
+            warnings: Rc::default(),
+            stats: Cell::default(),
+            point: Default::default(),
+            gc_mark: Default::default(),
+        };
+        let installed = vm.interrupt.as_ref().unwrap();
+        vm.guard(None, || {
+            vm.guard(vm.budget, || {
+                vm.lua
+                    .load("big = {} for i = 1, 1500000 do big[i] = tostring(i) end")
+                    .exec()
+            })?;
+            assert!(
+                !installed.goal_is_tight(),
+                "inner budgeted exit must not tighten while outer unbudgeted call runs"
+            );
+            assert_eq!(installed.state(), (false, false), "inner alarm cleared");
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            installed.goal_is_tight(),
+            "tightens once the outermost call exits"
+        );
     }
 
     /// A call out of time says its budget and what spent it, once, though the
@@ -2968,17 +7320,19 @@ mod tests {
         let deadline: Rc<Cell<Option<Deadline>>> = Rc::default();
         let vm = Vm {
             name: "loops".into(),
-            interrupt: interrupt::install(&lua, deadline.clone(), 0),
+            interrupt: Some(interrupt::install(&lua, Some(deadline.clone()), 0, None)),
             lua,
             base: None,
-            deadline,
-            budget: Duration::from_millis(20),
+            deadline: Some(deadline),
+            budget: Some(Duration::from_millis(20)),
             runtime: runtime.clone(),
             errors: runtime.signal(None),
             layout_ids: Default::default(),
             locate: Rc::default(),
             warnings: Rc::default(),
             stats: Cell::default(),
+            point: Default::default(),
+            gc_mark: Default::default(),
         };
         let looping = || vm.guard(vm.budget, || vm.lua.load("while true do end").exec());
         let error = vm.guard(vm.budget, looping).unwrap_err().to_string();
@@ -2987,6 +7341,121 @@ mod tests {
             "{error}"
         );
         assert_eq!(error.matches("ms in one call").count(), 1, "{error}");
-        assert!(vm.deadline.get().is_none(), "no call left running");
+        assert!(
+            vm.deadline.as_ref().unwrap().get().is_none(),
+            "no call left running"
+        );
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_call_is_past_its_budget_only_on_both_clocks() {
+        let exact = Duration::ZERO;
+        assert!(!past_budget(29 * MS, 31 * MS, 30 * MS, exact), "wall short");
+        assert!(
+            !past_budget(40 * MS, 25 * MS, 30 * MS, exact),
+            "a busy machine, CPU short"
+        );
+        assert!(past_budget(31 * MS, 31 * MS, 30 * MS, exact));
+    }
+
+    #[test]
+    fn a_coarse_cpu_clock_never_stops_a_call_short() {
+        // Windows: 25 ms of CPU across two tick boundaries reads as two
+        // 15.625 ms ticks, 31.25 ms, over a 30 ms budget it hasn't spent.
+        let tick = Duration::from_micros(15_625);
+        let two_ticks = 2 * tick;
+        assert!(
+            !past_budget(40 * MS, two_ticks, 30 * MS, tick),
+            "two ticks of 25 ms"
+        );
+        // A runaway is stopped once it reads a tick beyond.
+        assert!(past_budget(60 * MS, 3 * tick, 30 * MS, tick));
+    }
+}
+
+/// What one script VM held around a full collection (`ScriptHost::gc_report`).
+#[derive(Debug, Clone, Default)]
+#[doc(hidden)]
+pub struct GcVm {
+    /// The VM's name: its script's.
+    pub name: String,
+    /// Bytes it held before the collection, garbage included.
+    pub before: usize,
+    /// Bytes it holds after: what live objects need.
+    pub after: usize,
+    /// What is left by object type: its name, objects and bytes (largest first).
+    pub by_type: Vec<(String, usize, u64)>,
+    /// Userdata by type: its name, objects and bytes.
+    pub userdata: Vec<(String, usize, u64)>,
+    /// Compiled code by the chunk it came from: its name, functions and the
+    /// bytes of their code (the largest first).
+    pub chunks: Vec<(String, usize, u64)>,
+    /// The mark, the objects since it and the holders asked for.
+    pub found: GcFound,
+}
+
+fn gc_vm(vm: &Vm, before: usize, query: &GcQuery) -> GcVm {
+    let mut report = GcVm {
+        name: vm.name.clone(),
+        before,
+        after: vm.lua.used_memory(),
+        ..Default::default()
+    };
+    let Ok(dump) = vm.lua.heap_dump() else {
+        return report;
+    };
+    let mut by_type: Vec<(String, usize, u64)> = dump
+        .size_by_type(None)
+        .into_iter()
+        .map(|(name, (count, bytes))| (name.to_string(), count, bytes))
+        .collect();
+    by_type.sort_by_key(|(_, _, bytes)| std::cmp::Reverse(*bytes));
+    report.by_type = by_type;
+    let mut userdata: Vec<(String, usize, u64)> = dump
+        .size_by_userdata(None)
+        .into_iter()
+        .map(|(name, (count, bytes))| (name.to_string(), count, bytes))
+        .collect();
+    userdata.sort_by_key(|(_, _, bytes)| std::cmp::Reverse(*bytes));
+    report.userdata = userdata;
+    if query.mark || query.since_mark || query.retained.is_some() {
+        report.found = gc_paths::find(dump.to_json(), query, &mut vm.gc_mark.borrow_mut());
+    }
+    // Code by chunk: each function's proto names its source.
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(dump.to_json())
+        && let Some(objects) = json["objects"].as_object()
+    {
+        let mut chunks: std::collections::HashMap<String, (usize, u64)> = Default::default();
+        for object in objects.values() {
+            if object["type"] == "proto" {
+                let source = object["source"].as_str().unwrap_or("?");
+                let entry = chunks.entry(source.to_string()).or_default();
+                entry.0 += 1;
+                entry.1 += object["size"].as_u64().unwrap_or(0);
+            }
+        }
+        let mut chunks: Vec<(String, usize, u64)> =
+            chunks.into_iter().map(|(n, (c, b))| (n, c, b)).collect();
+        chunks.sort_by_key(|(_, _, bytes)| std::cmp::Reverse(*bytes));
+        report.chunks = chunks;
+    }
+    report
+}
+
+#[cfg(test)]
+mod luau_asserts_tests {
+    /// Luau has its asserts exactly where this crate has debug assertions:
+    /// zgx-mlua-sys leaves them out of a build without them, and says so.
+    #[test]
+    fn luau_asserts_follow_debug_assertions() {
+        if cfg!(luau_asserts) != cfg!(debug_assertions) {
+            panic!("Luau's asserts don't follow this build's debug assertions");
+        }
     }
 }

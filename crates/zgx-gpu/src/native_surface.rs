@@ -7,7 +7,7 @@ use objc2_core_video::{
 };
 use objc2_metal::{MTLPixelFormat, MTLTextureType};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ptr::NonNull,
     rc::Rc,
     sync::{
@@ -33,6 +33,11 @@ pub(crate) struct SurfaceCache {
     completed: Arc<AtomicU64>,
     conversion: Option<wgpu::ComputePipeline>,
     linear_sampler: wgpu::Sampler,
+    /// When it last let go of a retired surface, while CoreVideo's cache may
+    /// still hold that surface (`collect`).
+    released: Option<std::time::Instant>,
+    /// Frames `collect` polled and flushed after (`DebugCacheStats`).
+    collections: u64,
 }
 impl SurfaceCache {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, GpuError> {
@@ -77,6 +82,8 @@ impl SurfaceCache {
             completed: Arc::new(AtomicU64::new(0)),
             conversion: None,
             linear_sampler,
+            released: None,
+            collections: 0,
         })
     }
     pub fn submitted(&self) {
@@ -92,7 +99,7 @@ impl SurfaceCache {
             completed.fetch_max(epoch, Ordering::Release);
         });
     }
-    pub fn retain(&mut self, live: &HashSet<u64>) {
+    pub fn retain(&mut self, live: &rustc_hash::FxHashSet<u64>) {
         let _ = self.device.poll(wgpu::PollType::Poll);
         let dead: Vec<_> = self
             .entries
@@ -105,7 +112,51 @@ impl SurfaceCache {
                 .push((self.submitted.get(), self.entries.remove(&id).unwrap()));
         }
         let completed = self.completed.load(Ordering::Acquire);
+        let before = self.retired.len();
         self.retired.retain(|(epoch, _)| *epoch > completed);
+        // Let go of here: flushed again as frames follow (`collect`).
+        if self.retired.len() < before {
+            self.released = Some(std::time::Instant::now());
+        }
+        self.cache.flush(0);
+    }
+    /// After a frame: lets go of retired surfaces the GPU is done with, and
+    /// has CoreVideo's cache let go of them too, which it does only a second
+    /// or so after a texture of one is gone. Nothing while none is retired
+    /// or just let go (a window showing the same surfaces, or none).
+    pub fn collect(&mut self) {
+        let now = std::time::Instant::now();
+        if self.retired.is_empty()
+            && self
+                .released
+                .is_none_or(|at| now.duration_since(at) > std::time::Duration::from_millis(1500))
+        {
+            self.released = None;
+            return;
+        }
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let completed = self.completed.load(Ordering::Acquire);
+        let before = self.retired.len();
+        self.retired.retain(|(epoch, _)| *epoch > completed);
+        if self.retired.len() < before {
+            self.released = Some(now);
+        }
+        self.cache.flush(0);
+        self.collections += 1;
+    }
+    /// Frames it polled and flushed after (`collect`).
+    pub fn collections(&self) -> u64 {
+        self.collections
+    }
+    /// Lets go of what's retired, as a window goes idle: no frame may come to
+    /// (`retain`), and the GPU has little left to finish. The flush comes after
+    /// wgpu's textures have really gone (a poll): the cache holds a surface
+    /// for as long as a texture of it, past the flush that found one alive.
+    pub fn rest(&mut self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let completed = self.completed.load(Ordering::Acquire);
+        self.retired.retain(|(epoch, _)| *epoch > completed);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         self.cache.flush(0);
     }
     pub fn contains(&self, id: u64) -> bool {
@@ -227,9 +278,7 @@ impl SurfaceCache {
                     .device
                     .create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("full-range NV12 conversion"),
-                        source: wgpu::ShaderSource::Wgsl(
-                            include_str!("native_surface.wgsl").into(),
-                        ),
+                        source: wgpu::ShaderSource::Wgsl(wgsl!("native_surface.wgsl").into()),
                     });
                 self.conversion = Some(self.device.create_compute_pipeline(
                     &wgpu::ComputePipelineDescriptor {

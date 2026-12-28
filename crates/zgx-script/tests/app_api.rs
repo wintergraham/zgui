@@ -8,7 +8,34 @@ use zgx::{
     input::{InputEvent, PointerButton},
     native_view::NativeContent,
 };
-use zgx_script::{ScriptHost, Value};
+use zgx_script::{Registry, ScriptHost, Value};
+
+#[test]
+fn the_registry_lists_what_the_host_offers_and_the_shared_keys_scripts_made() {
+    let h = Harness::new(|runtime| {
+        let host = ScriptHost::inline(
+            runtime,
+            "registry",
+            r#"ui.shared("zeta.made", 0)
+            return ui.text { "registry" }"#,
+        );
+        host.action("save", |_| {});
+        host.action("open", |_| {});
+        host.function("width", |_| Value::Num(1.));
+        host.async_action("fetch", |value| async move { Ok(value) });
+        host.shared("alpha.host", 0.);
+        host
+    });
+    assert_eq!(
+        h.host.registry(),
+        Registry {
+            actions: vec!["open".into(), "save".into()],
+            functions: vec!["width".into()],
+            async_actions: vec!["fetch".into()],
+            shared: vec!["alpha.host".into(), "zeta.made".into()],
+        }
+    );
+}
 
 #[test]
 fn commands_are_published_after_a_load_and_run_by_id() {
@@ -47,9 +74,104 @@ fn commands_are_published_after_a_load_and_run_by_id() {
 }
 
 #[test]
+fn a_shortcut_following_a_state_is_rebound_without_a_reload() {
+    // Settings' Shortcuts: rebinding applies at once, everywhere.
+    let mut h = Harness::inline(
+        r##"local keymap = ui.state("keymap", { run = "cmd+j" })
+        local count = ui.state("count", 0)
+        local find_key = ui.state("find_key", "")
+        ui.command { id = "run", title = "Run", key = function() return keymap:get().run end,
+            run = function() count:add(1) end }
+        ui.command { id = "copy", title = "Copy", key = "cmd+c", run = function() end }
+        ui.command { id = "find", title = "Find", key = find_key, run = function() end }
+        return ui.column {
+            ui.button { id = "to-l", w = 20, h = 20, on_click = function() keymap:set_key("run", "cmd+l") end },
+            ui.button { id = "to-c", w = 20, h = 20, on_click = function() keymap:set_key("run", "cmd+c") end },
+            ui.button { id = "find-f", w = 20, h = 20, on_click = function() find_key:set("cmd+f") end },
+            ui.text { id = "owner", function()
+                keymap:get()
+                return `{ui.shortcut_owner("cmd+l") or "none"} {ui.shortcut_owner("Shift+Cmd+J") or "none"}`
+            end },
+        }"##,
+    );
+    let key = |h: &Harness, id: &str| {
+        h.host
+            .commands()
+            .get()
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.key.clone())
+    };
+    assert_eq!(key(&h, "run").as_deref(), Some("cmd+j"));
+    assert_eq!(key(&h, "find"), None);
+    h.click("to-l");
+    h.settle();
+    // Published again: the menu's key equivalent follows, no reload.
+    assert_eq!(key(&h, "run").as_deref(), Some("cmd+l"));
+    assert_eq!(h.text("owner"), "run none");
+    assert!(h.host.run_command("run"));
+    // A state for a key, too.
+    h.click("find-f");
+    h.settle();
+    assert_eq!(key(&h, "find").as_deref(), Some("cmd+f"));
+    // Onto another command's key: the earlier keeps it, and the menu bar
+    // never has it twice; the drop is reported.
+    h.click("to-c");
+    h.settle();
+    assert_eq!(key(&h, "run").as_deref(), Some("cmd+c"));
+    assert_eq!(key(&h, "copy"), None);
+    let dropped = h.host.dropped_shortcuts();
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(
+        (
+            dropped[0].command.as_str(),
+            dropped[0].holder.as_str(),
+            dropped[0].script.as_str()
+        ),
+        ("copy", "run", "")
+    );
+    assert_eq!(h.error(), None);
+}
+
+#[test]
+fn a_recorder_with_capture_keys_takes_every_key_while_focused() {
+    // Settings' Shortcuts: a field records the next combination, ⌘J
+    // included, instead of a menu running its command.
+    let mut h = Harness::inline(
+        r##"local got = ui.state("got", "")
+        return ui.column {
+            ui.row { id = "recorder", focusable = true, capture_keys = true, w = 100, h = 30,
+                on_key = function(e) got:set(e.key) return true end },
+            ui.row { id = "other", focusable = true, w = 100, h = 30 },
+            ui.text { id = "got", "{got}" },
+        }"##,
+    );
+    h.click("recorder");
+    assert!(h.ui.input.captures_keys(&h.ui.scene.borrow()));
+    h.keys("cmd+j");
+    assert_eq!(h.text("got"), "j");
+    h.click("other");
+    assert!(!h.ui.input.captures_keys(&h.ui.scene.borrow()));
+    assert_eq!(h.error(), None);
+}
+
+#[test]
+fn capture_keys_needs_no_key_handler_of_its_own() {
+    // A field whose keys its children or the host read: `capture_keys` alone.
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.row { id = "recorder", focusable = true, capture_keys = true, w = 100, h = 30 },
+        }"##,
+    );
+    h.click("recorder");
+    assert!(h.ui.input.captures_keys(&h.ui.scene.borrow()));
+    assert_eq!(h.error(), None);
+}
+
+#[test]
 fn a_failed_load_keeps_the_published_commands() {
     let runtime = zgx::reactive::Runtime::new();
-    let dir = std::env::temp_dir().join(format!("zgx-commands-{}", std::process::id()));
+    let dir = common::temp_dir("commands");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("app.luau");
     std::fs::write(
@@ -130,6 +252,28 @@ fn terminal_sessions_outlive_reloads_and_end_when_closed() {
     assert!(first.is_closed());
 }
 
+/// `~` is the user's home: their profile on Windows, where `HOME` is
+/// usually unset, so a terminal asked to start in `~` starts somewhere real.
+#[test]
+fn a_terminal_in_the_home_folder_starts_in_the_users_home() {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(std::path::PathBuf::from)
+        .expect("the platform names a home folder");
+    for (cwd, expected) in [("~", home.clone()), ("~/projects", home.join("projects"))] {
+        let mut h = Harness::inline(&format!(
+            r##"local term = ui.term("home", {{ cwd = "{cwd}" }})
+            return ui.terminal {{ term = term, w = 200, h = 100 }}"##
+        ));
+        let term = terminal(&mut h);
+        assert_eq!(
+            term.options().working_directory.as_deref(),
+            Some(expected.as_path()),
+            "{cwd}"
+        );
+        term.close();
+    }
+}
+
 #[test]
 fn options_after_a_lookup_still_say_how_the_session_starts() {
     // A list reading every pane's state looks a session up before the code
@@ -174,6 +318,39 @@ fn reading_a_terminal_field_follows_that_field_alone() {
     term.update_state(|state| state.title = "vim".into());
     h.settle();
     assert_ne!(h.text("runs"), before, "a title change reruns it");
+}
+#[test]
+fn a_script_answers_a_programs_clipboard_read() {
+    // `on_clipboard_read` gets the request; a press allows it later, as a
+    // prompt the app shows would.
+    let mut h = Harness::inline(
+        r##"local pending = nil
+        local asked = ui.state("asked", 0)
+        local term = ui.term("p1", {
+            command = "zsh",
+            on_clipboard_read = function(request)
+                pending = request
+                asked:set(asked:peek() + 1)
+            end,
+        })
+        return ui.column {
+            ui.terminal { term = term, w = 200, h = 100 },
+            ui.text { id = "asked", "{asked}" },
+            ui.button { id = "allow", w = 20, h = 20, on_click = function() pending:allow() end },
+        }"##,
+    );
+    let term = terminal(&mut h);
+    let answer = std::rc::Rc::new(std::cell::Cell::new(None));
+    let told = answer.clone();
+    let unanswered = term.request_clipboard_read(zgx::terminal::ClipboardRead::new(move |allow| {
+        told.set(Some(allow))
+    }));
+    assert!(unanswered.is_none(), "the script's handler takes it");
+    h.settle();
+    assert_eq!(h.text("asked"), "1");
+    assert_eq!(answer.get(), None, "not answered yet");
+    h.click("allow");
+    assert_eq!(answer.get(), Some(true));
 }
 struct NoBackend;
 impl zgx::terminal::TerminalBackend for NoBackend {
@@ -590,6 +767,38 @@ fn keyed_web_pages_outlive_reloads_until_closed() {
 }
 
 #[test]
+fn a_page_names_its_engine_and_a_wrong_name_is_an_error() {
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.webview { engine = "ladybird", html = "<p>hi</p>", w = 200, h = 100 },
+        }"##,
+    );
+    assert_eq!(
+        page(&mut h).options().engine,
+        zgx::web_view::WebEngine::Ladybird
+    );
+    let mut h = Harness::inline(
+        r##"local web = ui.web({ engine = "platform" })
+        return ui.webview { web = web, w = 200, h = 100 }"##,
+    );
+    assert_eq!(
+        page(&mut h).options().engine,
+        zgx::web_view::WebEngine::Platform
+    );
+    let error = match zgx_script::testing::TestApp::try_new(|runtime| {
+        zgx_script::ScriptHost::inline(
+            runtime,
+            "app",
+            r##"return ui.webview { engine = "gecko", w = 200, h = 100 }"##,
+        )
+    }) {
+        Err(error) => error,
+        Ok(_) => panic!("an unknown engine is an error"),
+    };
+    assert!(error.contains("engine `gecko`"), "{error}");
+}
+
+#[test]
 fn an_element_takes_focus_when_asked() {
     let mut h = Harness::inline(
         r##"local field = nil
@@ -981,4 +1190,22 @@ fn an_images_shader_params_reach_its_node_and_animate_its_reveal() {
         "the front moved: {params:?}"
     );
     assert_eq!(params[0][1], 0.25, "the band kept");
+}
+
+#[test]
+fn reserved_commands_publish_their_shortcuts() {
+    let h = Harness::inline(
+        r##"ui.command { id = "tab", title = "New Tab", menu = "Shell", key = "cmd+t", reserved = true, run = function() end }
+        ui.command { id = "find", title = "Find", menu = "Edit", key = "cmd+f", run = function() end }
+        ui.command { id = "close", title = "Close", menu = "Shell", key = "cmd+w", reserved = true, run = function() end }
+        ui.command { id = "keyless", title = "No key", menu = "Shell", reserved = true, run = function() end }
+        return ui.column {}"##,
+    );
+    assert_eq!(h.host.error().get(), None);
+    assert_eq!(h.host.reserved_keys().get(), ["cmd+t", "cmd+w"]);
+    assert_eq!(
+        h.host.commands().get().len(),
+        4,
+        "reserved commands are menu items too"
+    );
 }

@@ -24,7 +24,9 @@ struct Slot {
     buffer: wgpu::Buffer,
     capacity: u64,
     /// The CPU may write the buffer: mapped, or (written in place) the GPU
-    /// has finished the submission that read it.
+    /// has finished the submission that read it. Its own for each time the
+    /// buffer is written (`Slot::written`): whoever lets go of one use late,
+    /// or twice, can't let go of the next.
     mapped: Arc<AtomicBool>,
     /// Written for the coming submission; released once it completes.
     remap: bool,
@@ -39,9 +41,14 @@ struct Slot {
     /// macOS: the buffer itself, for frames encoded with Metal directly.
     #[cfg(target_os = "macos")]
     metal: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>,
-    /// macOS: the direct Metal command buffer currently reading this slot, if any.
+    /// macOS: written for the direct frame about to be committed
+    /// (`take_remap`), until `submitted_metal` says which that is.
     #[cfg(target_os = "macos")]
-    inflight: Option<crate::metal_frame::CommandBuffer>,
+    taken: bool,
+    /// macOS: the direct frame last committed reading it, numbered in the
+    /// order they were, until it is written again.
+    #[cfg(target_os = "macos")]
+    reader: Option<(u64, crate::metal_frame::CommandBuffer)>,
     /// Windows: the buffer's upload-heap memory, mapped for good and written
     /// in place; None off Direct3D 12, mapped through wgpu each frame.
     #[cfg(windows)]
@@ -57,6 +64,22 @@ impl Slot {
         #[cfg(not(any(target_os = "macos", windows)))]
         None
     }
+    /// It was just written, for the coming submission. A flag someone still
+    /// holds for the last one (Metal's completion handler, which may run
+    /// after the wait for its frame, or `metal_inflight_ready`) stays theirs:
+    /// set for that frame once this one is written, it had the next write go
+    /// over what the GPU had yet to draw.
+    fn written(&mut self) {
+        match Arc::get_mut(&mut self.mapped) {
+            Some(mapped) => *mapped.get_mut() = false,
+            None => self.mapped = Arc::new(AtomicBool::new(false)),
+        }
+        self.remap = true;
+        #[cfg(target_os = "macos")]
+        {
+            self.reader = None;
+        }
+    }
 }
 
 pub(crate) struct MappedRing {
@@ -65,6 +88,9 @@ pub(crate) struct MappedRing {
     slots: Vec<Slot>,
     /// The slot `write` filled last.
     last: usize,
+    /// Direct frames committed so far (`Slot::reader`).
+    #[cfg(target_os = "macos")]
+    committed: u64,
 }
 /// Kept frames told apart (`KeptQuads::generation`); 0 is none.
 static GENERATIONS: AtomicU64 = AtomicU64::new(1);
@@ -95,6 +121,14 @@ pub(crate) struct KeptQuads {
     /// found it as long.
     drawn_bytes: usize,
     steady: u8,
+    /// On staging adapters, a glass frame's device buffer survives intervening
+    /// frames drawn through the ordinary vertex buffer.
+    staged: Option<Box<StagedQuads>>,
+}
+
+struct StagedQuads {
+    buffer: wgpu::Buffer,
+    held: Option<(u64, u64, usize)>,
 }
 impl KeptQuads {
     pub(crate) fn new() -> Self {
@@ -123,6 +157,71 @@ impl KeptQuads {
             self.writing.clear();
             self.tracking = true;
         }
+    }
+    pub(crate) fn staged_bytes(&self) -> usize {
+        self.staged.as_ref().map_or(0, |s| s.buffer.size() as usize)
+    }
+    pub(crate) fn trim(&mut self) {
+        self.staged = None;
+    }
+    /// Stage the changed instances into this kept frame's own device buffer.
+    /// The encoder orders these copies before the draws that consume them.
+    pub(crate) fn stage(
+        &mut self,
+        device: &wgpu::Device,
+        belt: &mut wgpu::util::StagingBelt,
+        encoder: &mut wgpu::CommandEncoder,
+        bytes: &[u8],
+        kept_bytes: usize,
+        records: &[u8],
+    ) -> (wgpu::Buffer, bool) {
+        let needed = (bytes.len() + records.len()) as u64;
+        let allocated = self
+            .staged
+            .as_ref()
+            .is_none_or(|s| s.buffer.size() < needed);
+        if allocated {
+            self.staged = Some(Box::new(StagedQuads {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("kept backdrop vertices"),
+                    size: needed.next_power_of_two(),
+                    usage: wgpu::BufferUsages::VERTEX
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }),
+                held: None,
+            }));
+        }
+        let staged = self.staged.as_ref().expect("allocated above");
+        let buffer = staged.buffer.clone();
+        // One staging copy, including the records at the end. Prefix quads
+        // before the earliest patch already reside in this buffer.
+        let start = staged
+            .held
+            .and_then(|(generation, version, len)| {
+                if !self.tracking || generation != self.generation || len != kept_bytes {
+                    return None;
+                }
+                let changed = self.since(version)?;
+                Some(
+                    changed
+                        .map(|(at, _)| at as usize * size_of::<super::Quad>())
+                        .min()
+                        .unwrap_or(kept_bytes),
+                )
+            })
+            .unwrap_or(0);
+        let tail = &bytes[start..];
+        if let Some(size) = wgpu::BufferSize::new((tail.len() + records.len()) as u64) {
+            let mut view = belt.write_buffer(encoder, &buffer, start as u64, size);
+            view.slice(..tail.len()).copy_from_slice(tail);
+            view.slice(tail.len()..).copy_from_slice(records);
+        }
+        self.staged.as_mut().expect("allocated above").held =
+            self.tracking
+                .then_some((self.generation, self.version, kept_bytes));
+        (buffer, allocated)
     }
     /// A patch begins: what it writes counts as one version (nothing to
     /// count while writes go unremembered).
@@ -157,9 +256,16 @@ impl KeptQuads {
             _ => self.writing.push((start, end)),
         }
     }
+    /// What a buffer written with its quads now holds of them, while its
+    /// writes are remembered: which kept frame, as of which patch
+    /// (d3d11_frame.rs's ring keeps it as `MappedRing` does).
+    #[cfg(d3d11)]
+    pub(crate) fn held(&self) -> Option<(u64, u64)> {
+        (self.generation != 0 && self.tracking).then_some((self.generation, self.version))
+    }
     /// The runs of quads written after `version`, if it is one it knows
     /// (no older than the patch before the first it remembers).
-    fn since(&self, version: u64) -> Option<impl Iterator<Item = (u32, u32)> + '_> {
+    pub(crate) fn since(&self, version: u64) -> Option<impl Iterator<Item = (u32, u32)> + '_> {
         // (The open patch's writes are remembered too.)
         let first = self
             .changes
@@ -187,6 +293,8 @@ impl MappedRing {
             queue: queue.clone(),
             slots: Vec::new(),
             last: 0,
+            #[cfg(target_os = "macos")]
+            committed: 0,
         }
     }
     /// Copy `parts`, one after another, into a CPU-written vertex buffer
@@ -194,34 +302,15 @@ impl MappedRing {
     /// allocation.
     pub(crate) fn write_parts(&mut self, parts: &[&[u8]]) -> (wgpu::Buffer, bool) {
         let len = parts.iter().map(|part| part.len() as u64).sum::<u64>();
-        #[cfg(target_os = "macos")]
-        self.poll_metal();
         let mut index = self.ready(len);
         if index.is_none() {
             // Deliver callbacks for frames the GPU has already finished.
             let _ = self.device.poll(wgpu::PollType::Poll);
-            #[cfg(target_os = "macos")]
-            self.poll_metal();
             index = self.ready(len);
         }
-        #[cfg(target_os = "macos")]
-        if index.is_none() && self.slots.len() >= RING {
-            use objc2_metal::MTLCommandBuffer;
-            if let Some(cmd) = self
-                .slots
-                .iter()
-                .find_map(|slot| slot.inflight.as_ref().cloned())
-            {
-                cmd.waitUntilCompleted();
-                self.poll_metal();
-                index = self.ready(len);
-            }
-        }
-        if index.is_none() && self.slots.len() >= RING {
+        if index.is_none() && !self.has_room() {
             // Every buffer is in flight: wait for the GPU rather than grow.
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-            #[cfg(target_os = "macos")]
-            self.poll_metal();
             index = self.ready(len);
         }
         let allocated = index.is_none();
@@ -249,8 +338,7 @@ impl MappedRing {
                 // the buffer (on macOS, with `slot.metal`), `capacity` bytes,
                 // at least `len`, so every part fits from `at`; Rust holds no
                 // other reference into it. The slot is ready: no submission
-                // still reads it (`submitted`, or `completed` after a direct
-                // frame was waited for).
+                // still reads it (`Slot::mapped`).
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         part.as_ptr(),
@@ -271,8 +359,7 @@ impl MappedRing {
             }
             slot.buffer.unmap();
         }
-        slot.mapped.store(false, Ordering::Release);
-        slot.remap = true;
+        slot.written();
         slot.holds = None;
         self.last = index;
         (slot.buffer.clone(), allocated)
@@ -289,8 +376,6 @@ impl MappedRing {
         kept_bytes: usize,
         unit: usize,
     ) -> (wgpu::Buffer, bool) {
-        #[cfg(target_os = "macos")]
-        self.poll_metal();
         let len = parts.iter().map(|part| part.len() as u64).sum::<u64>();
         let holding = self
             .slots
@@ -344,8 +429,7 @@ impl MappedRing {
             copy(at, part);
             at += part.len();
         }
-        slot.mapped.store(false, Ordering::Release);
-        slot.remap = true;
+        slot.written();
         slot.holds = Some((kept.generation, kept.version, kept_bytes));
         self.last = index;
         (slot.buffer.clone(), false)
@@ -355,40 +439,71 @@ impl MappedRing {
     pub(crate) fn last_metal(&self) -> &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer> {
         &self.slots[self.last].metal
     }
-    /// Track the direct Metal command buffer reading every written slot so it
-    /// becomes writable again once the GPU finishes that command buffer,
-    /// without stalling the main thread at present.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn submitted_metal(&mut self, cmd: &crate::metal_frame::CommandBuffer) {
-        for slot in self.slots.iter_mut().filter(|slot| slot.remap) {
-            slot.remap = false;
-            slot.inflight = Some(cmd.clone());
-        }
+    /// Whether a frame can be written without waiting for one in flight: the
+    /// ring can grow, or a buffer is idle (one too small is replaced).
+    fn has_room(&self) -> bool {
+        self.slots.len() < RING
+            || (self.slots.iter()).any(|slot| slot.mapped.load(Ordering::Acquire))
     }
-    /// Release any slots whose direct Metal command buffers have completed.
+    /// Before writing a frame: with every buffer in flight, wait for the
+    /// direct frame committed first of those reading them, and only that one.
+    /// Frames after it, one the window server has yet to give a surface for
+    /// among them, go on. Whether there is room now: not when no direct frame
+    /// reads any (`write_parts` waits for wgpu's own).
     #[cfg(target_os = "macos")]
-    pub(crate) fn poll_metal(&mut self) {
+    pub(crate) fn make_room(&mut self) -> bool {
         use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
-        for slot in &mut self.slots {
-            if let Some(cmd) = &slot.inflight
-                && matches!(
-                    cmd.status(),
-                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+        if self.has_room() {
+            return true;
+        }
+        let oldest = (self.slots.iter())
+            .filter_map(|slot| slot.reader.as_ref())
+            .min_by_key(|(number, _)| *number);
+        let Some((number, buffer)) = oldest.cloned() else {
+            return false;
+        };
+        // (Its completion handler, on a thread of Metal's, may come later.)
+        if !matches!(
+            buffer.status(),
+            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+        ) {
+            let started = std::time::Instant::now();
+            buffer.waitUntilCompleted();
+            zgx::profile::note(|| {
+                format!(
+                    "waited {:.1} ms for the GPU: every upload buffer in flight",
+                    started.elapsed().as_secs_f64() * 1e3
                 )
-            {
-                slot.inflight = None;
+            });
+        }
+        for slot in &mut self.slots {
+            if slot.reader.as_ref().is_some_and(|(n, _)| *n == number) {
+                slot.reader = None;
                 slot.mapped.store(true, Ordering::Release);
             }
         }
+        true
     }
-    /// The GPU has finished every frame written so far (one encoded with
-    /// Metal directly, waited for): their buffers are writable again.
+    /// Take the readiness flags of every slot written for the direct-Metal
+    /// submission about to commit, so its completion handler releases them
+    /// asynchronously once the GPU finishes reading them.
     #[cfg(target_os = "macos")]
-    pub(crate) fn completed(&mut self) {
-        self.poll_metal();
+    pub(crate) fn take_remap(&mut self) -> Vec<Arc<AtomicBool>> {
+        let mut written = Vec::new();
         for slot in self.slots.iter_mut().filter(|slot| slot.remap) {
             slot.remap = false;
-            slot.mapped.store(true, Ordering::Release);
+            slot.taken = true;
+            written.push(slot.mapped.clone());
+        }
+        written
+    }
+    /// The direct frame reading the slots `take_remap` took is committed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn submitted_metal(&mut self, buffer: &crate::metal_frame::CommandBuffer) {
+        self.committed += 1;
+        for slot in self.slots.iter_mut().filter(|slot| slot.taken) {
+            slot.taken = false;
+            slot.reader = Some((self.committed, buffer.clone()));
         }
     }
     #[cfg(target_os = "macos")]
@@ -431,7 +546,8 @@ impl MappedRing {
             holds: None,
             contents,
             metal,
-            inflight: None,
+            taken: false,
+            reader: None,
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -491,8 +607,6 @@ impl MappedRing {
     }
     /// Drop buffers not in flight; in-flight ones are reused as usual.
     pub(crate) fn trim(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.poll_metal();
         self.slots
             .retain(|slot| !slot.mapped.load(Ordering::Acquire));
     }
@@ -502,6 +616,11 @@ impl MappedRing {
     }
     pub(crate) fn bytes(&self) -> usize {
         self.slots.iter().map(|slot| slot.capacity as usize).sum()
+    }
+    /// Whether `buffer` is one of its own (not one it has let go): what a
+    /// bind group made for it may still be drawn with.
+    pub(crate) fn holds(&self, buffer: &wgpu::Buffer) -> bool {
+        self.slots.iter().any(|slot| slot.buffer == *buffer)
     }
     fn ready(&self, len: u64) -> Option<usize> {
         self.slots
@@ -572,13 +691,14 @@ pub(crate) fn init_buffer(
 /// the CPU in place (`write_texels`). No upload pass, so no command buffer of
 /// its own: the driver keeps memory for as many command buffers as were ever
 /// alive at once, for good. Made through the HAL, wgpu takes it as
-/// initialized and never clears it first either.
+/// initialized and never clears it first either. `levels`: its mip levels
+/// (an image drawn smaller than it is held, `GpuRenderer::mip_image`).
 #[cfg(target_os = "macos")]
 pub(crate) fn shared_texture(
     device: &wgpu::Device,
     width: u32,
     height: u32,
-    mip_levels: u32,
+    levels: u32,
     label: &str,
 ) -> wgpu::Texture {
     use objc2_metal::{
@@ -594,27 +714,29 @@ pub(crate) fn shared_texture(
             MTLPixelFormat::BGRA8Unorm,
             width as usize,
             height as usize,
-            mip_levels > 1,
+            false,
         )
     };
     descriptor.setUsage(MTLTextureUsage::ShaderRead);
     descriptor.setStorageMode(MTLStorageMode::Shared);
+    // SAFETY: At most the levels a texture this size has (`mip_levels`).
+    unsafe { descriptor.setMipmapLevelCount(levels as usize) };
     let metal = hal
         .raw_device()
         .newTextureWithDescriptor(&descriptor)
         .expect("a shared texture");
     drop(hal);
     // SAFETY: Metal made this texture on this device, in `FORMAT`, this size,
-    // `mip_levels` levels and one layer, readable by shaders as the descriptor
-    // says; wgpu takes ownership of it. It takes it as initialized too: texels
-    // not yet written are only ever read as pixels.
+    // `levels` mip levels and one layer, readable by shaders as the
+    // descriptor says; wgpu takes ownership of it. It takes it as initialized too: texels not
+    // yet written are only ever read as pixels.
     unsafe {
         let raw = wgpu::hal::metal::Device::texture_from_raw(
             metal,
             crate::FORMAT,
             MTLTextureType::Type2D,
             1,
-            mip_levels,
+            levels,
             wgpu::hal::CopyExtent {
                 width,
                 height,
@@ -630,7 +752,7 @@ pub(crate) fn shared_texture(
                     height,
                     depth_or_array_layers: 1,
                 },
-                mip_level_count: mip_levels,
+                mip_level_count: levels,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: crate::FORMAT,
@@ -641,6 +763,93 @@ pub(crate) fn shared_texture(
     }
 }
 
+/// macOS: a texture copied into in parts and sampled straight after (a
+/// backdrop reader's copy of what lies behind it), without the GPU's lossless
+/// compression. On Apple GPUs draws sampling a compressed texture after a
+/// blit into part of it, in order on one queue (behind a fence, even), now
+/// and then read 16-pixel blocks of it as they were before the copy: cleared,
+/// or the last frame's. Uncompressed, every read sees the copy. Made through
+/// the HAL, wgpu takes it as initialized: the caller clears it (`written`).
+#[cfg(target_os = "macos")]
+pub(crate) fn uncompressed_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> wgpu::Texture {
+    use objc2_metal::{
+        MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
+        MTLTextureUsage,
+    };
+    // SAFETY: The raw device only makes a texture; nothing destroys it, and
+    // the guard is dropped before wgpu is called again.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.expect("a Metal device");
+    // SAFETY: A plain 2D texture descriptor of this size.
+    let descriptor = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::BGRA8Unorm,
+            width.max(1) as usize,
+            height.max(1) as usize,
+            false,
+        )
+    };
+    descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
+    descriptor.setStorageMode(MTLStorageMode::Private);
+    descriptor.setAllowGPUOptimizedContents(false);
+    let metal = hal
+        .raw_device()
+        .newTextureWithDescriptor(&descriptor)
+        .expect("an uncompressed texture");
+    drop(hal);
+    // SAFETY: Metal made this texture on this device, in `FORMAT`, this size,
+    // one mip level and layer, readable by shaders and drawn into as the
+    // descriptor says (copies need no usage); wgpu takes ownership of it.
+    unsafe {
+        let raw = wgpu::hal::metal::Device::texture_from_raw(
+            metal,
+            crate::FORMAT,
+            MTLTextureType::Type2D,
+            1,
+            1,
+            wgpu::hal::CopyExtent {
+                width: width.max(1),
+                height: height.max(1),
+                depth: 1,
+            },
+        );
+        device.create_texture_from_hal::<wgpu::hal::api::Metal>(
+            raw,
+            &wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: width.max(1),
+                    height: height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: crate::FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        )
+    }
+}
+
+/// Whether `texture`, made by `uncompressed_texture` or by wgpu, may be
+/// compressed by the GPU.
+#[cfg(target_os = "macos")]
+pub(crate) fn may_compress(texture: &wgpu::Texture) -> bool {
+    use objc2_metal::MTLTexture as _;
+    // SAFETY: Only reads a property of the raw texture, which the guard keeps.
+    let hal = unsafe { texture.as_hal::<wgpu::hal::api::Metal>() }.expect("a Metal texture");
+    hal.raw_handle().allowGPUOptimizedContents()
+}
+
 /// Write premultiplied RGBA texels (reordered in place to the texture's
 /// BGRA) to `(x, y, width, height)` of mip `level` of a `shared_texture`. No
 /// submission may still read that region: the caller writes only cells no
@@ -648,20 +857,22 @@ pub(crate) fn shared_texture(
 #[cfg(target_os = "macos")]
 pub(crate) fn write_texels(
     texture: &wgpu::Texture,
-    (x, y, width, height): (u32, u32, u32, u32),
     level: u32,
+    (x, y, width, height): (u32, u32, u32, u32),
     rgba: &mut [u8],
 ) {
     use objc2_metal::{MTLOrigin, MTLRegion, MTLSize, MTLTexture};
     // Metal copies on the CPU, unchecked: these keep it in both buffers.
     assert_eq!(rgba.len() as u64, u64::from(width) * u64::from(height) * 4);
     assert!(
-        u64::from(x) + u64::from(width) <= u64::from((texture.width() >> level).max(1))
+        level < texture.mip_level_count()
+            && u64::from(x) + u64::from(width) <= u64::from((texture.width() >> level).max(1))
             && u64::from(y) + u64::from(height) <= u64::from((texture.height() >> level).max(1)),
-        "texels within the mip level"
+        "texels within the texture"
     );
+    // RGBA to the texture's BGRA: red and blue swapped a pixel a word.
     for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
+        *pixel = crate::bgra_to_rgba(u32::from_le_bytes(*pixel)).to_le_bytes();
     }
     // SAFETY: The raw texture is only written through; nothing destroys it.
     let hal = unsafe { texture.as_hal::<wgpu::hal::api::Metal>() }.expect("a Metal texture");
@@ -677,16 +888,77 @@ pub(crate) fn write_texels(
             depth: 1,
         },
     };
-    // SAFETY: A region within a shared texture's bounds (asserted above), of
-    // a BGRA8 texture, from `rgba` holding `height` rows of `width * 4`
-    // bytes (asserted); the caller writes only cells no submitted frame
-    // samples.
+    // SAFETY: A region within a level of a shared texture's bounds (asserted
+    // above), of a BGRA8 texture, from `rgba` holding `height` rows of
+    // `width * 4` bytes (asserted); the caller writes only cells no submitted
+    // frame samples.
     unsafe {
         hal.raw_handle()
             .replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                 region,
                 level as usize,
                 std::ptr::NonNull::from(&mut *rgba).cast(),
+                (width * 4) as usize,
+            )
+    };
+}
+
+/// Copy `(x, y, width, height)` of one `shared_texture` to `to` in another,
+/// on the CPU, as the texels are: what a GPU copy would do, for textures the
+/// CPU writes in place (`write_texels`), which have no copy usage.
+#[cfg(target_os = "macos")]
+pub(crate) fn copy_texels(
+    from: &wgpu::Texture,
+    into: &wgpu::Texture,
+    (x, y, width, height): (u32, u32, u32, u32),
+    (to_x, to_y): (u32, u32),
+) {
+    use objc2_metal::{MTLOrigin, MTLRegion, MTLSize, MTLTexture};
+    assert!(
+        u64::from(x) + u64::from(width) <= u64::from(from.width())
+            && u64::from(y) + u64::from(height) <= u64::from(from.height())
+            && u64::from(to_x) + u64::from(width) <= u64::from(into.width())
+            && u64::from(to_y) + u64::from(height) <= u64::from(into.height()),
+        "texels within both textures"
+    );
+    let region = |x: u32, y: u32| MTLRegion {
+        origin: MTLOrigin {
+            x: x as usize,
+            y: y as usize,
+            z: 0,
+        },
+        size: MTLSize {
+            width: width as usize,
+            height: height as usize,
+            depth: 1,
+        },
+    };
+    let mut texels = vec![0_u8; (width * height * 4) as usize];
+    // SAFETY: The raw textures are only read and written through; nothing
+    // destroys them meanwhile.
+    let from = unsafe { from.as_hal::<wgpu::hal::api::Metal>() }.expect("a Metal texture");
+    // SAFETY: A region within the shared texture's bounds (asserted), of
+    // BGRA8 texels, into `texels`, `height` rows of `width * 4` bytes; the
+    // CPU wrote it, and no GPU work writes it.
+    unsafe {
+        from.raw_handle()
+            .getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                std::ptr::NonNull::from(&mut *texels).cast(),
+                (width * 4) as usize,
+                region(x, y),
+                0,
+            )
+    };
+    drop(from);
+    // SAFETY: as above, for the texture written: a new one no frame samples.
+    let into = unsafe { into.as_hal::<wgpu::hal::api::Metal>() }.expect("a Metal texture");
+    // SAFETY: A region within its bounds (asserted), from `texels`.
+    unsafe {
+        into.raw_handle()
+            .replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region(to_x, to_y),
+                0,
+                std::ptr::NonNull::from(&mut *texels).cast(),
                 (width * 4) as usize,
             )
     };
@@ -747,7 +1019,7 @@ impl TextureUploads {
         let pipeline = self.pipeline.get_or_insert_with(|| {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("texture upload"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("texture_upload.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(wgsl!("texture_upload.wgsl").into()),
             });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("texture upload"),
@@ -804,9 +1076,9 @@ impl TextureUploads {
                     },
                 ],
             });
-            // Level 0 only: an image's texture has a mip chain (written by
-            // copies), and a render pass can't target a view of several levels.
-            // wgpu rejects the whole encoder then, the glyph atlas's writes too.
+            // Level 0 only: a render pass can't target a view of several
+            // levels, and wgpu would reject the whole encoder, the glyph
+            // atlas's writes too.
             let view = texture.create_view(&wgpu::TextureViewDescriptor {
                 mip_level_count: Some(1),
                 ..Default::default()
@@ -835,5 +1107,85 @@ impl TextureUploads {
             self.pixels.clear();
         }
         written
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use objc2_metal::MTLCommandBuffer;
+
+    /// A ring, and as many direct frames as it has buffers, each reading one,
+    /// none committed to Metal yet.
+    fn full() -> Option<(MappedRing, Vec<crate::metal_frame::CommandBuffer>)> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        let mut ring = MappedRing::new(&device, &queue);
+        let frames = (0..RING)
+            .map(|_| {
+                use objc2_metal::MTLCommandQueue;
+                assert!(ring.make_room());
+                ring.write_parts(&[&[1; 64]]);
+                assert_eq!(ring.take_remap().len(), 1);
+                // SAFETY: The raw queue only makes a command buffer.
+                let hal = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }.expect("Metal");
+                let buffer = hal.as_raw().commandBuffer().expect("a command buffer");
+                ring.submitted_metal(&buffer);
+                buffer
+            })
+            .collect();
+        Some((ring, frames))
+    }
+
+    /// Only the first frame is ever committed: waiting for any other, as for
+    /// all of them, would never end.
+    #[test]
+    fn a_full_ring_waits_for_its_oldest_frame_alone() {
+        let Some((mut ring, frames)) = full() else {
+            return;
+        };
+        assert!(!ring.has_room());
+        frames[0].commit();
+        assert!(ring.make_room());
+        let first = ring.slots[0].buffer.clone();
+        let (buffer, allocated) = ring.write_parts(&[&[2; 64]]);
+        assert!(!allocated && buffer == first, "the first frame's buffer");
+        assert!(!ring.has_room(), "the others are still read");
+    }
+
+    /// A direct frame's buffer, let go, written for the next frame, then let
+    /// go for the first once more: the GPU has yet to read what was written.
+    /// (A loop's first cells were lost so, `tests/baked_loops.rs`.)
+    #[test]
+    fn a_frame_let_go_twice_does_not_let_go_of_the_next() {
+        let Some((mut ring, _)) = full() else {
+            return;
+        };
+        ring.slots.truncate(1);
+        let mapped = ring.slots[0].mapped.clone();
+        mapped.store(true, Ordering::Release);
+        let (first, allocated) = ring.write_parts(&[&[2; 64]]);
+        assert!(!allocated, "its buffer again");
+        mapped.store(true, Ordering::Release);
+        let (next, allocated) = ring.write_parts(&[&[3; 64]]);
+        assert!(allocated && next != first, "written over");
+    }
+
+    /// A buffer let go but too small for the next frame is replaced, with no
+    /// wait for those still read.
+    #[test]
+    fn an_idle_buffer_too_small_is_replaced_without_a_wait() {
+        let Some((mut ring, frames)) = full() else {
+            return;
+        };
+        frames[0].commit();
+        assert!(ring.make_room());
+        let large = vec![3; ring.slots[0].capacity as usize + 1];
+        assert!(ring.make_room());
+        let (_, allocated) = ring.write_parts(&[&large]);
+        assert!(allocated);
+        assert_eq!(ring.slots.len(), RING);
     }
 }

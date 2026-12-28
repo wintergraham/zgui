@@ -10,13 +10,13 @@ use swash::scale::{image::Content, ScaleContext};
 use swash::scale::{Render, Source, StrikeWith};
 use swash::zeno::{Format, Vector};
 
-use crate::{CacheKey, CacheKeyFlags, Color, FontSystem, HashMap};
+use crate::{CacheKey, CacheKeyFlags, Color, FontSystem, HashMap, SubpixelBin};
 
 pub use swash::scale::image::{Content as SwashContent, Image as SwashImage};
 pub use swash::zeno::{Angle, Command, Placement, Transform};
 
 /// zgx: light automatic hinting for outline fonts that carry none of their
-/// own, off Apple platforms.
+/// own, on Windows.
 ///
 /// swash hints through skrifa, which runs a font's TrueType instructions
 /// whenever it has a `prep` or `fpgm` table, and its automatic hinter only
@@ -30,7 +30,8 @@ pub use swash::zeno::{Angle, Command, Placement, Transform};
 /// positions, but their horizontal edges meet whole pixels.
 ///
 /// macOS draws its own text unhinted and its displays are 2x, so there
-/// glyphs are drawn as they were.
+/// glyphs are drawn as they were; elsewhere swash's own cache hints such a
+/// font as FreeType does (vendor/swash, `hinting_cache.rs`).
 #[derive(Default)]
 pub(crate) struct LightHinter {
     /// Each font's glyph styles, when it is one to hint (`needs_hinting`).
@@ -45,7 +46,7 @@ impl fmt::Debug for LightHinter {
     }
 }
 
-const LIGHT_HINTING: bool = cfg!(not(target_vendor = "apple"));
+const LIGHT_HINTING: bool = cfg!(target_os = "windows");
 
 /// Whether a font is TrueType outlines with no hinting of its own (no glyph
 /// instructions, no font program, no control values) and no colour glyphs.
@@ -108,7 +109,10 @@ fn light_hinted_image(
     use swash::zeno::{Mask, Origin};
     if !LIGHT_HINTING
         || cache_key.flags.intersects(
-            CacheKeyFlags::DISABLE_HINTING | CacheKeyFlags::FAKE_ITALIC | CacheKeyFlags::PIXEL_FONT,
+            CacheKeyFlags::DISABLE_HINTING
+                | CacheKeyFlags::FAKE_ITALIC
+                | CacheKeyFlags::FAKE_BOLD
+                | CacheKeyFlags::PIXEL_FONT,
         )
     {
         return None;
@@ -182,14 +186,118 @@ fn light_hinted_image(
     })
 }
 
+/// zgx: a glyph's hinted outline at a size, its points and verbs, kept for
+/// every subpixel place it is drawn at (`Hinted`); `None` for a glyph drawn
+/// otherwise (one without an outline).
+type KeptOutline = Option<(Box<[Vector]>, Box<[swash::zeno::Verb]>)>;
+
+/// zgx: hinted outlines kept by glyph and size (each `CacheKey` at subpixel
+/// bin zero), so a glyph rasterized again (at another subpixel place, or
+/// after its image was dropped) is scaled and hinted once: what hinting
+/// gives is the same at every place (the offset applies after). A glyph of
+/// a colour font, thickened, slanted or of a pixel font isn't kept. At most
+/// `Hinted::MAX`, forgotten all at once past it and when the renderer rests
+/// (`SwashCache::release_hinted`), which drops the map itself.
+#[derive(Default)]
+struct Hinted {
+    outlines: HashMap<CacheKey, KeptOutline>,
+    scratch: swash::zeno::Scratch,
+}
+
+impl Hinted {
+    const MAX: usize = 2048;
+
+    /// The key `cache_key`'s outline is kept by, if it is kept at all.
+    fn key(cache_key: CacheKey) -> Option<CacheKey> {
+        // (A `SMOOTHING` level thickens the outline on macOS alone: elsewhere
+        // every level's is the same, kept once.)
+        let thickened = if cfg!(target_os = "macos") {
+            CacheKeyFlags::SMOOTHING
+        } else {
+            CacheKeyFlags::empty()
+        };
+        let plain = !cache_key
+            .flags
+            .intersects(
+                CacheKeyFlags::FAKE_ITALIC
+                    | CacheKeyFlags::FAKE_BOLD
+                    | CacheKeyFlags::PIXEL_FONT
+                    | thickened,
+            );
+        plain.then_some(CacheKey {
+            x_bin: SubpixelBin::Zero,
+            y_bin: SubpixelBin::Zero,
+            flags: cache_key.flags - CacheKeyFlags::SMOOTHING,
+            ..cache_key
+        })
+    }
+
+    /// `(points, verbs)` rasterized at `offset`: as Chrome's Skia fills a
+    /// glyph's mask on Linux and the other unixes but Apple's and Android
+    /// (`aaa`), as `Render` draws an outline elsewhere.
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    fn image(
+        _scratch: &mut swash::zeno::Scratch,
+        outline: (&[Vector], &[swash::zeno::Verb]),
+        offset: Vector,
+    ) -> SwashImage {
+        skia_image(outline, offset)
+    }
+
+    /// `(points, verbs)` rasterized at `offset`, as `Render` draws an outline.
+    #[cfg(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+    fn image(
+        scratch: &mut swash::zeno::Scratch,
+        (points, verbs): (&[Vector], &[swash::zeno::Verb]),
+        offset: Vector,
+    ) -> SwashImage {
+        use swash::zeno::{Mask, Origin};
+        let mut image = SwashImage::new();
+        image.placement = Mask::with_scratch((points, verbs), scratch)
+            .format(Format::Alpha)
+            .origin(Origin::BottomLeft)
+            .offset(offset)
+            .render_offset(offset)
+            .inspect(|fmt, w, h| image.data.resize(fmt.buffer_size(w, h), 0))
+            .render_into(&mut image.data[..], None);
+        image.content = Content::Mask;
+        image.source = Source::Outline;
+        image
+    }
+
+    /// The bytes its outlines hold.
+    fn bytes(&self) -> usize {
+        self.outlines.capacity() * core::mem::size_of::<(CacheKey, KeptOutline)>()
+            + (self.outlines.values().flatten())
+                .map(|(points, verbs)| {
+                    points.len() * core::mem::size_of::<Vector>() + verbs.len()
+                })
+                .sum::<usize>()
+    }
+}
+
 fn swash_image(
     font_system: &mut FontSystem,
     context: &mut ScaleContext,
     hinter: &mut LightHinter,
+    hinted: Option<&mut Option<Box<Hinted>>>,
     cache_key: CacheKey,
 ) -> Option<SwashImage> {
     if let Some(image) = light_hinted_image(font_system, hinter, cache_key) {
         return Some(image);
+    }
+    let offset = Vector::new(cache_key.x_bin.as_float(), cache_key.y_bin.as_float());
+    // The map, made by the first glyph kept, and the key it's kept by.
+    let mut kept = (hinted.zip(Hinted::key(cache_key)))
+        .map(|(hinted, at)| (&mut **hinted.get_or_insert_with(Box::default), at));
+    if let Some((hinted, at)) = &mut kept {
+        match hinted.outlines.get(at) {
+            Some(Some((points, verbs))) => {
+                return Some(Hinted::image(&mut hinted.scratch, (points, verbs), offset));
+            }
+            Some(None) => return None,
+            None => {}
+        }
     }
     let Some(font) = font_system.get_font(cache_key.font_id, cache_key.font_weight) else {
         log::warn!("did not find font {:?}", cache_key.font_id);
@@ -205,7 +313,7 @@ fn swash_image(
     let mut scaler = context
         .builder(font.as_swash())
         .size(f32::from_bits(cache_key.font_size_bits))
-        .hint(!cache_key.flags.contains(CacheKeyFlags::DISABLE_HINTING));
+        .hint(hinted_glyph(cache_key));
     if let Some(variation) = variable_width {
         let wght = (
             swash::Tag::from_be_bytes(*b"wght"),
@@ -234,6 +342,24 @@ fn swash_image(
     }
     let mut scaler = scaler.build();
 
+    // zgx: scaled and hinted once for every place (`Hinted`).
+    if let Some((hinted, at)) = kept {
+        if !scaler.has_color_outlines() && !scaler.has_color_bitmaps() && scaler.has_outlines() {
+            let outline = scaler
+                .scale_outline(cache_key.glyph_id)
+                .map(|outline| (outline.points().into(), outline.verbs().into()));
+            if hinted.outlines.len() >= Hinted::MAX {
+                hinted.outlines.clear();
+            }
+            let image = (outline.as_ref())
+                .map(|(points, verbs): &(Box<[Vector]>, Box<[swash::zeno::Verb]>)| {
+                    Hinted::image(&mut hinted.scratch, (points, verbs), offset)
+                });
+            hinted.outlines.insert(at, outline);
+            return image;
+        }
+    }
+
     // Compute the fractional offset-- you'll likely want to quantize this
     // in a real renderer
     let offset = if cache_key.flags.contains(CacheKeyFlags::PIXEL_FONT) {
@@ -244,6 +370,46 @@ fn swash_image(
     } else {
         Vector::new(cache_key.x_bin.as_float(), cache_key.y_bin.as_float())
     };
+
+    let bold = fake_bold(cache_key);
+    // zgx: a COLRv1 glyph from its paint graph, gradients and all (swash
+    // draws a colour font's COLRv0 layers alone).
+    #[cfg(feature = "colr-v1")]
+    if scaler.has_color_outlines() {
+        let image = crate::colr_v1::image(
+            font.data(),
+            font.index(),
+            cache_key.glyph_id,
+            f32::from_bits(cache_key.font_size_bits),
+            fake_italic_skew(cache_key),
+            [1., 0., 0., 1.],
+            (offset.x, -offset.y),
+        );
+        if image.is_some() {
+            return image;
+        }
+    }
+
+    // zgx: an outline glyph not kept (slanted, of a pixel font, or with
+    // outlines not kept) is filled as Skia fills it too, as `Render` would
+    // draw it: slanted after scaling.
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    if !scaler.has_color_outlines()
+        && !scaler.has_color_bitmaps()
+        && scaler.has_outlines()
+        && smoothing_dilation(cache_key) == 0.
+    {
+        let mut outline = scaler.scale_outline(cache_key.glyph_id)?;
+        // Synthetic bold (`fake_bold`), then synthetic italic, as `Render`
+        // takes them below.
+        if bold > 0. {
+            outline.embolden(bold, bold);
+        }
+        if let Some(transform) = fake_styles(cache_key, bold) {
+            outline.transform(&transform);
+        }
+        return Some(skia_image((outline.points(), outline.verbs()), offset));
+    }
 
     // Select our source order
     Render::new(&[
@@ -258,16 +424,151 @@ fn swash_image(
     .format(Format::Alpha)
     // Apply the fractional offset
     .offset(offset)
-    .transform(if cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) {
-        Some(Transform::skew(
-            Angle::from_degrees(14.0),
-            Angle::from_degrees(0.0),
-        ))
-    } else {
-        None
-    })
+    // zgx: synthetic bold (`fake_bold`), then synthetic italic.
+    .embolden(bold)
+    .transform(fake_styles(cache_key, bold))
+    // zgx: thickened as macOS's font smoothing does (`SMOOTHING`, set by the
+    // renderer from the text's colour; macOS only): CoreGraphics' dilation,
+    // read from its binary, of min(0.3, (0.0058 + 0.01 Lq) x size) pixels,
+    // Lq the colour's linear luminance in quarters (level - 1) / 4.
+    .dilate_box(smoothing_dilation(cache_key))
     // Render the image
     .render(&mut scaler, cache_key.glyph_id)
+}
+
+/// zgx: whether `cache_key`'s glyph is hinted: not where hinting is off,
+/// nor slanted (`FAKE_ITALIC`), as Skia hints no glyph that isn't axis
+/// aligned (its FreeType typeface's `onFilterRec`, fake italic's skew
+/// included): Chrome draws a slanted glyph from its unhinted outline.
+fn hinted_glyph(cache_key: CacheKey) -> bool {
+    !(cache_key.flags).intersects(CacheKeyFlags::DISABLE_HINTING | CacheKeyFlags::FAKE_ITALIC)
+}
+
+/// zgx: `(points, verbs)` at `offset` filled as Chrome's Skia fills a glyph's
+/// mask (`aaa`).
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+fn skia_image((points, verbs): (&[Vector], &[swash::zeno::Verb]), offset: Vector) -> SwashImage {
+    let mut image = SwashImage::new();
+    (image.placement, image.data) = crate::aaa::skia_glyph_mask(points, verbs, offset);
+    image.content = Content::Mask;
+    image.source = Source::Outline;
+    image
+}
+
+/// zgx: `cache_key`'s glyph through `matrix` (`[a, b, c, d]`: a point at
+/// `(x, y)`, y down, goes to `(a x + c y, b x + d y)`), then moved `offset`
+/// pixels (y down), as Skia draws a glyph under a transform in device
+/// space: its outline at the key's size taken through the matrix, and
+/// unhinted where that turns it or shears it down (hinted in y, Skia keeps
+/// a shear across hinted), and thickened as its `SMOOTHING` says. Its subpixel bins are the caller's,
+/// for keeping it; `offset` places it.
+fn swash_image_transformed(
+    font_system: &mut FontSystem,
+    context: &mut ScaleContext,
+    cache_key: CacheKey,
+    [a, b, c, d]: [f32; 4],
+    offset: (f32, f32),
+) -> Option<SwashImage> {
+    let font = font_system.get_font(cache_key.font_id, cache_key.font_weight)?;
+    let variable_width = font
+        .as_swash()
+        .variations()
+        .find_by_tag(swash::Tag::from_be_bytes(*b"wght"));
+    // Hinted where the map keeps its lines level or turns them a quarter:
+    // Skia hints in y (light hinting, as Linux's fontconfig asks) and then
+    // takes the outline across, so a shear across keeps an upright glyph's
+    // rows; a turn or a shear down does not.
+    let aligned = b == 0. || (a == 0. && d == 0.);
+    let mut scaler = context
+        .builder(font.as_swash())
+        .size(f32::from_bits(cache_key.font_size_bits))
+        .hint(aligned && hinted_glyph(cache_key));
+    if let Some(variation) = variable_width {
+        let wght = (
+            swash::Tag::from_be_bytes(*b"wght"),
+            crate::clamp_to_axis(
+                f32::from(cache_key.font_weight.0),
+                variation.min_value(),
+                variation.max_value(),
+            ),
+        );
+        let opsz = (cache_key.font_optical > 0).then(|| {
+            (swash::Tag::from_be_bytes(*b"opsz"), f32::from(cache_key.font_optical))
+        });
+        scaler = scaler.normalized_coords(
+            font.as_swash()
+                .variations()
+                .normalized_coords(std::iter::once(wght).chain(opsz)),
+        );
+    } else if cache_key.font_optical > 0 {
+        scaler = scaler.normalized_coords(font.as_swash().variations().normalized_coords([(
+            swash::Tag::from_be_bytes(*b"opsz"),
+            f32::from(cache_key.font_optical),
+        )]));
+    }
+    let mut scaler = scaler.build();
+    #[cfg(feature = "colr-v1")]
+    if scaler.has_color_outlines() {
+        let image = crate::colr_v1::image(
+            font.data(),
+            font.index(),
+            cache_key.glyph_id,
+            f32::from_bits(cache_key.font_size_bits),
+            fake_italic_skew(cache_key),
+            [a, b, c, d],
+            offset,
+        );
+        if image.is_some() {
+            return image;
+        }
+    }
+    // Outlines are y up: the matrix as it maps them.
+    let mut transform = Transform {
+        xx: a,
+        xy: -b,
+        yx: -c,
+        yy: d,
+        x: 0.,
+        y: 0.,
+    };
+    if cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) {
+        transform = Transform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0))
+            .then(&transform);
+    }
+    Render::new(&[
+        Source::ColorOutline(0),
+        Source::ColorBitmap(StrikeWith::BestFit),
+        Source::Outline,
+    ])
+    .format(Format::Alpha)
+    .offset(Vector::new(offset.0, -offset.1))
+    .transform(Some(transform))
+    // Thickened in device space, as macOS's smoothing thickens it there.
+    .dilate_box(smoothing_dilation(cache_key))
+    .render(&mut scaler, cache_key.glyph_id)
+}
+
+/// zgx: the slant a fake italic draws `cache_key` at (x per y, y up), as
+/// the 14 degree skew swash is given for it.
+#[cfg(feature = "colr-v1")]
+fn fake_italic_skew(cache_key: CacheKey) -> f32 {
+    if cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) {
+        14f32.to_radians().tan()
+    } else {
+        0.
+    }
+}
+
+/// zgx: the dilation `cache_key`'s `SMOOTHING` level asks for, in pixels:
+/// 0 at level 0, and off macOS (Windows' levels are a contrast zgx-text
+/// gives the mask, not a thicker outline).
+fn smoothing_dilation(cache_key: CacheKey) -> f32 {
+    let level = (cache_key.flags & CacheKeyFlags::SMOOTHING).bits() >> 6;
+    if level == 0 || !cfg!(target_os = "macos") {
+        return 0.;
+    }
+    let lq = (level.min(5) - 1) as f32 / 4.;
+    ((0.0058 + 0.01 * lq) * f32::from_bits(cache_key.font_size_bits)).min(0.3)
 }
 
 fn swash_outline_commands(
@@ -291,7 +592,7 @@ fn swash_outline_commands(
     let mut scaler = context
         .builder(font.as_swash())
         .size(f32::from_bits(cache_key.font_size_bits))
-        .hint(!cache_key.flags.contains(CacheKeyFlags::DISABLE_HINTING));
+        .hint(hinted_glyph(cache_key));
     if let Some(variation) = variable_width {
         let wght = (
             swash::Tag::from_be_bytes(*b"wght"),
@@ -325,11 +626,12 @@ fn swash_outline_commands(
         .scale_outline(cache_key.glyph_id)
         .or_else(|| scaler.scale_color_outline(cache_key.glyph_id))?;
 
-    if cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) {
-        outline.transform(&Transform::skew(
-            Angle::from_degrees(14.0),
-            Angle::from_degrees(0.0),
-        ));
+    let bold = fake_bold(cache_key);
+    if bold > 0. {
+        outline.embolden(bold, bold);
+    }
+    if let Some(transform) = fake_styles(cache_key, bold) {
+        outline.transform(&transform);
     }
 
     // Get the path information of the outline
@@ -339,12 +641,43 @@ fn swash_outline_commands(
     Some(path.commands().collect())
 }
 
+/// zgx: how far a synthetic bold glyph's outline grows on each side, in
+/// pixels: half the width Skia strokes it by (`fake_bold_ratio` of its
+/// size), as `embolden` takes it. 0 for one that isn't.
+fn fake_bold(cache_key: CacheKey) -> f32 {
+    cache_key
+        .flags
+        .fake_bold_ratio()
+        .map_or(0., |ratio| ratio * f32::from_bits(cache_key.font_size_bits) / 2.)
+}
+
+/// zgx: the transform synthetic styles take after `embolden` by `bold`:
+/// back by `bold` (its outline grows by twice that right and up from where
+/// it was, and Skia's stroke grows it by `bold` all round), then the
+/// synthetic italic's slant.
+fn fake_styles(cache_key: CacheKey, bold: f32) -> Option<Transform> {
+    let italic = cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC).then(|| {
+        Transform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0))
+    });
+    if bold > 0. {
+        let back = Transform::translation(-bold, -bold);
+        Some(italic.map_or(back, |slant| back.then(&slant)))
+    } else {
+        italic
+    }
+}
+
 /// Cache for rasterizing with the swash scaler
 pub struct SwashCache {
     context: ScaleContext,
     hinter: LightHinter,
     pub image_cache: HashMap<CacheKey, Option<SwashImage>>,
     pub outline_command_cache: HashMap<CacheKey, Option<Box<[swash::zeno::Command]>>>,
+    /// zgx: hinted outlines, for a glyph rasterized again (`Hinted`), made
+    /// by the first one kept.
+    hinted: Option<Box<Hinted>>,
+    /// zgx: off, every glyph scaled and drawn by itself (`keep_hinted`).
+    keeps_hinted: bool,
 }
 
 impl fmt::Debug for SwashCache {
@@ -361,7 +694,30 @@ impl SwashCache {
             hinter: LightHinter::default(),
             image_cache: HashMap::default(),
             outline_command_cache: HashMap::default(),
+            hinted: None,
+            keeps_hinted: true,
         }
+    }
+
+    /// zgx: how many hinted outlines it keeps (`Hinted`), and their bytes.
+    pub fn hinted(&self) -> (usize, usize) {
+        (self.hinted.as_ref())
+            .map_or((0, 0), |hinted| (hinted.outlines.len(), hinted.bytes()))
+    }
+
+    /// zgx: forget its hinted outlines, and the map that held them (a
+    /// renderer at rest).
+    pub fn release_hinted(&mut self) {
+        self.hinted = None;
+        self.hinter = LightHinter::default();
+    }
+
+    /// zgx: whether it keeps hinted outlines at all: off, every glyph is
+    /// scaled and drawn by itself (a test comparing the two).
+    #[doc(hidden)]
+    pub fn keep_hinted(&mut self, keep: bool) {
+        self.keeps_hinted = keep;
+        self.hinted = None;
     }
 
     /// Create a swash Image from a cache key, without caching results
@@ -370,7 +726,36 @@ impl SwashCache {
         font_system: &mut FontSystem,
         cache_key: CacheKey,
     ) -> Option<SwashImage> {
-        swash_image(font_system, &mut self.context, &mut self.hinter, cache_key)
+        swash_image(
+            font_system,
+            &mut self.context,
+            &mut self.hinter,
+            self.keeps_hinted.then_some(&mut self.hinted),
+            cache_key,
+        )
+    }
+
+    /// zgx: `cache_key`'s glyph drawn through `matrix` and moved `offset`
+    /// pixels (`swash_image_transformed`), uncached.
+    pub fn get_image_transformed(
+        &mut self,
+        font_system: &mut FontSystem,
+        cache_key: CacheKey,
+        matrix: [f32; 4],
+        offset: (f32, f32),
+    ) -> Option<SwashImage> {
+        swash_image_transformed(font_system, &mut self.context, cache_key, matrix, offset)
+    }
+
+    /// zgx: `cache_key`'s glyph light-hinted (`LightHinter`), or `None` where
+    /// it isn't one hinted so: for a caller that draws glyphs with the
+    /// platform's rasterizer (DirectWrite) and asks this first.
+    pub fn light_hinted(
+        &mut self,
+        font_system: &mut FontSystem,
+        cache_key: CacheKey,
+    ) -> Option<SwashImage> {
+        light_hinted_image(font_system, &mut self.hinter, cache_key)
     }
 
     /// Create a swash Image from a cache key, caching results
@@ -382,7 +767,13 @@ impl SwashCache {
         self.image_cache
             .entry(cache_key)
             .or_insert_with(|| {
-                swash_image(font_system, &mut self.context, &mut self.hinter, cache_key)
+                swash_image(
+            font_system,
+            &mut self.context,
+            &mut self.hinter,
+            self.keeps_hinted.then_some(&mut self.hinted),
+            cache_key,
+        )
             })
     }
 

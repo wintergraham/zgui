@@ -28,6 +28,7 @@ use sctk::shell::WaylandSurface;
 use sctk::shm::slot::SlotPool;
 use sctk::shm::Shm;
 use sctk::subcompositor::SubcompositorState;
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 
 use crate::cursor::CustomCursor as RootCustomCursor;
@@ -35,6 +36,7 @@ use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, S
 use crate::error::{ExternalError, NotSupportedError};
 use crate::platform_impl::wayland::logical_to_physical_rounded;
 use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor};
+use crate::platform_impl::wayland::types::ext_background_effect::BackgroundEffectManager;
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
 use crate::platform_impl::{PlatformCustomCursor, WindowId};
 use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
@@ -124,6 +126,9 @@ pub struct WindowState {
     /// The current IME purpose.
     ime_purpose: ImePurpose,
 
+    /// zgx patch: whether the input method may check the spelling.
+    ime_spellcheck: bool,
+
     /// The text inputs observed on the window.
     text_inputs: Vec<ZwpTextInputV3>,
 
@@ -157,6 +162,8 @@ pub struct WindowState {
     fractional_scale: Option<WpFractionalScaleV1>,
     blur: Option<OrgKdeKwinBlur>,
     blur_manager: Option<KWinBlurManager>,
+    background_effect: Option<ExtBackgroundEffectSurfaceV1>,
+    background_effect_manager: Option<BackgroundEffectManager>,
 
     /// Whether the client side decorations have pending move operations.
     ///
@@ -198,6 +205,8 @@ impl WindowState {
         Self {
             blur: None,
             blur_manager: winit_state.kwin_blur_manager.clone(),
+            background_effect: None,
+            background_effect_manager: winit_state.background_effect_manager.clone(),
             compositor,
             connection,
             csd_fails: false,
@@ -212,6 +221,7 @@ impl WindowState {
             has_pending_move: None,
             ime_allowed: false,
             ime_purpose: ImePurpose::Normal,
+            ime_spellcheck: false,
             last_configure: None,
             max_inner_size: None,
             min_inner_size: MIN_WINDOW_SIZE,
@@ -1036,7 +1046,7 @@ impl WindowState {
             applied = true;
             if allowed {
                 text_input.enable();
-                text_input.set_content_type_by_purpose(self.ime_purpose);
+                text_input.set_content_type_by_purpose(self.ime_purpose, self.ime_spellcheck);
             } else {
                 text_input.disable();
             }
@@ -1064,7 +1074,7 @@ impl WindowState {
         self.ime_purpose = purpose;
 
         for text_input in &self.text_inputs {
-            text_input.set_content_type_by_purpose(purpose);
+            text_input.set_content_type_by_purpose(purpose, self.ime_spellcheck);
             text_input.commit();
         }
     }
@@ -1072,6 +1082,22 @@ impl WindowState {
     /// Get the IME purpose.
     pub fn ime_purpose(&self) -> ImePurpose {
         self.ime_purpose
+    }
+
+    /// zgx patch: set whether the input method may check the spelling.
+    pub fn set_ime_spellcheck(&mut self, spellcheck: bool) {
+        if std::mem::replace(&mut self.ime_spellcheck, spellcheck) == spellcheck {
+            return;
+        }
+        for text_input in &self.text_inputs {
+            text_input.set_content_type_by_purpose(self.ime_purpose, spellcheck);
+            text_input.commit();
+        }
+    }
+
+    /// zgx patch: whether the input method may check the spelling.
+    pub fn ime_spellcheck(&self) -> bool {
+        self.ime_spellcheck
     }
 
     /// Set the scale factor for the given window.
@@ -1092,6 +1118,20 @@ impl WindowState {
     /// Make window background blurred
     #[inline]
     pub fn set_blur(&mut self, blurred: bool) {
+        // zgx patch: `ext-background-effect-v1` where the compositor has it
+        // (applied on the surface's next commit), KWin's own protocol
+        // otherwise.
+        if let Some(manager) = self.background_effect_manager.as_ref() {
+            if blurred && self.background_effect.is_none() {
+                self.background_effect =
+                    manager.blur(self.window.wl_surface(), &self.compositor, &self.queue_handle);
+            } else if !blurred {
+                if let Some(effect) = self.background_effect.take() {
+                    effect.destroy();
+                }
+            }
+            return;
+        }
         if blurred && self.blur.is_none() {
             if let Some(blur_manager) = self.blur_manager.as_ref() {
                 let blur = blur_manager.blur(self.window.wl_surface(), &self.queue_handle);
@@ -1163,6 +1203,10 @@ impl Drop for WindowState {
     fn drop(&mut self) {
         if let Some(blur) = self.blur.take() {
             blur.release();
+        }
+
+        if let Some(effect) = self.background_effect.take() {
+            effect.destroy();
         }
 
         if let Some(fs) = self.fractional_scale.take() {

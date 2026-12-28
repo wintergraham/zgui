@@ -37,9 +37,8 @@ use windows::{
                 },
                 CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_DEVICE_HUNG,
                 DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-                DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_PRESENT,
-                DXGI_PRESENT_PARAMETERS, DXGI_PRESENT_TEST, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1,
+                DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS,
+                DXGI_PRESENT_TEST, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
                 DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 DXGI_USAGE_SHADER_INPUT, IDXGIFactory2, IDXGISwapChain2, IDXGISwapChain3,
@@ -47,7 +46,7 @@ use windows::{
         },
         System::Threading::WaitForSingleObjectEx,
     },
-    core::Interface,
+    core::{IUnknown, Interface},
 };
 
 /// Buffers in the swap chain: one shown, one drawn (as wgpu's).
@@ -67,11 +66,6 @@ const MAX_DIRTY_RECTS: usize = 256;
 static WHOLE: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_DXGI_PRESENT_WHOLE").is_some());
 
-/// `what` failed with `error`: a lost device when Direct3D says `raw` was
-/// removed (a driver timeout, TDR, or reset), or the error is one a removal
-/// returns, so the host makes a new renderer rather than closing the app.
-/// The swap chain sees a removal first: wgpu's own device-lost callback
-/// fires only at its next fence check.
 /// `ZGX_DXGI_NEVER_SHOWN=1`: take every present as never shown by the
 /// compositor, to try the fall back to wgpu's swap chain (`never_shown`).
 static NEVER_SHOWN: std::sync::LazyLock<bool> =
@@ -120,25 +114,6 @@ fn cloaked(hwnd: HWND) -> bool {
     }
     .is_ok()
         && cloaked != 0
-}
-
-fn failure(raw: &ID3D12Device, what: &str, error: windows::core::Error) -> GpuError {
-    // SAFETY: Reads the device's removal state.
-    let removed = unsafe { raw.GetDeviceRemovedReason() }.is_err();
-    let code = error.code();
-    if removed
-        || [
-            DXGI_ERROR_DEVICE_REMOVED,
-            DXGI_ERROR_DEVICE_RESET,
-            DXGI_ERROR_DEVICE_HUNG,
-            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
-        ]
-        .contains(&code)
-    {
-        GpuError::device_lost(&format!("{what}: {error}"))
-    } else {
-        GpuError(format!("{what}: {error}"))
-    }
 }
 
 /// Why Direct3D removed `device`'s device, if it did (None off Direct3D 12).
@@ -347,11 +322,60 @@ fn copy_strips(
     buffer
 }
 
+/// What a swap chain presents on: wgpu's Direct3D 12 queue, or (d3d11_frame.rs)
+/// a Direct3D 11 device.
+enum Owner {
+    /// wgpu's queue, which the swap chain presents on, and its device.
+    D3d12 {
+        queue: ID3D12CommandQueue,
+        raw: ID3D12Device,
+    },
+    /// Direct3D 11 rotates a flip-model swap chain's buffers under their
+    /// names: buffer 0 is always the one to draw, and of two, buffer 1 the
+    /// one shown. `presents` counts them, standing in for Direct3D 12's
+    /// buffer index (`current`); `views` are the two buffers', made with
+    /// `buffers`.
+    #[cfg(d3d11)]
+    D3d11 {
+        device: std::rc::Rc<crate::d3d11_frame::Device>,
+        views: std::cell::RefCell<Option<[crate::d3d11_frame::Surface; 2]>>,
+        presents: std::cell::Cell<usize>,
+    },
+}
+
+impl Owner {
+    /// `what` failed with `error`: a lost device when Direct3D says this one
+    /// was removed (a driver timeout, TDR, or reset), or the error is one a
+    /// removal returns, so the host makes a new renderer rather than closing
+    /// the app. The swap chain sees a removal first: wgpu's own device-lost
+    /// callback fires only at its next fence check.
+    fn failure(&self, what: &str, error: windows::core::Error) -> GpuError {
+        // SAFETY: Reads the device's removal state.
+        let removed = match self {
+            Self::D3d12 { raw, .. } => unsafe { raw.GetDeviceRemovedReason() },
+            #[cfg(d3d11)]
+            Self::D3d11 { device, .. } => unsafe { device.device.GetDeviceRemovedReason() },
+        }
+        .is_err();
+        if removed
+            || [
+                DXGI_ERROR_DEVICE_REMOVED,
+                DXGI_ERROR_DEVICE_RESET,
+                DXGI_ERROR_DEVICE_HUNG,
+                DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+            ]
+            .contains(&error.code())
+        {
+            GpuError::device_lost(&format!("{what}: {error}"))
+        } else {
+            GpuError(format!("{what}: {error}"))
+        }
+    }
+}
+
 /// The window's swap chain and the composition visual showing it.
 pub(crate) struct Chain {
-    /// wgpu's queue, which the swap chain presents on, and its device.
-    queue: ID3D12CommandQueue,
-    raw: ID3D12Device,
+    owner: Owner,
     hwnd: HWND,
     swap_chain: IDXGISwapChain3,
     /// Signalled when a frame may start without queueing more than
@@ -398,7 +422,53 @@ impl Chain {
                 .ok_or_else(|| GpuError("not a Direct3D 12 device".into()))?;
             (hal.raw_queue().clone(), hal.raw_device().clone())
         };
-        let fail = |what: &str, error: windows::core::Error| failure(&raw, what, error);
+        let creator: IUnknown = queue
+            .cast()
+            .map_err(|e| GpuError(format!("IUnknown: {e}")))?;
+        Self::compose(
+            device,
+            Owner::D3d12 { queue, raw },
+            &creator,
+            hwnd,
+            width,
+            height,
+            transparent,
+        )
+    }
+    /// `new` on a Direct3D 11 device (d3d11_frame.rs); `device` is wgpu's
+    /// no-op one, which the buffers' handles are made on.
+    #[cfg(d3d11)]
+    pub fn new_d3d11(
+        device: &wgpu::Device,
+        d3d11: &std::rc::Rc<crate::d3d11_frame::Device>,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        transparent: bool,
+    ) -> Result<Self, GpuError> {
+        let creator: IUnknown = d3d11
+            .device
+            .cast()
+            .map_err(|e| GpuError(format!("IUnknown: {e}")))?;
+        let owner = Owner::D3d11 {
+            device: d3d11.clone(),
+            views: Default::default(),
+            presents: Default::default(),
+        };
+        Self::compose(device, owner, &creator, hwnd, width, height, transparent)
+    }
+    /// The swap chain made by `creator` (a queue or device of `owner`'s),
+    /// shown through a visual of `hwnd`'s.
+    fn compose(
+        device: &wgpu::Device,
+        owner: Owner,
+        creator: &IUnknown,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        transparent: bool,
+    ) -> Result<Self, GpuError> {
+        let fail = |what: &str, error: windows::core::Error| owner.failure(what, error);
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
@@ -425,7 +495,7 @@ impl Chain {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
                 .map_err(|e| fail("CreateDXGIFactory2", e))?;
             let swap_chain: IDXGISwapChain3 = factory
-                .CreateSwapChainForComposition(&queue, &desc, None)
+                .CreateSwapChainForComposition(creator, &desc, None)
                 .map_err(|e| fail("CreateSwapChainForComposition", e))?
                 .cast()
                 .map_err(|e| fail("IDXGISwapChain3", e))?;
@@ -448,8 +518,7 @@ impl Chain {
             dcomp.Commit().map_err(|e| fail("Commit", e))?;
             Ok(Self {
                 device: device.clone(),
-                queue: queue.clone(),
-                raw,
+                owner,
                 hwnd,
                 swap_chain,
                 waitable,
@@ -479,11 +548,41 @@ impl Chain {
             height,
             depth_or_array_layers: 1,
         };
+        // Direct3D 11: views of buffers 0 and 1 (see `Owner::D3d11`), and
+        // handles of the shell's standing for them.
+        #[cfg(d3d11)]
+        if let Owner::D3d11 {
+            device: d3d11,
+            views,
+            ..
+        } = &self.owner
+        {
+            let surface = |index: u32| {
+                // SAFETY: A buffer of the swap chain, released before it
+                // resizes or goes (`release`).
+                let texture = unsafe { self.swap_chain.GetBuffer(index) }
+                    .map_err(|e| self.owner.failure(&format!("swap chain buffer {index}"), e))?;
+                // Buffer 1 and on are read-only: sampled alone.
+                crate::d3d11_frame::Surface::of(&d3d11.device, texture, index == 0, true)
+            };
+            *views.borrow_mut() = Some([surface(0)?, surface(1)?]);
+            for _ in 0..BUFFERS {
+                let texture = crate::texture(device, width, height, "window buffer");
+                let view = texture.create_view(&Default::default());
+                buffers.push(Buffer {
+                    texture,
+                    view,
+                    copy_source: Default::default(),
+                });
+            }
+            self.wrapped = true;
+            return Ok(buffers);
+        }
         for index in 0..BUFFERS {
             // SAFETY: A buffer of the swap chain, which outlives the wrapper:
             // its owner releases the wrappers before `resize` and the chain.
             let resource: ID3D12Resource = unsafe { self.swap_chain.GetBuffer(index) }
-                .map_err(|e| failure(&self.raw, &format!("swap chain buffer {index}"), e))?;
+                .map_err(|e| self.owner.failure(&format!("swap chain buffer {index}"), e))?;
             // SAFETY: The swap chain made this texture in `FORMAT`, this size,
             // one mip level and sample, usable as a render target and read by
             // shaders (`DXGI_USAGE_SHADER_INPUT`) and copies. wgpu takes it as
@@ -541,6 +640,24 @@ impl Chain {
             buffer.texture.destroy();
         }
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        // Direct3D 11: the views go, and the context lets go of whatever
+        // it still binds of them.
+        #[cfg(d3d11)]
+        if let Owner::D3d11 { device, views, .. } = &self.owner {
+            views.borrow_mut().take();
+            // SAFETY: Unbinds everything; each frame binds what it draws with.
+            unsafe { device.context.ClearState() };
+            device.wait_idle();
+        }
+    }
+    /// Direct3D 11: the views of the buffer to draw and the one shown
+    /// (`Owner::D3d11`), once `buffers` made them.
+    #[cfg(d3d11)]
+    pub fn d3d11_views(&self) -> Option<std::cell::Ref<'_, [crate::d3d11_frame::Surface; 2]>> {
+        let Owner::D3d11 { views, .. } = &self.owner else {
+            return None;
+        };
+        std::cell::Ref::filter_map(views.borrow(), Option::as_ref).ok()
     }
     /// Resize the buffers, once every wrapper of them was `release`d; take
     /// the new ones from `buffers`.
@@ -556,13 +673,21 @@ impl Chain {
                 DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0),
             )
         }
-        .map_err(|e| failure(&self.raw, "ResizeBuffers", e))?;
+        .map_err(|e| self.owner.failure("ResizeBuffers", e))?;
         self.whole = true;
         self.unseen.clear();
+        #[cfg(d3d11)]
+        if let Owner::D3d11 { presents, .. } = &self.owner {
+            presents.set(0);
+        }
         Ok(())
     }
     /// The buffer the next frame draws into.
     pub fn current(&self) -> usize {
+        #[cfg(d3d11)]
+        if let Owner::D3d11 { presents, .. } = &self.owner {
+            return presents.get() % BUFFERS as usize;
+        }
         // SAFETY: Reads the swap chain's index.
         unsafe { self.swap_chain.GetCurrentBackBufferIndex() as usize }
     }
@@ -611,9 +736,13 @@ impl Chain {
             // Whatever the compositor took of it, the next present is whole.
             self.whole = true;
             self.unseen.clear();
-            return Err(failure(&self.raw, "Present1", error));
+            return Err(self.owner.failure("Present1", error));
         }
         let occluded = result == DXGI_STATUS_OCCLUDED;
+        #[cfg(d3d11)]
+        if let Owner::D3d11 { presents, .. } = &self.owner {
+            presents.set(presents.get() + 1);
+        }
         // Occluded, the compositor may not have taken this present's dirty
         // rectangles (a minimized or covered window, a display asleep): the
         // first present seen again is whole, so nothing it holds of the
@@ -711,7 +840,10 @@ impl Chain {
         // count of presents. Both fail until a present has shown.
         let (shown, last) = unsafe {
             self.swap_chain.GetFrameStatistics(&mut stats).ok()?;
-            (stats.PresentCount, self.swap_chain.GetLastPresentCount().ok()?)
+            (
+                stats.PresentCount,
+                self.swap_chain.GetLastPresentCount().ok()?,
+            )
         };
         // Presents after the one last shown: each must be on record.
         self.unseen
@@ -732,8 +864,14 @@ impl Chain {
     pub fn remade(self, transparent: bool) -> Result<Self, GpuError> {
         let (device, hwnd) = (self.device.clone(), self.hwnd);
         // SAFETY: Reads the swap chain's description.
-        let desc = unsafe { self.swap_chain.GetDesc1() }
-            .map_err(|e| failure(&self.raw, "GetDesc1", e))?;
+        let desc =
+            unsafe { self.swap_chain.GetDesc1() }.map_err(|e| self.owner.failure("GetDesc1", e))?;
+        #[cfg(d3d11)]
+        if let Owner::D3d11 { device: d3d11, .. } = &self.owner {
+            let d3d11 = d3d11.clone();
+            drop(self);
+            return Self::new_d3d11(&device, &d3d11, hwnd, desc.Width, desc.Height, transparent);
+        }
         drop(self);
         Self::new(&device, hwnd, desc.Width, desc.Height, transparent)
     }
@@ -748,7 +886,14 @@ impl Chain {
             Ok(()) => Ok(self),
             Err(error) if !error.is_device_lost() => {
                 eprintln!("zgx: {error}; making the window's swap chain again");
-                let (device, hwnd, transparent) = (self.device.clone(), self.hwnd, self.transparent);
+                let (device, hwnd, transparent) =
+                    (self.device.clone(), self.hwnd, self.transparent);
+                #[cfg(d3d11)]
+                if let Owner::D3d11 { device: d3d11, .. } = &self.owner {
+                    let d3d11 = d3d11.clone();
+                    drop(self);
+                    return Self::new_d3d11(&device, &d3d11, hwnd, width, height, transparent);
+                }
                 drop(self);
                 Self::new(&device, hwnd, width, height, transparent)
             }
@@ -761,16 +906,18 @@ impl Chain {
     /// that ends the process on Windows Server's Direct3D (CI's runners).
     /// wgpu waits likewise for its own (`wait_for_present_queue_idle`).
     fn wait_idle(&self) {
+        let (queue, raw) = match &self.owner {
+            Owner::D3d12 { queue, raw } => (queue, raw),
+            #[cfg(d3d11)]
+            Owner::D3d11 { device, .. } => return device.wait_idle(),
+        };
         // SAFETY: A fence of our own, signalled on wgpu's queue; a null
         // event makes SetEventOnCompletion wait until it is reached.
         unsafe {
-            let Ok(fence) = self
-                .raw
-                .CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
-            else {
+            let Ok(fence) = raw.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else {
                 return;
             };
-            if self.queue.Signal(&fence, 1).is_ok() && fence.GetCompletedValue() < 1 {
+            if queue.Signal(&fence, 1).is_ok() && fence.GetCompletedValue() < 1 {
                 let _ = fence.SetEventOnCompletion(1, HANDLE::default());
             }
         }

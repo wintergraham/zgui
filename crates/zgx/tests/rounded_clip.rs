@@ -48,11 +48,12 @@ fn rounded_overflow_clips_reach_descendants_innermost_first() {
     };
     // The caption is inside the card alone.
     assert_eq!(items_rounded(&ui, "caption", &view), [Some(card), None]);
-    // The photo inside the thumbnail too, its 50 px corner held to half the
-    // thumbnail's 40 px height.
+    // The photo inside the thumbnail too, its corners fitted as CSS fits
+    // them (the left side's 50 on 40: all scaled by 0.8), the 40 px corner
+    // then held to half the thumbnail's height.
     let thumb = RoundRect {
         rect: zgx::scene::Rect::new(0., 0., 60., 40.),
-        radii: [20., 0., 6., 0.],
+        radii: [20., 0., 6. * (40. / 50.), 0.],
         feather: zgx::scene::Feather::NONE,
     };
     assert_eq!(
@@ -195,11 +196,58 @@ fn a_fade_inside_a_fade_keeps_the_outer_ones_edges() {
         .into_iter()
         .find(|item| item.id == node)
         .unwrap();
+    // Its own from the title (100 to 200: the box before it shrank), and the
+    // strip's, which the renderer multiplies in.
     let (rect, bands) = item.mask().expect("faded");
-    // The left from the strip; the right fading from where the strip starts
-    // (160) to where the title ends (150 + 100 clipped to 200).
+    assert_eq!(bands, [0., 12., 0., 0.]);
+    assert_eq!(rect, zgx::scene::Rect::new(100., 0., 100., 40.));
+    let (rect, bands) = item.outer_mask().expect("faded by the strip");
     assert_eq!(bands, [0., 40., 0., 40.]);
     assert_eq!(rect, zgx::scene::Rect::new(0., 0., 200., 40.));
+}
+
+#[test]
+fn a_fade_two_fades_out_still_reaches_what_is_inside() {
+    // A list fading at its top and bottom, around a strip fading at its
+    // sides, around a title fading at its end: two masks are multiplied, so
+    // the outer one is the list's and the strip's together.
+    let mut ui = Ui::new(400., 300.);
+    let view = ui.mount(
+        column()
+            .w(200.)
+            .h(100.)
+            .overflow_hidden()
+            .fade_sides(20., 0., 20., 0.)
+            .child(
+                row()
+                    .w(200.)
+                    .h(100.)
+                    .shrink_0()
+                    .overflow_hidden()
+                    .fade_sides(0., 40., 0., 40.)
+                    .child(
+                        row()
+                            .w(100.)
+                            .h(40.)
+                            .shrink_0()
+                            .overflow_hidden()
+                            .fade_sides(0., 12., 0., 0.)
+                            .child(div().id("title").w(300.).h(40.)),
+                    ),
+            ),
+    );
+    ui.prepare_frame();
+    let node = view.find("title").unwrap();
+    let scene = ui.scene.borrow();
+    let item = scene
+        .layer_items(None)
+        .into_iter()
+        .find(|item| item.id == node)
+        .unwrap();
+    assert_eq!(item.mask().expect("faded").1, [0., 12., 0., 0.]);
+    let (rect, bands) = item.outer_mask().expect("faded by both around it");
+    assert_eq!(bands, [20., 40., 20., 40.]);
+    assert_eq!(rect, zgx::scene::Rect::new(0., 0., 200., 100.));
 }
 
 #[test]
@@ -518,4 +566,94 @@ fn a_feathered_clip_reaches_descendants_and_rounds_its_inset_box() {
             None
         ]
     );
+}
+
+/// A rounded box its style gives a border width per side has corners of its
+/// own (where two differ, its inner corners are ellipses: the renderer's
+/// corners module's); one with one width for every side, or square, has not.
+#[test]
+fn a_rounded_box_with_sides_of_two_widths_counts_as_its_own_corners() {
+    use zgx::scene::Insets;
+    let sides = Insets {
+        top: 10.,
+        right: 2.,
+        bottom: 10.,
+        left: 2.,
+    };
+    let corners = |view: View| {
+        let mut ui = Ui::new(200., 200.);
+        let _view = ui.mount(view);
+        ui.prepare_frame();
+        ui.scene.borrow_mut().flush();
+        ui.scene.borrow().has_corner_radii()
+    };
+    assert!(corners(
+        div().size(100., 60.).rounded(20.).border_edges(sides)
+    ));
+    assert!(
+        !corners(div().size(100., 60.).rounded(20.).border(2.)),
+        "one width"
+    );
+    assert!(
+        !corners(div().size(100., 60.).border_edges(sides)),
+        "square"
+    );
+}
+
+/// The scene knows whether any box has radii of its own per corner (what a
+/// renderer asks before looking for corners past a box's middle): a box
+/// given them, one taking a kind without them, and one removed.
+#[test]
+fn a_scene_counts_its_boxes_with_corners_of_their_own() {
+    use std::sync::Arc;
+    use zgx::decoration::Decoration;
+    use zgx::scene::{NodeKind, QuadStyle, Scene, Style};
+    let own = |corners: Option<Corners>| {
+        NodeKind::Quad(QuadStyle {
+            decoration: Some(Arc::new(Decoration {
+                corners,
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+    };
+    let mut scene = Scene::new(100., 100.);
+    assert!(!scene.has_corner_radii());
+    let first = scene.append(scene.root(), own(Some(Corners::all(4.))), Style::default());
+    let second = scene.append(scene.root(), own(Some(Corners::all(9.))), Style::default());
+    assert!(scene.has_corner_radii());
+    scene.set_kind(first, own(None));
+    assert!(scene.has_corner_radii(), "the second still has them");
+    scene.remove(second);
+    assert!(!scene.has_corner_radii(), "none left");
+    scene.set_kind(first, own(Some(Corners::all(2.))));
+    assert!(scene.has_corner_radii());
+}
+/// A box compose styles with corners of its own counts, told by compose
+/// (`Scene::set_kind_known`), and stops counting when its style drops them.
+#[test]
+fn a_composed_box_counts_its_corners_while_it_has_them() {
+    let mut ui = Ui::new(200., 200.);
+    let own = ui.signal(true);
+    let _view = ui.mount(div().size(100., 60.).bg(rgb(0x334455)).reactive_style({
+        let own = own.clone();
+        move || match own.get() {
+            true => Styles::new().rounded_corners(Corners {
+                top_left: 60.,
+                top_right: 60.,
+                ..Default::default()
+            }),
+            false => Styles::new().rounded(8.),
+        }
+    }));
+    ui.prepare_frame();
+    ui.scene.borrow_mut().flush();
+    assert!(ui.scene.borrow().has_corner_radii());
+    own.set(false);
+    ui.prepare_frame();
+    ui.scene.borrow_mut().flush();
+    assert!(!ui.scene.borrow().has_corner_radii(), "one radius now");
+    own.set(true);
+    ui.prepare_frame();
+    assert!(ui.scene.borrow().has_corner_radii());
 }

@@ -135,7 +135,6 @@ pub use self::render::*;
 mod render;
 
 pub use self::shape::*;
-mod emoji;
 mod shape;
 
 pub use self::shape_run_cache::*;
@@ -145,6 +144,14 @@ mod shape_run_cache;
 pub use self::swash::*;
 #[cfg(feature = "swash")]
 mod swash;
+
+#[cfg(feature = "swash")]
+mod aaa;
+#[cfg(feature = "swash")]
+#[doc(hidden)]
+pub use self::aaa::skia_glyph_mask;
+#[cfg(feature = "colr-v1")]
+mod colr_v1;
 
 mod math;
 

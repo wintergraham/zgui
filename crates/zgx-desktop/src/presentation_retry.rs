@@ -185,7 +185,8 @@ mod tests {
         p.completed(PresentationStatus::Occluded, now);
         p.damaged();
         assert!(!p.ready(now));
-        assert_eq!(p.deadline(), None);
+        // Only to ask whether it can be seen again (`probe_due`).
+        assert_eq!(p.deadline(), Some(now + PROBE_FIRST));
         p.expose();
         assert!(p.ready(now));
         p.completed(PresentationStatus::Presented, now);

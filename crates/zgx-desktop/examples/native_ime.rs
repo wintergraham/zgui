@@ -1,4 +1,22 @@
 //! Native input-method probe; the application never synthesizes IME events.
+//! `--password`: the first editor is a password field, which no input
+//! method composes into (`scripts/native_ime_smoke.py --password`).
+//!
+//! `--atom`: the first editor holds "see @file.pdf", the mention an atom,
+//! and prints its atoms and selection each report (`ATOMS first …`), as an
+//! input method composes right after and right before it
+//! (`scripts/native_ime_smoke.py --atom`).
+//! `--replace-while-composing`: the app sets the first editor's text to
+//! "REPLACED" while an input method composes in it, which ends the
+//! composition (`scripts/windows_ime_smoke.py --replace-while-composing`).
+//! `--open-tsf-ime` (Windows, `ZGX_TSF=1`): the input method is opened
+//! through the Text Services Framework's compartments, as `--open-ime`
+//! opens it through IMM32 (`scripts/windows_tsf_japanese_smoke.py`).
+//! `--input-modes`: the first editor takes an email address and the second
+//! digits (`InputMode::Email`, `Numeric`): Windows' touch keyboard follows.
+//! `--content-hints`: the first editor's spelling is checked, the second's
+//! isn't (`View::spellcheck`): a Wayland input method hears which
+//! (`scripts/wayland_ime_smoke.py --content-hints`).
 use std::time::Duration;
 use zgx::{
     compose::prelude::*,
@@ -75,10 +93,76 @@ fn open_input_method() {
     }
 }
 
+/// `--open-tsf-ime`: through Windows' Text Services Framework (the
+/// default), IMM32's context isn't the window's, so `--open-ime` can't
+/// reach the input method. Open it as the framework's own switch does: its
+/// thread's keyboard open-close compartment on, and the conversion mode
+/// native and full-shape (hiragana, for the Japanese IME). No key is sent.
+#[cfg(windows)]
+fn open_input_method_tsf() {
+    use windows::{
+        Win32::{
+            System::{
+                Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+                Variant::{VARIANT, VT_I4},
+            },
+            UI::TextServices::{
+                CLSID_TF_ThreadMgr, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, ITfCompartmentMgr, ITfThreadMgr,
+            },
+        },
+        core::{GUID, Interface},
+    };
+    // SAFETY: the UI thread's own thread manager (COM is initialized there,
+    // and the app's text store activated it); each value a VT_I4 set whole.
+    let open = unsafe {
+        let thread: windows::core::Result<ITfThreadMgr> =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER);
+        thread.and_then(|thread| {
+            let client = thread.Activate()?;
+            let set = |compartments: &ITfCompartmentMgr, guid: &GUID, value: i32| {
+                let mut variant = VARIANT::default();
+                let inner = &mut *variant.Anonymous.Anonymous;
+                inner.vt = VT_I4;
+                inner.Anonymous.lVal = value;
+                compartments
+                    .GetCompartment(guid)?
+                    .SetValue(client, &variant)
+            };
+            let done = thread.cast::<ITfCompartmentMgr>().and_then(|compartments| {
+                set(&compartments, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 1)?;
+                // TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_FULLSHAPE.
+                set(
+                    &compartments,
+                    &GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                    0x9,
+                )
+            });
+            let _ = thread.Deactivate();
+            done
+        })
+    };
+    println!("IME_OPEN {} (text services)", open.is_ok());
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let observe = std::env::args().any(|arg| arg == "--native-observe");
+    let password = std::env::args().any(|arg| arg == "--password");
+    let atom = std::env::args().any(|arg| arg == "--atom");
+    let replace = std::env::args().any(|arg| arg == "--replace-while-composing");
+    let modes = std::env::args().any(|arg| arg == "--input-modes");
+    let hints = std::env::args().any(|arg| arg == "--content-hints");
+    let mode = |mode| {
+        if modes {
+            mode
+        } else {
+            zgx::text_edit::InputMode::Text
+        }
+    };
     #[cfg(windows)]
     let open_ime = std::env::args().any(|arg| arg == "--open-ime");
+    #[cfg(windows)]
+    let open_tsf_ime = std::env::args().any(|arg| arg == "--open-tsf-ime");
     Application::new()
         .window(WindowOptions {
             title: "zgx native IME".into(),
@@ -87,9 +171,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         })
         .run(move |cx| {
-            let first = cx.ui.signal(String::new());
+            let first = cx.ui.signal(if atom {
+                String::from("see @file.pdf")
+            } else {
+                String::new()
+            });
             let second = cx.ui.signal(String::new());
-            let editor = |label: &'static str, model| {
+            let editor = |label: &'static str, model: zgx::reactive::Signal<String>| {
+                let typed = model.clone();
                 text_input(label, model)
                     .id(label)
                     .size(560., 44.)
@@ -110,6 +199,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 InputEvent::ImeCommit(text) => println!("COMMIT {label} {text:?}"),
                                 InputEvent::Focus => println!("FOCUS {label}"),
+                                // A shortcut, counted where it went among the
+                                // keys typed (`x11_ibus_smoke.py`'s burst).
+                                InputEvent::KeyDown {
+                                    key: zgx::input::Key::Character(c),
+                                    modifiers,
+                                    ..
+                                } if modifiers.control && c == "k" => {
+                                    println!("SHORTCUT {label} after {:?}", typed.get())
+                                }
                                 InputEvent::Blur => println!("BLUR {label}"),
                                 _ => {}
                             }
@@ -122,9 +220,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .gap(12.)
                     .text_color(Color(231, 236, 246, 255))
                     .child(text("Native input-method composition").h(24.))
-                    .child(editor("first", first.clone()))
+                    .child({
+                        let first = editor("first", first.clone())
+                            .secure(password)
+                            .input_mode(mode(zgx::text_edit::InputMode::Email))
+                            .spellcheck(hints);
+                        if atom {
+                            first.atoms_when(|editor| {
+                                vec![zgx::text_edit::Atom::new(editor.new_atom_id(), 4..13)]
+                            })
+                        } else {
+                            first
+                        }
+                    })
                     .child(text("Second editor").h(24.))
-                    .child(editor("second", second.clone())),
+                    .child(
+                        editor("second", second.clone())
+                            .input_mode(mode(zgx::text_edit::InputMode::Numeric)),
+                    ),
             );
             let scene = cx.ui.scene.clone();
             let input = cx.ui.input.clone();
@@ -140,6 +253,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             });
             let window = cx.window.clone();
+            let first_editor = cx.ui.editor(first_node);
+            let mut replaced = false;
+            // The preedit at the last report: replaced once it holds still a
+            // whole report, not between the keys composing it.
+            let mut held: Option<String> = None;
             cx.tasks.spawn(async move {
                 let ticks = zgx::env::var("ZGX_SECONDS")
                     .ok()
@@ -156,12 +274,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if open_ime && !COMPOSED.load(std::sync::atomic::Ordering::Relaxed) {
                         open_input_method();
                     }
+                    // Through the framework no preedit event comes: until the
+                    // first field shows a composition.
+                    #[cfg(windows)]
+                    if open_tsf_ime
+                        && first_editor
+                            .as_ref()
+                            .is_none_or(|editor| editor.editor.borrow().preedit().is_none())
+                    {
+                        open_input_method_tsf();
+                    }
+                    // The app's own edit while the input method composes.
+                    if replace && !replaced {
+                        let preedit = first_editor.as_ref().and_then(|editor| {
+                            editor.editor.borrow().preedit().map(|p| p.text.clone())
+                        });
+                        if preedit.is_some() && preedit == held {
+                            replaced = true;
+                            first.set("REPLACED".to_owned());
+                            println!(
+                                "REPLACED while composing {:?}",
+                                preedit.as_deref().unwrap_or_default()
+                            );
+                        }
+                        held = preedit;
+                    }
                     println!(
                         "MODEL {tick} first={:?} second={:?} focus={:?}",
                         first.get(),
                         second.get(),
                         input.focused()
                     );
+                    if atom && let Some(editor) = &first_editor {
+                        let ranges: Vec<_> =
+                            editor.atoms().iter().map(|a| a.range.clone()).collect();
+                        println!("ATOMS first {ranges:?} selection={:?}", editor.selection());
+                    }
                     let scene = scene.borrow();
                     for (label, node) in [("first", first_node), ("second", second_node)] {
                         let mut nodes = vec![node];
@@ -174,6 +322,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 NodeKind::Rect(_) if rect.width <= 2. && rect.height > 5. => {
                                     println!("CARET {label} {rect:?}")
+                                }
+                                // The composition's underlines: thick under
+                                // the clause being converted.
+                                NodeKind::Rect(_) | NodeKind::Quad(_)
+                                    if rect.width > 2. && rect.height <= 2. =>
+                                {
+                                    println!("UNDERLINE {label} {rect:?}")
                                 }
                                 _ => {}
                             }

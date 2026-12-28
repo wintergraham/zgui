@@ -25,6 +25,7 @@ use crate::{
         Color, Insets, Layout, NodeId, NodeKind, QuadStyle, Rect, Scene, Style, Transform, WalkItem,
     },
     text_layout::{FontFamily, FontStyle},
+    time::Instant,
     widgets::Ui,
 };
 use std::{
@@ -32,6 +33,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     rc::Rc,
+    time::Duration,
 };
 
 /// What a front end knows about a node it created: a description (a
@@ -91,6 +93,9 @@ struct Inner {
     hooks: RefCell<Vec<Hook>>,
     wake: RefCell<Option<Rc<dyn Fn()>>>,
     state: RefCell<State>,
+    /// The window's native views (pages, terminals), as its host shows them:
+    /// where devtools ask where a point's input goes (`zgx inspect route`).
+    natives: RefCell<Option<crate::native_view::NativeViews>>,
 }
 type Hook = Rc<dyn Fn(bool)>;
 /// Layout and geometry revisions, the pointer and the viewport.
@@ -103,6 +108,14 @@ struct State {
     built: Option<Built>,
     /// The layout revision warnings were last checked at.
     checked: Option<u64>,
+    /// And when (`WARNINGS_EVERY`).
+    checked_at: Option<Instant>,
+    /// The layout revision the last update saw.
+    seen: Option<u64>,
+    /// When an update last saw layout change: while it changes within
+    /// `WARNINGS_EVERY` of the last change (a scroll, an animation),
+    /// warnings are checked at most every `WARNINGS_EVERY`.
+    changed_at: Option<Instant>,
     reported: HashSet<(NodeId, WarningKind)>,
     warnings: Vec<Warning>,
     details: Vec<Line>,
@@ -130,6 +143,12 @@ enum Tone {
     Source,
     Warning,
 }
+
+/// How often warnings are checked while layout keeps changing (a scroll, an
+/// animation): each check walks the whole scene. A change after this long
+/// unchanged is checked at once, and so is the first frame this long after
+/// a run of changes, at rest.
+const WARNINGS_EVERY: Duration = Duration::from_millis(250);
 
 /// Outlines drawn at most: the inspector stays usable in huge scenes.
 const MAX_OUTLINES: usize = 4000;
@@ -168,7 +187,16 @@ impl Inspector {
             hooks: RefCell::default(),
             wake: RefCell::default(),
             state: RefCell::default(),
+            natives: RefCell::default(),
         }))
+    }
+    /// The window's native views (`NativeViews`), set by its host.
+    pub fn set_native_views(&self, natives: crate::native_view::NativeViews) {
+        *self.0.natives.borrow_mut() = Some(natives);
+    }
+    /// The window's native views, if its host set them.
+    pub fn native_views(&self) -> Option<crate::native_view::NativeViews> {
+        self.0.natives.borrow().clone()
     }
     /// Whether the host must call [`Inspector::update`] each frame. Off,
     /// this flag is all an inspector costs.
@@ -256,6 +284,17 @@ impl Inspector {
     pub fn warnings(&self) -> Vec<Warning> {
         self.0.state.borrow().warnings.clone()
     }
+    /// The warnings of `ui`'s layout as it is now: checked first if a run
+    /// of layout changes left it unchecked (`WARNINGS_EVERY`).
+    #[doc(hidden)]
+    pub fn settled_warnings(&self, ui: &Ui) -> Vec<Warning> {
+        let layout = ui.scene.borrow().layout_revision();
+        let mut state = self.0.state.borrow_mut();
+        if self.warnings_enabled() && state.checked != Some(layout) {
+            self.check_warnings(ui, &mut state, layout, Instant::now());
+        }
+        state.warnings.clone()
+    }
     /// The overlay's root, while it is shown.
     pub fn overlay(&self) -> Option<NodeId> {
         self.0.state.borrow().overlay.as_ref().map(|o| o.root)
@@ -312,22 +351,21 @@ impl Inspector {
             state.details.clear();
         }
         let layout = ui.scene.borrow().layout_revision();
-        if self.warnings_enabled() && state.checked != Some(layout) {
-            state.checked = Some(layout);
-            self.0
-                .labels
-                .borrow_mut()
-                .retain(|id, _| ui.scene.borrow().contains(*id));
-            let warnings = check(ui, &self.0.labels.borrow());
-            for warning in &warnings {
-                if state.reported.insert((warning.node, warning.kind)) {
-                    eprintln!("zgx layout warning: {warning}");
-                }
-            }
-            state
-                .reported
-                .retain(|(id, _)| ui.scene.borrow().contains(*id));
-            state.warnings = warnings;
+        let now = Instant::now();
+        let since = |at: Option<Instant>| {
+            at.is_none_or(|at| now.saturating_duration_since(at) >= WARNINGS_EVERY)
+        };
+        // Unchanged for a while before this frame (as it was before a
+        // change it brings), or not checked for a while.
+        let due = since(state.changed_at) || since(state.checked_at);
+        if state.seen.is_some_and(|seen| seen != layout) {
+            state.changed_at = Some(now);
+        }
+        state.seen = Some(layout);
+        // Not due: checked as the run goes on, by a frame once it rests, or
+        // when asked (`settled_warnings`).
+        if self.warnings_enabled() && state.checked != Some(layout) && due {
+            self.check_warnings(ui, &mut state, layout, now);
         }
         if self.enabled() {
             let key = {
@@ -352,6 +390,27 @@ impl Inspector {
         }
         drop(state);
         self.refresh_active();
+    }
+
+    /// Check `ui`'s layout (at revision `layout`) for warnings, reporting
+    /// new ones on stderr.
+    fn check_warnings(&self, ui: &Ui, state: &mut State, layout: u64, now: Instant) {
+        state.checked = Some(layout);
+        state.checked_at = Some(now);
+        self.0
+            .labels
+            .borrow_mut()
+            .retain(|id, _| ui.scene.borrow().contains(*id));
+        let warnings = check(ui, &self.0.labels.borrow());
+        for warning in &warnings {
+            if state.reported.insert((warning.node, warning.kind)) {
+                eprintln!("zgx layout warning: {warning}");
+            }
+        }
+        state
+            .reported
+            .retain(|(id, _)| ui.scene.borrow().contains(*id));
+        state.warnings = warnings;
     }
 
     fn build(&self, ui: &Ui, state: &mut State, pointer: Option<(f32, f32)>) {
@@ -693,6 +752,9 @@ fn place(scene: &mut Scene, node: NodeId, rect: Rect, quad: QuadStyle) {
     );
 }
 
+/// Its border's width as laid out: with a pixel scale set, on whole device
+/// pixels (the scene rounds it as the style is given, as a browser's
+/// computed style has it), not the width written.
 fn border_width(kind: &NodeKind) -> f32 {
     match kind {
         NodeKind::Panel { quad, .. } | NodeKind::Quad(quad) if quad.has_border() => {
@@ -1007,6 +1069,12 @@ fn check(ui: &Ui, labels: &HashMap<NodeId, Label>) -> Vec<Warning> {
                 .children(id)
                 .iter()
                 .filter(in_flow)
+                // A child that asks for none of the room isn't squeezed.
+                .filter(|c| {
+                    let child = scene.style(**c);
+                    !(zero_w && (child.width == Some(0.) || child.max_width == Some(0.)))
+                        && !(zero_h && (child.height == Some(0.) || child.max_height == Some(0.)))
+                })
                 .filter(|c| shows_content(&scene, **c, 0))
                 .count()
         } else {
@@ -1041,6 +1109,12 @@ fn check(ui: &Ui, labels: &HashMap<NodeId, Label>) -> Vec<Warning> {
             collapsed.insert(id);
         } else if parent_collapsed && (zero_w || zero_h) {
             collapsed.insert(id);
+        } else if (deliberate_w && item.bounds.width <= 0.5)
+            || (deliberate_h && item.bounds.height <= 0.5)
+        {
+            // Zero on purpose, and what's inside knows (an anchor for what
+            // overflows it, a panel slid shut): nothing in it is squeezed.
+            collapsed.insert(id);
         }
         // Content overflowing a clip that does not scroll.
         let (clip_x, clip_y) = scene.clips(id);
@@ -1063,8 +1137,12 @@ fn check(ui: &Ui, labels: &HashMap<NodeId, Label>) -> Vec<Warning> {
             let t = scene.transform(id);
             let b = Rect::new(b.x - t.x, b.y - t.y, b.width, b.height);
             if let Some(e) = extent {
-                let over_x = (b.x - e.x).max(e.x + e.width - (b.x + b.width));
-                let over_y = (b.y - e.y).max(e.y + e.height - (b.y + b.height));
+                // Content faded out where it runs past an edge is meant to.
+                let over = |past: f32, fade: f32| if fade > 0. { 0. } else { past };
+                let over_x = over(b.x - e.x, style.fade_edges_x[0])
+                    .max(over(e.x + e.width - (b.x + b.width), style.fade_edges_x[1]));
+                let over_y = over(b.y - e.y, style.fade_edges[0])
+                    .max(over(e.y + e.height - (b.y + b.height), style.fade_edges[1]));
                 let axis = if clip_y && over_y > 0.5 {
                     Some(("vertically", over_y, e.height, b.height))
                 } else if clip_x && over_x > 0.5 {
@@ -1085,9 +1163,37 @@ fn check(ui: &Ui, labels: &HashMap<NodeId, Label>) -> Vec<Warning> {
                 }
             }
         }
-        // A percentage against a parent that sizes to its content.
+        // A list's fixed row whose content is taller: it runs over the next.
+        // Rows are placed by transforms; a `scroll`'s children aren't.
+        if let Some(height) = style.height
+            && !clip_y
+            && scene.transform(id).y > 0.
+            && scene.parent(id).is_some_and(|p| scene.is_scroll_content(p))
+        {
+            let content = scene
+                .children(id)
+                .iter()
+                .filter(in_flow)
+                .map(|c| scene.bounds(*c).height)
+                .fold(0., f32::max);
+            if content > height + 0.5 {
+                warnings.push(warn(
+                    WarningKind::Overflow,
+                    format!(
+                        "a row {} tall holds content {} tall, which runs over the next row; set the list's height, or measured = true",
+                        n(height),
+                        n(content)
+                    ),
+                ));
+            }
+        }
+        // A percentage against a parent that sizes to its content: not a
+        // scroll's own viewport and content, which the engine sizes so (a
+        // `scroll_x` with no height takes a definite one, or its content's).
         let (pw, ph) = scene.unresolved_percentages(id);
-        if pw || ph {
+        let scrolls = scene.is_scroll_content(id)
+            || scene.children(id).iter().any(|c| scene.is_scroll_content(*c));
+        if (pw || ph) && !scrolls {
             let (axis, value, size) = if pw {
                 ("width", style.width_percent, item.bounds.width)
             } else {

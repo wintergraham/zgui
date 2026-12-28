@@ -43,8 +43,13 @@ Gio.bus_own_name(Gio.BusType.SESSION, "org.freedesktop.portal.Desktop", Gio.BusN
                  acquired, None, None)
 GLib.MainLoop().run()
 '''
-# The vertical scrollbar's thumb, in scrollbars_smoke's colours and place.
-THUMB = ((94, 165, 255), (229, 237, 247))
+# The vertical scrollbar's thumb, in scrollbars_smoke's colours: GNOME's
+# indicator while scrolling (3 wide: its slider, the text at 20% over the
+# rows or over the view's padding, or the text with focus), or where
+# scrollbars always show Chrome's classic Fluent thumb (9 wide), down the
+# middle of both.
+THUMB = ((100, 115, 131), (72, 85, 100), (229, 237, 247), (159, 159, 159), (209, 209, 209))
+COLUMN = 217
 
 
 def main():
@@ -81,7 +86,7 @@ def main():
                     raise RuntimeError("the stand-in portal did not start")
                 xvfb = launch("xvfb", ["Xvfb", "-r", "-noreset", "-displayfd", "1", "-screen", "0", "1024x768x24",
                                        "-ac"], env, stdout=subprocess.PIPE, text=True)
-                if not select.select([xvfb.stdout], [], [], 10)[0]:
+                if not select.select([xvfb.stdout], [], [], 30)[0]:
                     raise RuntimeError("Xvfb startup timed out")
                 env["DISPLAY"] = ":" + xvfb.stdout.readline().strip()
                 launch("openbox", ["openbox"], env)
@@ -106,7 +111,7 @@ def main():
                 def thumb(stage):
                     shot = ImageGrab.grab(xdisplay=env["DISPLAY"])
                     shot.save(args.output / f"{setting}-{stage}.png")
-                    return sum(shot.getpixel((x + 212, y + row))[:3] in THUMB for row in range(76, 220))
+                    return sum(shot.getpixel((x + COLUMN, y + row))[:3] in THUMB for row in range(68, 228))
 
                 # The pointer off the scrollbars, which a hovered one keeps.
                 xdo("mousemove", "--window", window, 400, 300)
@@ -118,8 +123,8 @@ def main():
                 time.sleep(.2)
                 scrolled = thumb("scrolled")
                 xdo("mousemove", "--window", window, 400, 300)
-                # A second after it stops, then a fade.
-                time.sleep(2.5)
+                # Two seconds after it stops, then GNOME's 1 s fade.
+                time.sleep(3.5)
                 after = thumb("after")
                 assert app.poll() is None, "the example exited"
                 return {"rest": rest, "scrolled": scrolled, "after": after}

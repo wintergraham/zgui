@@ -16,13 +16,44 @@
 //! This file samples: every process, every half second, published to the
 //! script as shared state (`procs`, `summary`), and the last minute of each
 //! process a panel shows (`history:<pid>`, for the pids in `watch`).
+//!
+//! On macOS an app can name its own processes here, as macOS gives no way to rename a
+//! running process for other tools (a browser's renderers, each drawing
+//! tabs), and count things of its own. It writes
+//! `<temp>/zgx-monitor/labels-<its pid>` (`std::env::temp_dir`: `$TMPDIR`),
+//! replacing the whole file each time, in UTF-8 lines of:
+//!
+//! - `<pid>\t<label>`: the sidebar and panels call process `<pid>` (the
+//!   app's or any of its children) `<label>` rather than its executable's
+//!   name; the last label stays once the app stops saying;
+//! - `#\t<label>\t<count>`: a total of the app's own (`Tabs`, 12), shown
+//!   in the sidebar's footer as `<label> <count>`, summed over the apps in
+//!   view (every one, or the attached tree) that write one so labelled;
+//! - `@\t<pid>\t<title>`: a tab process `<pid>` draws, in order, for a
+//!   process that draws several: the sidebar lists them under it, and the
+//!   filter finds each.
+//!
+//! Other lines are skipped. While it runs, the monitor keeps
+//! `<temp>/zgx-monitor/heartbeat` at most 5 seconds old (`files::FRESH`),
+//! so an app need write only while that file is fresh and remove its own
+//! once it goes stale: labels can be private (page titles), and nothing then
+//! reaches disk while no monitor runs. A file counts only while its app runs
+//! and started before the file was last written, and names only processes
+//! started before then, so a pid reused since is not named: the monitor
+//! removes a file whose app has quit or whose pid another process has now.
+//!
+//! It runs the scripts in `--scripts <dir>`; shipped in an app bundle
+//! (`<name>.app/Contents/MacOS/<executable>`), in the bundle's
+//! `Contents/Resources/<executable>/` or `Contents/Resources/monitor/`;
+//! otherwise this checkout's.
+//!
 //! Run: cargo run --release -p zgx-desktop --example zgx_monitor
 //! (build the target first: cargo build --release -p zgx-desktop --example kitchen_sink)
 
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, Command},
     rc::Rc,
     time::{Duration, Instant},
@@ -63,19 +94,17 @@ struct Track {
     samples: VecDeque<Sample>,
 }
 
-/// The scripts: in the app bundle the monitor ships in, otherwise this checkout's.
-fn script() -> PathBuf {
-    let shipped = std::env::current_exe().ok().and_then(|exe| {
-        let path = exe.parent()?.parent()?.join("Resources/monitor/app.luau");
-        path.exists().then_some(path)
-    });
-    shipped.unwrap_or_else(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/zgx_monitor/app.luau")
-    })
-}
+// Labels are read on macOS only.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[path = "zgx_monitor/files.rs"]
+mod files;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let script = script();
+    let script = files::script(
+        &std::env::args().collect::<Vec<_>>(),
+        std::env::current_exe().ok().as_deref(),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/zgx_monitor"),
+    );
     let mut application = Application::new();
     // Geist, the interface's typeface (`font.sans` in zgx_monitor/glass.json).
     for bytes in [
@@ -154,11 +183,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 host: host.clone(),
                 runtime: cx.ui.runtime.clone(),
                 tracks: Rc::default(),
-                procs: host.shared("procs", Value::List(Rc::new([]))),
+                labels: Rc::new(RefCell::new(files::LabelReader::new(
+                    std::env::temp_dir().join("zgx-monitor"),
+                ))),
+                procs: host.shared("procs", Value::List(zgx_script::Slice::from([]))),
                 summary: host.shared("summary", Value::Nil),
-                counts: host.shared("counts", Value::List(Rc::new([]))),
-                tabs: host.shared("tabs", Value::List(Rc::new([]))),
-                watch: host.shared("watch", Value::List(Rc::new([]))),
+                counts: host.shared("counts", Value::List(zgx_script::Slice::from([]))),
+                tabs: host.shared("tabs", Value::List(zgx_script::Slice::from([]))),
+                watch: host.shared("watch", Value::List(zgx_script::Slice::from([]))),
             };
             // A panel opening on a process shows its last minute at once,
             // not at the next sample.
@@ -260,10 +292,15 @@ fn map<const N: usize>(fields: [(&'static str, Value); N]) -> Value {
     thread_local! {
         static KEYS: RefCell<HashMap<&'static str, Rc<str>>> = RefCell::default();
     }
-    let mut fields: Vec<(Rc<str>, Value)> = KEYS.with_borrow_mut(|keys| {
+    let mut fields: Vec<(zgx_script::Str, Value)> = KEYS.with_borrow_mut(|keys| {
         fields
             .into_iter()
-            .map(|(key, value)| (keys.entry(key).or_insert_with(|| key.into()).clone(), value))
+            .map(|(key, value)| {
+                (
+                    keys.entry(key).or_insert_with(|| key.into()).clone().into(),
+                    value,
+                )
+            })
             .collect()
     });
     fields.sort_by(|a, b| a.0.cmp(&b.0));
@@ -277,6 +314,8 @@ struct Sampler {
     host: ScriptHost,
     runtime: Runtime,
     tracks: Rc<RefCell<HashMap<i32, Track>>>,
+    /// The labels apps write for it.
+    labels: Rc<RefCell<files::LabelReader>>,
     /// `{ pid, ppid, name, cpu, gpu, mem, smooth }` for every live process.
     procs: zgx_script::Shared,
     /// `{ count, cpu, gpu }`: the whole machine.
@@ -301,7 +340,11 @@ impl Sampler {
     }
     fn sample(&self) {
         let watched = self.watched();
-        let labels = labels::read();
+        let labels = if cfg!(target_os = "macos") {
+            self.labels.borrow_mut().read(usage::process)
+        } else {
+            files::Labels::default()
+        };
         let procs = sample(&mut self.tracks.borrow_mut(), &watched, &labels.names);
         let counts: Vec<Value> = labels
             .counts
@@ -309,7 +352,7 @@ impl Sampler {
             .map(|(owner, label, count)| {
                 map([
                     ("owner", num(owner as f32)),
-                    ("label", Value::Str(label)),
+                    ("label", Value::Str(label.into())),
                     ("count", num(count)),
                 ])
             })
@@ -317,7 +360,12 @@ impl Sampler {
         let tabs: Vec<Value> = labels
             .tabs
             .into_iter()
-            .map(|(pid, title)| map([("pid", num(pid as f32)), ("title", Value::Str(title))]))
+            .map(|(pid, title)| {
+                map([
+                    ("pid", num(pid as f32)),
+                    ("title", Value::Str(title.into())),
+                ])
+            })
             .collect();
         let cpu: f32 = procs.iter().map(|p| p.2).sum();
         let summary = map([
@@ -331,8 +379,8 @@ impl Sampler {
                 map([
                     ("pid", num(pid as f32)),
                     ("ppid", num(parent as f32)),
-                    ("name", Value::Str(name)),
-                    ("label", label.map_or(Value::Nil, Value::Str)),
+                    ("name", Value::Str(name.into())),
+                    ("label", label.map_or(Value::Nil, Value::from)),
                     ("cpu", num(cpu)),
                     ("gpu", num(gpu)),
                     ("mem", num(memory_mb)),
@@ -360,8 +408,8 @@ impl Sampler {
                 Value::List(track.samples.iter().map(|s| num(read(s))).collect())
             };
             let history = map([
-                ("name", Value::Str(track.name.clone())),
-                ("label", track.label.clone().map_or(Value::Nil, Value::Str)),
+                ("name", Value::Str(track.name.clone().into())),
+                ("label", track.label.clone().map_or(Value::Nil, Value::from)),
                 ("cpu", series(|s| s.cpu)),
                 ("gpu", series(|s| s.gpu)),
                 ("mem", series(|s| s.memory_mb)),
@@ -373,13 +421,16 @@ impl Sampler {
     }
 }
 
-/// One reading per live process: pid, name, CPU, GPU, memory (MB), the
-/// smoothed CPU, the parent's pid and the label its app gave it.
+/// A process's reading: pid, name, CPU, GPU, memory (MB), the smoothed CPU,
+/// the parent's pid and the label its app gave it.
+type Reading = (i32, Rc<str>, f32, f32, f32, f32, i32, Option<Rc<str>>);
+
+/// One reading per live process.
 fn sample(
     tracks: &mut HashMap<i32, Track>,
     open: &HashSet<i32>,
     labels: &HashMap<i32, Rc<str>>,
-) -> Vec<(i32, Rc<str>, f32, f32, f32, f32, i32, Option<Rc<str>>)> {
+) -> Vec<Reading> {
     let now = Instant::now();
     let mut seen = HashSet::new();
     let mut procs = Vec::new();
@@ -455,101 +506,66 @@ fn sample(
     procs
 }
 
-/// What apps call their own processes: a process can't be renamed for other
-/// tools on macOS, so an app that wants its helpers told apart writes
-/// `<temp>/zgx-monitor/labels-<its pid>`, one `pid<TAB>label` per line, and
-/// `#<TAB>label<TAB>count` for a total of its own (its open tabs, say), and
-/// `@<TAB>pid<TAB>title` for each tab of a process that draws several. The
-/// heartbeat says someone is reading; an app stops writing when it goes stale.
-#[cfg(target_os = "macos")]
-mod labels {
-    use std::collections::HashMap;
-    use std::os::unix::fs::DirBuilderExt;
-    use std::rc::Rc;
-    use std::time::SystemTime;
+/// The platform's readings of its processes.
+mod usage {
+    pub use zgx::process::platform::*;
 
+    /// `proc_bsdinfo`, up to the start time being what's read of it.
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
     #[derive(Default)]
-    pub struct Labels {
-        pub names: HashMap<i32, Rc<str>>,
-        /// An app's pid, what it counts and how many.
-        pub counts: Vec<(i32, Rc<str>, f32)>,
-        /// A process and a tab it draws, where it draws several.
-        pub tabs: Vec<(i32, Rc<str>)>,
+    struct BsdInfo {
+        flags: u32,
+        status: u32,
+        xstatus: u32,
+        pid: u32,
+        ppid: u32,
+        ids: [u32; 6],
+        rfu: u32,
+        comm: [u8; 16],
+        name: [u8; 32],
+        nfiles: u32,
+        pgid: u32,
+        pjobc: u32,
+        tdev: u32,
+        tpgid: u32,
+        nice: i32,
+        start_seconds: u64,
+        start_microseconds: u64,
     }
-
-    pub fn read() -> Labels {
-        let mut labels = Labels::default();
-        let directory = std::env::temp_dir().join("zgx-monitor");
-        let _ = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory);
-        let heartbeat = std::fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(directory.join("heartbeat"));
-        if let Ok(file) = heartbeat {
-            let _ = file.set_modified(SystemTime::now());
+    /// Whether `pid` runs, and since when.
+    #[cfg(target_os = "macos")]
+    pub fn process(pid: i32) -> super::files::Process {
+        use super::files::Process;
+        use std::ffi::c_void;
+        // SAFETY: libproc's declaration (libproc.h); `BsdInfo` is
+        // `proc_bsdinfo` field for field.
+        unsafe extern "C" {
+            fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32)
+            -> i32;
         }
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            return labels;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(owner) = name
-                .to_str()
-                .and_then(|name| name.strip_prefix("labels-"))
-                .and_then(|pid| pid.parse::<i32>().ok())
-            else {
-                continue;
-            };
-            // Left by an app that has quit.
-            if super::usage::read(owner).is_none() {
-                let _ = std::fs::remove_file(entry.path());
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(entry.path()) else {
-                continue;
-            };
-            for line in text.lines() {
-                if let Some(count) = line.strip_prefix("#\t") {
-                    if let Some((label, count)) = count.split_once('\t')
-                        && let Ok(count) = count.parse()
-                    {
-                        labels.counts.push((owner, label.into(), count));
-                    }
-                } else if let Some(tab) = line.strip_prefix("@\t") {
-                    if let Some((pid, title)) = tab.split_once('\t')
-                        && let Ok(pid) = pid.parse()
-                    {
-                        labels.tabs.push((pid, title.into()));
-                    }
-                } else if let Some((pid, label)) = line.split_once('\t')
-                    && let Ok(pid) = pid.parse()
-                    && !label.is_empty()
-                {
-                    labels.names.insert(pid, label.into());
-                }
-            }
+        const PROC_PIDTBSDINFO: i32 = 3;
+        const ESRCH: i32 = 3;
+        let mut info = BsdInfo::default();
+        let size = size_of::<BsdInfo>() as i32;
+        // SAFETY: the buffer is a correctly sized, writable proc_bsdinfo.
+        let read = unsafe { proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+        if read == size {
+            let since = std::time::Duration::from_secs(info.start_seconds)
+                + std::time::Duration::from_micros(info.start_microseconds);
+            Process::Started(std::time::UNIX_EPOCH + since)
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+            Process::Gone
+        } else {
+            Process::Unknown
         }
-        labels
+    }
+    /// Labels are read on macOS only.
+    #[cfg(not(target_os = "macos"))]
+    pub fn process(_pid: i32) -> super::files::Process {
+        super::files::Process::Unknown
     }
 }
-#[cfg(not(target_os = "macos"))]
-mod labels {
-    #[derive(Default)]
-    pub struct Labels {
-        pub names: std::collections::HashMap<i32, std::rc::Rc<str>>,
-        pub counts: Vec<(i32, std::rc::Rc<str>, f32)>,
-        pub tabs: Vec<(i32, std::rc::Rc<str>)>,
-    }
-    pub fn read() -> Labels {
-        Labels::default()
-    }
-}
-
-use zgx::process::platform as usage;
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {

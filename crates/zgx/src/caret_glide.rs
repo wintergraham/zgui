@@ -8,9 +8,10 @@
 //! end), never across the text between. Each step moves the caret's
 //! rectangle alone, a step a refresh, as the caret's blink does.
 use crate::scene::{NodeId, Transform};
+use crate::time::Instant;
 use crate::widgets::Ui;
 use std::cell::Cell;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The document's one gliding caret: the focused editor's.
 #[derive(Default)]

@@ -16,7 +16,7 @@ use crate::reactive::{Runtime, Signal, WeakRuntime};
 use crate::scene::{BoxShadow, Color};
 use crate::text_layout::FontFamily;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -165,6 +165,25 @@ struct Evaluator<'a> {
     /// 0 not yet, 1 being evaluated (a reference cycle), 2 done.
     state: Vec<u8>,
 }
+/// A value of another kind than token `id`'s (`kind`), as it evaluates: a
+/// family's name given where the token's kind wasn't known (a script's
+/// `theme = { ["font.sans"] = "Inter" }`, `ui.theme.tokens`,
+/// `TokenInput::parse`) is read as a theme file reads a font token's word, a
+/// CSS font-family list (quotes and all); anything else is no value. Apart:
+/// a token of the kind it is given pays nothing for it.
+#[cold]
+#[inline(never)]
+fn mistyped(id: TokenId, kind: tokens::TokenKind, value: TokenValue) -> TokenValue {
+    match value {
+        TokenValue::Text(text) if kind == tokens::TokenKind::Font => {
+            TokenValue::Font(super::value::font_family(&text))
+        }
+        value => {
+            warn(&format!("token `{id}` is a {kind:?} token, not {value}"));
+            TokenValue::Unset
+        }
+    }
+}
 impl Evaluator<'_> {
     fn eval(&mut self, id: TokenId) -> TokenValue {
         let i = id.index();
@@ -185,10 +204,7 @@ impl Evaluator<'_> {
             None => TokenValue::Unset,
         };
         let value = match tokens::standard_kind(id) {
-            Some(kind) if value.kind().is_some_and(|k| k != kind) => {
-                warn(&format!("token `{id}` is a {kind:?} token, not {value}"));
-                TokenValue::Unset
-            }
+            Some(kind) if value.kind().is_some_and(|k| k != kind) => mistyped(id, kind, value),
             _ => value,
         };
         self.state[i] = 2;
@@ -220,6 +236,17 @@ fn scale_text(values: &mut [TokenValue], scale: f32) {
         if let Some(TokenValue::Number(n)) = values.get_mut(token.0.index()) {
             *n *= scale;
         }
+    }
+    // A control holds a line of body text and its padding, as a field does
+    // (6 above and below): grown to fit it, as iOS's hit targets grow with
+    // Dynamic Type, never shrunk below the theme's.
+    let size = match values.get(tok::FONT_SIZE_MD.0.index()) {
+        Some(TokenValue::Number(size)) => *size,
+        _ => return,
+    };
+    let line = crate::text_layout::LineHeight::NORMAL.resolve(size) + 12.;
+    if let Some(TokenValue::Number(height)) = values.get_mut(tok::CONTROL_HEIGHT.0.index()) {
+        *height = height.max(line);
     }
 }
 fn evaluate(exprs: &[Option<Arc<Expr>>]) -> Vec<TokenValue> {
@@ -265,13 +292,19 @@ struct Shared {
     state: RefCell<State>,
     /// The root theme's name, for what shows it (a theme picker).
     current: Signal<Arc<str>>,
-    /// The system's display settings (`Themes::set_system_preferences`).
+    /// The system's display settings (`Themes::set_system_preferences`),
+    /// with an in-process override applied (`override_reduced_motion`).
     preferences: Signal<SystemPreferences>,
+    /// What the host last reported, apart from any override.
+    reported: Cell<SystemPreferences>,
+    /// Reduced motion as devtools set it, over the system's
+    /// (`zgx inspect prefers reduced-motion`); never the system's own.
+    reduced_motion_override: Cell<Option<bool>>,
     /// Writes made inside a batch that publish together at its end: every
     /// read forces the publish rather than seeing them half-applied.
-    pending: std::cell::Cell<bool>,
+    pending: Cell<bool>,
     /// A publish is already queued at the flush's start.
-    publishing: std::cell::Cell<bool>,
+    publishing: Cell<bool>,
     /// The root scope, which [`Shared::sync`] refreshes (`Themes` owns it).
     root: RefCell<Weak<ThemeScope>>,
 }
@@ -456,7 +489,7 @@ impl ThemeScope {
         }
         let runtime = self.shared.runtime.upgrade()?;
         let value = self.values.borrow().get(i).cloned().unwrap_or_default();
-        if value == TokenValue::Unset {
+        if value == TokenValue::Unset && !tokens::standard_unset(id) {
             warn_unknown(id);
         }
         let signal = runtime.signal(value);
@@ -519,8 +552,13 @@ impl ThemeScope {
     /// reads it untracked.
     pub(crate) fn subscribe_body(&self) {
         self.shared.sync();
-        let existing = self.body.borrow().clone();
-        if let Some(signal) = existing.or_else(|| self.body_signal()) {
+        // Through the borrow, not a clone: subscribing touches only the
+        // runtime and the signal, never this scope's body.
+        if let Some(signal) = &*self.body.borrow() {
+            signal.subscribe();
+            return;
+        }
+        if let Some(signal) = self.body_signal() {
             signal.subscribe();
         }
     }
@@ -541,9 +579,10 @@ impl ThemeScope {
             signal.with(|_| ());
         }
     }
-    /// Increases whenever a refresh changes any token's value here: equal
-    /// epochs, equal values. Reads force a batch's deferred publish.
-    pub fn epoch(&self) -> u64 {
+    /// Increases whenever a refresh changes any token's value here (a
+    /// theme switched, a token overridden): what a cache of resolved tokens
+    /// compares to know it is stale. Reads force a batch's deferred publish.
+    pub fn revision(&self) -> u64 {
         self.shared.sync();
         self.epoch.get()
     }
@@ -586,6 +625,39 @@ impl ThemeScope {
     pub fn text(&self, token: TextToken) -> Arc<str> {
         self.get(token).text().unwrap_or_else(|| "".into())
     }
+    /// Whether `token` here is a built-in theme's own: no app theme, system
+    /// value or override sets it.
+    pub(crate) fn is_built_in(&self, token: impl Into<TokenId>) -> bool {
+        self.shared.sync();
+        let id = token.into();
+        let exprs = self.exprs.borrow();
+        let Some(Some(expr)) = exprs.get(id.index()) else {
+            return false;
+        };
+        builtins().iter().any(|theme| {
+            theme
+                .tokens
+                .iter()
+                .any(|entry| entry.id == id && Arc::ptr_eq(&entry.expr, expr))
+        })
+    }
+    /// Whether `token` here is a built-in theme's or the system's
+    /// (`Themes::set_system_tokens`): no app theme or override sets it.
+    pub(crate) fn is_platform(&self, token: impl Into<TokenId>) -> bool {
+        let id = token.into();
+        if self.is_built_in(id) {
+            return true;
+        }
+        let exprs = self.exprs.borrow();
+        let Some(Some(expr)) = exprs.get(id.index()) else {
+            return false;
+        };
+        let state = self.shared.state.borrow();
+        state
+            .system
+            .iter()
+            .any(|(system, own)| *system == id && Arc::ptr_eq(own, expr))
+    }
     /// Whether a theme or a declaration defines the token here.
     pub fn is_defined(&self, token: impl Into<TokenId>) -> bool {
         self.shared.sync();
@@ -616,8 +688,32 @@ impl ThemeScope {
     /// one, including when this one's theme changes.
     pub fn child(self: &Rc<Self>, spec: ThemeOverride) -> Rc<ThemeScope> {
         let child = ThemeScope::new(self.shared.clone(), Some(self.clone()), spec);
-        self.children.borrow_mut().push(Rc::downgrade(&child));
+        let mut children = self.children.borrow_mut();
+        // A `Weak` keeps its scope's allocation, so those gone are let go of
+        // before this list grows: it would otherwise hold one for every scope
+        // ever made under this one, until the theme next changed.
+        // A prune that leaves it over half full makes room for as many
+        // again, so the next waits until it has doubled (not one per scope).
+        if children.len() == children.capacity() {
+            children.retain(|c| c.strong_count() > 0);
+            if children.len() > children.capacity() / 2 {
+                let len = children.len();
+                children.reserve(len);
+            }
+        }
+        children.push(Rc::downgrade(&child));
+        drop(children);
         child
+    }
+    /// At rest, what scopes gone left here and under here goes.
+    fn rest(&self) {
+        let live: Vec<Rc<ThemeScope>> = {
+            let mut children = self.children.borrow_mut();
+            children.retain(|c| c.strong_count() > 0);
+            children.shrink_to_fit();
+            children.iter().filter_map(Weak::upgrade).collect()
+        };
+        live.iter().for_each(|child| child.rest());
     }
     /// Change what this child scope overrides; what reads changed tokens
     /// restyles. (The root scope follows `Themes::set` instead.)
@@ -644,6 +740,10 @@ pub struct Themes {
     root: Rc<ThemeScope>,
 }
 impl Themes {
+    /// A window at rest: what scopes no longer in use left behind goes.
+    pub fn rest(&self) {
+        self.root.rest();
+    }
     /// The runtime's themes, created with the built-in dark theme applied.
     pub fn of(runtime: &Runtime) -> Rc<Themes> {
         runtime.extension(Themes::new)
@@ -679,8 +779,10 @@ impl Themes {
             }),
             current: runtime.signal(DARK.into()),
             preferences: runtime.signal(SystemPreferences::default()),
-            pending: std::cell::Cell::new(false),
-            publishing: std::cell::Cell::new(false),
+            reported: Cell::new(SystemPreferences::default()),
+            reduced_motion_override: Cell::new(None),
+            pending: Cell::new(false),
+            publishing: Cell::new(false),
             root: RefCell::new(Weak::new()),
         });
         let root = ThemeScope::new(shared.clone(), None, ThemeOverride::default());
@@ -734,6 +836,26 @@ impl Themes {
     /// Every registered theme's name, built-ins first.
     pub fn names(&self) -> Vec<String> {
         self.shared.state.borrow().order.clone()
+    }
+    /// Every token the applied theme gives a value, by name: zgx's
+    /// standard tokens, those the app declared (`declare`), and any the
+    /// theme adds.
+    pub fn token_names(&self) -> Vec<Arc<str>> {
+        self.shared.sync();
+        self.root
+            .exprs
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(_, expr)| expr.is_some())
+            .map(|(i, _)| TokenId(i as u32).name())
+            .collect()
+    }
+    /// Moves whenever the applied tokens' values do (a theme applied,
+    /// registered or loaded again, a token declared): what keeps
+    /// `token_names` reads them again then.
+    pub fn revision(&self) -> u64 {
+        self.root.revision()
     }
     /// Apply the theme `name`. This also stops following the system.
     pub fn set(&self, name: &str) -> Result<(), ThemeError> {
@@ -804,7 +926,31 @@ impl Themes {
     }
     /// The system's display settings changed (the desktop host calls this).
     pub fn set_system_preferences(&self, preferences: SystemPreferences) {
-        self.shared.preferences.set(preferences);
+        self.shared.reported.set(preferences);
+        self.apply_preferences();
+    }
+    /// Reduced motion as the app reads it, set here over the system's:
+    /// `Some` holds it until `None` gives the system's back. In this process
+    /// alone, for devtools to try a reduced-motion pass
+    /// (`zgx inspect prefers reduced-motion on`); the system's own setting
+    /// is never changed.
+    #[doc(hidden)]
+    pub fn override_reduced_motion(&self, reduced: Option<bool>) {
+        self.shared.reduced_motion_override.set(reduced);
+        self.apply_preferences();
+    }
+    fn apply_preferences(&self) {
+        let mut preferences = self.shared.reported.get();
+        if let Some(reduced) = self.shared.reduced_motion_override.get() {
+            preferences.reduced_motion = reduced;
+        }
+        if self
+            .shared
+            .preferences
+            .with_untracked(|now| *now != preferences)
+        {
+            self.shared.preferences.set(preferences);
+        }
     }
     /// The system's display settings. Read inside an effect, it follows them.
     pub fn system_preferences(&self) -> SystemPreferences {
@@ -897,6 +1043,12 @@ impl Themes {
                 .into_iter()
                 .map(|(id, default)| (id.into(), default.into().0)),
         );
+    }
+    /// [`declare`](Self::declare) for each of `tokens`, in order (a token's
+    /// last is its default), the tokens evaluated once for them all.
+    #[doc(hidden)]
+    pub fn declare_inputs(&self, tokens: impl IntoIterator<Item = (TokenId, TokenInput)>) {
+        self.declare_many(tokens);
     }
     /// Declare an app token from a theme expression.
     pub fn declare_expr(&self, token: impl Into<TokenId>, default: &str) -> Result<(), ThemeError> {
@@ -1052,5 +1204,83 @@ fn read_file(path: &Path, reader: Option<&ReadText>) -> Result<Theme, ThemeError
         .map_err(fail)
     } else {
         Theme::from_value(&root, Some(&stem)).map_err(fail)
+    }
+}
+
+#[cfg(test)]
+mod scopes_gone {
+    use super::*;
+
+    fn root() -> (crate::reactive::Runtime, Rc<ThemeScope>) {
+        let runtime = crate::reactive::Runtime::new();
+        let root = Themes::of(&runtime).root().clone();
+        (runtime, root)
+    }
+
+    #[test]
+    fn scopes_made_and_dropped_leave_no_allocation_behind() {
+        let (_runtime, root) = root();
+        for _ in 0..10_000 {
+            drop(root.child(ThemeOverride::default()));
+        }
+        // (Each entry keeps its scope's allocation, so this is the leak itself.)
+        assert!(
+            root.children.borrow().len() <= 4,
+            "{}",
+            root.children.borrow().len()
+        );
+    }
+
+    #[test]
+    fn scopes_in_use_stay_listed_and_at_rest_only_they_do() {
+        let (_runtime, root) = root();
+        let kept: Vec<_> = (0..100)
+            .map(|_| root.child(ThemeOverride::default()))
+            .collect();
+        for _ in 0..1_000 {
+            drop(root.child(ThemeOverride::default()));
+        }
+        let live = root
+            .children
+            .borrow()
+            .iter()
+            .filter(|c| c.strong_count() > 0)
+            .count();
+        assert_eq!(
+            live,
+            kept.len(),
+            "a theme change must still reach every one"
+        );
+        root.rest();
+        assert_eq!(root.children.borrow().len(), kept.len());
+    }
+
+    #[test]
+    fn a_prune_that_frees_little_makes_room_so_the_next_waits() {
+        let (_runtime, root) = root();
+        let _kept: Vec<_> = (0..7)
+            .map(|_| root.child(ThemeOverride::default()))
+            .collect();
+        drop(root.child(ThemeOverride::default()));
+        root.children.borrow_mut().shrink_to_fit();
+        assert_eq!(
+            root.children.borrow().len(),
+            root.children.borrow().capacity()
+        );
+        // Full: this prunes the one gone, and seven are left of eight.
+        let _one = root.child(ThemeOverride::default());
+        let children = root.children.borrow();
+        assert_eq!(children.len(), 8);
+        assert!(children.capacity() >= 14, "{}", children.capacity());
+    }
+
+    #[test]
+    fn at_rest_a_scope_in_use_lets_go_of_those_gone_under_it() {
+        let (_runtime, root) = root();
+        let middle = root.child(ThemeOverride::default());
+        let _kept = middle.child(ThemeOverride::default());
+        drop(middle.child(ThemeOverride::default()));
+        root.rest();
+        assert_eq!(middle.children.borrow().len(), 1);
     }
 }

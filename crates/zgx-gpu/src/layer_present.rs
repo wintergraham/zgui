@@ -19,7 +19,9 @@
 //! CoreMedia thread wakes about 55 times a second while it lives, and its
 //! queue holds a third surface.
 use crate::{FORMAT, GpuError};
+use objc2::runtime::ProtocolObject;
 use objc2::{Encoding, Message, RefEncode, msg_send, rc::Retained, runtime::AnyObject};
+use objc2_core_foundation::CGSize;
 use objc2_core_foundation::{
     CFDictionary, CFNull, CFNumber, CFRetained, CFString, CFType, kCFNull,
 };
@@ -28,11 +30,14 @@ use objc2_io_surface::{
     IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceColorSpace, kIOSurfaceHeight,
     kIOSurfacePixelFormat, kIOSurfaceWidth,
 };
+use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDrawable, MTLTexture};
 use objc2_metal::{
     MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
     MTLTextureUsage,
 };
-use objc2_quartz_core::{CAAutoresizingMask, CALayer, CATransaction};
+use objc2_quartz_core::{
+    CAAutoresizingMask, CALayer, CAMetalDrawable, CAMetalLayer, CATransaction,
+};
 use std::{
     cell::Cell,
     ffi::c_void,
@@ -62,6 +67,9 @@ pub(crate) struct Buffer {
     /// not yet known completed: waited on before CPU readback (`ShownFrame`)
     /// or buffer reuse.
     pub(crate) inflight: std::cell::RefCell<Option<crate::metal_frame::CommandBuffer>>,
+    /// A `CAMetalLayer` drawable's (`Drawables`): presented by Metal, never a
+    /// tile; the layer's pool reuses it.
+    pub drawable: bool,
 }
 impl Buffer {
     /// Whether the last direct Metal command buffer writing this surface is
@@ -88,6 +96,21 @@ impl Buffer {
         use objc2_metal::MTLCommandBuffer;
         if let Some(cmd) = self.inflight.borrow_mut().take() {
             cmd.waitUntilCompleted();
+        }
+    }
+    /// Whether the surface is tagged sRGB, as every frame's is.
+    pub(crate) fn tagged_srgb(&self) -> bool {
+        let wanted = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+            .and_then(|space| CGColorSpace::property_list(&space));
+        // SAFETY: IOSurface's own key, on the buffer's live surface.
+        let tag = unsafe { self.surface.value(kIOSurfaceColorSpace) };
+        match (tag, wanted) {
+            (Some(tag), Some(wanted)) => {
+                let tag: &CFType = &tag;
+                let wanted: &CFType = &wanted;
+                tag == wanted
+            }
+            _ => false,
         }
     }
     /// The surface as a sample buffer, made on first use.
@@ -122,14 +145,7 @@ impl Buffer {
             .ok_or_else(|| GpuError("IOSurface creation failed".into()))?;
         // sRGB, as a `CAMetalLayer` without a colour space shows its drawables:
         // untagged layer contents would be taken as the display's space.
-        // SAFETY: CoreGraphics' constant CFString, read only.
-        if let Some(list) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
-            .and_then(|space| CGColorSpace::property_list(&space))
-        {
-            // SAFETY: IOSurface's colour-space key and a colour space's
-            // property list form, as it documents.
-            unsafe { surface.set_value(kIOSurfaceColorSpace, &list) };
-        }
+        tag_srgb(&surface);
         // SAFETY: The raw device only makes a texture; nothing destroys it, and
         // the guard is dropped before wgpu is called again.
         let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }
@@ -150,6 +166,29 @@ impl Buffer {
             .newTextureWithDescriptor_iosurface_plane(&descriptor, &surface, 0)
             .ok_or_else(|| GpuError("Metal texture over an IOSurface failed".into()))?;
         drop(hal);
+        Ok(Self::wrap(device, surface, metal, width, height, false))
+    }
+    /// A drawable's texture (and the surface under it) as a buffer.
+    pub fn from_drawable(
+        device: &wgpu::Device,
+        surface: CFRetained<IOSurfaceRef>,
+        metal: crate::metal_frame::Texture,
+    ) -> Self {
+        let (width, height) = (metal.width() as u32, metal.height() as u32);
+        Self::wrap(device, surface, metal, width, height, true)
+    }
+    /// Tag the backing `IOSurface` as sRGB before showing it on a plain tile.
+    pub fn tag_srgb(&self) {
+        tag_srgb(&self.surface);
+    }
+    fn wrap(
+        device: &wgpu::Device,
+        surface: CFRetained<IOSurfaceRef>,
+        metal: crate::metal_frame::Texture,
+        width: u32,
+        height: u32,
+        drawable: bool,
+    ) -> Self {
         // SAFETY: Metal made this texture on this device with this format and
         // size, one mip level and layer; it retains the IOSurface backing it.
         let raw = unsafe {
@@ -193,7 +232,7 @@ impl Buffer {
             )
         };
         let view = texture.create_view(&Default::default());
-        Ok(Self {
+        Self {
             surface,
             sample: std::cell::OnceCell::new(),
             texture,
@@ -201,7 +240,21 @@ impl Buffer {
             metal,
             copy_source: Default::default(),
             inflight: Default::default(),
-        })
+            drawable,
+        }
+    }
+}
+
+/// Tag `surface` as sRGB so plain `CALayer` tiles match `CAMetalLayer`'s sRGB
+/// colour space on wide-gamut displays.
+fn tag_srgb(surface: &IOSurfaceRef) {
+    // SAFETY: CoreGraphics' constant CFString, read only.
+    if let Some(list) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+        .and_then(|space| CGColorSpace::property_list(&space))
+    {
+        // SAFETY: IOSurface's colour-space key and a colour space's
+        // property list form, as it documents.
+        unsafe { surface.set_value(kIOSurfaceColorSpace, &list) };
     }
 }
 
@@ -410,6 +463,511 @@ pub(crate) struct Layer {
     opaque: Cell<bool>,
     /// Cancellation flag for `ZGX_PRESENT_LOG`'s 4 ms GCD `Sampler` timer.
     sampler_alive: Option<Arc<AtomicBool>>,
+    /// The caret the host draws itself (`Layer::set_caret`), above the
+    /// frames, and what it was last given.
+    caret: Option<(Retained<CALayer>, Option<Caret>)>,
+    /// Looping animations' layers (`sync_loops`), by key.
+    loops: Vec<(u64, Retained<CALayer>, u32)>,
+    /// What `set_loops` left for the next frame.
+    loops_due: Option<(Vec<u64>, Vec<LoopShown>)>,
+    /// Full-rate frames presented as `CAMetalLayer` drawables
+    /// (`ZGX_PRESENT_DRAWABLE`), above the plain layer.
+    drawables: Option<Drawables>,
+    /// While the full-rate trial judges tiles by frames lost
+    /// (`ZGX_TRIAL_RULE=frames`): a 1×1 drawable presented in each tile
+    /// flip's transaction, whose presented time says when that flip reached
+    /// the screen (tiles have no feedback of their own).
+    probe: Option<Probe>,
+    /// GPU views shown on layers of their own (`viewport`), by view and box:
+    /// above the frames, under the caret. Empty without such a view.
+    planes: Vec<Plane>,
+}
+/// A GPU view's own layer: its painter draws into the layer's drawables,
+/// the window server composites them as it does any Metal layer.
+struct Plane {
+    key: (u64, u64),
+    layer: Retained<CAMetalLayer>,
+    /// Its box in the host's points from the top left, while shown.
+    rect: Option<(f64, f64, f64, f64)>,
+    /// Its drawables, waited for on a thread of its own: a frame is drawn
+    /// when one is free, never waiting for one on the main thread.
+    drawables: crate::plane_drawables::Drawables,
+    /// When its drawables showed, while read (a log), as the window's; how
+    /// many it has drawn, and when it last logged, and how many had shown.
+    feedback: std::sync::Arc<Feedback>,
+    frames: u64,
+    logged: Option<(std::time::Instant, u64, u64)>,
+}
+/// A plane's drawables: the one shown and two on their way, as wgpu's own
+/// surfaces have. With two, frames came a refresh sooner but more were late
+/// (M5 Max: 0.9% against 0.6%, bursts of 36 in two seconds; M1 Max 0.5%
+/// against 0.2%).
+const PLANE_POOL: usize = 3;
+/// A GPU view plane's drawable to draw a frame into, and how to present it.
+pub(crate) struct PlaneFrame {
+    pub key: (u64, u64),
+    pub drawable: Retained<ProtocolObject<dyn CAMetalDrawable>>,
+    /// Its box (the host's points from the top left).
+    rect: (f64, f64, f64, f64),
+    /// Its box moved or showed this frame: presented in the frame's
+    /// transaction, with the layer's new geometry, not by Metal on its own.
+    pub moved: bool,
+}
+impl PlaneFrame {
+    /// Its box (the host's points from the top left).
+    pub fn rect(&self) -> (f64, f64, f64, f64) {
+        self.rect
+    }
+}
+/// A caret drawn by Core Animation over the window's frames
+/// (`zgx::caret_blink::NativeCaret`): a box of one colour, shown or hidden as
+/// the document's blink says, so the window draws no frame for a blink.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Caret {
+    /// Its box in the host layer's points, from the top left.
+    pub rect: (f64, f64, f64, f64),
+    /// Its colour, sRGB, each 0 to 1.
+    pub color: [f64; 4],
+    /// Whether it shows now (a blink's phase).
+    pub shown: bool,
+}
+/// A loop's layer as it stands (`Layer::loop_state`).
+pub(crate) struct LoopState {
+    pub at: (f64, f64),
+    pub hidden: bool,
+    pub opacity: f32,
+    pub on_screen: Option<(f64, f64)>,
+}
+/// A looping animation's sheet, as a layer plays it (loops.rs).
+pub(crate) struct LoopShown {
+    pub key: u64,
+    pub surface: CFRetained<IOSurfaceRef>,
+    /// Its box, in the host's points from the top left.
+    pub rect: (f64, f64, f64, f64),
+    /// The opacity of what holds it.
+    pub opacity: f32,
+    /// Its node shows nothing now.
+    pub hidden: bool,
+    /// Each cell of the sheet, in its unit square.
+    pub rects: Vec<[f64; 4]>,
+    /// When each starts in the loop, 0 to 1, and a last 1.
+    pub times: Vec<f64>,
+    pub duration: f64,
+    /// How far into the loop it is now, in seconds.
+    pub phase: f64,
+    /// A frame's length, in seconds.
+    pub frame: f64,
+}
+unsafe extern "C" {
+    fn CACurrentMediaTime() -> f64;
+}
+/// A layer's `contentsRect` keyframes stepping through `shown`'s cells.
+fn loop_animation(shown: &LoopShown) -> Option<Retained<AnyObject>> {
+    let string = |text: &str| objc2_foundation::NSString::from_str(text);
+    let list = || -> Option<Retained<AnyObject>> {
+        let class = objc2::runtime::AnyClass::get(c"NSMutableArray")?;
+        // SAFETY: NSMutableArray's class method, returning an array.
+        Some(unsafe { msg_send![class, array] })
+    };
+    let value_class = objc2::runtime::AnyClass::get(c"NSValue")?;
+    let number_class = objc2::runtime::AnyClass::get(c"NSNumber")?;
+    let (values, times) = (list()?, list()?);
+    for [x, y, width, height] in &shown.rects {
+        let rect = objc2_core_foundation::CGRect::new(
+            objc2_core_foundation::CGPoint::new(*x, *y),
+            CGSize::new(*width, *height),
+        );
+        // SAFETY: NSValue's class method for a rect; the array keeps it.
+        unsafe {
+            let value: Retained<AnyObject> = msg_send![value_class, valueWithRect: rect];
+            let _: () = msg_send![&*values, addObject: &*value];
+        }
+    }
+    for time in &shown.times {
+        // SAFETY: NSNumber's class method; the array keeps it.
+        unsafe {
+            let value: Retained<AnyObject> = msg_send![number_class, numberWithDouble: *time];
+            let _: () = msg_send![&*times, addObject: &*value];
+        }
+    }
+    let class = objc2::runtime::AnyClass::get(c"CAKeyframeAnimation")?;
+    // SAFETY: CAKeyframeAnimation's class method and properties, with the
+    // types its header gives.
+    unsafe {
+        let animation: Retained<AnyObject> =
+            msg_send![class, animationWithKeyPath: &*string("contentsRect")];
+        let _: () = msg_send![&*animation, setValues: &*values];
+        let _: () = msg_send![&*animation, setKeyTimes: &*times];
+        let _: () = msg_send![&*animation, setCalculationMode: &*string("discrete")];
+        let _: () = msg_send![&*animation, setDuration: shown.duration];
+        let _: () = msg_send![&*animation, setRepeatCount: f32::INFINITY];
+        let _: () = msg_send![&*animation, setRemovedOnCompletion: false];
+        // On one clock: every loop at a rate steps at the same moments, so
+        // the window server composites them once, as one tick drew them.
+        let begin = ((CACurrentMediaTime() - shown.phase) / shown.frame).round() * shown.frame;
+        let _: () = msg_send![&*animation, setBeginTime: begin];
+        Some(animation)
+    }
+}
+/// See `Layer::probe`.
+struct Probe {
+    layer: Retained<CAMetalLayer>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    feedback: std::sync::Arc<Feedback>,
+}
+impl Probe {
+    fn new(
+        host: &CALayer,
+        device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+        queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    ) -> Self {
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(device));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setPresentsWithTransaction(true);
+        layer.setDrawableSize(CGSize::new(1., 1.));
+        layer.setOpaque(false);
+        layer.setFrame(objc2_core_foundation::CGRect::new(
+            objc2_core_foundation::CGPoint::new(0., 0.),
+            CGSize::new(1., 1.),
+        ));
+        transaction(|| host.addSublayer(&layer));
+        crate::present_log::log(|| "tile-probe-start".into());
+        Self {
+            layer,
+            queue,
+            feedback: Default::default(),
+        }
+    }
+    /// Present a cleared (transparent) drawable in the caller's transaction,
+    /// its work scheduled first, recording when it showed.
+    fn present(&self) {
+        let Some(drawable) = self.layer.nextDrawable() else {
+            return;
+        };
+        let Some(buffer) = self.queue.commandBuffer() else {
+            return;
+        };
+        let pass = objc2_metal::MTLRenderPassDescriptor::new();
+        // SAFETY: Index 0 of a render pass descriptor's colour attachments.
+        let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        color.setTexture(Some(&drawable.texture()));
+        color.setLoadAction(objc2_metal::MTLLoadAction::Clear);
+        color.setClearColor(objc2_metal::MTLClearColor {
+            red: 0.,
+            green: 0.,
+            blue: 0.,
+            alpha: 0.,
+        });
+        color.setStoreAction(objc2_metal::MTLStoreAction::Store);
+        if let Some(encoder) = buffer.renderCommandEncoderWithDescriptor(&pass) {
+            use objc2_metal::MTLCommandEncoder;
+            encoder.endEncoding();
+        }
+        let feedback = self.feedback.clone();
+        let handler = block2::RcBlock::new(
+            move |shown: std::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                // SAFETY: Metal passes the drawable presented, alive for the call.
+                feedback.record(unsafe { shown.as_ref() }.presentedTime());
+            },
+        );
+        // SAFETY: A live block taking the drawable, as the handler's type
+        // declares; Metal copies it.
+        unsafe { drawable.addPresentedHandler(block2::RcBlock::as_ptr(&handler)) };
+        buffer.commit();
+        buffer.waitUntilScheduled();
+        drawable.present();
+    }
+}
+/// Host-clock timestamps (seconds) for one drawable frame, used by
+/// presentation telemetry logs.
+#[derive(Clone, Copy, Default)]
+pub struct DrawableTiming {
+    pub started: Option<f64>,
+    pub refresh_started: Option<f64>,
+    pub input_at: Option<f64>,
+}
+/// When the window server showed each drawable (`addPresentedHandler`), as
+/// the gaps between successive presented drawables and the count it skipped:
+/// what the screen did, not what the renderer handed over.
+#[derive(Default)]
+pub(crate) struct Feedback {
+    state: std::sync::Mutex<FeedbackState>,
+}
+#[derive(Default)]
+struct FeedbackState {
+    presented: u64,
+    skipped: u64,
+    /// The last presented time (host seconds), and the latest gaps (ms).
+    last: f64,
+    gaps: std::collections::VecDeque<f64>,
+    /// The latest frames' start (the host's) to their showing (ms).
+    latency: std::collections::VecDeque<f64>,
+    /// The latest frames' refresh timestamp to their showing (ms): `N+2` is
+    /// ~16.66 ms at 120 Hz, `N+3` (a queued frame behind) is ~25.00 ms.
+    t2s: std::collections::VecDeque<f64>,
+    /// Do not evaluate `recent_t2s_ms` until `presented` reaches this floor
+    /// (set after any rephase, handover, or natural refresh gap so stale
+    /// pre-drain samples never trigger a second drain into starvation).
+    t2s_after: u64,
+    /// The latest frames' newest input event to their showing (ms).
+    input_latency: std::collections::VecDeque<f64>,
+    /// A tick skipped on purpose (`Layer::take_rephase`): the gap it leaves
+    /// is not a frame shown late.
+    forgive: bool,
+    /// Shown frames that came over 1.5 refreshes after the one before: a
+    /// refresh missed (the refresh, the shortest of the 8 gaps before).
+    late: u64,
+}
+/// Record when the window server shows `drawable` in `feedback`, and, from
+/// `started` (host seconds), `refresh_started` (display-link refresh start),
+/// and `input_at` (newest input event applied to this frame), how long until
+/// scanout.
+fn watch_presented(
+    drawable: &ProtocolObject<dyn CAMetalDrawable>,
+    feedback: &std::sync::Arc<Feedback>,
+    started: Option<f64>,
+    refresh_started: Option<f64>,
+    input_at: Option<f64>,
+    log_each: bool,
+) {
+    let feedback = feedback.clone();
+    let handler = block2::RcBlock::new(
+        move |shown: std::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+            // SAFETY: Metal passes the drawable presented, alive for the call.
+            let presented = unsafe { shown.as_ref() }.presentedTime();
+            let (gap_ms, skipped) =
+                feedback.record_sample(presented, started, refresh_started, input_at);
+            if log_each {
+                let s2s = started
+                    .filter(|&s| presented > 0. && s > 0. && presented >= s)
+                    .map_or(0., |s| (presented - s) * 1e3);
+                let i2s = input_at
+                    .filter(|&i| presented > 0. && i > 0. && presented >= i)
+                    .map(|i| (presented - i) * 1e3);
+                let t2s = refresh_started
+                    .or(started)
+                    .filter(|&r| presented > 0. && r > 0. && presented >= r)
+                    .map_or(0., |r| (presented - r) * 1e3);
+                crate::present_log::log(|| match i2s {
+                    Some(i2s) => format!(
+                        "drawable_shown presented={presented:.6} gap_ms={gap_ms:.2} start_to_shown_ms={s2s:.2} input_to_shown_ms={i2s:.2} t2s_ms={t2s:.2} skipped={skipped}"
+                    ),
+                    None => format!(
+                        "drawable_shown presented={presented:.6} gap_ms={gap_ms:.2} start_to_shown_ms={s2s:.2} t2s_ms={t2s:.2} skipped={skipped}"
+                    ),
+                });
+            }
+        },
+    );
+    // SAFETY: A live block taking the drawable, as the handler's type
+    // declares; Metal copies it.
+    unsafe { drawable.addPresentedHandler(block2::RcBlock::as_ptr(&handler)) };
+}
+/// A point in a `Feedback`'s record (`Feedback::mark`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Mark {
+    presented: u64,
+    skipped: u64,
+    late: u64,
+}
+impl Feedback {
+    /// The next frame comes a tick later on purpose (a rephase).
+    fn forgive_next(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.forgive = true;
+        state.t2s.clear();
+        state.t2s_after = state.presented.saturating_add(4);
+    }
+    /// Clear `t2s` history across a `plain <-> drawable` handover.
+    fn reset_depth_window(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.t2s.clear();
+        state.t2s_after = state.presented.saturating_add(4);
+    }
+    /// Record one drawable's presented timestamp and latencies; returns `(gap_ms, skipped_flag)`.
+    fn record_sample(
+        &self,
+        presented: f64,
+        started: Option<f64>,
+        refresh_started: Option<f64>,
+        input_at: Option<f64>,
+    ) -> (f64, u8) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if presented <= 0. {
+            state.skipped += 1;
+            return (0., 1);
+        }
+        state.presented += 1;
+        let mut gap = 0.;
+        if state.last > 0. && presented > state.last {
+            gap = (presented - state.last) * 1e3;
+            let forgiven = std::mem::take(&mut state.forgive);
+            let recent = state.gaps.iter().rev().take(8);
+            let refresh = recent.clone().copied().fold(f64::INFINITY, f64::min);
+            if recent.count() >= 3 && gap > refresh * 1.5 {
+                if !forgiven {
+                    state.late += 1;
+                }
+                // Any refresh gap (rephase, idle pause, or missed tick) can
+                // already drain CAImageQueue; require fresh post-gap samples
+                // before evaluating queue depth again.
+                state.t2s.clear();
+                state.t2s_after = state.presented.saturating_add(3);
+            }
+            state.gaps.push_back(gap);
+            if state.gaps.len() > 600 {
+                state.gaps.pop_front();
+            }
+        }
+        state.last = presented;
+        if let Some(s) = started
+            && s > 0.
+            && presented >= s
+        {
+            state.latency.push_back((presented - s) * 1e3);
+            if state.latency.len() > 600 {
+                state.latency.pop_front();
+            }
+        }
+        if let Some(r) = refresh_started.or(started)
+            && r > 0.
+            && presented >= r
+        {
+            state.t2s.push_back((presented - r) * 1e3);
+            if state.t2s.len() > 600 {
+                state.t2s.pop_front();
+            }
+        }
+        if let Some(i) = input_at
+            && i > 0.
+            && presented >= i
+        {
+            state.input_latency.push_back((presented - i) * 1e3);
+            if state.input_latency.len() > 600 {
+                state.input_latency.pop_front();
+            }
+        }
+        (gap, 0)
+    }
+    /// Median and latest `t2s` (refresh start to panel scanout) over the last
+    /// `n` fresh post-handover/post-gap drawables.
+    #[cfg(test)]
+    pub(crate) fn recent_t2s_ms(&self, n: usize) -> Option<(u64, f64, f64)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if n == 0 || state.presented < state.t2s_after || state.t2s.len() < n {
+            return None;
+        }
+        let latest = *state.t2s.back()?;
+        let mut recent: Vec<f64> = state.t2s.iter().rev().take(n).copied().collect();
+        recent.sort_by(f64::total_cmp);
+        Some((state.presented, recent[recent.len() / 2], latest))
+    }
+    /// The latest frames' newest input event to their showing: median and p99 (ms).
+    pub(crate) fn input_latency(&self) -> Option<(f64, f64)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut latency: Vec<f64> = state.input_latency.iter().copied().collect();
+        latency.sort_by(f64::total_cmp);
+        let at = |q: f64| {
+            latency
+                .get(((latency.len() as f64 - 1.) * q) as usize)
+                .copied()
+        };
+        Some((at(0.5)?, at(0.99)?))
+    }
+    /// Detailed gap percentiles: `(p50, p95, p99, max)` in ms.
+    pub(crate) fn gap_percentiles(&self) -> (f64, f64, f64, f64) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gaps: Vec<f64> = state.gaps.iter().copied().collect();
+        gaps.sort_by(f64::total_cmp);
+        let at = |q: f64| {
+            gaps.get(((gaps.len() as f64 - 1.) * q) as usize)
+                .copied()
+                .unwrap_or(0.)
+        };
+        (
+            at(0.5),
+            at(0.95),
+            at(0.99),
+            gaps.last().copied().unwrap_or(0.),
+        )
+    }
+    /// The latest frames' start to their showing: median and 99th
+    /// percentile (ms), none before any.
+    pub(crate) fn latency(&self) -> Option<(f64, f64)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut latency: Vec<f64> = state.latency.iter().copied().collect();
+        latency.sort_by(f64::total_cmp);
+        let at = |q: f64| {
+            latency
+                .get(((latency.len() as f64 - 1.) * q) as usize)
+                .copied()
+        };
+        Some((at(0.5)?, at(0.99)?))
+    }
+    fn record(&self, presented: f64) {
+        let _ = self.record_sample(presented, None, None, None);
+    }
+    /// Where the record stands now.
+    pub(crate) fn mark(&self) -> Mark {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Mark {
+            presented: state.presented,
+            skipped: state.skipped,
+            late: state.late,
+        }
+    }
+    /// Frames shown since `from`.
+    pub(crate) fn shown_since(&self, from: Mark) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.presented - from.presented
+    }
+    /// Shown frames since `from` that came late (`FeedbackState::late`).
+    pub(crate) fn late_since(&self, from: Mark) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.late - from.late
+    }
+    /// Since `from`: frames handed over (shown or skipped), and those the
+    /// window server skipped. (Gaps between shown ones are not counted: the
+    /// probe's presented times come with its transaction's, which batch.)
+    pub(crate) fn lost_since(&self, from: Mark) -> (u64, u64) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let skipped = state.skipped - from.skipped;
+        (state.presented - from.presented + skipped, skipped)
+    }
+    /// Drawables presented and skipped so far, and the latest gaps' median,
+    /// 99th percentile and count over 1.5 of the median (a refresh missed).
+    pub(crate) fn summary(&self) -> (u64, u64, f64, f64, usize) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gaps: Vec<f64> = state.gaps.iter().copied().collect();
+        gaps.sort_by(f64::total_cmp);
+        let at = |q: f64| {
+            gaps.get(((gaps.len() as f64 - 1.) * q) as usize)
+                .copied()
+                .unwrap_or(0.)
+        };
+        let median = at(0.5);
+        let late = gaps.iter().filter(|gap| **gap > median * 1.5).count();
+        (state.presented, state.skipped, median, at(0.99), late)
+    }
+}
+/// A `CAMetalLayer` whose drawables are the surfaces full-rate frames draw
+/// into, presented by Metal, which hands each to the window server for the
+/// refresh after its work completes: the system schedules them, as GPUI's.
+/// Each drawable's surface keeps what it held, so a frame repaints what
+/// changed since that drawable was last presented (`Buffer::drawable`).
+struct Drawables {
+    layer: Retained<CAMetalLayer>,
+    /// The drawable the frame being drawn presents.
+    pending: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
+    /// Whether the layer shows (its frames, over the hidden tiles).
+    shown: bool,
+    /// When each drawable was shown (`Feedback`).
+    feedback: std::sync::Arc<Feedback>,
+    /// Whether frames wait for drawables a refresh behind (`phase_watch`),
+    /// and, once they do, the last wait, until the host skips a tick.
+    watch: crate::phase_watch::PhaseWatch,
+    rephase: Option<std::time::Duration>,
 }
 /// Hides the plain layer's tiles once the video layer above it shows a
 /// frame: until then they show the frame before; after, under a window's
@@ -653,7 +1211,7 @@ fn hide_tiles(plain: &CALayer, shown: Option<&CALayer>) {
     }
 }
 /// Run `change` as one Core Animation transaction, without animation.
-fn transaction(change: impl FnOnce()) {
+pub(crate) fn transaction(change: impl FnOnce()) {
     CATransaction::begin();
     CATransaction::setDisableActions(true);
     change();
@@ -760,11 +1318,648 @@ impl Layer {
             tiles: Vec::new(),
             opaque: Cell::new(false),
             sampler_alive,
+            caret: None,
+            loops: Vec::new(),
+            loops_due: None,
+            drawables: None,
+            probe: None,
+            planes: Vec::new(),
         }
+    }
+    /// The next drawable of GPU view plane `key`, `size` pixels, its box
+    /// `rect` (the host's points from the top left): the layer made on first
+    /// use, placed in the caller's transaction (moved: `PlaneFrame::moved`).
+    /// `None` if Metal gives none. While the present log reads it, when it
+    /// shows, from `started` (the frame's start, host seconds), is logged.
+    pub fn plane_frame(
+        &mut self,
+        key: (u64, u64),
+        device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+        size: (u32, u32),
+        rect: (f64, f64, f64, f64),
+        started: Option<f64>,
+        wake: Option<&crate::PlaneWaker>,
+    ) -> Option<PlaneFrame> {
+        let host = &self.host;
+        let at = match self.planes.iter().position(|plane| plane.key == key) {
+            Some(at) => at,
+            None => {
+                let layer = CAMetalLayer::new();
+                layer.setDevice(Some(device));
+                // sRGB: the painter shades in linear light, the window server
+                // reads it as the tiles' tagged sRGB.
+                layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
+                layer.setMaximumDrawableCount(PLANE_POOL);
+                layer.setPresentsWithTransaction(false);
+                // SAFETY: CoreGraphics' constant CFString, read only.
+                if let Some(space) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })) {
+                    layer.setColorspace(Some(&space));
+                }
+                fill(&layer, host, true);
+                layer.setAutoresizingMask(CAAutoresizingMask::empty());
+                layer.setHidden(true);
+                // Over the frames (tiles, drawables), under the caret.
+                layer.setZPosition(0.5);
+                host.addSublayer(&layer);
+                crate::present_log::log(|| format!("plane-start {key:?}"));
+                self.planes.push(Plane {
+                    key,
+                    drawables: crate::plane_drawables::Drawables::new(layer.clone(), wake.cloned()),
+                    layer,
+                    rect: None,
+                    feedback: Default::default(),
+                    frames: 0,
+                    logged: None,
+                });
+                self.planes.len() - 1
+            }
+        };
+        let plane = &mut self.planes[at];
+        let drawable_size = CGSize::new(size.0 as f64, size.1 as f64);
+        if plane.layer.drawableSize() != drawable_size {
+            plane.layer.setDrawableSize(drawable_size);
+        }
+        // Moved or shown: its geometry changes in the frame's transaction
+        // (`show_plane`), with the frame.
+        let moved = plane.rect != Some(rect);
+        // The one its thread waited for (`plane_defers`); else, its layer
+        // hidden or new, its pool has one free now.
+        let asked = std::time::Instant::now();
+        let drawable = match plane.drawables.take() {
+            Some(drawable) => drawable,
+            None => plane.layer.nextDrawable()?,
+        };
+        let waited = asked.elapsed();
+        if waited > std::time::Duration::from_millis(1) {
+            crate::present_log::log(|| {
+                format!("plane-wait {key:?} {:.2} ms", waited.as_secs_f64() * 1e3)
+            });
+        }
+        let logging = crate::present_log::enabled();
+        if logging {
+            watch_presented(&drawable, &plane.feedback, started, None, None, false);
+            plane.frames += 1;
+            if plane.frames.is_multiple_of(240) {
+                let (shown, skipped, median, p99, late) = plane.feedback.summary();
+                let now = std::time::Instant::now();
+                // Frames shown, and drawables its thread handed over, a
+                // second since the last line.
+                let handed = plane.drawables.handed();
+                let (rate, waited) = plane.logged.map_or((0., 0.), |(at, before, had)| {
+                    let seconds = now.duration_since(at).as_secs_f64();
+                    (
+                        shown.saturating_sub(before) as f64 / seconds,
+                        handed.saturating_sub(had) as f64 / seconds,
+                    )
+                });
+                plane.logged = Some((now, shown, handed));
+                let (latency, latency_p99) = plane.feedback.latency().unwrap_or_default();
+                crate::present_log::log(|| {
+                    format!(
+                        "plane {key:?} shown={shown} shown_fps={rate:.1} handed_per_s={waited:.1} skipped={skipped} gap_p50={median:.2}ms gap_p99={p99:.2}ms late={late} start_to_shown_p50={latency:.2}ms p99={latency_p99:.2}ms"
+                    )
+                });
+            }
+        }
+        Some(PlaneFrame {
+            key,
+            drawable,
+            rect,
+            moved,
+        })
+    }
+    /// Present `frame` after the work on `queue` (its painter's) by Metal,
+    /// on its own: a frame of the view alone, its box where it was.
+    pub fn present_plane_now(
+        &self,
+        frame: PlaneFrame,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+    ) {
+        let Some(plane) = self.planes.iter().find(|plane| plane.key == frame.key) else {
+            return;
+        };
+        let Some(buffer) = queue.commandBuffer() else {
+            return;
+        };
+        if plane.layer.presentsWithTransaction() {
+            plane.layer.setPresentsWithTransaction(false);
+        }
+        buffer.presentDrawable(ProtocolObject::<dyn MTLDrawable>::from_ref(
+            &*frame.drawable,
+        ));
+        buffer.commit();
+    }
+    /// Whether plane `key`'s next frame waits for a drawable: its thread
+    /// then waits for one (`Drawables::want`), the plane showing its last
+    /// frame meanwhile, and the host is woken to draw it when it comes, so
+    /// the main thread never waits for one.
+    pub fn plane_defers(&mut self, key: (u64, u64)) -> bool {
+        let Some(plane) = self.planes.iter_mut().find(|plane| plane.key == key) else {
+            return false;
+        };
+        // Waited for on its thread; with none (it could not be made), taken
+        // as the frame is drawn (`plane_frame`).
+        !plane.drawables.ready() && plane.drawables.want()
+    }
+    /// Whether a shown plane has a drawable for the frame it owes.
+    pub fn planes_room(&self) -> bool {
+        self.planes
+            .iter()
+            .any(|plane| plane.rect.is_some() && plane.drawables.ready())
+    }
+    /// Before the frame's transaction: the work on `queue` (the painters' of
+    /// planes moving with it, and the frame's own) committed and scheduled,
+    /// so presents in the transaction wait for nothing there (the window's
+    /// commit keeps its time).
+    pub fn schedule_plane(queue: &ProtocolObject<dyn MTLCommandQueue>) {
+        if let Some(buffer) = queue.commandBuffer() {
+            buffer.commit();
+            buffer.waitUntilScheduled();
+        }
+    }
+    /// In the frame's transaction: `frame`'s box placed and shown, and its
+    /// drawable presented with it (`schedule_plane` first).
+    pub fn show_plane(&mut self, frame: PlaneFrame) {
+        let host = &self.host;
+        let Some(plane) = self.planes.iter_mut().find(|plane| plane.key == frame.key) else {
+            return;
+        };
+        if plane.rect != Some(frame.rect) {
+            let (x, y, width, height) = frame.rect;
+            let y = if host.isGeometryFlipped() || host.contentsAreFlipped() {
+                y
+            } else {
+                host.bounds().size.height - y - height
+            };
+            plane.layer.setFrame(objc2_core_foundation::CGRect::new(
+                objc2_core_foundation::CGPoint::new(x, y),
+                CGSize::new(width, height),
+            ));
+            plane.rect = Some(frame.rect);
+        }
+        if plane.layer.isHidden() {
+            plane.layer.setHidden(false);
+        }
+        if !plane.layer.presentsWithTransaction() {
+            plane.layer.setPresentsWithTransaction(true);
+        }
+        frame.drawable.present();
+    }
+    /// Hide plane `key` (its view draws into the window again), in the
+    /// caller's transaction.
+    pub fn hide_plane(&mut self, key: (u64, u64)) {
+        if let Some(plane) = self.planes.iter_mut().find(|plane| plane.key == key)
+            && plane.rect.take().is_some()
+        {
+            plane.drawables.cancel();
+            plane.layer.setHidden(true);
+            // Its last frame goes too: shown again, it shows nothing (the
+            // window's newer frame under it) until its next drawable does,
+            // never that old frame.
+            // SAFETY: `contents` is an id property; nil clears it.
+            unsafe { plane.layer.setContents(None) };
+            crate::present_log::log(|| format!("plane-hide {key:?}"));
+        }
+    }
+    /// Drop the planes `keep` says go, in the caller's transaction.
+    pub fn retain_planes(&mut self, mut keep: impl FnMut((u64, u64)) -> bool) {
+        self.planes.retain(|plane| {
+            let kept = keep(plane.key);
+            if !kept {
+                plane.layer.removeFromSuperlayer();
+            }
+            kept
+        });
+    }
+    /// Start the tile probe (`Layer::probe`), if not yet.
+    pub fn start_probe(
+        &mut self,
+        device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+        queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    ) {
+        if self.probe.is_none() {
+            self.probe = Some(Probe::new(&self.host, device, queue));
+        }
+    }
+    /// Stop the tile probe and drop its layer.
+    pub fn stop_probe(&mut self) {
+        if let Some(probe) = self.probe.take() {
+            transaction(|| probe.layer.removeFromSuperlayer());
+            crate::present_log::log(|| "tile-probe-stop".into());
+        }
+    }
+    /// What the tile probe saw, if it runs.
+    pub fn probe_feedback(&self) -> Option<std::sync::Arc<Feedback>> {
+        self.probe.as_ref().map(|probe| probe.feedback.clone())
+    }
+    /// Pre-create and attach the hidden `CAMetalLayer` sublayer before the first
+    /// scroll starts so `addSublayer` does not run on frame 1 of a gesture.
+    /// No drawables (IOSurfaces) are allocated until `next_drawable()` is called,
+    /// and `release_drawables()` still removes the layer on idle `trim()`.
+    pub fn prepare_drawables(&mut self, device: &ProtocolObject<dyn objc2_metal::MTLDevice>) {
+        if self.drawables.is_some() {
+            return;
+        }
+        let opaque = self.opaque.get();
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(device));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setFramebufferOnly(false);
+        layer.setPresentsWithTransaction(true);
+        layer.setMaximumDrawableCount(3);
+        // SAFETY: CoreGraphics' constant CFString, read only.
+        if let Some(space) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })) {
+            layer.setColorspace(Some(&space));
+        }
+        fill(&layer, &self.host, opaque);
+        layer.setHidden(true);
+        transaction(|| self.host.addSublayer(&layer));
+        crate::present_log::log(|| "drawables-start".into());
+        self.drawables = Some(Drawables {
+            layer,
+            pending: None,
+            shown: false,
+            feedback: Default::default(),
+            watch: Default::default(),
+            rephase: None,
+        });
+    }
+    /// The next drawable for a full-rate frame of `width` by `height`
+    /// pixels: its texture and the surface under it (the layer made, above
+    /// the plain one, on first use). `None` if Metal gives none.
+    pub fn next_drawable(
+        &mut self,
+        device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+        width: u32,
+        height: u32,
+        feedback: bool,
+        timing: DrawableTiming,
+    ) -> Option<(crate::metal_frame::Texture, CFRetained<IOSurfaceRef>)> {
+        let DrawableTiming {
+            started,
+            refresh_started,
+            input_at,
+        } = timing;
+        let opaque = self.opaque.get();
+        let size = CGSize::new(width as f64, height as f64);
+        self.prepare_drawables(device);
+        let drawables = self.drawables.as_mut()?;
+        if drawables.layer.drawableSize() != size {
+            drawables.layer.setDrawableSize(size);
+        }
+        if drawables.layer.isOpaque() != opaque {
+            transaction(|| drawables.layer.setOpaque(opaque));
+        }
+        // First drawable showing over hidden plain tiles must synchronize with
+        // the `CATransaction` that unhides the layer (`present_drawable`);
+        // steady-state frames already showing drawables present asynchronously.
+        let transactional = !drawables.shown;
+        let was_transactional = drawables.layer.presentsWithTransaction();
+        if was_transactional != transactional {
+            transaction(|| drawables.layer.setPresentsWithTransaction(transactional));
+        }
+        let asked = std::time::Instant::now();
+        let drawable = {
+            let _wait = zgx::profile::span(zgx::profile::Phase::Wait);
+            drawables.layer.nextDrawable()?
+        };
+        let waited = asked.elapsed();
+        // Only rephase when `nextDrawable()` actually stalls on a full drawable
+        // pool (`PhaseWatch`). Speculatively skipping ticks based on `t2s` when
+        // `nextDrawable()` did not block injects visible 16.67 ms dropped frames
+        // whenever WindowServer holds an N+3 compositor floor or a single frame
+        // momentarily crosses WindowServer's tight N+2 latch deadline.
+        if drawables.watch.observe(waited) {
+            drawables.rephase = Some(waited);
+        }
+        // Attach the presented handler only when hardware presentation telemetry
+        // is requested (present log or drawables-vs-tiles trial). Skip
+        // transactional `plain -> drawable` handover frames AND the single frame
+        // switching `presentsWithTransaction` back to false: macOS completes
+        // those transitional drawables immediately with `presentedTime() == 0.0`,
+        // which would falsely count as a skipped frame.
+        let log_each = crate::present_log::enabled();
+        if !transactional && !was_transactional && (feedback || log_each) {
+            watch_presented(
+                &drawable,
+                &drawables.feedback,
+                started,
+                refresh_started,
+                input_at,
+                log_each,
+            );
+        }
+        let texture = drawable.texture();
+        let surface = texture.iosurface()?;
+        drawables.pending = Some(drawable);
+        Some((texture, surface.into()))
+    }
+    /// Whether drawables show (full-rate frames present through them).
+    pub fn drawables_shown(&self) -> bool {
+        self.drawables
+            .as_ref()
+            .is_some_and(|drawables| drawables.shown)
+    }
+    /// Whether a drawable acquired for the current frame has not yet been
+    /// presented (left for `present_drawable`, not taken by `take_drawable`).
+    pub fn has_pending_drawable(&self) -> bool {
+        self.drawables
+            .as_ref()
+            .is_some_and(|drawables| drawables.pending.is_some())
+    }
+    /// Frames wait for drawables a refresh behind (`phase_watch`): the last
+    /// wait, once, for the host to skip a tick.
+    pub fn take_rephase(&mut self) -> Option<std::time::Duration> {
+        let drawables = self.drawables.as_mut()?;
+        let waited = drawables.rephase.take()?;
+        drawables.feedback.forgive_next();
+        Some(waited)
+    }
+    /// The pending drawable, for the frame's own command buffer to present
+    /// (`metal_frame::Frame::commit_presenting`).
+    pub fn take_drawable(&mut self) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> {
+        let drawables = self.drawables.as_mut()?;
+        // By Metal: not with a transaction (one a plane's move left set).
+        if drawables.layer.presentsWithTransaction() {
+            drawables.layer.setPresentsWithTransaction(false);
+        }
+        drawables.pending.take()
+    }
+    /// Present the frame drawn into the pending drawable, if its command
+    /// buffer did not (a frame wgpu encoded, a `plain -> drawable` transition,
+    /// or one a GPU view's plane moves with), after the work already on
+    /// `queue`; the drawable layer shows over the hidden tiles. `transactional`:
+    /// in the caller's transaction, once that work is finished or scheduled
+    /// (a plane moving with it, or unhiding the drawable layer for the first
+    /// time over hidden plain tiles), not by Metal on its own.
+    pub fn present_drawable(
+        &mut self,
+        queue: Option<&ProtocolObject<dyn MTLCommandQueue>>,
+        transactional: bool,
+    ) {
+        let Some(drawables) = &mut self.drawables else {
+            return;
+        };
+        let showing = !drawables.shown;
+        let transactional = transactional || showing;
+        if drawables.layer.presentsWithTransaction() != transactional {
+            drawables.layer.setPresentsWithTransaction(transactional);
+        }
+        let pending = drawables.pending.take();
+        if showing {
+            drawables.shown = true;
+            drawables.feedback.reset_depth_window();
+            let layer = drawables.layer.clone();
+            let host = self.host.bounds();
+            let scale = self.host.contentsScale();
+            transaction(|| {
+                self.place_loops();
+                if layer.frame() != host {
+                    layer.setFrame(host);
+                }
+                if layer.contentsScale() != scale {
+                    layer.setContentsScale(scale);
+                }
+                if let Some(drawable) = pending {
+                    drawable.present();
+                }
+                layer.setHidden(false);
+                hide_tiles(&self.plain, None);
+            });
+            self.plain_shows.set(false);
+        } else {
+            if let Some(drawable) = pending {
+                if transactional {
+                    // Its work finished or scheduled before the transaction
+                    // (`finish_direct` / `schedule_plane`): shown with it.
+                    drawable.present();
+                } else if let Some(buffer) = queue.and_then(|queue| queue.commandBuffer()) {
+                    buffer.presentDrawable(ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable));
+                    buffer.commit();
+                }
+            }
+            self.flush_loops();
+        }
+    }
+    /// What the window server did with the drawables (`Feedback`), if any.
+    pub fn drawable_feedback(&self) -> Option<std::sync::Arc<Feedback>> {
+        self.drawables
+            .as_ref()
+            .map(|drawables| drawables.feedback.clone())
+    }
+    /// Hide the drawable layer (the plain layer shows frames again), in the
+    /// caller's transaction.
+    fn hide_drawables(&mut self) {
+        if let Some(drawables) = &mut self.drawables
+            && drawables.shown
+        {
+            drawables.shown = false;
+            drawables.feedback.reset_depth_window();
+            drawables.layer.setHidden(true);
+            // Do NOT clear `drawables.layer.setContents(None)` here: unlike
+            // always-transactional planes, a `CAMetalLayer` that presents
+            // asynchronously keeps its internal `CAImageQueue` in `contents`.
+            // Clearing `contents` detaches that queue and breaks subsequent
+            // `presentDrawable:` calls. Instead, `plain -> drawable` prevents
+            // flashing an old frame by presenting the new drawable in the same
+            // `CATransaction` that unhides the layer (`present_drawable`).
+        }
+    }
+    /// Drop the drawable layer and its pool (at rest, showing a tile).
+    pub fn release_drawables(&mut self) {
+        if let Some(drawables) = self.drawables.take() {
+            transaction(|| drawables.layer.removeFromSuperlayer());
+            crate::present_log::log(|| "drawables-drop".into());
+        }
+    }
+    /// Show `caret` over the frames, or none; in the caller's transaction
+    /// (the frame's, so the editor's caret and this one never both show,
+    /// nor neither), or one of its own.
+    /// The loops' layers (loops.rs) as the next frame has them, in its
+    /// transaction: a layer and the frame's content move together. The whole
+    /// state: set again before it applies, the later one stands.
+    pub(crate) fn set_loops(&mut self, alive: Vec<u64>, shown: Vec<LoopShown>) {
+        self.loops_due = Some((alive, shown));
+    }
+    /// A loop's layer as it stands: its place from the host's top left, and
+    /// with `on_screen`, where Core Animation shows it now.
+    pub(crate) fn loop_state(&self, key: u64, on_screen: bool) -> Option<LoopState> {
+        let (_, layer, _) = self.loops.iter().find(|(at, ..)| *at == key)?;
+        let flipped = self.host.isGeometryFlipped() || self.host.contentsAreFlipped();
+        let height = self.host.bounds().size.height;
+        let place = |frame: objc2_core_foundation::CGRect| {
+            let y = if flipped {
+                frame.origin.y
+            } else {
+                height - frame.origin.y - frame.size.height
+            };
+            (frame.origin.x, y)
+        };
+        // SAFETY: CALayer's method, returning a CALayer on the main thread: a
+        // copy, or nil before the layer's first commit.
+        let shown: Option<Retained<CALayer>> = on_screen
+            .then(|| unsafe { msg_send![&**layer, presentationLayer] })
+            .flatten();
+        Some(LoopState {
+            at: place(layer.frame()),
+            hidden: layer.isHidden(),
+            opacity: layer.opacity(),
+            on_screen: shown.map(|layer| place(layer.frame())),
+        })
+    }
+    /// Whether what `set_loops` left waits for its frame.
+    pub(crate) fn loops_queued(&self) -> bool {
+        self.loops_due.is_some()
+    }
+    /// Hides every loop's layer now, and drops what was waiting to place one.
+    pub(crate) fn hide_loops(&mut self) {
+        self.loops_due = None;
+        if self.loops.is_empty() {
+            return;
+        }
+        transaction(|| {
+            for (_, layer, _) in &self.loops {
+                layer.setHidden(true);
+            }
+        });
+    }
+    /// Whether a layer plays a loop now, or is about to.
+    pub(crate) fn has_loops(&self) -> bool {
+        !self.loops.is_empty() || self.loops_due.is_some()
+    }
+    /// What `set_loops` left for this frame; in the caller's transaction.
+    fn place_loops(&mut self) {
+        let Some((alive, shown)) = self.loops_due.take() else {
+            return;
+        };
+        self.loops.retain(|(key, layer, _)| {
+            let keep = alive.contains(key);
+            if !keep {
+                layer.removeFromSuperlayer();
+            }
+            keep
+        });
+        let host = &self.host;
+        for loop_ in &shown {
+            let at = self.loops.iter().position(|(key, ..)| *key == loop_.key);
+            let at = at.unwrap_or_else(|| {
+                let layer = CALayer::new();
+                fill(&layer, host, false);
+                layer.setAutoresizingMask(CAAutoresizingMask::empty());
+                // Over the frames, under the caret.
+                layer.setZPosition(0.5);
+                host.addSublayer(&layer);
+                self.loops.push((loop_.key, layer, 0));
+                self.loops.len() - 1
+            });
+            let (_, layer, sheet) = &mut self.loops[at];
+            let (x, y, width, height) = loop_.rect;
+            let y = if host.isGeometryFlipped() || host.contentsAreFlipped() {
+                y
+            } else {
+                host.bounds().size.height - y - height
+            };
+            let frame = objc2_core_foundation::CGRect::new(
+                objc2_core_foundation::CGPoint::new(x, y),
+                CGSize::new(width, height),
+            );
+            // (Asked each frame: a place it already has commits nothing.)
+            if layer.frame() != frame {
+                layer.setFrame(frame);
+            }
+            if layer.opacity() != loop_.opacity {
+                layer.setOpacity(loop_.opacity);
+            }
+            if layer.isHidden() != loop_.hidden {
+                layer.setHidden(loop_.hidden);
+            }
+            // A new place changes no frame of the loop.
+            let id = loop_.surface.id();
+            if *sheet == id {
+                continue;
+            }
+            *sheet = id;
+            let surface = &*loop_.surface as *const IOSurfaceRef as *const AnyObject;
+            // SAFETY: `surface` points to the sheet's live IOSurface, an
+            // object (bridged to `IOSurface`) and a layer's valid contents,
+            // which the layer retains.
+            unsafe { layer.setContents(Some(&*surface)) };
+            if let Some(animation) = loop_animation(loop_) {
+                let key = objc2_foundation::NSString::from_str("loop");
+                // SAFETY: CALayer's method; it copies the animation.
+                let _: () =
+                    unsafe { msg_send![&**layer, addAnimation: &*animation, forKey: &*key] };
+            }
+        }
+    }
+    /// `set_loops`' changes, where no tile showed to carry them.
+    pub(crate) fn flush_loops(&mut self) {
+        if self.loops_due.is_some() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            self.place_loops();
+            CATransaction::commit();
+        }
+    }
+    pub fn set_caret(&mut self, caret: Option<Caret>) {
+        if self.caret.as_ref().map(|(_, shown)| *shown) == Some(caret)
+            || (self.caret.is_none() && caret.is_none())
+        {
+            return;
+        }
+        transaction(|| {
+            let host = &self.host;
+            let (layer, shown) = self.caret.get_or_insert_with(|| {
+                let layer = CALayer::new();
+                fill(&layer, host, true);
+                // Its own box, not the host's.
+                layer.setAutoresizingMask(CAAutoresizingMask::empty());
+                layer.setHidden(true);
+                // Above the frames, whichever layer shows them.
+                layer.setZPosition(1.);
+                host.addSublayer(&layer);
+                (layer, None)
+            });
+            let Some(caret) = caret else {
+                layer.setHidden(true);
+                *shown = None;
+                return;
+            };
+            let (x, y, width, height) = caret.rect;
+            // A host whose geometry is not flipped counts from the bottom.
+            let y = if host.isGeometryFlipped() || host.contentsAreFlipped() {
+                y
+            } else {
+                host.bounds().size.height - y - height
+            };
+            let frame = objc2_core_foundation::CGRect::new(
+                objc2_core_foundation::CGPoint::new(x, y),
+                objc2_core_foundation::CGSize::new(width, height),
+            );
+            if layer.frame() != frame {
+                layer.setFrame(frame);
+            }
+            crate::present_log::log(|| format!("caret frame {frame:?}"));
+            if shown.is_none_or(|was| was.color != caret.color) {
+                let [r, g, b, a] = caret.color;
+                let color = objc2_core_graphics::CGColor::new_srgb(r, g, b, a);
+                layer.setBackgroundColor(Some(&color));
+            }
+            // A blink's phase, by its opacity (window 28, 2026-10-27: two such
+            // changes a second cost the window server what GPUI's blinking
+            // frames do, and a Core Animation blink a quarter point more).
+            let opacity = if caret.shown { 1. } else { 0. };
+            if layer.opacity() != opacity {
+                layer.setOpacity(opacity);
+            }
+            layer.setHidden(false);
+            *shown = Some(caret);
+        });
     }
     /// Shows `buffer`'s tile on the plain layer, made (its contents set) the
     /// first time the surface shows; in the caller's transaction.
     fn show_tile(&mut self, buffer: &Buffer) {
+        self.place_loops();
         // The plain layer exactly the host's box too: autoresizing rounds it
         // as it does a tile (a host that starts empty and grows to 1168.5 by
         // 400.25 points leaves it 1169 by 401), and every tile would show
@@ -802,6 +1997,10 @@ impl Layer {
             }
         }
         hide_tiles(&self.plain, Some(tile));
+        self.hide_drawables();
+        if let Some(probe) = &self.probe {
+            probe.present();
+        }
     }
     /// Drops the tiles of surfaces other than `surfaces` (the renderer's, as
     /// it keeps fewer or makes new ones): a tile holds its surface.
@@ -942,6 +2141,68 @@ impl Drop for Layer {
                 video.layer.removeFromSuperlayer();
             }
             self.plain.removeFromSuperlayer();
+            if let Some(drawables) = &self.drawables {
+                drawables.layer.removeFromSuperlayer();
+            }
+            if let Some(probe) = &self.probe {
+                probe.layer.removeFromSuperlayer();
+            }
+            for plane in &self.planes {
+                plane.layer.removeFromSuperlayer();
+            }
         });
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::Feedback;
+
+    #[test]
+    fn feedback_forgive_and_gap_reset_t2s_window_to_prevent_double_drain() {
+        let fb = Feedback::default();
+        // Record 5 steady frames at N+3 (t2s = 25 ms, gap = 8.33 ms).
+        for i in 0..5 {
+            let t0 = 100.0 + i as f64 * 0.008_333;
+            let presented = t0 + 0.025;
+            let (gap, skipped) =
+                fb.record_sample(presented, Some(t0 + 0.0005), Some(t0), Some(t0 - 0.004));
+            assert_eq!(skipped, 0);
+            if i > 0 {
+                assert!((gap - 8.333).abs() < 0.05);
+            }
+        }
+        let (presented, med, latest) = fb.recent_t2s_ms(3).expect("depth window ready");
+        assert_eq!(presented, 5);
+        assert!((med - 25.0).abs() < 0.1);
+        assert!((latest - 25.0).abs() < 0.1);
+        let (p50, p95, p99, max) = fb.gap_percentiles();
+        assert!((p50 - 8.333).abs() < 0.05);
+        assert!((p95 - 8.333).abs() < 0.05);
+        assert!((p99 - 8.333).abs() < 0.05);
+        assert!((max - 8.333).abs() < 0.05);
+        let (in50, _) = fb.input_latency().expect("input latency");
+        assert!((in50 - 29.0).abs() < 0.1);
+
+        // Rephasing clears stale t2s samples and requires 4 fresh frames.
+        fb.forgive_next();
+        assert!(fb.recent_t2s_ms(3).is_none());
+        for i in 0..3 {
+            let t0 = 100.05 + i as f64 * 0.008_333;
+            fb.record_sample(t0 + 0.016_666, Some(t0 + 0.0005), Some(t0), None);
+        }
+        assert!(
+            fb.recent_t2s_ms(3).is_none(),
+            "waits 4 frames after forgive_next"
+        );
+        let t0 = 100.05 + 3.0 * 0.008_333;
+        fb.record_sample(t0 + 0.016_666, Some(t0 + 0.0005), Some(t0), None);
+        let (_, med, latest) = fb.recent_t2s_ms(3).expect("4 fresh post-rephase frames");
+        assert!((med - 16.666).abs() < 0.1);
+        assert!((latest - 16.666).abs() < 0.1);
+
+        // Handover reset clears stale samples too.
+        fb.reset_depth_window();
+        assert!(fb.recent_t2s_ms(3).is_none());
     }
 }

@@ -150,7 +150,7 @@ impl Router {
             return PointerRoute::Ui;
         };
         match scene.try_borrow() {
-            Ok(scene) => self.natives.route(&scene, &self.input, x, y),
+            Ok(scene) => split.route(&scene, &self.input, x, y),
             // Mid-frame: the front-most page whose visible box holds the point.
             Err(_) => split
                 .natives()
@@ -536,6 +536,22 @@ pub(crate) struct Surfaces {
     focus: Option<NodeId>,
 }
 
+thread_local! {
+    /// Each window's router, by its handle: a page hands zgx the keys it
+    /// left alone (`webview2::Page::left_alone`).
+    static ROUTERS: RefCell<Vec<(isize, std::rc::Weak<Router>)>> = const { RefCell::new(Vec::new()) };
+}
+/// The router of window `hwnd`, if it has native views.
+pub(crate) fn router_of(hwnd: HWND) -> Option<Rc<Router>> {
+    ROUTERS.with(|routers| {
+        routers
+            .borrow()
+            .iter()
+            .find(|(window, _)| *window == hwnd.0 as isize)
+            .and_then(|(_, router)| router.upgrade())
+    })
+}
+
 impl Surfaces {
     pub fn new(
         window: &winit::window::Window,
@@ -555,8 +571,14 @@ impl Surfaces {
                 .map_err(|e| e.to_string())?;
             visual
         };
+        let router = Rc::new(router);
+        ROUTERS.with(|routers| {
+            let mut routers = routers.borrow_mut();
+            routers.retain(|(_, router)| router.strong_count() > 0);
+            routers.push((hwnd.0 as isize, Rc::downgrade(&router)));
+        });
         let pointer = Rc::new(Pointer {
-            router: Rc::new(router),
+            router,
             pressed: Cell::new(None),
             ui_press: Cell::new(false),
             hovered: Cell::new(None),
@@ -661,7 +683,15 @@ impl Surfaces {
         // Pages zoom with the window, as a browser's do (placements come in
         // the zoomed window's points already).
         let zoom = self.pointer.router.zoom.get();
-        let views = natives.views();
+        // The split's mounts alone: one node a page, the one that shows
+        // (`NativeViews::shown_nodes`); a page's other nodes get no clip to
+        // take its view into. One that paints nothing now, or never has,
+        // keeps its page, hidden.
+        let views: Vec<_> = natives
+            .views()
+            .into_iter()
+            .filter(|(node, _)| split.mounts().contains(node))
+            .collect();
         // Unmounted: their cuts go (pages stay with their controllers).
         self.clips.retain(|(node, clip)| {
             let kept = views.iter().any(|(other, _)| other == node);
@@ -700,6 +730,14 @@ impl Surfaces {
                 }
                 _ => (None, None),
             };
+            // Shown by another window while it paints nothing here: left
+            // there, as that window has it.
+            let (page, web) = match page {
+                Some(page) if !split.is_native(*node) && page.shown_beside(&clip.inner) => {
+                    (None, None)
+                }
+                page => (page, web),
+            };
             let same = match (&clip.page, &page) {
                 (Some(a), Some(b)) => Rc::ptr_eq(a, b),
                 (None, None) => true,
@@ -730,7 +768,8 @@ impl Surfaces {
                 clip,
                 split.native(*node).cloned(),
                 scale,
-                zoom,
+                // Its page at the window's zoom and the zoomed nodes' around it.
+                zoom * split.native_zoom(*node),
             );
         }
         // Shown pages in paint order, between the base and the overlay.

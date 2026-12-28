@@ -44,6 +44,17 @@ use super::{logical_to_physical_rounded, DeviceId, WaylandError, WindowId};
 
 type WaylandDispatcher = calloop::Dispatcher<'static, WaylandSource<WinitState>, WinitState>;
 
+thread_local! {
+    /// Whether a queue of the application's own on this connection holds events
+    /// (`platform::wayland::wake_for_own_queue`).
+    static OWN_QUEUE_HEARD: Cell<Option<fn() -> bool>> = const { Cell::new(None) };
+}
+
+/// See `platform::wayland::wake_for_own_queue`.
+pub(crate) fn wake_for_own_queue(heard: fn() -> bool) {
+    OWN_QUEUE_HEARD.set(Some(heard));
+}
+
 /// The Wayland event loop.
 pub struct EventLoop<T: 'static> {
     /// Has `run` or `run_on_demand` been called or a call to `pump_events` that starts the loop
@@ -109,7 +120,8 @@ impl<T: 'static> EventLoop<T> {
                 let result = queue.dispatch_pending(winit_state);
                 if result.is_ok()
                     && (!winit_state.events_sink.is_empty()
-                        || !winit_state.window_compositor_updates.is_empty())
+                        || !winit_state.window_compositor_updates.is_empty()
+                        || OWN_QUEUE_HEARD.get().is_some_and(|heard| heard()))
                 {
                     winit_state.dispatched_events = true;
                 }
@@ -452,18 +464,18 @@ impl<T: 'static> EventLoop<T> {
         self.with_state(|state| {
             buffer_sink.append(&mut state.window_events_sink.lock().unwrap());
         });
-        for event in buffer_sink.drain() {
+        for (event, time) in buffer_sink.drain() {
             let event = event.map_nonuser_event().unwrap();
-            callback(event, &self.window_target);
+            sink::handling(time, || callback(event, &self.window_target));
         }
 
-        // Handle non-synthetic events.
+        // Handle non-synthetic events (zgx patch: each with its time, `sink::handling`).
         self.with_state(|state| {
             buffer_sink.append(&mut state.events_sink);
         });
-        for event in buffer_sink.drain() {
+        for (event, time) in buffer_sink.drain() {
             let event = event.map_nonuser_event().unwrap();
-            callback(event, &self.window_target);
+            sink::handling(time, || callback(event, &self.window_target));
         }
 
         // Collect the window ids

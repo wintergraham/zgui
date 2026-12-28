@@ -744,7 +744,13 @@ fn end_anchored_lists_stay_at_the_end_through_measurement_and_growth() {
 }
 
 /// An end-anchored list of 60 rows, the last `last` tall: its offset, heights and that height.
-fn end_anchored(ui: &mut Ui) -> (zgx::reactive::Signal<f32>, VariableHeights, zgx::reactive::Signal<f32>) {
+fn end_anchored(
+    ui: &mut Ui,
+) -> (
+    zgx::reactive::Signal<f32>,
+    VariableHeights,
+    zgx::reactive::Signal<f32>,
+) {
     let heights = VariableHeights::new(&ui.runtime, 60, 20.).anchor_end();
     let offset = ui.signal(1e9_f32);
     let last = ui.signal(600_f32);
@@ -757,7 +763,9 @@ fn end_anchored(ui: &mut Ui) -> (zgx::reactive::Signal<f32>, VariableHeights, zg
             |index| index,
             move |_, index, _| {
                 let tall = tall.clone();
-                div().reactive_style(move || Styles::new().h(if index == 59 { tall.get() } else { 20. }))
+                div().reactive_style(move || {
+                    Styles::new().h(if index == 59 { tall.get() } else { 20. })
+                })
             },
         )
         .size(200., 200.),
@@ -799,7 +807,12 @@ fn a_wheel_down_at_the_end_follows_again_with_nowhere_to_go() {
     last.set(20.);
     settled(&mut ui);
     assert_eq!(offset.get(), heights.content_height() - 200.);
-    ui.dispatch(InputEvent::Scroll { x: 100., y: 100., delta_x: 0., delta_y: 40. });
+    ui.dispatch(InputEvent::Scroll {
+        x: 100.,
+        y: 100.,
+        delta_x: 0.,
+        delta_y: 40.,
+    });
     settled(&mut ui);
     last.set(800.);
     settled(&mut ui);
@@ -814,10 +827,16 @@ fn built_rows_stay_a_while_past_the_view() {
     let heights = VariableHeights::new(&ui.runtime, 200, 20.).anchor_end();
     let offset = ui.signal(1e9_f32);
     ui.mount(
-        measured_virtual_list(offset.clone(), heights.clone(), 1, |index| index, move |_, _, _| {
-            count.set(count.get() + 1);
-            div().h(20.)
-        })
+        measured_virtual_list(
+            offset.clone(),
+            heights.clone(),
+            1,
+            |index| index,
+            move |_, _, _| {
+                count.set(count.get() + 1);
+                div().h(20.)
+            },
+        )
         .size(200., 200.),
     );
     settled(&mut ui);
@@ -895,10 +914,16 @@ fn a_scroll_builds_only_the_rows_it_brings_in() {
     let heights = VariableHeights::new(&ui.runtime, 200, 100.).anchor_end();
     let offset = ui.signal(1e9_f32);
     ui.mount(
-        measured_virtual_list(offset.clone(), heights.clone(), 0, |index| index, move |_, index, _| {
-            count.set(count.get() + 1);
-            div().h(if index % 2 == 0 { 60. } else { 140. })
-        })
+        measured_virtual_list(
+            offset.clone(),
+            heights.clone(),
+            0,
+            |index| index,
+            move |_, index, _| {
+                count.set(count.get() + 1);
+                div().h(if index % 2 == 0 { 60. } else { 140. })
+            },
+        )
         .size(200., 300.),
     );
     settled(&mut ui);
@@ -1066,10 +1091,16 @@ fn a_hidden_measured_list_keeps_its_rows_for_when_it_shows_again() {
                 }
             })
             .child(
-                measured_virtual_list(ui.signal(0.), heights.clone(), 1, |i| i, move |_, _, _| {
-                    counted.set(counted.get() + 1);
-                    div().h(30.)
-                })
+                measured_virtual_list(
+                    ui.signal(0.),
+                    heights.clone(),
+                    1,
+                    |i| i,
+                    move |_, _, _| {
+                        counted.set(counted.get() + 1);
+                        div().h(30.)
+                    },
+                )
                 .size(240., 300.),
             ),
     );

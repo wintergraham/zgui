@@ -4,7 +4,6 @@
 mod common;
 
 use common::Harness;
-use std::rc::Rc;
 use zgx::{
     input::{InputEvent, Key, Modifiers, PointerButton},
     scene::{NodeKind, Rect},
@@ -17,7 +16,7 @@ const APP: &str = concat!(
 );
 
 fn map(fields: &[(&str, Value)]) -> Value {
-    let mut fields: Vec<(Rc<str>, Value)> = fields
+    let mut fields: Vec<(zgx_script::Str, Value)> = fields
         .iter()
         .map(|(k, v)| ((*k).into(), v.clone()))
         .collect();
@@ -304,16 +303,18 @@ fn an_apps_labels_name_its_rows_and_its_counts_follow_the_attached_tree() {
             ("count", num(count)),
         ])
     };
-    app.h
-        .host
-        .shared("counts", Value::Nil)
-        .set(Value::List(vec![counted(101., 1.), counted(102., 2.)].into()));
+    app.h.host.shared("counts", Value::Nil).set(Value::List(
+        vec![counted(101., 1.), counted(102., 2.)].into(),
+    ));
     let proc = |pid: f64, name: &str, label: Option<&str>| {
         map(&[
             ("pid", num(pid)),
             ("ppid", num(1.)),
             ("name", Value::Str(name.into())),
-            ("label", label.map_or(Value::Nil, |label| Value::Str(label.into()))),
+            (
+                "label",
+                label.map_or(Value::Nil, |label| Value::Str(label.into())),
+            ),
             ("cpu", num(1.)),
             ("gpu", num(0.)),
             ("mem", num(50.)),
@@ -349,13 +350,29 @@ fn a_process_that_draws_several_tabs_lists_them_and_the_filter_finds_each() {
     let mut app = App::new();
     let tab = |title: &str| map(&[("pid", num(102.)), ("title", Value::Str(title.into()))]);
     app.h.host.shared("tabs", Value::Nil).set(Value::List(
-        vec![tab("Front page"), tab("Same title"), tab("Same title"), tab("Last page")].into(),
+        vec![
+            tab("Front page"),
+            tab("Same title"),
+            tab("Same title"),
+            tab("Last page"),
+        ]
+        .into(),
     ));
     app.settle();
-    let listed = |texts: &[String]| texts.iter().filter(|t| t.contains("page") || t.contains("title")).count();
+    let listed = |texts: &[String]| {
+        texts
+            .iter()
+            .filter(|t| t.contains("page") || t.contains("title"))
+            .count()
+    };
     assert_eq!(listed(&app.texts()), 4, "{:?}", app.texts());
     // The rows below make room for them.
-    let next = app.texts().iter().position(|t| t == "proc1").map(|_| app.row("proc1")).unwrap();
+    let next = app
+        .texts()
+        .iter()
+        .position(|t| t == "proc1")
+        .map(|_| app.row("proc1"))
+        .unwrap();
     assert!(next.y > app.row("Last page").y, "{next:?}");
 
     app.h.ui.dispatch(InputEvent::Text("last".into()));

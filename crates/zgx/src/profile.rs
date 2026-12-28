@@ -20,10 +20,11 @@
 //! On macOS each top-level span is also an `os_signpost` interval
 //! (subsystem `dev.zgx`, category `phases`), so Instruments' os_signpost
 //! track shows the phases on the timeline.
+use crate::time::Instant;
 use std::{
     cell::RefCell,
     sync::atomic::{AtomicU8, Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// A part of a frame's work.
@@ -199,6 +200,37 @@ pub fn frame() {
     }
 }
 
+/// The frames this thread has drawn while phases were measured
+/// (`ZGX_PROFILE`, or [`set_recording`]): a test's count of an idle
+/// window's frames. Never reset.
+#[doc(hidden)]
+pub fn frames_measured() -> u64 {
+    PROFILE.with(|profile| profile.borrow().measured)
+}
+
+/// What runs in `work` is spare time's (`crate::spare`), no frame's: a trace
+/// keeps it apart, for no frame waited for it.
+pub fn spare_time<R>(work: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "trace")]
+    if enabled() && crate::trace::enabled() {
+        let frame = PROFILE.with(|profile| std::mem::take(&mut profile.borrow_mut().frame));
+        crate::trace::spare_begins();
+        let result = work();
+        let spent =
+            PROFILE.with(|profile| std::mem::replace(&mut profile.borrow_mut().frame, frame));
+        crate::trace::spare_ends(
+            PHASES
+                .iter()
+                .zip(spent)
+                .filter(|(_, t)| !t.time.is_zero())
+                .map(|(phase, t)| (phase.name(), t.instructions, t.time.as_secs_f32() * 1e6))
+                .collect(),
+        );
+        return result;
+    }
+    work()
+}
+
 /// Whether devtools trace frames now (`zgx inspect frames`): what [`note`]
 /// and [`gpu_time`] give is kept. Built without the `trace` feature, never.
 #[inline]
@@ -225,6 +257,43 @@ pub fn note(why: impl FnOnce() -> String) {
     }
     #[cfg(not(feature = "trace"))]
     let _ = why;
+}
+
+/// A node's fresh measure while devtools trace (`Scene::measured` without a
+/// kept result): timed until dropped, for the frame's layout attribution.
+/// `None`, one relaxed load, unless tracing.
+#[inline]
+pub fn layout_span(node: crate::scene::NodeId) -> Option<LayoutSpan> {
+    #[cfg(feature = "trace")]
+    if crate::trace::enabled() {
+        return Some(layout_span_begin(node));
+    }
+    let _ = node;
+    None
+}
+#[cfg(feature = "trace")]
+#[cold]
+#[inline(never)]
+fn layout_span_begin(node: crate::scene::NodeId) -> LayoutSpan {
+    crate::trace::measure_begin();
+    LayoutSpan(node.number())
+}
+/// See [`layout_span`].
+pub struct LayoutSpan(#[allow(dead_code)] u32);
+impl Drop for LayoutSpan {
+    #[cold]
+    fn drop(&mut self) {
+        #[cfg(feature = "trace")]
+        crate::trace::measure_end(self.0);
+    }
+}
+
+/// An input event was dispatched, for devtools' trace of the frame taking it
+/// (an interaction's cost per event). One relaxed load unless tracing.
+#[inline]
+pub fn input_event() {
+    #[cfg(feature = "trace")]
+    crate::trace::input();
 }
 
 /// How long the GPU itself ran the frame being drawn, for devtools' trace of
@@ -303,6 +372,8 @@ struct Profile {
     /// This frame's, for devtools' traces.
     frame: [Totals; PHASES.len()],
     frames: u64,
+    /// Every frame since measuring began ([`frames_measured`]).
+    measured: u64,
 }
 
 thread_local! {
@@ -326,6 +397,7 @@ impl Profile {
             totals: Default::default(),
             frame: Default::default(),
             frames: 0,
+            measured: 0,
         }
     }
     /// The count now, or the last open counted span's when `phase` is nested
@@ -426,6 +498,7 @@ fn end_frame() {
     PROFILE.with(|profile| {
         let mut profile = profile.borrow_mut();
         profile.frames += 1;
+        profile.measured += 1;
         // This frame's split, for devtools' trace of it.
         let frame = std::mem::take(&mut profile.frame);
         #[cfg(feature = "trace")]
@@ -624,9 +697,9 @@ mod counter {
     #[cfg(not(target_os = "macos"))]
     pub fn since_start() -> (u64, f64) {
         use std::sync::OnceLock;
-        static FIRST: OnceLock<std::time::Instant> = OnceLock::new();
+        static FIRST: OnceLock<crate::time::Instant> = OnceLock::new();
         thread_local!(static COUNTER: Counter = Counter::new());
-        let first = *FIRST.get_or_init(std::time::Instant::now);
+        let first = *FIRST.get_or_init(crate::time::Instant::now);
         let count = COUNTER.with(Counter::read);
         (count, first.elapsed().as_secs_f64() * 1e3)
     }

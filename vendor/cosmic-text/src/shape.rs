@@ -4,8 +4,9 @@
 
 use crate::fallback::FontFallbackIter;
 use crate::{
-    math, Align, Attrs, AttrsList, CacheKeyFlags, Color, DecorationMetrics, DecorationSpan,
-    Ellipsize, EllipsizeHeightLimit, Family, Font, FontSystem, GlyphDecorationData, Hinting,
+    math, Align, Attrs, AttrsList, AttrsOwned, CacheKeyFlags, Color, DecorationMetrics,
+    DecorationSpan, Ellipsize, EllipsizeHeightLimit, Family, Font, FontFeatures, FontSystem,
+    GlyphDecorationData, Hinting, InlineBox, LetterSpacing,
     LayoutGlyph, LayoutLine, Metrics, Wrap,
 };
 #[cfg(not(feature = "std"))]
@@ -81,7 +82,14 @@ impl Shaping {
     }
 }
 
-const NUM_SHAPE_PLANS: usize = 6;
+/// zgx: 32, not 6. A feed in several scripts and faces (startup's
+/// 1,000 chat messages: Latin, CJK, Cyrillic, Devanagari, bold, code) uses
+/// about 94 plans; 6 slots dropped the plans its next words wanted, and
+/// it built 600 (14.5M instructions, 7% of its start). At 32 it builds
+/// 121, at 64 103: 32 keeps 95% of the saving for half the plans held. A
+/// cache fills only as plans are made, so a text in one or two faces holds
+/// what it held.
+const NUM_SHAPE_PLANS: usize = 32;
 
 /// A set of buffers containing allocations for shaped text.
 #[derive(Default)]
@@ -89,6 +97,9 @@ pub struct ShapeBuffer {
     /// Cache for harfrust shape plans. Stores up to [`NUM_SHAPE_PLANS`] plans at once. Inserting a new one past that
     /// will remove the one that was least recently added (not least recently used).
     shape_plan_cache: VecDeque<(fontdb::ID, harfrust::ShapePlan)>,
+
+    /// zgx: the shape plans made, for a test that they're kept.
+    pub(crate) plans_made: usize,
 
     /// Buffer for holding unicode text.
     harfrust_buffer: Option<harfrust::UnicodeBuffer>,
@@ -101,6 +112,10 @@ pub struct ShapeBuffer {
 
     /// Buffer for shape words.
     words: Vec<ShapeWord>,
+
+    /// zgx: the hyphenation of the line about to be laid out
+    /// (`ShapeLine::hyphenate`), taken by its layout: nothing a line keeps.
+    hyphenation: Option<Box<Hyphenation>>,
 
     /// Buffers for visual lines.
     visual_lines: Vec<VisualLine>,
@@ -127,19 +142,133 @@ pub struct ShapeBuffer {
     /// zgx patch: while `ShapeLine::build` shapes a line, its CJK region
     /// (`cjk_region`) once a run needed it, by the line's address and
     /// length: worked out once a line, not for each of its words.
-    line_cjk: Option<(usize, usize, &'static str)>,
+    line_cjk: Option<(usize, usize, crate::fallback::LineCjk)>,
     /// zgx patch: whether a `ShapeLine::build` is under way (`line_cjk` is
     /// kept only then).
     in_line: bool,
 
     /// Buffer for sets of layout glyphs.
     glyph_sets: Vec<Vec<LayoutGlyph>>,
+
+    /// zgx: the device pixels a pixel of text is drawn at
+    /// (`FontSystem::set_device_scale`; 0, unset, is 1): a line's runs are
+    /// a whole number of 64ths of a device pixel wide (`snapped_run`).
+    pub(crate) device_scale: f32,
+
+    /// zgx: the language the last run's Han characters were said to be in
+    /// (`FontFeatures::HAN`, from `run_scripts`), which the fallback search
+    /// reads for Han's fonts: written only where a run has Han.
+    pub(crate) han: u32,
+
+    /// zgx: the language the run being shaped says it is in, where its text
+    /// says one (`FontFeatures::said_language`, HTML's `lang`), for the
+    /// platform's fallback (`FontSystem::platform_face`): its script's
+    /// standard font first. Written for each run beyond ASCII.
+    pub(crate) said: u32,
+
+    /// zgx: whether the line being shaped holds an inline box
+    /// (`BufferLine::set_inline_boxes`), for its words: false outside
+    /// `BufferLine::shape`.
+    pub(crate) boxes: bool,
+
+    /// zgx: whether the line being shaped has a span with room before it
+    /// only (`BufferLine::set_leads`), for its words: false outside
+    /// `BufferLine::shape`.
+    pub(crate) leads: bool,
+
+    /// zgx: whether the run `shape_run` is shaping is text past ASCII, for
+    /// its family's strut (`family_strut`): false outside it.
+    family: bool,
+}
+
+impl ShapeBuffer {
+    /// zgx patch: about the bytes it holds on the heap between runs: cached
+    /// shape plans, harfrust's buffer, and the spans, words and lines it
+    /// reuses (each with what it holds), for a memory report.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let word = |w: &ShapeWord| w.glyphs.capacity() * size_of::<ShapeGlyph>();
+        let span = |s: &ShapeSpan| {
+            s.words.capacity() * size_of::<ShapeWord>()
+                + s.words.iter().map(word).sum::<usize>()
+                + s.decoration_spans.capacity() * size_of::<(Range<usize>, GlyphDecorationData)>()
+        };
+        let line = |l: &VisualLine| l.ranges.capacity() * size_of::<VlRange>();
+        self.shape_plan_cache.capacity() * size_of::<(fontdb::ID, harfrust::ShapePlan)>()
+            + self.shape_plan_cache.iter().map(|(_, plan)| plan.heap_bytes()).sum::<usize>()
+            + self.harfrust_buffer.as_ref().map_or(0, harfrust::UnicodeBuffer::heap_bytes)
+            + self.scripts.capacity() * size_of::<Script>()
+            + self.spans.capacity() * size_of::<ShapeSpan>()
+            + self.spans.iter().map(span).sum::<usize>()
+            + self.words.capacity() * size_of::<ShapeWord>()
+            + self.words.iter().map(word).sum::<usize>()
+            + self.hyphenation.as_ref().map_or(0, |h| {
+                size_of::<Hyphenation>()
+                    + h.points.capacity() * size_of::<((usize, usize), Vec<u16>)>()
+                    + h.points.iter().map(|p| p.1.capacity() * 2).sum::<usize>()
+                    + h.soft.capacity() * size_of::<(usize, usize)>()
+            })
+            + (self.visual_lines.capacity() + self.cached_visual_lines.capacity())
+                * size_of::<VisualLine>()
+            + self.visual_lines.iter().chain(&self.cached_visual_lines).map(line).sum::<usize>()
+    }
+    /// zgx patch: gives back what the longest text shaped lately left in these
+    /// buffers, its lines' lists above all. They fill again as they're needed.
+    pub(crate) fn rest(&mut self) {
+        self.harfrust_buffer = None;
+        self.scripts = Vec::new();
+        self.spans = Vec::new();
+        self.words = Vec::new();
+        self.visual_lines = Vec::new();
+        self.cached_visual_lines = Vec::new();
+        self.order = Vec::new();
+        self.glyph_sets = Vec::new();
+    }
 }
 
 impl fmt::Debug for ShapeBuffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad("ShapeBuffer { .. }")
     }
+}
+
+/// zgx patch: `guess_segment_properties` for a buffer holding `run`, its
+/// direction already set. An ASCII run's script comes from its bytes: Latin
+/// if it has a letter, none otherwise, as every other ASCII character is
+/// Common. That's what the guess finds by looking up each character's script,
+/// and it sets no language. Any other run is guessed.
+fn guess_script(buffer: &mut harfrust::UnicodeBuffer, run: &str) {
+    if run.is_ascii() {
+        if run.bytes().any(|b| b.is_ascii_alphabetic()) {
+            buffer.set_script(harfrust::script::LATIN);
+        }
+    } else {
+        buffer.guess_segment_properties();
+    }
+}
+
+/// zgx: where a run of a line that started at `start` ends, its width up
+/// to the next `grid`th of a pixel (64 a device pixel: Blink's
+/// `LayoutUnit::FromFloatCeil`, at a device scale's zoom): `x` is where
+/// its `glyphs` took it, leftward if the line runs right to left. As
+/// Blink's, they stand at the run's left, what the width gains to their
+/// right: a right-to-left run's move left by it. Once a run, on lines of
+/// more than one.
+#[cold]
+#[inline(never)]
+fn snapped_run(glyphs: &mut [LayoutGlyph], start: f32, x: f32, rtl: bool, grid: f32) -> f32 {
+    if !rtl {
+        return start + snapped_width(x - start, grid);
+    }
+    let end = start - snapped_width(start - x, grid);
+    for glyph in glyphs {
+        glyph.x -= x - end;
+    }
+    end
+}
+
+/// zgx: `width` up to the next `grid`th of a pixel.
+fn snapped_width(width: f32, grid: f32) -> f32 {
+    math::ceilf(width * grid) / grid
 }
 
 fn shape_fallback(
@@ -173,7 +302,7 @@ fn shape_fallback(
     } else {
         buffer.push_str(run);
     }
-    buffer.guess_segment_properties();
+    guess_script(&mut buffer, run);
 
     let rtl = matches!(buffer.direction(), harfrust::Direction::RightToLeft);
     assert_eq!(rtl, span_rtl);
@@ -203,6 +332,7 @@ fn shape_fallback(
     {
         Some((_font_id, plan)) => plan,
         None => {
+            scratch.plans_made += 1;
             let plan = harfrust::ShapePlan::new(
                 font.shaper(),
                 buffer.direction(),
@@ -236,11 +366,19 @@ fn shape_fallback(
     // drew the acute of "ế" and the tilde of "ỗ" over the circumflex.
     #[cfg(feature = "swash")]
     let decomposed = decomposed_clusters(font, run, glyph_infos);
-    glyphs.reserve(glyph_infos.len());
+    // zgx patch: a word's glyphs (`ShapeWord::plain`, shaped into an empty
+    // list and kept boxed) exactly, where `reserve` rounded a word of one
+    // to three glyphs up to four, and boxing it moved it again.
+    match glyphs.is_empty() {
+        true => glyphs.reserve_exact(glyph_infos.len()),
+        false => glyphs.reserve(glyph_infos.len()),
+    }
     let glyph_start = glyphs.len();
     // zgx patch: without spans every glyph has the run's attributes, looked
     // up once rather than for each glyph.
     let one = attrs_list.spans.is_empty();
+    // zgx: and their synthetic slant and weight (`override_fake_italic`).
+    let run_flags = override_fake_italic(attrs.cache_key_flags, font, &attrs);
     let mut glyph_attrs;
     for (info, pos) in glyph_infos.iter().zip(glyph_positions.iter()) {
         let start_glyph = start_run + info.cluster as usize;
@@ -282,7 +420,11 @@ fn shape_fallback(
             //TODO: color should not be related to shaping
             color_opt: attrs.color_opt,
             metadata: attrs.metadata,
-            cache_key_flags: override_fake_italic(attrs.cache_key_flags, font, attrs),
+            cache_key_flags: if one {
+                run_flags
+            } else {
+                override_fake_italic(attrs.cache_key_flags, font, attrs)
+            },
             metrics_opt: attrs.metrics_opt.map(Into::into),
         });
     }
@@ -345,10 +487,27 @@ fn decomposed_clusters(font: &Font, run: &str, infos: &[harfrust::GlyphInfo]) ->
 }
 
 /// zgx patch: the CJK region (`cjk_region`) of the line a run with CJK
-/// text is in, so its CJK text takes one family whichever word it is in.
-fn run_cjk_region(font_system: &mut FontSystem, line: &str, run: &str) -> Option<&'static str> {
-    if run.is_ascii() || !run.chars().any(crate::fallback::is_cjk) {
+/// text is in, so its CJK text takes one family whichever word it is in; or
+/// the region its text says it is in (`FontFeatures::said_language`).
+fn run_cjk_region(
+    font_system: &mut FontSystem,
+    line: &str,
+    run: Range<usize>,
+    attrs_list: &AttrsList,
+) -> Option<crate::fallback::LineCjk> {
+    let text = &line[run.clone()];
+    if text.is_ascii() || !text.chars().any(crate::fallback::is_cjk) {
         return None;
+    }
+    use crate::fallback::LineCjk;
+    match attrs_list.get_span(run.start).font_features.said_language() {
+        1 => return Some(LineCjk::said("ja")),
+        2 => return Some(LineCjk::said("ko")),
+        4 => return Some(LineCjk::said("zh-CN")),
+        5 => return Some(LineCjk::said("zh-TW")),
+        6 => return Some(LineCjk::said("zh-HK")),
+        // None, or a language whose text says nothing of CJK's forms.
+        _ => (),
     }
     let at = (line.as_ptr() as usize, line.len());
     if let Some((ptr, len, region)) = font_system.shape_buffer.line_cjk {
@@ -361,6 +520,515 @@ fn run_cjk_region(font_system: &mut FontSystem, line: &str, run: &str) -> Option
         font_system.shape_buffer.line_cjk = Some((at.0, at.1, region));
     }
     Some(region)
+}
+
+/// zgx: the scripts of `run` (text not all ASCII) besides Common, Latin
+/// and Inherited, added to `scripts`; whether a cluster in it asks for
+/// emoji presentation (U+FE0F after it, or a keycap's U+20E3, both
+/// Inherited, or a character presented as emoji unless told otherwise:
+/// `emoji_presentation`).
+///
+/// Han goes as the line's attributes say (`FontFeatures::HAN`, from its
+/// kana or hangul, or a text's language): a Japanese line's kanji in a
+/// Japanese font, not the system language's Chinese one. What they say
+/// goes in `han`, for the fallback search (`ShapeBuffer::han`).
+#[inline(never)]
+fn run_scripts(
+    run: &str,
+    scripts: &mut Vec<Script>,
+    attrs_list: &AttrsList,
+    start: usize,
+    han: &mut u32,
+) -> bool {
+    let mut emoji = false;
+    for c in run.chars() {
+        match c.script() {
+            Script::Inherited if matches!(c, '\u{FE0F}' | '\u{20E3}') => emoji = true,
+            Script::Common if emoji_presentation(c) => emoji = true,
+            Script::Common | Script::Inherited | Script::Latin | Script::Unknown => (),
+            script => {
+                let script = match script {
+                    Script::Han => {
+                        *han = attrs_list.get_span(start).font_features.han();
+                        match *han {
+                            HAN_JAPANESE => Script::Hiragana,
+                            HAN_KOREAN => Script::Hangul,
+                            _ => script,
+                        }
+                    }
+                    _ => script,
+                };
+                if !scripts.contains(&script) {
+                    scripts.push(script);
+                }
+            }
+        }
+    }
+    emoji
+}
+
+/// zgx: `attrs_list` with `han`, what language a line's Han characters
+/// are in (`FontFeatures::HAN`), on its defaults and each span not saying
+/// its own; none for `HAN_NONE`, as for most text.
+#[inline(never)]
+fn hinted(attrs_list: &AttrsList, han: u32) -> Option<AttrsList> {
+    if han == HAN_NONE {
+        return None;
+    }
+    // A text that says its language (`lang`) keeps it.
+    let with = |attrs: &AttrsOwned| {
+        let mut features = attrs.font_features.clone();
+        if features.han() == HAN_NONE {
+            features.set(FontFeatures::HAN, han);
+            features.set(FontFeatures::HAN_HINTED, 1);
+        }
+        AttrsOwned::new(&attrs.as_attrs().font_features(features))
+    };
+    let mut list = AttrsList::new(&with(attrs_list.defaults_owned()).as_attrs());
+    for (range, attrs) in attrs_list.spans_iter() {
+        list.add_span(range.clone(), &with(attrs).as_attrs());
+    }
+    Some(list)
+}
+
+/// zgx: how a line not all ASCII is built (`line_kind`).
+enum LineKind {
+    /// Again, with attributes saying what language its Han characters are
+    /// in (`hinted`).
+    Hinted,
+    /// As one left-to-right span, as ASCII is: nothing in it is right to
+    /// left, a bidi control or a paragraph separator.
+    LeftToRight,
+    /// By the bidi analysis.
+    Bidi,
+}
+
+/// zgx: how `line` (not all ASCII) is built, by one look at its bytes
+/// (`classify`).
+#[inline(never)]
+fn line_kind(attrs_list: &AttrsList, line: &str) -> LineKind {
+    let found = classify(line.as_bytes());
+    if found & MAY_HINT != 0 && wants_hint(attrs_list, line) {
+        LineKind::Hinted
+    } else if found & MAY_RTL == 0 {
+        LineKind::LeftToRight
+    } else {
+        LineKind::Bidi
+    }
+}
+
+/// zgx: `classify` found what may need the bidi analysis.
+const MAY_RTL: u8 = 1;
+/// zgx: `classify` found what may be kana or hangul (`han_hint`).
+const MAY_HINT: u8 = 2;
+
+/// zgx: what a line not all ASCII may hold, by its bytes: `MAY_RTL` where
+/// it may need the bidi analysis (a right-to-left letter or number, a bidi
+/// control, a paragraph separator: U+0580–U+08FF, U+F000–U+FFFF,
+/// U+10000–U+10FFF, U+1E000–U+1EFFF, LRM, RLM, the embeddings and isolates,
+/// U+2029, NEL, line breaks), and `MAY_HINT` where kana or hangul may say
+/// what language its Han characters are in (U+1000–U+1FFF, U+3000–U+3FFF,
+/// U+A000–U+DFFF, U+F000–U+FFFF). Erring only toward finding.
+#[inline(never)]
+fn classify(line: &[u8]) -> u8 {
+    let mut found = 0;
+    for (i, &b) in line.iter().enumerate() {
+        let next = |n: usize| line.get(i + n).copied().unwrap_or(0);
+        found |= match b {
+            b'\n' | b'\r' | 0x1C..=0x1E | 0xD6..=0xDF => MAY_RTL,
+            0xC2 if next(1) == 0x85 => MAY_RTL,
+            0xE0 if matches!(next(1), 0xA0..=0xA3) => MAY_RTL,
+            0xE2 => match (next(1), next(2)) {
+                (0x80, 0x8E | 0x8F | 0xA9..=0xAE) | (0x81, 0xA6..=0xA9) => MAY_RTL,
+                _ => 0,
+            },
+            0xEF => MAY_RTL | MAY_HINT,
+            0xF0 if matches!(next(1), 0x90 | 0x9E) => MAY_RTL,
+            0xE1 | 0xE3 | 0xEA..=0xED => MAY_HINT,
+            _ => 0,
+        };
+        if found == MAY_RTL | MAY_HINT {
+            break;
+        }
+    }
+    found
+}
+
+/// zgx: whether `line` (not all ASCII) is to be built with attributes
+/// saying what language its Han characters are in (`hinted`): it has kana
+/// or hangul, and `attrs_list` doesn't say so already.
+#[inline(never)]
+fn wants_hint(attrs_list: &AttrsList, line: &str) -> bool {
+    attrs_list.defaults_owned().font_features.han() == HAN_NONE && han_hint(line) != HAN_NONE
+}
+
+/// zgx: no kana or hangul in the line (`FontFeatures::HAN`).
+const HAN_NONE: u32 = 0;
+/// zgx: the line has kana: its Han characters are Japanese.
+const HAN_JAPANESE: u32 = 1;
+/// zgx: the line has hangul: its Han characters are Korean.
+const HAN_KOREAN: u32 = 2;
+/// zgx: an app's language says what language Han characters are in, the
+/// line's kana or hangul not (`FontSystem::set_language`): their fallback
+/// fonts are its, as for a line with neither.
+const HAN_BY_LANGUAGE: u32 = 3;
+
+/// zgx patch: the language `line`'s Han characters are in, as a line built
+/// alone takes it from its kana or hangul (`FontFeatures::HAN`: 1 Japanese,
+/// 2 Korean), for text measured apart from its line (zgx's min-content
+/// copy, a word to a line), which takes it as that feature. 0 where it has
+/// neither, or the app's language decides every line's
+/// (`FontSystem::set_language`).
+pub fn line_han(font_system: &FontSystem, line: &str) -> u32 {
+    if line.is_ascii() || font_system.han_by_language() {
+        return HAN_NONE;
+    }
+    han_hint(line)
+}
+
+/// zgx: the language `line`'s Han characters are in, by its first kana
+/// (Japanese) or hangul (Korean), as browsers guess a text's when nothing
+/// names it. A line without the lead bytes of either (U+1000–U+1FFF,
+/// U+3000–U+FFFF less U+F000's private use, near enough) is passed by a
+/// byte at a time, as the punctuation, Latin, Hebrew, Arabic and emoji of
+/// most text are.
+#[inline(never)]
+fn han_hint(line: &str) -> u32 {
+    let lead = |b: u8| b == 0xE1 || (0xE3..=0xEF).contains(&b);
+    let any = line
+        .as_bytes()
+        .chunks(32)
+        .any(|chunk| chunk.iter().fold(false, |any, &b| any | lead(b)));
+    if !any {
+        return HAN_NONE;
+    }
+    for c in line.chars() {
+        match c {
+            '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9F}' => {
+                return HAN_JAPANESE;
+            }
+            '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7AF}' => {
+                return HAN_KOREAN;
+            }
+            _ => {}
+        }
+    }
+    HAN_NONE
+}
+
+/// zgx: the clusters of `glyphs` asking for emoji presentation, added to
+/// `missing` (`shape_run`): those saying so (U+FE0F, a keycap), and with
+/// `by_default` those that are emoji with nothing after them saying so
+/// (`emoji_presentation`), unless U+FE0E asks for text.
+#[cold]
+#[inline(never)]
+fn emoji_presentation_missing(
+    line: &str,
+    glyphs: &[ShapeGlyph],
+    missing: &mut Vec<usize>,
+    by_default: bool,
+) {
+    for glyph in glyphs {
+        let cluster = line.get(glyph.start..glyph.end).unwrap_or_default();
+        let asks = cluster.contains(['\u{FE0F}', '\u{20E3}'])
+            || (by_default
+                && cluster.chars().next().is_some_and(emoji_presentation)
+                && !cluster.contains('\u{FE0E}'));
+        if asks && !missing.contains(&glyph.start) {
+            missing.push(glyph.start);
+        }
+    }
+}
+
+/// zgx: whether `font` is the system's sans-serif face
+/// (`FontSystem::is_system_family`): like the run's own face, it keeps the
+/// emoji it has (`shape_run`).
+#[cold]
+#[inline(never)]
+fn is_system_face(font_system: &mut FontSystem, font: &Font) -> bool {
+    font_system.is_system_family(font.id())
+}
+
+/// zgx: whether `c` is presented as emoji with nothing after it saying so
+/// (Unicode's Emoji_Presentation: 😀, 🚀, ✅, a flag's regional
+/// indicators), as Chrome takes it. Chrome draws it from the text's own
+/// families and then system-ui and sans-serif if they have it (DejaVu Sans
+/// has 😀, in black), but past them its fallback asks for the color emoji
+/// font first,
+/// where zgx took the first face with a glyph (✅ in black, a flag as two
+/// boxed letters).
+fn emoji_presentation(c: char) -> bool {
+    // Emoji_Presentation in Unicode 16's emoji-data.txt, ranges merged.
+    const RANGES: [(u32, u32); 80] = [
+    (0x231A, 0x231B),
+    (0x23E9, 0x23EC),
+    (0x23F0, 0x23F0),
+    (0x23F3, 0x23F3),
+    (0x25FD, 0x25FE),
+    (0x2614, 0x2615),
+    (0x2648, 0x2653),
+    (0x267F, 0x267F),
+    (0x2693, 0x2693),
+    (0x26A1, 0x26A1),
+    (0x26AA, 0x26AB),
+    (0x26BD, 0x26BE),
+    (0x26C4, 0x26C5),
+    (0x26CE, 0x26CE),
+    (0x26D4, 0x26D4),
+    (0x26EA, 0x26EA),
+    (0x26F2, 0x26F3),
+    (0x26F5, 0x26F5),
+    (0x26FA, 0x26FA),
+    (0x26FD, 0x26FD),
+    (0x2705, 0x2705),
+    (0x270A, 0x270B),
+    (0x2728, 0x2728),
+    (0x274C, 0x274C),
+    (0x274E, 0x274E),
+    (0x2753, 0x2755),
+    (0x2757, 0x2757),
+    (0x2795, 0x2797),
+    (0x27B0, 0x27B0),
+    (0x27BF, 0x27BF),
+    (0x2B1B, 0x2B1C),
+    (0x2B50, 0x2B50),
+    (0x2B55, 0x2B55),
+    (0x1F004, 0x1F004),
+    (0x1F0CF, 0x1F0CF),
+    (0x1F18E, 0x1F18E),
+    (0x1F191, 0x1F19A),
+    (0x1F1E6, 0x1F1FF),
+    (0x1F201, 0x1F201),
+    (0x1F21A, 0x1F21A),
+    (0x1F22F, 0x1F22F),
+    (0x1F232, 0x1F236),
+    (0x1F238, 0x1F23A),
+    (0x1F250, 0x1F251),
+    (0x1F300, 0x1F320),
+    (0x1F32D, 0x1F335),
+    (0x1F337, 0x1F37C),
+    (0x1F37E, 0x1F393),
+    (0x1F3A0, 0x1F3CA),
+    (0x1F3CF, 0x1F3D3),
+    (0x1F3E0, 0x1F3F0),
+    (0x1F3F4, 0x1F3F4),
+    (0x1F3F8, 0x1F43E),
+    (0x1F440, 0x1F440),
+    (0x1F442, 0x1F4FC),
+    (0x1F4FF, 0x1F53D),
+    (0x1F54B, 0x1F54E),
+    (0x1F550, 0x1F567),
+    (0x1F57A, 0x1F57A),
+    (0x1F595, 0x1F596),
+    (0x1F5A4, 0x1F5A4),
+    (0x1F5FB, 0x1F64F),
+    (0x1F680, 0x1F6C5),
+    (0x1F6CC, 0x1F6CC),
+    (0x1F6D0, 0x1F6D2),
+    (0x1F6D5, 0x1F6D7),
+    (0x1F6DC, 0x1F6DF),
+    (0x1F6EB, 0x1F6EC),
+    (0x1F6F4, 0x1F6FC),
+    (0x1F7E0, 0x1F7EB),
+    (0x1F7F0, 0x1F7F0),
+    (0x1F90C, 0x1F93A),
+    (0x1F93C, 0x1F945),
+    (0x1F947, 0x1F9FF),
+    (0x1FA70, 0x1FA7C),
+    (0x1FA80, 0x1FA89),
+    (0x1FA8F, 0x1FAC6),
+    (0x1FACE, 0x1FADC),
+    (0x1FADF, 0x1FAE9),
+    (0x1FAF0, 0x1FAF8),
+    ];
+    let c = c as u32;
+    if c < RANGES[0].0 {
+        return false;
+    }
+    let at = RANGES.partition_point(|&(_, last)| last < c);
+    RANGES.get(at).is_some_and(|&(first, _)| first <= c)
+}
+
+/// zgx: `fb_glyphs`' clusters among `missing` and not among `fb_missing`
+/// put in place of `glyphs`' from `glyph_start` (out of `shape_run`'s
+/// fallback loop, for the emoji kept for last too). Inlined: a call each
+/// face the fallback shapes cost more than its work, which is most often
+/// none.
+#[inline(always)]
+fn insert_found(
+    glyphs: &mut Vec<ShapeGlyph>,
+    glyph_start: usize,
+    missing: &mut Vec<usize>,
+    mut fb_glyphs: Vec<ShapeGlyph>,
+    fb_missing: &[usize],
+) {
+    // Insert all matching glyphs
+    let mut fb_i = 0;
+    while fb_i < fb_glyphs.len() {
+        let start = fb_glyphs[fb_i].start;
+        let end = fb_glyphs[fb_i].end;
+
+        // Skip clusters that are not missing, or where the fallback font is missing
+        if !missing.contains(&start) || fb_missing.contains(&start) {
+            fb_i += 1;
+            continue;
+        }
+
+        let mut missing_i = 0;
+        while missing_i < missing.len() {
+            if missing[missing_i] >= start && missing[missing_i] < end {
+                // println!("No longer missing {}", missing[missing_i]);
+                missing.remove(missing_i);
+            } else {
+                missing_i += 1;
+            }
+        }
+
+        // Find prior glyphs
+        let mut i = glyph_start;
+        while i < glyphs.len() {
+            if glyphs[i].start >= start && glyphs[i].end <= end {
+                break;
+            }
+            i += 1;
+        }
+
+        // Remove prior glyphs
+        while i < glyphs.len() {
+            if glyphs[i].start >= start && glyphs[i].end <= end {
+                let _glyph = glyphs.remove(i);
+                // log::trace!("Removed {},{} from {}", _glyph.start, _glyph.end, i);
+            } else {
+                break;
+            }
+        }
+
+        while fb_i < fb_glyphs.len() {
+            if fb_glyphs[fb_i].start >= start && fb_glyphs[fb_i].end <= end {
+                let fb_glyph = fb_glyphs.remove(fb_i);
+                // log::trace!("Insert {},{} from font {} at {}", fb_glyph.start, fb_glyph.end, font_i, i);
+                glyphs.insert(i, fb_glyph);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// zgx: the run's glyphs from the faces past its first (`font`) where
+/// they are `missing` from it (out of `shape_run`).
+#[inline(never)]
+fn fall_back(
+    font_iter: &mut FontFallbackIter<'_>,
+    glyphs: &mut Vec<ShapeGlyph>,
+    glyph_start: usize,
+    mut missing: Vec<usize>,
+    mut searched: bool,
+    emoji: bool,
+    font: &Font,
+    line: &str,
+    attrs_list: &AttrsList,
+    start_run: usize,
+    end_run: usize,
+    span_rtl: bool,
+) {
+    let mut plain: Option<(Vec<ShapeGlyph>, Vec<usize>)> = None;
+    // zgx: the clusters faces without color glyphs had and kept missing, as
+    // they ask for emoji presentation.
+    let mut asked: Vec<usize> = Vec::new();
+    //TODO: improve performance!
+    while !missing.is_empty() {
+        if !searched {
+            searched = true;
+            // The kept face again, the search now where it would be.
+            let _ = font_iter.next();
+        }
+        let Some(fb_font) = font_iter.next() else {
+            break;
+        };
+        // zgx: with all that is missing asking for emoji presentation, a
+        // face without color glyphs keeps it all missing, unless it is the
+        // system's (`is_system_face`): it isn't shaped.
+        if !asked.is_empty()
+            && !fb_font.is_color()
+            && missing.iter().all(|cluster| asked.contains(cluster))
+            && !is_system_face(font_iter.font_system(), &fb_font)
+        {
+            continue;
+        }
+
+        log::trace!(
+            "Evaluating fallback with font '{}'",
+            font_iter.face_name(fb_font.id())
+        );
+        let mut fb_glyphs = Vec::new();
+        let scratch = font_iter.shape_caches();
+        let mut fb_missing = shape_fallback(
+            scratch,
+            &mut fb_glyphs,
+            &fb_font,
+            line,
+            attrs_list,
+            start_run,
+            end_run,
+            span_rtl,
+        );
+        // zgx: a fallback face's glyphs keep the run's own face's ascent
+        // and descent, which place the line's baseline (`own_strut`).
+        own_strut(font, &mut fb_glyphs);
+        #[cfg(target_os = "macos")]
+        if fb_font.is_apple_emoji() {
+            emoji_sized(font_iter.font_system(), attrs_list, start_run, &mut fb_glyphs);
+        }
+        if emoji && !fb_font.is_color() {
+            let found = fb_missing.len();
+            let by_default = !is_system_face(font_iter.font_system(), &fb_font);
+            emoji_presentation_missing(line, &fb_glyphs, &mut fb_missing, by_default);
+            // The first face without color glyphs that has an emoji's,
+            // kept for it should no face with color glyphs have it (what
+            // was missing before is `fb_missing`'s first `found`: the
+            // emoji are only pushed after).
+            if fb_missing.len() > found && plain.is_none() {
+                plain = Some((fb_glyphs.clone(), fb_missing[..found].to_vec()));
+            }
+            asked.extend_from_slice(&fb_missing[found..]);
+        }
+        insert_found(glyphs, glyph_start, &mut missing, fb_glyphs, &fb_missing);
+    }
+    // zgx: emoji no face with color glyphs has, in the first face with
+    // glyphs for them, as before they asked for one.
+    if let Some((fb_glyphs, fb_missing)) = plain.filter(|_| !missing.is_empty()) {
+        insert_found(glyphs, glyph_start, &mut missing, fb_glyphs, &fb_missing);
+    }
+}
+
+/// zgx patch: Apple Color Emoji's `glyphs` advanced as Core Text sets them
+/// for the text's size on the device (`FontSystem::set_emoji_size`): a
+/// 16 px emoji 20 px at 1x, as Chrome lays it out. Its picture is drawn at
+/// that size too (zgx-text's `glyph_image`).
+#[cfg(target_os = "macos")]
+#[cold]
+#[inline(never)]
+fn emoji_sized(
+    font_system: &FontSystem,
+    attrs_list: &AttrsList,
+    start_run: usize,
+    glyphs: &mut [ShapeGlyph],
+) {
+    let attrs = attrs_list.get_span(start_run);
+    let device = attrs.fallback_size();
+    if device == 0 {
+        return;
+    }
+    let grown = font_system.emoji_size(device) / f32::from(device);
+    if grown == 1. {
+        return;
+    }
+    let spacing = attrs.letter_spacing_opt.map_or(0., |spacing| spacing.0);
+    for glyph in glyphs {
+        glyph.x_advance = (glyph.x_advance - spacing).mul_add(grown, spacing);
+    }
 }
 
 /// zgx patch: out of line, so the word cache's path through `Shaping::run`
@@ -381,59 +1049,107 @@ fn shape_run(
         scripts.clear();
         scripts
     };
-    // zgx patch: ASCII is all Common or Latin; only other text is looked up.
+    // zgx patch: ASCII is all Common or Latin; only other text is looked up,
+    // and whether a cluster asks for emoji presentation with it. Other text
+    // is marked for its family's strut (`family_strut`), here where ASCII
+    // never comes.
     let run = &line[start_run..end_run];
-    for c in run.chars().filter(|_| !run.is_ascii()) {
-        match c.script() {
-            Script::Common | Script::Inherited | Script::Latin | Script::Unknown => (),
-            script => {
-                if !scripts.contains(&script) {
-                    scripts.push(script);
-                }
-            }
-        }
-    }
+    let emoji = !run.is_ascii() && {
+        font_system.shape_buffer.family = true;
+        font_system.shape_buffer.said = attrs_list.get_span(start_run).font_features.said_language();
+        run_scripts(
+            run,
+            &mut scripts,
+            attrs_list,
+            start_run,
+            &mut font_system.shape_buffer.han,
+        )
+    };
 
     log::trace!("      Run {:?}: '{}'", &scripts, &line[start_run..end_run],);
 
-    let cjk = run_cjk_region(font_system, line, run);
+    let cjk = run_cjk_region(font_system, line, start_run..end_run, attrs_list);
     let attrs = attrs_list.get_span(start_run);
 
     let (fonts, kept) = font_matches(font_system, &attrs);
+    // zgx: whether the run's first face is its family's own.
+    let own = kept.is_some();
 
-    let default_families = [&attrs.family];
-    let mut font_iter = FontFallbackIter::new(
+    // zgx: on Windows a named family's characters its faces lack take
+    // CSS's sans-serif next, Arial (the face Chrome draws it in there), as
+    // a page writing `font-family: X,
+    // sans-serif` has them in Chrome, before the platform's fallback and
+    // the lists. The generic sans-serif is the interface face (Segoe UI,
+    // CSS's `system-ui`: zgx-text's `platform_families`).
+    #[cfg(windows)]
+    let default_families: &[&Family] = match attrs.family {
+        Family::Name(_) => &[&attrs.family, &Family::Name("Arial")],
+        _ => &[&attrs.family],
+    };
+    #[cfg(not(windows))]
+    let default_families = &[&attrs.family];
+    let font_iter = FontFallbackIter::new(
         font_system,
         &fonts,
-        &default_families,
+        default_families,
         &scripts,
         &line[start_run..end_run],
         attrs.weight,
         attrs.optical,
     );
+    // zgx: the platform asked at the text's size on the device.
+    #[cfg(target_os = "macos")]
+    let font_iter = font_iter.platform_size(attrs.fallback_size());
+    let mut font_iter = font_iter;
     if let Some(region) = cjk {
         font_iter.set_cjk(region);
     }
 
+    // zgx patch: whether the search has given its first face. Monospace's
+    // gives its family's face whatever the word, but weighs every
+    // fixed-width face against the word's characters as it does, for the
+    // faces it gives next: with that face kept, it is done only when a
+    // character is missing from it.
+    let mut searched = true;
     let font = match kept {
+        // zgx: a family with a face of its own keeps its face's strut.
+        Some(font) if attrs.family == Family::Monospace => {
+            font_iter.font_system().shape_buffer.family = false;
+            searched = false;
+            font
+        }
         Some(font) => {
+            font_iter.font_system().shape_buffer.family = false;
             font_iter.pass_default();
             font
         }
         None => {
-            // zgx patch: no font at all (none installed, or none fontconfig
-            // finds): the run shapes to nothing, rather than panicking each
-            // frame.
-            let Some(font) = font_iter.next() else {
-                drop(font_iter);
-                font_system.shape_buffer.scripts = scripts;
-                no_font();
-                return;
-            };
-            if attrs.family != Family::Monospace && font_iter.gave_default() {
-                font_iter.font_system().keep_first_font(&attrs, &fonts, &font);
+            // zgx patch: its family has no face of its own: what its search
+            // found for runs of these scripts.
+            if let Some((font, place)) = font_iter.first_fallback(&attrs, &scripts) {
+                font_iter.pass_to(place);
+                font
+            } else {
+                // zgx patch: no font at all (none installed, or none fontconfig
+                // finds): the run shapes to nothing, rather than panicking each
+                // frame.
+                let Some(font) = font_iter.next() else {
+                    drop(font_iter);
+                    font_system.shape_buffer.scripts = scripts;
+                    font_system.shape_buffer.family = false;
+                    no_font();
+                    return;
+                };
+                if font_iter.gave_default()
+                    && (attrs.family != Family::Monospace || font_iter.is_default_face(&font))
+                {
+                    font_iter.font_system().keep_first_font(&attrs, &fonts, &font);
+                } else if attrs.family != Family::Monospace && font_iter.past_default() {
+                    let place = font_iter.place();
+                    font_iter.keep_first_fallback(&attrs, &scripts, &font, place);
+                }
+                font
             }
-            font
         }
     };
 
@@ -444,131 +1160,57 @@ fn shape_run(
         drop(font_iter);
         shape_skip_glyphs_as(glyphs, &font, line, attrs_list, start_run, end_run, Some('\u{2022}'));
         font_system.shape_buffer.scripts = scripts;
+        font_system.shape_buffer.family = false;
         return;
     }
 
     let glyph_start = glyphs.len();
-    // zgx: an emoji (a run of its own, `ShapeWord::build`) in the colour face
-    // first; anything that face lacks falls back as other text does.
-    let emoji = crate::emoji::presents_as_emoji(run)
-        && font_iter.font_system().emoji_font().is_some_and(|emoji| {
-            let scratch = font_iter.shape_caches();
-            let missing = shape_fallback(
-                scratch, glyphs, &emoji, line, attrs_list, start_run, end_run, span_rtl,
-            );
-            let drawn = missing.is_empty() && glyphs.len() > glyph_start;
-            if drawn {
-                emoji_glyphs(&mut glyphs[glyph_start..], &font);
-            } else {
-                glyphs.truncate(glyph_start);
-            }
-            drawn
-        });
-    let mut missing = if emoji {
-        Vec::new()
-    } else {
+    let mut missing = {
         let scratch = font_iter.shape_caches();
         shape_fallback(
             scratch, glyphs, &font, line, attrs_list, start_run, end_run, span_rtl,
         )
     };
+    #[cfg(target_os = "macos")]
+    if font.is_apple_emoji() {
+        emoji_sized(font_iter.font_system(), attrs_list, start_run, &mut glyphs[glyph_start..]);
+    }
+    // zgx: a cluster asking for emoji presentation is missing from a font
+    // without color glyphs, so the fallback finds the emoji font, as browsers
+    // do: Segoe UI has `1` and the keycap mark, and drew 1️⃣ in black. With
+    // no emoji font, it keeps what it had. Emoji with nothing after them
+    // saying so keep the run's own face's glyphs and the system face's, as
+    // Chrome's family list does (`emoji_presentation`).
+    if emoji && !font.is_color() {
+        let by_default = !own && !is_system_face(font_iter.font_system(), &font);
+        emoji_presentation_missing(line, &glyphs[glyph_start..], &mut missing, by_default);
+    }
 
-    //TODO: improve performance!
-    while !missing.is_empty() {
-        let Some(font) = font_iter.next() else {
-            break;
-        };
-
-        log::trace!(
-            "Evaluating fallback with font '{}'",
-            font_iter.face_name(font.id())
+    // zgx: faces past the first for what it is missing, out of line: most
+    // runs miss nothing.
+    if !missing.is_empty() {
+        fall_back(
+            &mut font_iter, glyphs, glyph_start, missing, searched, emoji, &font, line, attrs_list,
+            start_run, end_run, span_rtl,
         );
-        let mut fb_glyphs = Vec::new();
-        let scratch = font_iter.shape_caches();
-        let fb_missing = shape_fallback(
-            scratch,
-            &mut fb_glyphs,
-            &font,
-            line,
-            attrs_list,
-            start_run,
-            end_run,
-            span_rtl,
-        );
-
-        // Insert all matching glyphs
-        let mut fb_i = 0;
-        while fb_i < fb_glyphs.len() {
-            let start = fb_glyphs[fb_i].start;
-            let end = fb_glyphs[fb_i].end;
-
-            // Skip clusters that are not missing, or where the fallback font is missing
-            if !missing.contains(&start) || fb_missing.contains(&start) {
-                fb_i += 1;
-                continue;
-            }
-
-            let mut missing_i = 0;
-            while missing_i < missing.len() {
-                if missing[missing_i] >= start && missing[missing_i] < end {
-                    // println!("No longer missing {}", missing[missing_i]);
-                    missing.remove(missing_i);
-                } else {
-                    missing_i += 1;
-                }
-            }
-
-            // Find prior glyphs
-            let mut i = glyph_start;
-            while i < glyphs.len() {
-                if glyphs[i].start >= start && glyphs[i].end <= end {
-                    break;
-                }
-                i += 1;
-            }
-
-            // Remove prior glyphs
-            while i < glyphs.len() {
-                if glyphs[i].start >= start && glyphs[i].end <= end {
-                    let _glyph = glyphs.remove(i);
-                    // log::trace!("Removed {},{} from {}", _glyph.start, _glyph.end, i);
-                } else {
-                    break;
-                }
-            }
-
-            while fb_i < fb_glyphs.len() {
-                if fb_glyphs[fb_i].start >= start && fb_glyphs[fb_i].end <= end {
-                    let fb_glyph = fb_glyphs.remove(fb_i);
-                    // log::trace!("Insert {},{} from font {} at {}", fb_glyph.start, fb_glyph.end, font_i, i);
-                    glyphs.insert(i, fb_glyph);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-        }
     }
 
     // Debug missing font fallbacks
     font_iter.check_missing(&line[start_run..end_run]);
 
     // zgx: a span's padding widens its first glyph (before it) and its
-    // last (after it), so wrapping, hit testing and backgrounds all count it.
-    // Most text has none: then no glyph's attributes are looked up again.
-    let padded = attrs_list.has_padding();
-    for glyph in glyphs[glyph_start..].iter_mut().filter(|_| padded) {
-        let attrs = attrs_list.get_span(glyph.start);
-        let Some(padding) = attrs.padding_opt else {
-            continue;
-        };
-        if glyph.start == 0 || attrs_list.get_span(glyph.start - 1) != attrs {
-            glyph.x_advance += padding.0;
-            glyph.x_offset += padding.0;
-        }
-        if glyph.end >= line.len() || attrs_list.get_span(glyph.end) != attrs {
-            glyph.x_advance += padding.0;
-        }
+    // last (after it), and a grid of cells (kept in the padding) gives each
+    // cluster its cells: out of line, for a run with padding only. Most text
+    // has none: then no glyph's attributes are looked up again.
+    if attrs_list.has_padding() {
+        pad(&mut glyphs[glyph_start..], line, attrs_list, &attrs);
+    }
+
+    // zgx: a span in a fallback family keeps its primary face's ascent and
+    // descent (`Attrs::strut`).
+    let strut = attrs.cache_key_flags.bits() >> 16;
+    if strut != 0 {
+        span_strut(font_system, &mut glyphs[glyph_start..], strut as u16, attrs.weight);
     }
 
     /*
@@ -579,21 +1221,155 @@ fn shape_run(
 
     // Restore the scripts buffer.
     font_system.shape_buffer.scripts = scripts;
+
+    // zgx: text past ASCII in a family with no face of its own keeps its
+    // family's first face's strut (`family_strut`). Here, with what is at
+    // hand: after the call, the run cache's lookup (inlined into
+    // `Shaping::run`) took 11 instructions more, and a wrapper 19 more for
+    // each run shaped.
+    if font_system.shape_buffer.family {
+        family_strut(&mut glyphs[glyph_start..], font_system, &attrs);
+    }
 }
 
-/// zgx: glyphs of the colour face sit on the line of the text's own font, so
-/// an emoji moves neither the baseline nor the line height. A bitmap has one
-/// image whatever the text's weight, slant or optical size: one atlas cell.
-fn emoji_glyphs(glyphs: &mut [ShapeGlyph], font: &Font) {
-    let scale = font.metrics().units_per_em as f32;
-    let ascent = font.metrics().ascent / scale;
-    let descent = -font.metrics().descent / scale;
+/// zgx: `glyphs` (a fallback face's) take `font`'s ascent and descent,
+/// which place a line's baseline whatever faces draw it, as Blink's line box
+/// does at a set line height: its primary font's
+/// (`InlineBoxState::ComputeTextMetrics`).
+#[cold]
+#[inline(never)]
+fn own_strut(font: &Font, glyphs: &mut [ShapeGlyph]) {
+    let metrics = font.metrics();
+    let em = metrics.units_per_em as f32;
+    let (ascent, descent) = (metrics.ascent / em, -metrics.descent / em);
     for glyph in glyphs {
         glyph.ascent = ascent;
         glyph.descent = descent;
-        glyph.font_weight = fontdb::Weight::NORMAL;
-        glyph.font_optical = 0;
-        glyph.cache_key_flags.remove(crate::CacheKeyFlags::FAKE_ITALIC);
+    }
+}
+
+/// zgx: a run's `glyphs` (`shape_run`'s, from `start_run`) when it is text
+/// past ASCII in a family with no face of its own here, which started from
+/// its scripts' fallback (CJK in macOS's sans-serif, which names no face
+/// installed): they keep the ascent and descent (em) of the face its family takes
+/// first (`FontSystem::primary_line_metrics`, found once), which place a
+/// line's baseline whatever faces draw it, as Blink's line box does at a set
+/// line height: its primary font's (`InlineBoxState::ComputeTextMetrics`).
+/// A CJK, Hebrew or emoji face's deeper descent put the baseline a pixel or
+/// two higher than Chrome's. Out of line: `shape_run` marks text past ASCII
+/// (`ShapeBuffer::family`), unmarks it where its family has a face of its
+/// own (kept once its search gave it), and calls it last.
+#[cold]
+#[inline(never)]
+fn family_strut(glyphs: &mut [ShapeGlyph], font_system: &mut FontSystem, attrs: &Attrs<'_>) {
+    font_system.shape_buffer.family = false;
+    let metrics = font_system.primary_line_metrics(
+        (attrs.family, attrs.weight, attrs.style),
+        || attrs.clone(),
+        |_| false,
+    );
+    if let Some(([ascent, descent, _], _)) = metrics {
+        for glyph in glyphs {
+            glyph.ascent = ascent;
+            glyph.descent = descent;
+        }
+    }
+}
+
+/// zgx: a fallback family's span's `glyphs` take the ascent and descent
+/// (em) of `face`, its text's primary font, as Blink's line box takes only
+/// that font's at a set line height (`InlineBoxState::ComputeTextMetrics`):
+/// a Hebrew or Arabic face's deeper descent put the baseline a pixel higher
+/// than Chrome's.
+#[cold]
+#[inline(never)]
+fn span_strut(font_system: &mut FontSystem, glyphs: &mut [ShapeGlyph], index: u16, weight: fontdb::Weight) {
+    // The glyphs are keyed (drawn, cached) as any other's.
+    for glyph in glyphs.iter_mut() {
+        glyph.cache_key_flags.remove(CacheKeyFlags::STRUT);
+    }
+    let face = font_system.strut_face(index);
+    let Some(font) = face.and_then(|face| font_system.get_font(face, weight)) else {
+        return;
+    };
+    // Its strut, not its family's: a family's first run, before a face is
+    // kept for it, is marked for that too (`family_strut`, run after).
+    font_system.shape_buffer.family = false;
+    let [ascent, descent, _] = font.line_metrics();
+    for glyph in glyphs {
+        glyph.ascent = ascent;
+        glyph.descent = descent;
+    }
+}
+
+/// zgx: a padded run's `glyphs` (`line` its text, `attrs` its first
+/// span's): each span's padding widens its first glyph (before it) and its
+/// last (after it), so wrapping, hit testing and backgrounds all count it;
+/// on a grid of cells (a terminal's, `Attrs::cell_grid`, kept in the padding
+/// as a NaN no padding is), each cluster takes exactly its cells.
+#[inline(never)]
+fn pad(glyphs: &mut [ShapeGlyph], line: &str, attrs_list: &AttrsList, attrs: &Attrs) {
+    if let Some(spacing) = attrs.padding_opt {
+        if spacing.cell().is_some() {
+            snap_to_cells(glyphs, line, spacing);
+            return;
+        }
+    }
+    for glyph in glyphs.iter_mut() {
+        let attrs = attrs_list.get_span(glyph.start);
+        let Some(padding) = attrs.padding_opt else {
+            continue;
+        };
+        // Asymmetric edges (an editor atom's padding), negative (lead only),
+        // or symmetric positive padding.
+        let (before, after) = if let Some(edges) = padding.as_edges() {
+            edges
+        } else if padding.0.is_nan() {
+            continue;
+        } else if padding.0 < 0. {
+            (-padding.0, 0.)
+        } else {
+            (padding.0, padding.0)
+        };
+        if glyph.start == 0 || attrs_list.get_span(glyph.start - 1) != attrs {
+            glyph.x_advance += before;
+            glyph.x_offset += before;
+        }
+        if glyph.end >= line.len() || attrs_list.get_span(glyph.end) != attrs {
+            glyph.x_advance += after;
+        }
+    }
+}
+
+/// zgx: `glyphs` (a run's, `line` its text) on the grid of cells `spacing`
+/// holds (`LetterSpacing::grid`, `cell` EM wide; rare, out of line): each cluster (the glyphs sharing a start) advances by its
+/// characters' cells, their widths as unicode-width tells them (as a
+/// terminal places them), its glyphs moved together to sit centred in them.
+/// A fallback font's glyph a little wider or narrower than the grid's (a
+/// braille pattern, a Thai letter) then moves nothing after it.
+#[cold]
+#[inline(never)]
+fn snap_to_cells(glyphs: &mut [ShapeGlyph], line: &str, spacing: LetterSpacing) {
+    use unicode_width::UnicodeWidthChar;
+    let Some(cell) = spacing.cell() else {
+        return;
+    };
+    let mut first = 0;
+    while first < glyphs.len() {
+        let start = glyphs[first].start;
+        let mut end = first + 1;
+        while end < glyphs.len() && glyphs[end].start == start {
+            end += 1;
+        }
+        let text = line.get(start..glyphs[first].end).unwrap_or("");
+        let cells: usize = text.chars().map(|c| c.width().unwrap_or(0)).sum();
+        let natural: f32 = glyphs[first..end].iter().map(|glyph| glyph.x_advance).sum();
+        let extra = cells as f32 * cell - natural;
+        for glyph in &mut glyphs[first..end] {
+            glyph.x_offset += extra / 2.;
+        }
+        glyphs[end - 1].x_advance += extra;
+        first = end;
     }
 }
 
@@ -656,7 +1432,7 @@ fn shape_run_cached(
         }
     }
     key.rtl = span_rtl;
-    key.cjk = run_cjk_region(font_system, line, &line[run_range.clone()]);
+    key.cjk = run_cjk_region(font_system, line, run_range.clone(), attrs_list);
     // As the attribute list's spans overlapping the run, in order, those
     // the defaults cover left out.
     let line_spans = &font_system.shape_buffer.line_spans;
@@ -707,6 +1483,64 @@ fn shape_run_cached(
     font_system.shape_buffer.run_key = Some(key);
 }
 
+/// zgx patch: a word that is one run with no spans (`ShapeWord::plain`),
+/// apart from `Shaping::run`, which every word of a buffer's lines takes:
+/// looked up in the run cache, where a buffer may have shaped it (an
+/// editor's lines, measured as plain text too), but never put there. An
+/// empty cache (no buffer shapes in this font system) is not looked in.
+#[inline(never)]
+fn shape_unkept(
+    glyphs: &mut Vec<ShapeGlyph>,
+    font_system: &mut FontSystem,
+    word: &str,
+    attrs_list: &AttrsList,
+) {
+    #[cfg(feature = "shape-run-cache")]
+    if !font_system.shape_run_cache.is_empty() {
+        // As `shape_run_cached` finds its key, for a run of no spans.
+        let defaults = attrs_list.defaults_owned();
+        let mut key = match font_system.shape_buffer.run_key.take() {
+            Some(mut key) => {
+                key.text.clear();
+                key.text.push_str(word);
+                key.attrs_spans.clear();
+                key
+            }
+            None => crate::ShapeRunKey::new(
+                word.to_string(),
+                defaults.clone(),
+                &mut font_system.shape_run_cache,
+            ),
+        };
+        if key.generation != font_system.shape_run_cache.generation
+            || *key.default_attrs != *defaults
+        {
+            key.set_defaults(defaults.clone(), &mut font_system.shape_run_cache);
+        }
+        key.rtl = false;
+        // A line's next word finds its list's spans again.
+        font_system.shape_buffer.run_key_line = 0;
+        let found = match font_system.shape_run_cache.get(&key) {
+            Some(cached) => {
+                // A glyph at a time, as a buffer's hit takes them: an
+                // `extend_from_slice` here took `shape_run_cached`'s copy
+                // of a miss out of line (lab-stream +0.074%).
+                glyphs.reserve(cached.len());
+                for glyph in cached.iter().cloned() {
+                    glyphs.push(glyph);
+                }
+                true
+            }
+            None => false,
+        };
+        font_system.shape_buffer.run_key = Some(key);
+        if found {
+            return;
+        }
+    }
+    shape_run(glyphs, font_system, word, attrs_list, 0, word.len(), false);
+}
+
 #[cfg(feature = "swash")]
 /// zgx patch: says once a process why its text does not show.
 fn no_font() {
@@ -719,10 +1553,9 @@ fn no_font() {
     });
 }
 
-/// zgx patch: `attrs`' font matches, and the face a family other than
-/// monospace (which looks at each word's characters) gives first, if a run
-/// with these attributes found it. Out of line: the word cache's path
-/// through `Shaping::run` stays as it was.
+/// zgx patch: `attrs`' font matches, and the face their family gives
+/// first, if a run with these attributes found it. Out of line: the word
+/// cache's path through `Shaping::run` stays as it was.
 #[inline(never)]
 fn font_matches(
     font_system: &mut FontSystem,
@@ -731,10 +1564,7 @@ fn font_matches(
     alloc::sync::Arc<Vec<crate::font::FontMatchKey>>,
     Option<alloc::sync::Arc<Font>>,
 ) {
-    match (attrs.family != Family::Monospace)
-        .then(|| font_system.first_font(attrs))
-        .flatten()
-    {
+    match font_system.first_font(attrs) {
         Some((fonts, font)) => (fonts, Some(font)),
         None => (font_system.get_font_matches(attrs), None),
     }
@@ -798,9 +1628,7 @@ fn shape_skip(
         if let Some(fb_font) = fb_iter.next() {
             let fb_swash = fb_font.as_swash();
             let fb_charmap = fb_swash.charmap();
-            let fb_metrics = fb_swash.metrics(&[]);
             let fb_glyph_metrics = fb_swash.glyph_metrics(&[]).scale(1.0);
-            let fb_scale = f32::from(fb_metrics.units_per_em);
 
             for glyph in glyphs[glyph_start..].iter_mut() {
                 if glyph.glyph_id != 0 {
@@ -813,8 +1641,6 @@ fn shape_skip(
                     glyph.glyph_id = glyph_id;
                     glyph.font_id = fb_font.id();
                     glyph.font_monospace_em_width = fb_font.monospace_em_width();
-                    glyph.ascent = fb_metrics.ascent / fb_scale;
-                    glyph.descent = fb_metrics.descent / fb_scale;
                     glyph.x_advance = fb_glyph_metrics.advance_width(glyph_id)
                         + span_attrs
                             .letter_spacing_opt
@@ -910,11 +1736,16 @@ fn override_fake_italic(
     font: &Font,
     attrs: &Attrs,
 ) -> CacheKeyFlags {
+    let mut flags = cache_key_flags;
     if !font.italic_or_oblique && (attrs.style == Style::Italic || attrs.style == Style::Oblique) {
-        cache_key_flags | CacheKeyFlags::FAKE_ITALIC
-    } else {
-        cache_key_flags
+        flags |= CacheKeyFlags::FAKE_ITALIC;
     }
+    // zgx: and bold, as Blink asks it for a weight past 500 in a face that
+    // isn't bold (`CreateFontPlatformData`, font_cache_mac.mm).
+    if attrs.weight.0 > 500 && !font.bold {
+        flags |= CacheKeyFlags::FAKE_BOLD;
+    }
+    flags
 }
 
 /// A shaped glyph
@@ -941,6 +1772,20 @@ pub struct ShapeGlyph {
 }
 
 impl ShapeGlyph {
+    /// zgx patch: `layout` for a left-to-right line laid out outside
+    /// cosmic-text (zgx's plain text from its words).
+    #[inline]
+    pub fn laid(
+        &self,
+        font_size: f32,
+        line_height_opt: Option<f32>,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> LayoutGlyph {
+        self.layout(font_size, line_height_opt, x, y, w, unicode_bidi::Level::ltr())
+    }
+
     const fn layout(
         &self,
         font_size: f32,
@@ -974,7 +1819,25 @@ impl ShapeGlyph {
     /// Get the width of the [`ShapeGlyph`] in pixels, either using the provided font size
     /// or the [`ShapeGlyph::metrics_opt`] override.
     pub fn width(&self, font_size: f32) -> f32 {
-        self.metrics_opt.map_or(font_size, |x| x.font_size) * self.x_advance
+        skia_advance(self.metrics_opt.map_or(font_size, |x| x.font_size) * self.x_advance)
+    }
+}
+
+/// zgx: an advance of `px` pixels as Chrome takes it on macOS: Blink turns
+/// Skia's advances into HarfBuzz's 16.16 positions by truncating them
+/// (`SkiaScalarToHarfBuzzPosition`, a float times 65536 cast to an int), so
+/// each is a whole 65536th of a pixel, toward zero. Glyphs then fall a hair
+/// short of where exact advances put them, and one whose place is a quarter
+/// pixel's edge (as 15 px Geist's often are) is drawn in the quarter below,
+/// as Chrome draws it. Every line placement takes its advances here
+/// (`layout_to_buffer`, zgx-text's prepared words).
+#[doc(hidden)]
+#[inline]
+pub fn skia_advance(px: f32) -> f32 {
+    if cfg!(target_os = "macos") {
+        (px * 65536.).trunc() / 65536.
+    } else {
+        px
     }
 }
 
@@ -1003,6 +1866,9 @@ fn decoration_metrics(font: &Font) -> (DecorationMetrics, DecorationMetrics, f32
 
 /// span index used in `VlRange` to indicate this range is the ellipsis.
 const ELLIPSIS_SPAN: usize = usize::MAX;
+/// zgx: span index used in `VlRange` for a hyphen ending a line where a word
+/// breaks (`ShapeWord::hyphens`, `ShapeWord::soft_hyphen`).
+const HYPHEN_SPAN: usize = usize::MAX - 1;
 
 fn shape_ellipsis(
     font_system: &mut FontSystem,
@@ -1085,6 +1951,52 @@ impl ShapeWord {
         empty
     }
 
+    /// zgx patch: `new` for a word of a left-to-right line (`plain_words`),
+    /// shaped alone: all of `word`, its glyphs' ranges from its start. For a
+    /// caller that keeps what it shapes (zgx's word cache): found in the
+    /// run cache where a buffer shaped it, never kept there, which would
+    /// hold it twice (`shape_unkept`).
+    pub fn plain(
+        font_system: &mut FontSystem,
+        word: &str,
+        attrs_list: &AttrsList,
+        blank: bool,
+    ) -> Self {
+        // One run: its list has no spans (as the word cache makes them) and
+        // the word no inline box. Otherwise as a line's word is, the run
+        // key's attributes found again for this list (`build_spans`): the
+        // last list's address could be this one's, its attributes another's.
+        if !attrs_list.spans.is_empty() || word.contains('\u{FFFC}') {
+            #[cfg(feature = "shape-run-cache")]
+            {
+                font_system.shape_buffer.run_key_line = 0;
+            }
+            let shaped = Self::new(
+                font_system,
+                word,
+                attrs_list,
+                0..word.len(),
+                unicode_bidi::Level::ltr(),
+                blank,
+                Shaping::Advanced,
+            );
+            if word.as_bytes().last().is_some_and(|&last| crate::may_end_in_break(last)) {
+                font_system.shaped_break(&shaped.glyphs);
+            }
+            return shaped;
+        }
+        let mut glyphs = Vec::new();
+        if let Some(&last) = word.as_bytes().last() {
+            shape_unkept(&mut glyphs, font_system, word, attrs_list);
+            // A word ending in a break its face kerns, which may need
+            // shaping again with the word after it (the caller's `respace`).
+            if crate::may_end_in_break(last) {
+                font_system.shaped_break(&glyphs);
+            }
+        }
+        Self { blank, glyphs }
+    }
+
     /// See [`Self::new`].
     ///
     /// Reuses as much of the pre-existing internal allocations as possible.
@@ -1116,14 +2028,17 @@ impl ShapeWord {
         let is_simple_ascii =
             word.is_ascii() && !word.chars().any(|c| c.is_ascii_control() && c != '\t');
 
-        // zgx patch: no spans, no attributes to compare.
+        // zgx patch: no spans, no attributes to compare. (A word in an inline
+        // box over text of its own, an editor atom shown as a picture, has
+        // spans: `in_text_box`, asked only on lines holding boxes.)
         if is_simple_ascii && !word.is_empty() && (attrs_list.spans.is_empty() || {
             let attrs_start = attrs_list.get_span(word_range.start);
             attrs_list.spans_iter().all(|(other_range, other_attrs)| {
                 word_range.end <= other_range.start
                     || other_range.end <= word_range.start
                     || attrs_start.compatible(&other_attrs.as_attrs())
-            })
+            }) && !(font_system.shape_buffer.boxes
+                && in_text_box(line, attrs_list, &word_range))
         }) {
             shaping.run(
                 &mut glyphs,
@@ -1134,37 +2049,56 @@ impl ShapeWord {
                 word_range.end,
                 span_rtl,
             );
+        } else if font_system.shape_buffer.boxes
+            && (word.contains('\u{FFFC}') || in_text_box(line, attrs_list, &word_range))
+        {
+            // zgx: a word holding inline boxes (`Attrs::inline_box`), apart:
+            // every other word reads no more for them than this test.
+            build_boxed(
+                &mut glyphs,
+                font_system,
+                line,
+                attrs_list,
+                word_range,
+                span_rtl,
+                shaping,
+            );
         } else {
             // Complex text path: Full grapheme iteration and attribute processing
             let mut start_run = word_range.start;
             let mut attrs = attrs_list.defaults();
-            // zgx: each emoji is a run of its own: `shape_run` gives it the
-            // colour face, and a word holding two ("1️⃣2️⃣") or text beside one
-            // ("1️⃣2") shapes each part in its own font.
-            let mut after_emoji = false;
-            for (egc_i, egc) in word.grapheme_indices(true) {
+            // zgx: where each run's glyphs start, for a right-to-left word's
+            // order (`runs_in_visual_order`).
+            let mut runs = RunStarts::new();
+            for (egc_i, _egc) in word.grapheme_indices(true) {
                 let start_egc = word_range.start + egc_i;
                 let attrs_egc = attrs_list.get_span(start_egc);
-                let emoji = crate::emoji::presents_as_emoji(egc);
-                if !attrs.compatible(&attrs_egc)
-                    || ((emoji || after_emoji) && start_egc > start_run)
-                {
-                    shaping.run(
-                        &mut glyphs,
-                        font_system,
-                        line,
-                        attrs_list,
-                        start_run,
-                        start_egc,
-                        span_rtl,
-                    );
+                if !attrs.compatible(&attrs_egc) {
+                    // zgx: no empty run before a word whose first grapheme
+                    // is in a span: it shaped nothing, for a run-cache lookup.
+                    if start_run < start_egc {
+                        if span_rtl {
+                            runs.push(glyphs.len());
+                        }
+                        shaping.run(
+                            &mut glyphs,
+                            font_system,
+                            line,
+                            attrs_list,
+                            start_run,
+                            start_egc,
+                            span_rtl,
+                        );
+                    }
 
                     start_run = start_egc;
                     attrs = attrs_egc;
                 }
-                after_emoji = emoji;
             }
             if start_run < word_range.end {
+                if span_rtl {
+                    runs.push(glyphs.len());
+                }
                 shaping.run(
                     &mut glyphs,
                     font_system,
@@ -1174,6 +2108,9 @@ impl ShapeWord {
                     word_range.end,
                     span_rtl,
                 );
+            }
+            if span_rtl {
+                runs_in_visual_order(&mut glyphs, &runs);
             }
         }
 
@@ -1191,6 +2128,325 @@ impl ShapeWord {
     }
 }
 
+/// zgx: `ShapeWord::build`'s complex path for a word holding inline boxes:
+/// runs split as there, and also at each box. A box takes exactly its own
+/// character, a glyph of its own (`box_glyphs`) rather than shaped; what a
+/// grapheme holds past it (a combining mark, its own span) is text.
+#[cold]
+#[inline(never)]
+fn build_boxed(
+    glyphs: &mut Vec<ShapeGlyph>,
+    font_system: &mut FontSystem,
+    line: &str,
+    attrs_list: &AttrsList,
+    word_range: Range<usize>,
+    span_rtl: bool,
+    shaping: Shaping,
+) {
+    let word = &line[word_range.clone()];
+    let mut start_run = word_range.start;
+    let mut attrs = attrs_list.defaults();
+    let first = glyphs.len();
+    let mut runs = RunStarts::new();
+    for (egc_i, egc) in word.grapheme_indices(true) {
+        let start_egc = word_range.start + egc_i;
+        let attrs_egc = attrs_list.get_span(start_egc);
+        // A replacement character is a box; a box's span over other text
+        // shows that text as one box, as wide as its first grapheme.
+        let inline = attrs_egc.inline_box_of();
+        if let Some(inline) = inline {
+            if start_run < start_egc {
+                if span_rtl {
+                    runs.push(glyphs.len());
+                }
+                shaping.run(glyphs, font_system, line, attrs_list, start_run, start_egc, span_rtl);
+            }
+            if span_rtl {
+                    runs.push(glyphs.len());
+                }
+            let text = !egc.starts_with('\u{FFFC}');
+            let after = start_egc + if text { egc.len() } else { '\u{FFFC}'.len_utf8() };
+            let width = if !text
+                || start_egc == 0
+                || attrs_list.get_span(start_egc - 1) != attrs_egc
+            {
+                inline.width
+            } else {
+                0.0
+            };
+            box_glyphs(glyphs, font_system, line, &attrs_egc, inline, start_egc, after, width, text);
+            start_run = after;
+            attrs = if after < word_range.end {
+                attrs_list.get_span(after)
+            } else {
+                attrs_list.defaults()
+            };
+        } else if !attrs.compatible(&attrs_egc) {
+            if start_run < start_egc {
+                if span_rtl {
+                    runs.push(glyphs.len());
+                }
+                shaping.run(glyphs, font_system, line, attrs_list, start_run, start_egc, span_rtl);
+            }
+            start_run = start_egc;
+            attrs = attrs_egc;
+        }
+    }
+    if start_run < word_range.end {
+        if span_rtl {
+                    runs.push(glyphs.len());
+                }
+        shaping.run(glyphs, font_system, line, attrs_list, start_run, word_range.end, span_rtl);
+    }
+    if span_rtl {
+        let runs: RunStarts = runs.iter().map(|start| start - first).collect();
+        runs_in_visual_order(&mut glyphs[first..], &runs);
+    }
+}
+
+/// zgx: where each run of a right-to-left word's glyphs starts
+/// (`build_boxed` and `ShapeWord::build`'s runs, one per span of attributes
+/// or inline box). Empty, and never allocated, left to right.
+type RunStarts = Vec<usize>;
+
+/// zgx: a right-to-left word's runs, each in its glyphs' visual order as
+/// shaping gives a right-to-left run, put in visual order themselves: the
+/// last run first. They come in logical order, the word's first run first,
+/// so a word split into runs (a fallback family's letters and the primary
+/// font's comma, `font_fallbacks`) drew its runs the wrong way round: the
+/// comma after a Hebrew word at its right. Nothing for a word of one run.
+fn runs_in_visual_order(glyphs: &mut [ShapeGlyph], runs: &[usize]) {
+    if runs.len() < 2 {
+        return;
+    }
+    reverse_runs(glyphs, runs);
+}
+
+#[cold]
+#[inline(never)]
+fn reverse_runs(glyphs: &mut [ShapeGlyph], runs: &[usize]) {
+    // All reversed puts the runs last first, each backwards; each run
+    // reversed again is as shaping gave it.
+    let len = glyphs.len();
+    glyphs.reverse();
+    for (i, &start) in runs.iter().enumerate() {
+        let end = runs.get(i + 1).copied().unwrap_or(len);
+        glyphs[len - end..len - start].reverse();
+    }
+}
+
+/// zgx: the glyphs of inline box `inline`'s characters `start..end` of
+/// `line` (U+FFFC, each a box), with the run attributes `attrs`: never
+/// shaped, each as wide as the box and drawing nothing (its font's space, or
+/// without one no font at all),
+/// flagged `INLINE_BOX`. Its `ascent` and `descent` are the box's above and
+/// below the baseline (`InlineBox::extents`, from the run font's metrics), or,
+/// for a box at its line's top or bottom, its height and none, and its
+/// `y_offset` how far its top is above the baseline; its `x_offset` holds
+/// what the run font's strut (its ascent and half its leading) adds above
+/// the baseline, its line height the rest (`ShapeLine::inline_line_box`).
+#[allow(clippy::too_many_arguments)]
+fn box_glyphs(
+    glyphs: &mut Vec<ShapeGlyph>,
+    font_system: &mut FontSystem,
+    line: &str,
+    attrs: &Attrs,
+    inline: InlineBox,
+    start: usize,
+    end: usize,
+    width: f32,
+    text: bool,
+) {
+    // A span without metrics of its own has none here to scale by (the
+    // buffer's come at layout): its glyph is sized in pixels, at a size of 1,
+    // and alignment by the text's metrics reads them at that size.
+    let metrics: Metrics = attrs
+        .metrics_opt
+        .map_or_else(|| Metrics::new(1.0, inline.height.max(1.0)), Into::into);
+    let size = metrics.font_size.max(f32::MIN_POSITIVE);
+    let (fonts, kept) = font_matches(font_system, attrs);
+    let font = kept.or_else(|| {
+        fonts
+            .iter()
+            .find_map(|key| font_system.get_font(key.id, attrs.weight))
+    });
+    let (font_id, glyph_id, ascent, descent, x_height) = match &font {
+        Some(font) => {
+            let m = font.metrics();
+            let upem = f32::from(m.units_per_em.max(1));
+            // A font without its x-height in its OS/2 table (version 1)
+            // has it from its `x` (swash), else half an EM.
+            #[cfg(feature = "swash")]
+            let (space, x_height) = {
+                let swash = font.as_swash();
+                let x = swash.metrics(&[]).x_height;
+                (swash.charmap().map(' '), (x > 0.0).then(|| x / upem))
+            };
+            #[cfg(not(feature = "swash"))]
+            let (space, x_height) = (0, None);
+            (
+                // No space (an icon font): no font, not its `.notdef`, which
+                // would draw. A glyph of no font has nothing to draw.
+                if space == 0 { fontdb::ID::dummy() } else { font.id() },
+                space,
+                m.ascent / upem * size,
+                -m.descent / upem * size,
+                m.x_height.map(|x| x / upem).or(x_height).unwrap_or(0.5) * size,
+            )
+        }
+        None => (fontdb::ID::dummy(), 0, 0.8 * size, 0.2 * size, 0.5 * size),
+    };
+    let line_height = metrics.line_height;
+    let strut_top = ascent + (line_height - ascent - descent) / 2.0;
+    let mut flags = attrs.cache_key_flags | CacheKeyFlags::INLINE_BOX;
+    let (above, below) = match inline.align {
+        crate::InlineAlign::Top => {
+            flags |= CacheKeyFlags::INLINE_LINE_TOP;
+            (inline.height, 0.0)
+        }
+        crate::InlineAlign::Bottom => {
+            flags |= CacheKeyFlags::INLINE_LINE_BOTTOM;
+            (inline.height, 0.0)
+        }
+        _ => inline.extents(ascent, descent, x_height),
+    };
+    for (at, c) in line[start..end].char_indices() {
+        // Over text of its own (`in_text_box`): its first character the
+        // box's width, the rest none.
+        let advance = if !text || at == 0 { width } else { 0.0 };
+        glyphs.push(ShapeGlyph {
+            start: start + at,
+            end: start + at + c.len_utf8(),
+            x_advance: advance / size,
+            y_advance: 0.0,
+            x_offset: strut_top / size,
+            y_offset: above / size,
+            ascent: above / size,
+            descent: below / size,
+            font_monospace_em_width: None,
+            font_id,
+            font_weight: attrs.weight,
+            font_optical: 0,
+            glyph_id,
+            color_opt: attrs.color_opt,
+            metadata: attrs.metadata,
+            cache_key_flags: flags,
+            metrics_opt: Some(metrics),
+        });
+    }
+}
+
+/// zgx: whether `word_range` of `line` lies in an inline box's span over
+/// text of its own (not a replacement character): an editor atom shown as a
+/// picture, its text kept for copy and search. Asked only on lines holding
+/// boxes.
+/// zgx: where in `span_range` (from its start) spans with room before them
+/// only start (a negative padding, an editor atom's leading icon), in order.
+#[cold]
+#[inline(never)]
+fn lead_starts(attrs_list: &AttrsList, span_range: &Range<usize>) -> Vec<usize> {
+    attrs_list
+        .spans_iter()
+        .filter(|(range, attrs)| {
+            span_range.start < range.start
+                && range.start < span_range.end
+                && attrs
+                    .as_attrs()
+                    .padding_opt
+                    .is_some_and(|padding| padding.0 < 0. || padding.as_edges().is_some_and(|(b, _)| b > 0.))
+        })
+        .map(|(range, _)| range.start - span_range.start)
+        .collect()
+}
+
+#[cold]
+#[inline(never)]
+fn in_text_box(line: &str, attrs_list: &AttrsList, word_range: &Range<usize>) -> bool {
+    attrs_list.spans_iter().any(|(range, attrs)| {
+        range.start < word_range.end
+            && word_range.start < range.end
+            && attrs.as_attrs().padding_opt.is_some_and(LetterSpacing::is_inline_box)
+            && !line[range.start.min(line.len())..].starts_with('\u{FFFC}')
+    })
+}
+
+/// zgx patch: a line's words as `ShapeSpan::build` finds them in a line
+/// that `ShapeLine::build` shapes as one left-to-right span: each word's
+/// byte range and whether it is a blank, in order. False, whatever it told,
+/// for a line that is not one such span or that `build` treats otherwise: a
+/// tab (its stop), a soft hyphen, a line that may need the bidi analysis
+/// or a language hint (`classify`), or a break between two ASCII
+/// punctuation marks (where `build` probes the font for a ligature that may
+/// keep them one word). Text of several lines stops at its first break.
+/// Each word shaped alone (`ShapeWord::new` over its own text) has the
+/// glyphs it has in the line: the shape-run cache already shapes runs
+/// without their context.
+pub fn plain_words(line: &str, word: impl FnMut(Range<usize>, bool)) -> bool {
+    plain_line(line) && line_words(line, word)
+}
+
+/// zgx patch: whether `line` may be laid out from its words (`plain_words`)
+/// by its bytes: no tab, line or paragraph separator, or soft hyphen, and
+/// beyond ASCII nothing `classify` finds. One pass, stopping at the first
+/// that disqualifies it (a text of several lines, at its first break).
+pub fn plain_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    // Eight bytes at a time while they are printable ASCII (none below
+    // 0x20, none above 0x7F): most text, a rejected one's first line too.
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut from = 0;
+    while let Some(eight) = bytes.get(from..from + 8) {
+        let word = u64::from_le_bytes(eight.try_into().unwrap_or([0; 8]));
+        let below_space = word.wrapping_sub(0x2020_2020_2020_2020) & !word & HIGH;
+        if (word & HIGH) | below_space != 0 {
+            break;
+        }
+        from += 8;
+    }
+    let mut ascii = true;
+    for (i, &b) in bytes.iter().enumerate().skip(from) {
+        match b {
+            b'\t' | b'\n' | b'\r' | 0x1C..=0x1E => return false,
+            0xC2 if bytes.get(i + 1) == Some(&0xAD) => return false,
+            _ => ascii &= b.is_ascii(),
+        }
+    }
+    !line.is_empty() && (ascii || classify(bytes) == 0)
+}
+
+/// zgx patch: `plain_words` for a line `plain_line` accepted: its words,
+/// or false at a break between two ASCII punctuation marks.
+pub fn line_words(line: &str, mut word: impl FnMut(Range<usize>, bool)) -> bool {
+    let mut start_word = 0;
+    for (end_lb, _) in unicode_linebreak::linebreaks(line) {
+        if end_lb > 0 && end_lb < line.len() {
+            let before = line[..end_lb].chars().next_back();
+            let after = line[end_lb..].chars().next();
+            if let (Some(a), Some(b)) = (before, after) {
+                if a.is_ascii_punctuation() && b.is_ascii_punctuation() {
+                    return false;
+                }
+            }
+        }
+        let mut start_lb = end_lb;
+        for (i, c) in line[start_word..end_lb].char_indices().rev() {
+            if c.is_whitespace() {
+                start_lb = start_word + i;
+            } else {
+                break;
+            }
+        }
+        if start_word < start_lb {
+            word(start_word..start_lb, false);
+        }
+        for (i, c) in line[start_lb..end_lb].char_indices() {
+            word(start_lb + i..start_lb + i + c.len_utf8(), true);
+        }
+        start_word = end_lb;
+    }
+    true
+}
+
 /// A shaped span (for bidirectional processing)
 #[derive(Clone, Debug)]
 pub struct ShapeSpan {
@@ -1200,6 +2456,71 @@ pub struct ShapeSpan {
     /// Each entry maps a byte range to its decoration config and font metrics.
     /// Empty when no decorations are active.
     pub decoration_spans: Vec<(Range<usize>, GlyphDecorationData)>,
+}
+
+/// zgx: each of a span's `words` before a space, in logical order, whose
+/// last glyph is one its face kerns into a space
+/// (`FontSystem::kerns_into_space`), shaped again with that space and its
+/// own glyphs kept: a pair kerning a last glyph into a space (SF's ", ")
+/// closes as in a run shaped whole. So is a word before another with no
+/// space between (a line may break after its hyphen), shaped again with the
+/// next word's first character, where its last glyph is a break its face
+/// kerns: "-B" closes in DejaVu Sans as in Blink, which shapes the words
+/// between spaces whole.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn respace(
+    words: &mut [ShapeWord],
+    font_system: &mut FontSystem,
+    line: &str,
+    attrs_list: &AttrsList,
+    level: unicode_bidi::Level,
+    shaping: Shaping,
+    spaces: bool,
+    breaks: bool,
+) {
+    for at in 1..words.len() {
+        let [word, after] = &mut words[at - 1..=at] else {
+            continue;
+        };
+        if word.blank || !(if after.blank { spaces } else { breaks }) {
+            continue;
+        }
+        let last = match level.is_rtl() {
+            true => word.glyphs.first(),
+            false => word.glyphs.last(),
+        };
+        let Some(glyph) = last else {
+            continue;
+        };
+        let kerns = match after.blank {
+            true => font_system.kerns_into_space(glyph.font_id, glyph.glyph_id),
+            false => font_system.kerns_from_break(glyph.font_id, glyph.glyph_id),
+        };
+        if !kerns {
+            continue;
+        }
+        let (Some(start), Some(end)) = (
+            word.glyphs.iter().map(|glyph| glyph.start).min(),
+            after.glyphs.iter().map(|glyph| glyph.start).min(),
+        ) else {
+            continue;
+        };
+        let Some(next) = line[end..].chars().next() else {
+            continue;
+        };
+        word.build(
+            font_system,
+            line,
+            attrs_list,
+            start..end + next.len_utf8(),
+            level,
+            false,
+            shaping,
+        );
+        word.glyphs.retain(|glyph| glyph.start < end);
+    }
 }
 
 impl ShapeSpan {
@@ -1270,8 +2591,36 @@ impl ShapeSpan {
             cached_words.extend(words.drain(..).rev());
         }
 
+        // zgx: where spans with room before them only start (an editor atom's
+        // leading icon, an atomic inline box as the web's inline-flex chip):
+        // a line may break there too, as before a box. Asked only of a line
+        // said to have them (`BufferLine::set_leads`).
+        let mut leads = if font_system.shape_buffer.leads {
+            lead_starts(attrs_list, &span_range)
+        } else {
+            Vec::new()
+        }
+        .into_iter()
+        .peekable();
         let mut start_word = 0;
         for (end_lb, _) in unicode_linebreak::linebreaks(span) {
+            // A word before an atom's lead ends there.
+            while let Some(at) = leads.next_if(|&at| at < end_lb) {
+                if at > start_word {
+                    let mut word = cached_words.pop().unwrap_or_else(ShapeWord::empty);
+                    word.build(
+                        font_system,
+                        line,
+                        attrs_list,
+                        (span_range.start + start_word)..(span_range.start + at),
+                        level,
+                        false,
+                        shaping,
+                    );
+                    words.push(word);
+                    start_word = at;
+                }
+            }
             // Check if this break opportunity splits a likely ligature (e.g. "|>" or "!=")
             if end_lb > 0 && end_lb < span.len() {
                 let start_idx = span_range.start;
@@ -1286,7 +2635,7 @@ impl ShapeSpan {
                         let fonts = font_system.get_font_matches(&attrs);
                         let default_families = [&attrs.family];
 
-                        let mut font_iter = FontFallbackIter::new(
+                        let font_iter = FontFallbackIter::new(
                             font_system,
                             &fonts,
                             &default_families,
@@ -1295,6 +2644,9 @@ impl ShapeSpan {
                             attrs.weight,
                             attrs.optical,
                         );
+                        #[cfg(target_os = "macos")]
+                        let font_iter = font_iter.platform_size(attrs.fallback_size());
+                        let mut font_iter = font_iter;
 
                         if let Some(font) = font_iter.next() {
                             let mut glyphs = Vec::new();
@@ -1383,6 +2735,20 @@ impl ShapeSpan {
                 }
             }
             start_word = end_lb;
+        }
+
+        // zgx: a word before a space, ending in a glyph its face kerns into
+        // one, is shaped with it (`FontSystem::space_kerned`), a word before
+        // another ending in a break its face kerns with the next one's
+        // first character: looked at after the words, once a loaded face
+        // kerns into a space or where the span holds a break.
+        // (A grid's cells, a terminal's, place its glyphs whatever they kern.)
+        let breaks = !attrs_list.on_grid(span_range.start) && crate::font::may_hold_break(span);
+        let spaces = font_system.space_kerning();
+        if spaces || breaks {
+            respace(
+                &mut words, font_system, line, attrs_list, level, shaping, spaces, breaks,
+            );
         }
 
         // Reverse glyphs in RTL lines
@@ -1497,9 +2863,51 @@ impl ShapeSpan {
 #[derive(Clone, Debug)]
 pub struct ShapeLine {
     pub rtl: bool,
+    /// zgx: its spans hold an inline box (`Attrs::inline_box`,
+    /// `BufferLine::set_inline_boxes`): its lines that hold one take CSS's
+    /// line box (`inline_line_box`).
+    pub boxes: bool,
+    /// zgx: each of its lines takes CSS's line box
+    /// (`BufferLine::set_css_line_box`), holding a box or not.
+    pub css: bool,
     pub spans: Vec<ShapeSpan>,
     pub metrics_opt: Option<Metrics>,
     ellipsis_span: Option<ShapeSpan>,
+}
+
+/// zgx: where a line's words may break with a hyphen, found for one layout
+/// (`ShapeLine::hyphenate`), for a line with runs that hyphenate
+/// (`FontFeatures::HYPHENS`) and points in them.
+#[derive(Clone, Debug)]
+struct Hyphenation {
+    /// By (span, word): the glyphs a line may break before, a hyphen drawn
+    /// after the part on it. Sorted.
+    points: Vec<((usize, usize), Vec<u16>)>,
+    /// The (span, word)s ending with a soft hyphen (U+00AD), shown as a
+    /// hyphen where a line breaks after one. Sorted.
+    soft: Vec<(usize, usize)>,
+    /// The hyphen, in the line's first span's attributes.
+    span: ShapeSpan,
+}
+
+impl Hyphenation {
+    /// The glyphs word `word` of span `span` may break before.
+    fn points(&self, span: usize, word: usize) -> &[u16] {
+        match self.points.binary_search_by_key(&(span, word), |(key, _)| *key) {
+            Ok(at) => &self.points[at].1,
+            Err(_) => &[],
+        }
+    }
+
+    /// Whether word `word` of span `span` ends with a soft hyphen.
+    fn soft(&self, span: usize, word: usize) -> bool {
+        self.soft.binary_search(&(span, word)).is_ok()
+    }
+
+    /// The hyphen's width in the given font size.
+    fn width(&self, font_size: f32) -> f32 {
+        self.span.words.iter().map(|w| w.width(font_size)).sum()
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -1552,12 +2960,15 @@ enum LayoutDirection {
 }
 
 // Visual Line Ranges
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 struct VlRange {
     span: usize,
     start: WordGlyphPos,
     end: WordGlyphPos,
     level: unicode_bidi::Level,
+    /// zgx: how wide its words are (`add_to_visual_line`'s width; 0 for an
+    /// ellipsis or a hyphen), for its slack (`VisualLine::extent`).
+    w: f32,
 }
 
 impl Default for VlRange {
@@ -1567,6 +2978,7 @@ impl Default for VlRange {
             start: Default::default(),
             end: Default::default(),
             level: unicode_bidi::Level::ltr(),
+            w: 0.,
         }
     }
 }
@@ -1577,18 +2989,39 @@ struct VisualLine {
     spaces: u32,
     w: f32,
     ellipsized: bool,
+    /// zgx: where the line's text breaks, if it ends with a hyphen there.
+    hyphen_at: Option<usize>,
     /// Byte range (start, end) of the original line text that was replaced by the ellipsis.
     /// Only set when `ellipsized` is true.
     elided_byte_range: Option<(usize, usize)>,
 }
 
 impl VisualLine {
+    /// zgx: how wide its glyphs are laid: `w`, and on a line of more than
+    /// one run where they're placed in fractions of a pixel, what each run
+    /// gains taken up to a whole number of `grid`ths (`snapped_run`), its
+    /// ellipsis and hyphen aside.
+    fn extent(&self, grid: Option<f32>) -> f32 {
+        match grid {
+            Some(grid) if self.ranges.len() > 1 => self.snapped_w(grid),
+            _ => self.w,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn snapped_w(&self, grid: f32) -> f32 {
+        let runs = self.ranges.iter().filter(|r| r.span != ELLIPSIS_SPAN && r.span != HYPHEN_SPAN);
+        self.w + runs.map(|r| snapped_width(r.w, grid) - r.w).sum::<f32>()
+    }
+
     fn clear(&mut self) {
         self.ranges.clear();
         self.spaces = 0;
         self.w = 0.;
         self.ellipsized = false;
         self.elided_byte_range = None;
+        self.hyphen_at = None;
     }
 }
 
@@ -1599,6 +3032,8 @@ impl ShapeLine {
     pub(crate) fn empty() -> Self {
         Self {
             rtl: false,
+            boxes: false,
+            css: false,
             spans: Vec::default(),
             metrics_opt: None,
             ellipsis_span: None,
@@ -1630,6 +3065,36 @@ impl ShapeLine {
     /// # Panics
     ///
     /// Will panic if `line` contains multiple paragraphs that do not have matching direction
+    /// zgx: `build`, with `attrs_list` saying what language the line's Han
+    /// characters are in (`hinted`).
+    #[cold]
+    #[inline(never)]
+    fn build_hinted(
+        &mut self,
+        font_system: &mut FontSystem,
+        line: &str,
+        attrs_list: &AttrsList,
+        shaping: Shaping,
+        tab_width: u16,
+    ) {
+        // An app's Chinese, Japanese or Korean language says what language
+        // Han characters are in, whatever the line's kana say
+        // (`FontSystem::set_language`).
+        let han = if font_system.han_by_language() {
+            HAN_BY_LANGUAGE
+        } else {
+            han_hint(line)
+        };
+        let hinted = hinted(attrs_list, han);
+        self.build(
+            font_system,
+            line,
+            hinted.as_ref().unwrap_or(attrs_list),
+            shaping,
+            tab_width,
+        );
+    }
+
     pub fn build(
         &mut self,
         font_system: &mut FontSystem,
@@ -1637,6 +3102,109 @@ impl ShapeLine {
         attrs_list: &AttrsList,
         shaping: Shaping,
         tab_width: u16,
+    ) {
+        // zgx patch: ASCII without paragraph separators is one left-to-right
+        // paragraph at one level, as the bidi analysis would find: one span.
+        // Any other line goes apart (`build_mixed`), so ASCII's path has
+        // none of the analysis or what else a line beyond it may need.
+        let simple = line
+            .bytes()
+            .all(|b| b.is_ascii() && !matches!(b, b'\n' | b'\r' | 0x1C..=0x1E));
+        if simple {
+            self.build_spans(font_system, line, attrs_list, shaping, tab_width, None);
+        } else {
+            self.build_mixed(font_system, line, attrs_list, shaping, tab_width);
+        }
+    }
+
+    /// zgx: `build` for a line not all ASCII, as `line_kind` says: again
+    /// with attributes saying what language its Han characters are in, as
+    /// one left-to-right span without the bidi analysis, or by the analysis.
+    #[inline(never)]
+    fn build_mixed(
+        &mut self,
+        font_system: &mut FontSystem,
+        line: &str,
+        attrs_list: &AttrsList,
+        shaping: Shaping,
+        tab_width: u16,
+    ) {
+        // zgx patch: the app's language may have changed (ASCII asks nothing of
+        // it).
+        font_system.sync_locale();
+        match line_kind(attrs_list, line) {
+            LineKind::Hinted => self.build_hinted(font_system, line, attrs_list, shaping, tab_width),
+            LineKind::LeftToRight => {
+                self.build_spans(font_system, line, attrs_list, shaping, tab_width, None);
+            }
+            LineKind::Bidi => {
+                let bidi = unicode_bidi::BidiInfo::new(line, None);
+                self.build_spans(font_system, line, attrs_list, shaping, tab_width, Some(bidi));
+            }
+        }
+    }
+
+    /// zgx: `build`'s spans and their tab stops, by `bidi`'s levels, or as
+    /// one left-to-right span without it (ASCII, and a line `line_kind`
+    /// finds nothing right to left in). Inlined into each caller: `build`'s
+    /// copy for ASCII, whose `bidi` is none, keeps none of the analysis.
+    /// Moves each tab's end to the next tab stop, a stop nearer than half
+    /// the font's space skipped as Chrome 158's Blink skips it
+    /// (`Font::TabWidth`; a later Chrome's `TabStopThresholdCh` takes half
+    /// a "0"), so a tab always shows.
+    #[cold]
+    #[inline(never)]
+    fn place_tabs(font_system: &mut FontSystem, line: &str, spans: &mut [ShapeSpan], tab_width: u16) {
+        let mut x = 0.0;
+        let mut space = None;
+        for span in spans.iter_mut() {
+            for word in &mut span.words {
+                for glyph in &mut word.glyphs {
+                    if line.get(glyph.start..glyph.end) == Some("\t") {
+                        // Tabs are shaped as spaces, so they have the x_advance of a space.
+                        // Blink's tab is eight of the font's space width,
+                        // which Skia reads untracked: a tracked font's
+                        // (`trak`) shaped space is narrower.
+                        let space = *space.get_or_insert_with(|| {
+                            font_system
+                                .get_font_at(glyph.font_id, glyph.font_weight, glyph.font_optical)
+                                .filter(|font| font.sized())
+                                .map_or(glyph.x_advance, |font| {
+                                    let swash = font.as_swash();
+                                    let coords: Vec<i16> = font
+                                        .shaper_instance()
+                                        .coords()
+                                        .iter()
+                                        .map(|coord| coord.to_bits())
+                                        .collect();
+                                    swash
+                                        .glyph_metrics(&coords)
+                                        .scale(1.0)
+                                        .advance_width(swash.charmap().map(' '))
+                                })
+                        });
+                        let tab_x_advance = f32::from(tab_width) * space;
+                        let mut tab_stop = (math::floorf(x / tab_x_advance) + 1.0) * tab_x_advance;
+                        if tab_stop - x < space / 2.0 {
+                            tab_stop += tab_x_advance;
+                        }
+                        glyph.x_advance = tab_stop - x;
+                    }
+                    x += glyph.x_advance;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn build_spans(
+        &mut self,
+        font_system: &mut FontSystem,
+        line: &str,
+        attrs_list: &AttrsList,
+        shaping: Shaping,
+        tab_width: u16,
+        bidi: Option<unicode_bidi::BidiInfo<'_>>,
     ) {
         // Clear stale ellipsis span so it gets recomputed with the current attrs.
         // Without this, reusing a ShapeLine from a previous text (via Cached::Unused)
@@ -1656,16 +3224,6 @@ impl ShapeLine {
         cached_spans.clear();
         cached_spans.extend(spans.drain(..).rev());
 
-        // zgx patch: ASCII without paragraph separators is one left-to-right
-        // paragraph at one level, as the bidi analysis would find: one span.
-        let simple = line
-            .bytes()
-            .all(|b| b.is_ascii() && !matches!(b, b'\n' | b'\r' | 0x1C..=0x1E));
-        let bidi = if simple {
-            None
-        } else {
-            Some(unicode_bidi::BidiInfo::new(line, None))
-        };
         let rtl = match &bidi {
             Some(bidi) if !bidi.paragraphs.is_empty() => bidi.paragraphs[0].level.is_rtl(),
             _ => false,
@@ -1673,7 +3231,7 @@ impl ShapeLine {
 
         log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
 
-        if simple && !line.is_empty() {
+        if bidi.is_none() && !line.is_empty() {
             let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
             span.build(
                 font_system,
@@ -1740,23 +3298,12 @@ impl ShapeLine {
         // Adjust for tabs
         // zgx patch: only in a line that has one (most have none, and the
         // check sliced and compared every glyph's text).
-        let mut x = 0.0;
-        let tabs = line.as_bytes().contains(&b'\t');
-        for span in spans.iter_mut().filter(|_| tabs) {
-            for word in &mut span.words {
-                for glyph in &mut word.glyphs {
-                    if line.get(glyph.start..glyph.end) == Some("\t") {
-                        // Tabs are shaped as spaces, so they will always have the x_advance of a space.
-                        let tab_x_advance = f32::from(tab_width) * glyph.x_advance;
-                        let tab_stop = (math::floorf(x / tab_x_advance) + 1.0) * tab_x_advance;
-                        glyph.x_advance = tab_stop - x;
-                    }
-                    x += glyph.x_advance;
-                }
-            }
+        if line.as_bytes().contains(&b'\t') {
+            Self::place_tabs(font_system, line, &mut spans, tab_width);
         }
 
         self.rtl = rtl;
+        self.boxes = font_system.shape_buffer.boxes;
         self.spans = spans;
         self.metrics_opt = attrs_list.defaults_owned().metrics_opt.map(Into::into);
 
@@ -1768,6 +3315,91 @@ impl ShapeLine {
         }
         font_system.shape_buffer.in_line = false;
         font_system.shape_buffer.line_cjk = None;
+    }
+
+    /// zgx: where the words of `line` (the text this was shaped from) may
+    /// break with a hyphen, and the hyphen, for the layout that follows
+    /// (`ShapeBuffer::hyphenation`): the points the font system's hyphenator
+    /// gives the words of runs that hyphenate, and the words ending with a
+    /// soft hyphen. Nothing is kept on the line. Whether any were found.
+    #[cold]
+    #[inline(never)]
+    pub fn hyphenate(
+        &self,
+        font_system: &mut FontSystem,
+        line: &str,
+        attrs_list: &AttrsList,
+        shaping: Shaping,
+    ) -> bool {
+        if !attrs_list.defaults_owned().font_features.hyphens()
+            && !attrs_list.spans_iter().any(|(_, attrs)| attrs.font_features.hyphens())
+        {
+            return false;
+        }
+        let mut points = Vec::new();
+        let mut soft = Vec::new();
+        for (span_index, span) in self.spans.iter().enumerate() {
+            if span.level.is_rtl() {
+                continue;
+            }
+            for (word_index, word) in span.words.iter().enumerate() {
+                let (Some(first), Some(last)) = (word.glyphs.first(), word.glyphs.last()) else {
+                    continue;
+                };
+                if word.blank || !attrs_list.get_span(first.start).font_features.hyphens() {
+                    continue;
+                }
+                let (start, end) = (first.start, last.end);
+                let Some(text) = line.get(start..end) else {
+                    continue;
+                };
+                if text.ends_with('\u{AD}') {
+                    soft.push((span_index, word_index));
+                }
+                let mut glyphs = Vec::new();
+                for point in font_system.hyphenate(text).unwrap_or_default() {
+                    let at = start + point;
+                    if let Some(glyph) = word.glyphs.iter().position(|glyph| glyph.start == at) {
+                        if glyph > 0 {
+                            glyphs.push(glyph as u16);
+                        }
+                    }
+                }
+                if !glyphs.is_empty() {
+                    points.push(((span_index, word_index), glyphs));
+                }
+            }
+        }
+        if points.is_empty() && soft.is_empty() {
+            return false;
+        }
+        // The hyphen, in its first span's attributes as the ellipsis is:
+        // U+2010, or `-` where the font lacks it.
+        let attrs = if attrs_list.spans.is_empty() {
+            attrs_list.defaults()
+        } else {
+            attrs_list.get_span(0)
+        };
+        let shape = |text: &str, font_system: &mut FontSystem| {
+            let attrs_list = AttrsList::new(&attrs);
+            let level = unicode_bidi::Level::ltr();
+            ShapeWord::new(font_system, text, &attrs_list, 0..text.len(), level, false, shaping)
+                .glyphs
+        };
+        let mut glyphs = shape("\u{2010}", font_system);
+        if glyphs.is_empty() || glyphs.iter().all(|glyph| glyph.glyph_id == 0) {
+            glyphs = shape("-", font_system);
+        }
+        let span = ShapeSpan {
+            level: unicode_bidi::Level::ltr(),
+            words: vec![ShapeWord {
+                blank: false,
+                glyphs,
+            }],
+            decoration_spans: Vec::new(),
+        };
+        font_system.shape_buffer.hyphenation = Some(Box::new(Hyphenation { points, soft, span }));
+        true
     }
 
     /// zgx patch: the ellipsis is shaped when a layout ellipsizes
@@ -2038,6 +3670,7 @@ impl ShapeLine {
             start,
             end,
             level: self.spans[span_index].level,
+            w: width,
         });
         vl.w += width;
         vl.spaces += number_of_blanks;
@@ -2446,6 +4079,93 @@ impl ShapeLine {
     }
 
     /// Returns the words for a given span index, handling the ellipsis sentinel.
+    /// zgx: CSS's line box for `visual_line` (laid out as `glyphs`), if it
+    /// holds an inline box: how far it reaches above and below its baseline,
+    /// as the most any of its runs reaches (its ascent and descent, each with
+    /// half its leading), any box's margin box, and each box's run font's
+    /// strut; then the boxes at the line's top or bottom, growing it down
+    /// (or up) if taller. Its boxes' `y_offset`s are then where their tops
+    /// are. `None`, laid out as before, for a line holding none.
+    #[cold]
+    #[inline(never)]
+    fn inline_line_box(
+        &self,
+        visual_line: &VisualLine,
+        hyphenation: Option<&Hyphenation>,
+        font_size: f32,
+        glyphs: &mut [LayoutGlyph],
+    ) -> Option<(f32, f32)> {
+        if !self.css
+            && !glyphs
+                .iter()
+                .any(|g| g.cache_key_flags.contains(CacheKeyFlags::INLINE_BOX))
+        {
+            return None;
+        }
+        let normal = self.metrics_opt.map(|m| m.line_height);
+        let (mut above, mut below, mut at_top, mut at_bottom) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for r in &visual_line.ranges {
+            let words = match hyphenation {
+                Some(hyphenation) if r.span == HYPHEN_SPAN => &hyphenation.span.words[..],
+                _ => self.get_span_words(r.span),
+            };
+            for i in r.start.word..r.end.word + usize::from(r.end.glyph != 0) {
+                let word = &words[i];
+                let included = match (i == r.start.word, i == r.end.word) {
+                    (false, false) => &word.glyphs[..],
+                    (true, false) => &word.glyphs[r.start.glyph..],
+                    (false, true) => &word.glyphs[..r.end.glyph],
+                    (true, true) => &word.glyphs[r.start.glyph..r.end.glyph],
+                };
+                for glyph in included {
+                    let size = glyph.metrics_opt.map_or(font_size, |m| m.font_size);
+                    let (a, d) = (glyph.ascent * size, glyph.descent * size);
+                    let line_height = glyph
+                        .metrics_opt
+                        .map(|m| m.line_height)
+                        .or(normal)
+                        .unwrap_or(a + d);
+                    if glyph.cache_key_flags.contains(CacheKeyFlags::INLINE_BOX) {
+                        // The run font's strut, as the text beside it reaches.
+                        let strut = glyph.x_offset * size;
+                        above = above.max(strut);
+                        below = below.max(line_height - strut);
+                        if glyph.cache_key_flags.contains(CacheKeyFlags::INLINE_LINE_TOP) {
+                            at_top = at_top.max(a);
+                        } else if glyph.cache_key_flags.contains(CacheKeyFlags::INLINE_LINE_BOTTOM) {
+                            at_bottom = at_bottom.max(a);
+                        } else {
+                            above = above.max(a);
+                            below = below.max(d);
+                        }
+                    } else {
+                        let half = (line_height - a - d) / 2.0;
+                        above = above.max(a + half);
+                        below = below.max(d + half);
+                    }
+                }
+            }
+        }
+        // A box at the top hangs down from it; one at the bottom stands up.
+        below = below.max(at_top - above);
+        above = above.max(at_bottom - below);
+        for glyph in glyphs.iter_mut() {
+            let flags = glyph.cache_key_flags;
+            if !flags.contains(CacheKeyFlags::INLINE_BOX) {
+                continue;
+            }
+            glyph.x_offset = 0.0;
+            let size = glyph.font_size.max(f32::MIN_POSITIVE);
+            if flags.contains(CacheKeyFlags::INLINE_LINE_TOP) {
+                glyph.y_offset = above / size;
+            } else if flags.contains(CacheKeyFlags::INLINE_LINE_BOTTOM) {
+                // Its height was its `y_offset` (its ascent).
+                glyph.y_offset = (glyph.y_offset * size - below) / size;
+            }
+        }
+        Some((above, below))
+    }
+
     fn get_span_words(&self, span_index: usize) -> &[ShapeWord] {
         if span_index == ELLIPSIS_SPAN {
             &self
@@ -2456,6 +4176,50 @@ impl ShapeLine {
         } else {
             &self.spans[span_index].words
         }
+    }
+
+    /// zgx: end `line` with a hyphen at byte `at`, the text breaking there.
+    fn add_hyphen(&self, line: &mut VisualLine, level: unicode_bidi::Level, at: usize, w: f32) {
+        line.ranges.push(VlRange {
+            span: HYPHEN_SPAN,
+            start: WordGlyphPos::ZERO,
+            end: WordGlyphPos::new(1, 0),
+            level,
+            w: 0.,
+        });
+        line.w += w;
+        line.hyphen_at = Some(at);
+    }
+
+    /// zgx: where `word`, from glyph `from`, breaks with a hyphen so that the
+    /// part and the hyphen fit in `room`: the glyph it breaks before, and the
+    /// part's width.
+    fn hyphen_split(
+        &self,
+        word: &ShapeWord,
+        points: &[u16],
+        from: usize,
+        room: f32,
+        font_size: f32,
+    ) -> Option<(usize, f32)> {
+        let mut best = None;
+        let mut width = 0.;
+        let mut at = from;
+        for &point in points {
+            let point = usize::from(point);
+            if point <= from {
+                continue;
+            }
+            while at < point {
+                width += word.glyphs[at].width(font_size);
+                at += 1;
+            }
+            if width > room {
+                break;
+            }
+            best = Some((point, width));
+        }
+        best
     }
 
     fn byte_range_of_vlrange(&self, r: &VlRange) -> Option<(usize, usize)> {
@@ -2539,6 +4303,7 @@ impl ShapeLine {
             start: WordGlyphPos::ZERO,
             end: WordGlyphPos::new(1, 0),
             level,
+            w: 0.,
         }
     }
 
@@ -2658,6 +4423,8 @@ impl ShapeLine {
         // For each visual line a list of  (span index,  and range of words in that span)
         // Note that a BiDi visual line could have multiple spans or parts of them
         // let mut vl_range_of_spans = Vec::with_capacity(1);
+        // zgx: this line's hyphenation, if `hyphenate` found any.
+        let hyphenation = scratch.hyphenation.take();
         let mut visual_lines = mem::take(&mut scratch.visual_lines);
         let mut cached_visual_lines = mem::take(&mut scratch.cached_visual_lines);
         cached_visual_lines.clear();
@@ -2747,6 +4514,13 @@ impl ShapeLine {
                 width_opt,
                 ellipsize,
             ) {
+                // zgx: words break with hyphens in a layout without ellipsis.
+                let hyphens = hyphenation
+                    .as_deref()
+                    .filter(|_| matches!(ellipsize, Ellipsize::None));
+                let hyphenating = hyphens.is_some();
+                let hyphen_w = hyphens.map_or(0., |h| h.width(font_size));
+                let points = |span: usize, word: usize| hyphens.map_or(&[][..], |h| h.points(span, word));
                 'outer: for (span_index, span) in self.spans.iter().enumerate() {
                     let mut word_range_width = 0.;
                     let mut width_before_last_blank = 0.;
@@ -2957,6 +4731,57 @@ impl ShapeLine {
                                     width_before_last_blank = word_range_width;
                                 }
                                 word_range_width += word_width;
+                            } else if hyphenating
+                                && !points(span_index, i).is_empty()
+                                && self
+                                    .hyphen_split(
+                                        word,
+                                        points(span_index, i),
+                                        0,
+                                        width_opt.unwrap_or(f32::INFINITY)
+                                            - (current_visual_line.w + word_range_width)
+                                            - hyphen_w,
+                                        font_size,
+                                    )
+                                    .is_some()
+                            {
+                                // zgx: the word breaks with a hyphen where a part fits,
+                                // again on each line while the rest doesn't.
+                                let width = width_opt.unwrap_or(f32::INFINITY);
+                                let mut from = 0;
+                                let mut rest = word_width;
+                                while let Some((split, part)) = self.hyphen_split(
+                                    word,
+                                    points(span_index, i),
+                                    from,
+                                    width - (current_visual_line.w + word_range_width) - hyphen_w,
+                                    font_size,
+                                ) {
+                                    self.add_to_visual_line(
+                                        &mut current_visual_line,
+                                        span_index,
+                                        fitting_start,
+                                        WordGlyphPos::new(i, split),
+                                        word_range_width + part,
+                                        number_of_blanks,
+                                    );
+                                    let at = word.glyphs[split].start;
+                                    self.add_hyphen(&mut current_visual_line, span.level, at, hyphen_w);
+                                    visual_lines.push(current_visual_line);
+                                    current_visual_line =
+                                        cached_visual_lines.pop().unwrap_or_default();
+                                    number_of_blanks = 0;
+                                    total_line_count += 1;
+                                    total_line_height += line_height;
+                                    fitting_start = WordGlyphPos::new(i, split);
+                                    word_range_width = 0.;
+                                    rest -= part;
+                                    from = split;
+                                    if rest <= width {
+                                        break;
+                                    }
+                                }
+                                word_range_width = rest;
                             } else if wrap == Wrap::Glyph
                             // Make sure that the word is able to fit on it's own line, if not, fall back to Glyph wrapping.
                             || (wrap == Wrap::WordOrGlyph && word_width > width_opt.unwrap_or(f32::INFINITY))
@@ -3069,6 +4894,17 @@ impl ShapeLine {
                                             word_range_width,
                                             number_of_blanks,
                                         );
+                                        // zgx: broken after a soft hyphen: a hyphen shows.
+                                        if i > 0 && hyphens.is_some_and(|h| h.soft(span_index, i - 1)) {
+                                            if let Some(last) = span.words[i - 1].glyphs.last() {
+                                                self.add_hyphen(
+                                                    &mut current_visual_line,
+                                                    span.level,
+                                                    last.end,
+                                                    hyphen_w,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
 
@@ -3131,10 +4967,20 @@ impl ShapeLine {
         // Create the LayoutLines using the ranges inside visual lines
         let align = align.unwrap_or(if self.rtl { Align::Right } else { Align::Left });
 
+        // zgx: each run of a line (a bidi run, a span) is laid where Blink's
+        // line lays it, the one before it its shaped width up to the next
+        // 64th of a pixel wide (`LayoutUnit::FromFloatCeil`, as
+        // `ShapeResult::SnappedWidth` gives an item's): where glyphs are
+        // placed in fractions of a pixel, they land in the same quarter of a
+        // pixel as Chrome's. (Hinted, every advance is whole; on a monospace
+        // grid, the grid's.) A line is as wide as its runs (`extent`).
+        let grid = (hinting != Hinting::Enabled && match_mono_width.is_none())
+            .then(|| 64. * scratch.device_scale.max(1.));
+
         let line_width = width_opt.unwrap_or_else(|| {
             let mut width: f32 = 0.0;
             for visual_line in &visual_lines {
-                width = width.max(visual_line.w);
+                width = width.max(visual_line.extent(grid));
             }
             width
         });
@@ -3156,13 +5002,14 @@ impl ShapeLine {
             let mut y = 0.;
             let mut max_ascent: f32 = 0.;
             let mut max_descent: f32 = 0.;
+            let extent = visual_line.extent(grid);
             let alignment_correction = match (align, self.rtl) {
-                (Align::Left, true) => (line_width - visual_line.w).max(0.),
+                (Align::Left, true) => (line_width - extent).max(0.),
                 (Align::Left, false) => 0.,
                 (Align::Right, true) => 0.,
-                (Align::Right, false) => (line_width - visual_line.w).max(0.),
-                (Align::Center, _) => (line_width - visual_line.w).max(0.) / 2.0,
-                (Align::End, _) => (line_width - visual_line.w).max(0.),
+                (Align::Right, false) => (line_width - extent).max(0.),
+                (Align::Center, _) => (line_width - extent).max(0.) / 2.0,
+                (Align::End, _) => (line_width - extent).max(0.),
                 (Align::Justified, _) => 0.,
             };
 
@@ -3196,7 +5043,7 @@ impl ShapeLine {
                 // Don't justify the last line in a paragraph.
                 && index != number_of_visual_lines - 1
             {
-                (line_width - visual_line.w) / visual_line.spaces as f32
+                (line_width - extent) / visual_line.spaces as f32
             } else {
                 0.
             };
@@ -3209,6 +5056,9 @@ impl ShapeLine {
 
             let mut decorations: Vec<DecorationSpan> = Vec::new();
 
+            // zgx: a line of one run is as wide as its glyphs.
+            let snaps_runs = grid.filter(|_| visual_line.ranges.len() > 1);
+
             let process_range = |range: Range<usize>,
                                  x: &mut f32,
                                  y: &mut f32,
@@ -3218,8 +5068,12 @@ impl ShapeLine {
                                  max_descent: &mut f32| {
                 for r in visual_line.ranges[range.clone()].iter() {
                     let is_ellipsis = r.span == ELLIPSIS_SPAN;
-                    let span_words = self.get_span_words(r.span);
-                    let deco_spans: &[(Range<usize>, GlyphDecorationData)] = if is_ellipsis {
+                    let is_hyphen = r.span == HYPHEN_SPAN;
+                    let span_words = match &hyphenation {
+                        Some(hyphenation) if is_hyphen => &hyphenation.span.words,
+                        _ => self.get_span_words(r.span),
+                    };
+                    let deco_spans: &[(Range<usize>, GlyphDecorationData)] = if is_ellipsis || is_hyphen {
                         &[]
                     } else {
                         &self.spans[r.span].decoration_spans
@@ -3263,14 +5117,12 @@ impl ShapeLine {
                                 _ => font_size,
                             };
 
-                            let mut x_advance = glyph_font_size.mul_add(
-                                glyph.x_advance,
-                                if word.blank {
+                            let mut x_advance = skia_advance(glyph_font_size * glyph.x_advance)
+                                + if word.blank {
                                     justification_expansion
                                 } else {
                                     0.0
-                                },
-                            );
+                                };
                             if let Some(match_em_width) = match_mono_em_width {
                                 // Round to nearest monospace width
                                 x_advance = ((x_advance / match_em_width).round()) * match_em_width;
@@ -3308,6 +5160,13 @@ impl ShapeLine {
                                     };
                                     layout_glyph.start = boundary;
                                     layout_glyph.end = boundary;
+                                }
+                            }
+                            // zgx: a hyphen is at the break, holding no text.
+                            if is_hyphen {
+                                if let Some(at) = visual_line.hyphen_at {
+                                    layout_glyph.start = at;
+                                    layout_glyph.end = at;
                                 }
                             }
                             glyphs.push(layout_glyph);
@@ -3353,7 +5212,29 @@ impl ShapeLine {
                 }
             };
 
-            if self.rtl {
+            if let Some(grid) = snaps_runs {
+                // Each range of `order` is one run (`reorder`), placed from
+                // the line's left, or its right if it runs right to left.
+                let count = order.len();
+                for at in 0..count {
+                    let range = order[if self.rtl { count - 1 - at } else { at }].clone();
+                    let span = visual_line.ranges[range.start].span;
+                    let (start, first) = (x, glyphs.len());
+                    process_range(
+                        range,
+                        &mut x,
+                        &mut y,
+                        &mut glyphs,
+                        &mut decorations,
+                        &mut max_ascent,
+                        &mut max_descent,
+                    );
+                    // (An ellipsis and a hyphen take no slack: `extent`.)
+                    if span != ELLIPSIS_SPAN && span != HYPHEN_SPAN {
+                        x = snapped_run(&mut glyphs[first..], start, x, self.rtl, grid);
+                    }
+                }
+            } else if self.rtl {
                 for range in order.iter().rev().cloned() {
                     process_range(
                         range,
@@ -3380,6 +5261,30 @@ impl ShapeLine {
                 }
             }
 
+            // zgx: a line holding an inline box takes CSS's line box.
+            if self.boxes || self.css {
+                if let Some((above, below)) =
+                    self.inline_line_box(visual_line, hyphenation.as_deref(), font_size, &mut glyphs)
+                {
+                    layout_lines.push(LayoutLine {
+                        w: if align != Align::Justified {
+                            extent
+                        } else if self.rtl {
+                            start_x - x
+                        } else {
+                            x
+                        },
+                        max_ascent: above,
+                        max_descent: below,
+                        line_height_opt: Some(above + below),
+                        glyphs,
+                        decorations,
+                        css_box: true,
+                    });
+                    continue;
+                }
+            }
+
             let mut line_height_opt: Option<f32> = None;
             for glyph in &glyphs {
                 if let Some(glyph_line_height) = glyph.line_height_opt {
@@ -3392,7 +5297,7 @@ impl ShapeLine {
 
             layout_lines.push(LayoutLine {
                 w: if align != Align::Justified {
-                    visual_line.w
+                    extent
                 } else if self.rtl {
                     start_x - x
                 } else {
@@ -3403,6 +5308,7 @@ impl ShapeLine {
                 line_height_opt,
                 glyphs,
                 decorations,
+                css_box: false,
             });
         }
 
@@ -3415,6 +5321,7 @@ impl ShapeLine {
                 line_height_opt: self.metrics_opt.map(|x| x.line_height),
                 glyphs: Vec::default(),
                 decorations: Vec::new(),
+                css_box: false,
             });
         }
 
@@ -3424,5 +5331,364 @@ impl ShapeLine {
         scratch.cached_visual_lines = cached_visual_lines;
         scratch.glyph_sets = cached_glyph_sets;
         scratch.order = order;
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::{classify, MAY_HINT, MAY_RTL};
+    use unicode_bidi::{bidi_class, BidiClass};
+
+    /// Every character the bidi analysis treats otherwise than a left-to-right
+    /// paragraph's is found (`MAY_RTL`), and every kana and hangul is
+    /// (`MAY_HINT`): skipping the analysis, or the hint, is never wrong.
+    #[test]
+    fn classify_finds_every_character_that_needs_the_analysis_or_hints() {
+        let mut bytes = [0u8; 4];
+        for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+            let encoded = c.encode_utf8(&mut bytes).as_bytes();
+            let found = classify(encoded);
+            let needs = matches!(
+                bidi_class(c),
+                BidiClass::R
+                    | BidiClass::AL
+                    | BidiClass::AN
+                    | BidiClass::B
+                    | BidiClass::LRE
+                    | BidiClass::RLE
+                    | BidiClass::LRO
+                    | BidiClass::RLO
+                    | BidiClass::PDF
+                    | BidiClass::LRI
+                    | BidiClass::RLI
+                    | BidiClass::FSI
+                    | BidiClass::PDI
+            );
+            assert!(!needs || found & MAY_RTL != 0, "{c:?} U+{:04X}", c as u32);
+            let hints = matches!(c,
+                '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9F}'
+                | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7AF}');
+            assert!(!hints || found & MAY_HINT != 0, "{c:?} U+{:04X}", c as u32);
+        }
+        // Text of left-to-right scripts and common punctuation passes.
+        assert_eq!(classify("Résumé — naïve… ·×".as_bytes()), 0);
+        assert_eq!(classify("Привет, мир! Γειά σου".as_bytes()), 0);
+    }
+}
+
+#[cfg(test)]
+mod ascii_script_tests {
+    use super::guess_script;
+    use harfrust::{Direction, UnicodeBuffer};
+
+    /// What `guess_segment_properties` makes of `run`, and what
+    /// `guess_script` does: script, direction and language.
+    fn both(run: &str) -> [(harfrust::Script, Direction, Option<harfrust::Language>); 2] {
+        let mut guessed = UnicodeBuffer::new();
+        guessed.set_direction(Direction::LeftToRight);
+        guessed.push_str(run);
+        guessed.guess_segment_properties();
+        let mut known = UnicodeBuffer::new();
+        known.set_direction(Direction::LeftToRight);
+        known.push_str(run);
+        guess_script(&mut known, run);
+        [
+            (guessed.script(), guessed.direction(), guessed.language()),
+            (known.script(), known.direction(), known.language()),
+        ]
+    }
+
+    /// Every ASCII character alone, and runs of letters, digits, punctuation
+    /// and spaces, get the script the guess gives them.
+    #[test]
+    fn an_ascii_run_gets_the_script_the_guess_finds() {
+        for byte in 0..128u8 {
+            let run = (byte as char).to_string();
+            let [guessed, known] = both(&run);
+            assert_eq!(guessed, known, "{byte:#04x}");
+        }
+        for run in [
+            "48.3 ms",
+            "12,345",
+            "p99 latency",
+            "#000123",
+            "  ",
+            "(-)",
+            "node-07",
+            "worker-00012.iad",
+            "\t\tTabbed",
+            "~!@#$%^&*()_+",
+        ] {
+            let [guessed, known] = both(run);
+            assert_eq!(guessed, known, "{run:?}");
+        }
+        // Not ASCII: still guessed.
+        let [guessed, known] = both("caf\u{e9} \u{65e5}\u{672c}");
+        assert_eq!(guessed, known);
+    }
+}
+
+#[cfg(test)]
+mod inline_box_tests {
+    //! zgx: inline boxes (`Attrs::inline_box`) in a line.
+    use crate::{
+        Attrs, AttrsList, Buffer, BufferLine, CacheKeyFlags, Family, FontSystem, InlineAlign,
+        InlineBox, LayoutRun, Metrics, Shaping,
+    };
+
+    const SIZE: f32 = 16.0;
+    const LINE: f32 = 22.0;
+
+    fn fonts() -> FontSystem {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(
+            include_bytes!("../../../crates/zgx-desktop/assets/DejaVuSans.ttf").to_vec(),
+        );
+        FontSystem::new_with_locale_and_db("en-US".into(), db)
+    }
+
+    fn attrs() -> Attrs<'static> {
+        Attrs::new()
+            .family(Family::Name("DejaVu Sans"))
+            .metrics(Metrics::new(SIZE, LINE))
+    }
+
+    /// `parts` laid out `width` wide: a `None` part is text, a `Some` a box
+    /// (its text one U+FFFC).
+    fn laid(fonts: &mut FontSystem, parts: &[(&str, Option<InlineBox>)], width: Option<f32>) -> Buffer {
+        let mut buffer = Buffer::new(fonts, Metrics::new(SIZE, LINE));
+        let spans: Vec<_> = parts
+            .iter()
+            .map(|(text, inline)| match inline {
+                Some(inline) => (*text, attrs().inline_box(*inline)),
+                None => (*text, attrs()),
+            })
+            .collect();
+        buffer.set_rich_text(spans, &attrs(), Shaping::Advanced, None);
+        if parts.iter().any(|(_, inline)| inline.is_some()) {
+            buffer.find_inline_boxes();
+        }
+        buffer.set_size(width, None);
+        buffer.shape_until_scroll(fonts, false);
+        buffer
+    }
+
+    fn runs(buffer: &Buffer) -> Vec<LayoutRun<'_>> {
+        buffer.layout_runs().collect()
+    }
+
+    fn chip(width: f32, height: f32, baseline: f32, align: InlineAlign) -> Option<InlineBox> {
+        Some(InlineBox { width, height, baseline, align })
+    }
+
+    /// A box takes its width in the line, as one glyph that draws nothing,
+    /// and the text after it moves over by that much.
+    #[test]
+    fn a_box_takes_its_width_in_the_line() {
+        let mut fonts = fonts();
+        let plain = laid(&mut fonts, &[("ab", None)], None);
+        let boxed = laid(
+            &mut fonts,
+            &[("a", None), ("\u{FFFC}", chip(40.0, 10.0, 10.0, InlineAlign::Baseline)), ("b", None)],
+            None,
+        );
+        let (plain, boxed) = (runs(&plain), runs(&boxed));
+        assert!((boxed[0].line_w - (plain[0].line_w + 40.0)).abs() < 0.01);
+        let glyph = &boxed[0].glyphs[1];
+        assert!(glyph.cache_key_flags.contains(CacheKeyFlags::INLINE_BOX));
+        assert_eq!((glyph.start, glyph.end), (1, 4));
+        assert!((glyph.w - 40.0).abs() < 0.01);
+        assert!((boxed[0].glyphs[2].x - (plain[0].glyphs[1].x + 40.0)).abs() < 0.01);
+        // As short as the text: the line is the text's.
+        assert_eq!(boxed[0].line_height, plain[0].line_height);
+        assert!((boxed[0].line_y - plain[0].line_y).abs() < 0.01);
+    }
+
+    /// A box taller than the text grows its line as CSS's line box does: its
+    /// baseline on the text's, the line reaching as far above as the box and
+    /// as far below as the text (its descent and half its leading). A line
+    /// without a box, in the same paragraph, is laid out as before.
+    #[test]
+    fn a_tall_box_grows_its_line_and_only_its_line() {
+        let mut fonts = fonts();
+        let plain = laid(&mut fonts, &[("ab\ncd", None)], None);
+        let boxed = laid(
+            &mut fonts,
+            &[("a", None), ("\u{FFFC}", chip(20.0, 40.0, 36.0, InlineAlign::Baseline)), ("b\ncd", None)],
+            None,
+        );
+        let (plain, boxed) = (runs(&plain), runs(&boxed));
+        let text_below = plain[0].line_height - (plain[0].line_y - plain[0].line_top);
+        assert!((boxed[0].line_y - boxed[0].line_top - 36.0).abs() < 0.01);
+        assert!((boxed[0].line_height - (36.0 + text_below)).abs() < 0.01);
+        // The box's top is its `y_offset` above the baseline.
+        let glyph = &boxed[0].glyphs[1];
+        assert!((glyph.y_offset * glyph.font_size - 36.0).abs() < 0.01);
+        // The next line: as plain text's, moved down by what the first grew.
+        let grown = boxed[0].line_height - plain[0].line_height;
+        assert_eq!(boxed[1].line_height, plain[1].line_height);
+        assert!((boxed[1].line_y - (plain[1].line_y + grown)).abs() < 0.01);
+    }
+
+    /// A line can break before and after a box, never inside it: one too
+    /// wide for what is left of a line starts the next.
+    #[test]
+    fn lines_break_around_a_box() {
+        let mut fonts = fonts();
+        let one = laid(&mut fonts, &[("aaaa", None)], None);
+        let text = runs(&one)[0].line_w;
+        let boxed = laid(
+            &mut fonts,
+            &[("aaaa", None), ("\u{FFFC}", chip(60.0, 10.0, 10.0, InlineAlign::Baseline)), ("aaaa", None)],
+            Some(text + 30.0),
+        );
+        let runs = runs(&boxed);
+        assert_eq!(runs.len(), 3, "the box on a line of its own");
+        assert!(runs[1].glyphs[0].cache_key_flags.contains(CacheKeyFlags::INLINE_BOX));
+        assert_eq!(runs[1].glyphs.len(), 1);
+    }
+
+    /// Middle, text-top and text-bottom place a box by the run font's
+    /// metrics; top and bottom at the line's edges, a box taller than the
+    /// rest growing the line down (top) or up (bottom).
+    #[test]
+    fn a_box_aligns_as_vertical_align_says() {
+        let mut fonts = fonts();
+        let top_of = |buffer: &Buffer| {
+            let run = runs(buffer).into_iter().next().unwrap();
+            let glyph = run.glyphs.iter().find(|g| g.cache_key_flags.contains(CacheKeyFlags::INLINE_BOX)).unwrap();
+            (run.line_top, run.line_y, run.line_height, run.line_y - glyph.y_offset * glyph.font_size)
+        };
+        let with = |fonts: &mut FontSystem, inline| {
+            laid(fonts, &[("x", None), ("\u{FFFC}", inline), ("x", None)], None)
+        };
+        // A small box: the line stays the text's.
+        let middle = with(&mut fonts, chip(8.0, 8.0, 8.0, InlineAlign::Middle));
+        let (_, baseline, height, top) = top_of(&middle);
+        assert_eq!(height, LINE);
+        // Its middle half an x-height above the baseline: half an EM's, as
+        // CSS takes for a font that doesn't say (DejaVu Sans's OS/2 table is
+        // version 1, without one).
+        assert!((top + 4.0 - (baseline - 0.5 * 0.5 * SIZE)).abs() < 0.01, "{top} {baseline}");
+        let text_top = with(&mut fonts, chip(8.0, 8.0, 8.0, InlineAlign::TextTop));
+        let (_, baseline, _, top) = top_of(&text_top);
+        assert!((baseline - top - 0.928 * SIZE).abs() < 0.2, "at the font's ascent");
+        let at_top = with(&mut fonts, chip(8.0, 8.0, 8.0, InlineAlign::Top));
+        let (line_top, _, _, top) = top_of(&at_top);
+        assert!((top - line_top).abs() < 0.01);
+        let at_bottom = with(&mut fonts, chip(8.0, 8.0, 8.0, InlineAlign::Bottom));
+        let (line_top, _, height, top) = top_of(&at_bottom);
+        assert!((top + 8.0 - (line_top + height)).abs() < 0.01);
+        // Taller than the text, at the top: the line grows down to hold it.
+        let tall = with(&mut fonts, chip(8.0, 50.0, 50.0, InlineAlign::Top));
+        let (line_top, baseline, height, top) = top_of(&tall);
+        assert!((top - line_top).abs() < 0.01);
+        assert!((height - 50.0).abs() < 0.01);
+        assert!(baseline - line_top < LINE, "the baseline stays the text's");
+        // Raised: its baseline that much above the line's.
+        let raised = with(&mut fonts, chip(8.0, 8.0, 6.0, InlineAlign::Raise(3.0)));
+        let (_, baseline, _, top) = top_of(&raised);
+        assert!((baseline - top - 9.0).abs() < 0.01);
+    }
+
+    /// A span without metrics of its own takes the buffer's, as text
+    /// does: a box is as wide as it says.
+    #[test]
+    fn review_a_box_in_a_span_without_metrics() {
+        let mut fonts = fonts();
+        let plain = Attrs::new().family(Family::Name("DejaVu Sans"));
+        let mut buffer = Buffer::new(&mut fonts, Metrics::new(SIZE, LINE));
+        let inline = InlineBox {
+            width: 40.0,
+            height: 10.0,
+            baseline: 10.0,
+            align: InlineAlign::Baseline,
+        };
+        buffer.set_rich_text(
+            [("\u{FFFC}", plain.clone().inline_box(inline))],
+            &plain,
+            Shaping::Advanced,
+            None,
+        );
+        buffer.find_inline_boxes();
+        buffer.shape_until_scroll(&mut fonts, false);
+        let w = buffer.layout_runs().next().unwrap().line_w;
+        assert!((w - 40.0).abs() < 0.01, "{w}");
+    }
+
+    /// A line said to hold boxes but holding none lays out exactly as one
+    /// that isn't.
+    #[test]
+    fn a_line_without_a_box_is_as_before() {
+        let mut fonts = fonts();
+        let plain = laid(&mut fonts, &[("Résumé naïve", None)], None);
+        let mut listed = Buffer::new(&mut fonts, Metrics::new(SIZE, LINE));
+        listed.set_rich_text([("Résumé naïve", attrs())], &attrs(), Shaping::Advanced, None);
+        assert!(listed.lines[0].set_inline_boxes(true));
+        listed.shape_until_scroll(&mut fonts, false);
+        let (a, b) = (runs(&plain), runs(&listed));
+        assert_eq!((a[0].line_y, a[0].line_top, a[0].line_height, a[0].line_w),
+            (b[0].line_y, b[0].line_top, b[0].line_height, b[0].line_w));
+        let place = |run: &LayoutRun<'_>| {
+            run.glyphs.iter().map(|g| (g.start, g.x, g.y, g.w, g.glyph_id)).collect::<Vec<_>>()
+        };
+        assert_eq!(place(&a[0]), place(&b[0]));
+    }
+
+    /// A line split keeps each box said to be in its part.
+    #[test]
+    fn a_split_line_keeps_its_boxes() {
+        let mut fonts = fonts();
+        let chip = InlineBox {
+            width: 30.0,
+            height: 12.0,
+            baseline: 10.0,
+            align: InlineAlign::Baseline,
+        };
+        let mut buffer = laid(&mut fonts, &[("ab ", None), ("\u{FFFC}", Some(chip))], None);
+        let second = buffer.lines[0].split_off(3);
+        assert!(!buffer.lines[0].holds_inline_boxes(), "its box went");
+        assert!(second.holds_inline_boxes(), "its box came along");
+        buffer.lines.push(second);
+        buffer.shape_until_scroll(&mut fonts, false);
+        let boxes = runs(&buffer)
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .filter(|g| g.cache_key_flags.contains(CacheKeyFlags::INLINE_BOX))
+            .count();
+        assert_eq!(boxes, 1);
+    }
+
+    /// Plain text builds these on every line: a box adds nothing to them
+    /// (it lives in its span's attributes, and a line's flag in its
+    /// padding). A field more would cost every prepared text a bigger frame.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn boxes_make_no_list_or_line_bigger() {
+        assert_eq!(core::mem::size_of::<AttrsList>(), 160);
+        assert_eq!(core::mem::size_of::<BufferLine>(), 344);
+    }
+
+    /// A box's size and alignment come back from its span's attributes.
+    #[test]
+    fn a_box_is_kept_in_its_span() {
+        for align in [
+            InlineAlign::Baseline,
+            InlineAlign::Middle,
+            InlineAlign::TextTop,
+            InlineAlign::TextBottom,
+            InlineAlign::Top,
+            InlineAlign::Bottom,
+            InlineAlign::Raise(-2.5),
+        ] {
+            let inline = InlineBox {
+                width: 12.5,
+                height: 7.0,
+                baseline: 6.0,
+                align,
+            };
+            assert_eq!(attrs().inline_box(inline).inline_box_of(), Some(inline));
+        }
+        assert_eq!(attrs().inline_box_of(), None);
     }
 }

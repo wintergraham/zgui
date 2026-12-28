@@ -18,9 +18,10 @@
 //! Windows, with `zgx-desktop`'s `webview2` feature), laid out, clipped,
 //! moved and faded as the node is; zgx content painted after it (menus,
 //! popovers, a composer) draws above it, and glass over it blurs the page on
-//! macOS (see [`crate::native_view`]). Without a platform backend (headless,
-//! the software renderer, other platforms for now) the node renders a
-//! labelled placeholder box.
+//! macOS (see [`crate::native_view`]). On Linux (`zgx-desktop`'s `webkitgtk`
+//! feature) the host draws the page itself, as an image ([`PageViews`]).
+//! Without a platform backend (headless, the software renderer) the node
+//! renders a labelled placeholder box.
 //!
 //! The controller outlives the node: unmounting hides the page and keeps it
 //! loaded; mounting it again (in any window) shows it where it is placed.
@@ -121,6 +122,230 @@ impl Drop for SchemeResponder {
 impl std::fmt::Debug for SchemeResponder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SchemeResponder")
+    }
+}
+
+/// A download a page started (a `download` link, an attachment, a file the
+/// page can't show), for the app to save or not
+/// ([`WebView::set_download_handler`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DownloadRequest {
+    /// Where it comes from.
+    pub url: String,
+    /// The file's name, as the page or its server suggests it.
+    pub name: String,
+    /// Its MIME type, empty if the server didn't say.
+    pub mime: String,
+}
+impl DownloadRequest {
+    /// A download of `url`, suggested as `name`, of type `mime` (for hosts).
+    pub fn new(url: impl Into<String>, name: impl Into<String>, mime: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            name: name.into(),
+            mime: mime.into(),
+        }
+    }
+}
+/// How a download the app saves goes ([`DownloadResponder::save_to`]).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum DownloadStatus {
+    /// `received` bytes so far, of `total` where the server said.
+    Progress {
+        /// Bytes so far.
+        received: u64,
+        /// All of them, where known.
+        total: Option<u64>,
+    },
+    /// Saved, whole, where the app said.
+    Finished,
+    /// It stopped before the end: why.
+    Failed(String),
+}
+/// What hears a saved download's [`DownloadStatus`].
+pub type DownloadStatusFn = Box<dyn FnMut(DownloadStatus)>;
+/// Answers one [`DownloadRequest`], once, on the UI thread, now or later
+/// (after asking where to save it). Dropping it unanswered cancels the
+/// download: nothing is saved.
+pub struct DownloadResponder(Option<DeliverDownload>);
+/// Where a [`DownloadResponder`]'s answer goes: a path and what hears the
+/// download, or `None` to cancel.
+type DeliverDownload = Box<dyn FnOnce(Option<(std::path::PathBuf, DownloadStatusFn)>)>;
+impl DownloadResponder {
+    /// `deliver` gets where to save it and what hears how it goes, or `None`
+    /// to cancel (for hosts).
+    pub fn new(
+        deliver: impl FnOnce(Option<(std::path::PathBuf, DownloadStatusFn)>) + 'static,
+    ) -> Self {
+        Self(Some(Box::new(deliver)))
+    }
+    /// Save the download at `path` (a file the person chose, as through
+    /// the app's save dialog), `status` hearing how it goes.
+    pub fn save_to(
+        mut self,
+        path: impl Into<std::path::PathBuf>,
+        status: impl FnMut(DownloadStatus) + 'static,
+    ) {
+        if let Some(deliver) = self.0.take() {
+            deliver(Some((path.into(), Box::new(status))));
+        }
+    }
+    /// Save nothing.
+    pub fn cancel(self) {}
+}
+impl Drop for DownloadResponder {
+    fn drop(&mut self) {
+        if let Some(deliver) = self.0.take() {
+            deliver(None);
+        }
+    }
+}
+impl std::fmt::Debug for DownloadResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DownloadResponder")
+    }
+}
+
+/// A page's server whose certificate the engine couldn't verify
+/// ([`WebView::set_certificate_handler`]).
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CertificateError {
+    /// What was being loaded.
+    pub url: String,
+    /// Its host.
+    pub host: String,
+    /// What's wrong with the certificate, as the engine says it.
+    pub error: String,
+    /// Whether [`CertificateResponder::proceed`] can load past the error for
+    /// this load alone. Where the engine could only trust the certificate
+    /// for the rest of the session (WebKitGTK, WKWebView), it can't, and
+    /// `proceed` cancels.
+    pub can_proceed: bool,
+}
+impl CertificateError {
+    /// An error loading `url` from `host` (for hosts).
+    pub fn new(
+        url: impl Into<String>,
+        host: impl Into<String>,
+        error: impl Into<String>,
+        can_proceed: bool,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            host: host.into(),
+            error: error.into(),
+            can_proceed,
+        }
+    }
+}
+/// Answers one [`CertificateError`], once, now or later. Dropping it
+/// unanswered cancels the load.
+#[doc(hidden)]
+pub struct CertificateResponder(Option<Box<dyn FnOnce(bool)>>, bool);
+impl CertificateResponder {
+    /// `deliver` hears `true` to load past the error, `false` to cancel;
+    /// `can_proceed` as the error says (for hosts).
+    pub fn new(can_proceed: bool, deliver: impl FnOnce(bool) + 'static) -> Self {
+        Self(Some(Box::new(deliver)), can_proceed)
+    }
+    /// Load past the error, this load alone: the next load of the host asks
+    /// again. Where the error can't proceed (`CertificateError::can_proceed`
+    /// false), this cancels.
+    pub fn proceed(mut self) {
+        if let Some(deliver) = self.0.take() {
+            deliver(self.1);
+        }
+    }
+    /// Cancel the load.
+    pub fn cancel(self) {}
+}
+impl Drop for CertificateResponder {
+    fn drop(&mut self) {
+        if let Some(deliver) = self.0.take() {
+            deliver(false);
+        }
+    }
+}
+impl std::fmt::Debug for CertificateResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CertificateResponder")
+    }
+}
+/// A server asking a page for credentials ([`WebView::set_auth_handler`]).
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AuthChallenge {
+    /// What was being loaded.
+    pub url: String,
+    /// The server's host.
+    pub host: String,
+    /// The protection space the server names, if any.
+    pub realm: String,
+    /// The scheme: `"basic"`, `"digest"`, `"ntlm"`, `"negotiate"` or as the
+    /// engine names it.
+    pub scheme: String,
+    /// A proxy asks, not the page's server.
+    pub proxy: bool,
+    /// Credentials given before for it were refused.
+    pub retry: bool,
+}
+impl AuthChallenge {
+    /// A challenge from `host` loading `url` (for hosts).
+    pub fn new(
+        url: impl Into<String>,
+        host: impl Into<String>,
+        realm: impl Into<String>,
+        scheme: impl Into<String>,
+        proxy: bool,
+        retry: bool,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            host: host.into(),
+            realm: realm.into(),
+            scheme: scheme.into(),
+            proxy,
+            retry,
+        }
+    }
+}
+/// Answers one [`AuthChallenge`], once, now or later. Dropping it unanswered
+/// cancels: the page gets the server's refusal.
+#[doc(hidden)]
+pub struct AuthResponder(Option<AuthDeliver>);
+type AuthDeliver = Box<dyn FnOnce(Option<(String, String)>)>;
+impl AuthResponder {
+    /// `deliver` hears a user name and password, or `None` to cancel (for
+    /// hosts).
+    pub fn new(deliver: impl FnOnce(Option<(String, String)>) + 'static) -> Self {
+        Self(Some(Box::new(deliver)))
+    }
+    /// Answer with these. They're stored nowhere on disk, but the engine
+    /// may send them again to that server for the rest of the session
+    /// without asking (WebKitGTK does), as browsers do.
+    pub fn credentials(mut self, user: impl Into<String>, password: impl Into<String>) {
+        if let Some(deliver) = self.0.take() {
+            deliver(Some((user.into(), password.into())));
+        }
+    }
+    /// Cancel: the page gets the server's refusal.
+    pub fn cancel(self) {}
+}
+impl Drop for AuthResponder {
+    fn drop(&mut self) {
+        if let Some(deliver) = self.0.take() {
+            deliver(None);
+        }
+    }
+}
+impl std::fmt::Debug for AuthResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthResponder")
     }
 }
 
@@ -242,6 +467,40 @@ pub struct WebViewOptions {
     /// Schemes the app serves itself. On macOS each page served this way is
     /// its own origin and, like `https`, a secure context.
     pub schemes: Vec<SchemeHandler>,
+    /// Render the page with WebKit's compositor (its GPU path), as browsers
+    /// do. Linux only: macOS and Windows ignore it. There WebKitGTK reports
+    /// the whole page changed on each frame it composites, so a page that
+    /// animates anything is painted, copied and uploaded whole. `false`
+    /// paints the page on the CPU and uploads only what each frame changed:
+    /// for a 40 × 40 spinner on a 1076 × 700 page, about 3,300 pixels a frame
+    /// instead of 753,200, and 3–9% of a core in WebKit's web process instead
+    /// of 40–52%. Pages then draw no `backdrop-filter`, and flatten 3D transforms
+    /// (no perspective). See docs/native-surfaces.md.
+    pub accelerated: bool,
+    /// The engine that draws the page: the platform's (the default), or
+    /// Ladybird where the desktop host was built with it (zgx-desktop's
+    /// `ladybird` feature). Where the engine asked for is missing, the
+    /// page shows its placeholder.
+    #[doc(hidden)]
+    pub engine: WebEngine,
+    /// Load each page's icon and keep it in [`WebViewState::favicon`], as a
+    /// browser's tab shows it. Off by default: WebKitGTK then fetches a
+    /// site's icon only for apps that show it.
+    #[doc(hidden)]
+    pub favicons: bool,
+}
+/// The engine a web view's page runs in (see [`WebViewOptions::engine`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WebEngine {
+    /// The platform's own: WKWebView on macOS, WebView2 on Windows,
+    /// WebKitGTK on Linux.
+    #[default]
+    Platform,
+    /// Ladybird, run in a process of zgx's (`zgx-ladybird-host`) and drawn
+    /// as an image in the window's own paint.
+    Ladybird,
 }
 impl Default for WebViewOptions {
     fn default() -> Self {
@@ -254,6 +513,9 @@ impl Default for WebViewOptions {
             new_windows: true,
             scripts: Vec::new(),
             schemes: Vec::new(),
+            accelerated: true,
+            engine: WebEngine::Platform,
+            favicons: false,
         }
     }
 }
@@ -291,6 +553,71 @@ pub struct WebViewState {
     pub focused: bool,
     /// The last navigation's failure, until the next starts.
     pub error: Option<String>,
+    /// An element of the page is full screen (the page's
+    /// `requestFullscreen`), until it exits ([`WebView::exit_full_screen`]
+    /// or the page's own). On macOS WebKit shows it in a window of its own
+    /// over the screen; on Windows and Linux it fills the page's box, which
+    /// an app grows (or makes its window full screen) to show it so.
+    pub full_screen: bool,
+    /// The link under the pointer, as a browser's status bar shows it, while
+    /// the pointer is over one. `None` where the engine doesn't say
+    /// (WKWebView has no public way to).
+    #[doc(hidden)]
+    pub hovered_link: Option<String>,
+    /// The page's theme colour (`<meta name="theme-color">`), which a
+    /// browser tints its tab or toolbar with. `None` without one, or where
+    /// the engine doesn't say (WebView2, and WebKitGTK for a page painted on
+    /// the CPU, `accelerated: false`).
+    #[doc(hidden)]
+    pub theme_color: Option<crate::scene::Color>,
+    /// The page's process stopped answering (a script in a loop), until it
+    /// answers again (`WebViewEvent::Unresponsive` and `Responsive`). Not
+    /// on macOS or with Ladybird, whose engines don't say.
+    #[doc(hidden)]
+    pub unresponsive: bool,
+    /// Why the page's process last ended, where the engine says (with
+    /// `WebViewEvent::ProcessTerminated`).
+    #[doc(hidden)]
+    pub termination: Option<Termination>,
+    /// The page's icon, as its engine loaded it, with
+    /// [`WebViewOptions::favicons`] on (`WebViewEvent::FaviconChanged`).
+    /// `None` without one, and on macOS: WKWebView doesn't give it.
+    #[doc(hidden)]
+    pub favicon: Option<std::sync::Arc<crate::image::ImageData>>,
+}
+/// Why a page's process ended (see [`WebViewState::termination`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Termination {
+    /// It crashed.
+    Crashed,
+    /// It used more memory than it may.
+    OutOfMemory,
+    /// It was ended: by the system, the user, or the engine itself (a page
+    /// that stopped answering, a protocol error).
+    Killed,
+    /// The engine doesn't say.
+    Unknown,
+}
+/// An editing command for the page (see [`WebView::edit`]): what a
+/// browser's Edit menu does, to the page's selection or focused field.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum EditCommand {
+    /// Copy the selection to the clipboard.
+    Copy,
+    /// Copy the selection and delete it from its field.
+    Cut,
+    /// Paste the clipboard into the focused field.
+    Paste,
+    /// Select all of the focused field, or of the page.
+    SelectAll,
+    /// Undo the last edit in the page.
+    Undo,
+    /// Redo it.
+    Redo,
 }
 
 /// What happened in a page, as the platform reports it (see
@@ -350,6 +677,27 @@ pub enum WebViewEvent {
     },
     /// The page's process ended (crashed or was killed); reload to recover.
     ProcessTerminated,
+    /// A page was visited: a navigation finished, with the title the page
+    /// had then, on every engine alike (sent by the controller after each
+    /// `NavigationFinished`). What a browser's history records; a title the
+    /// page sets later comes as `TitleChanged`.
+    /// The page's icon changed (see [`WebViewState::favicon`]).
+    #[doc(hidden)]
+    FaviconChanged,
+    /// The page's process stopped answering (see
+    /// [`WebViewState::unresponsive`]).
+    #[doc(hidden)]
+    Unresponsive,
+    /// It answers again.
+    #[doc(hidden)]
+    Responsive,
+    #[doc(hidden)]
+    Visited {
+        /// The page's URL.
+        url: String,
+        /// Its title when it finished loading.
+        title: String,
+    },
 }
 
 /// A JavaScript evaluation's result: the value as JSON, or the error.
@@ -413,16 +761,136 @@ impl std::fmt::Debug for WebViewCommand {
     }
 }
 
+/// How [`WebView::find`] searches. Matches wrap past the page's end.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FindOptions {
+    /// Toward the page's start, from the current match.
+    pub backwards: bool,
+    /// Letters' case must match.
+    pub case_sensitive: bool,
+}
+impl FindOptions {
+    /// Search toward the page's start.
+    pub fn backwards(mut self, backwards: bool) -> Self {
+        self.backwards = backwards;
+        self
+    }
+    /// Match letters' case.
+    pub fn case_sensitive(mut self, case_sensitive: bool) -> Self {
+        self.case_sensitive = case_sensitive;
+        self
+    }
+}
+/// What [`WebView::find`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FindResult {
+    /// The page has a match, now selected and scrolled to.
+    pub found: bool,
+    /// How many matches the page has, where the platform counts them
+    /// (Linux and Windows; `None` on macOS).
+    pub matches: Option<u32>,
+}
+
+/// What [`WebView::snapshot`] takes.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SnapshotArea {
+    /// What the view shows now.
+    #[default]
+    Visible,
+    /// The whole document, as tall and wide as it scrolls.
+    FullPage,
+}
+/// A snapshot's answer: the page's pixels, or why there are none.
+#[doc(hidden)]
+pub type SnapshotResult = Result<std::sync::Arc<crate::image::ImageData>, String>;
+
 /// A platform's page (implemented by the desktop host).
 pub trait WebViewBackend {
     /// Carry out `command`.
     fn run(&self, command: WebViewCommand);
     /// The backend as `Any`, for the host to downcast.
     fn as_any(&self) -> &dyn Any;
+    /// Show the platform's print dialog for the page (see
+    /// [`WebView::print`]). One that can't prints nothing.
+    fn print(&self) {}
+    /// Find `text` in the page (see [`WebView::find`]), calling `reply`
+    /// once. One that can't finds nothing.
+    fn find(&self, text: &str, options: &FindOptions, reply: Box<dyn FnOnce(FindResult)>) {
+        let _ = (text, options);
+        reply(FindResult::default());
+    }
+    /// Stop finding: no match stays selected (see [`WebView::clear_find`]).
+    fn clear_find(&self) {}
+    /// Remove what the page's profile keeps for `url`'s site (see
+    /// `WebView::clear_site_data`), calling `done` once, on the UI thread.
+    /// One that can't says so.
+    fn clear_site_data(&self, url: &str, done: Box<dyn FnOnce(Result<usize, String>)>) {
+        let _ = url;
+        done(Err(
+            "this platform's web view can't clear a site's data".into()
+        ));
+    }
+    /// Carry out an editing command (see `WebView::edit`). One that can't
+    /// says so.
+    #[doc(hidden)]
+    fn edit(&self, command: EditCommand) -> Result<(), String> {
+        let _ = command;
+        Err("this platform's web view takes no editing commands".into())
+    }
+    /// Reload, fetching everything again (see
+    /// `WebView::reload_ignoring_cache`). One that can't says so.
+    #[doc(hidden)]
+    fn reload_ignoring_cache(&self) -> Result<(), String> {
+        Err("this platform's web view can't reload ignoring its cache".into())
+    }
+    /// The page's pixels (see `WebView::snapshot`), calling `reply` once,
+    /// on the UI thread. One that can't says so.
+    #[doc(hidden)]
+    fn snapshot(&self, area: SnapshotArea, reply: Box<dyn FnOnce(SnapshotResult)>) {
+        reply(Err(match area {
+            SnapshotArea::Visible => "this platform's web view can't take a snapshot".into(),
+            SnapshotArea::FullPage => {
+                "this platform's web view can't take a snapshot of the whole page".into()
+            }
+        }));
+    }
+}
+
+/// The host a site's data is kept under for `url`: lowercase, without
+/// its user, port or an IPv6 address's brackets (`https://a@Mail.Example.com:8080/x`
+/// is `mail.example.com`). None for a URL without one (`about:blank`).
+#[doc(hidden)]
+pub fn site_host(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next()?,
+        None => host.split(':').next()?,
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// Whether a data record named `record` (WebKit names each by its site's
+/// registrable domain, `example.com`) belongs to `host`'s site: the host
+/// itself or a domain it is under. A public suffix never names a record:
+/// a browser keeps nothing for `com` alone.
+#[doc(hidden)]
+pub fn site_matches(host: &str, record: &str) -> bool {
+    let record = record.trim_end_matches('.').to_ascii_lowercase();
+    !record.is_empty()
+        && (host == record
+            || host
+                .strip_suffix(record.as_str())
+                .is_some_and(|before| before.ends_with('.')))
 }
 
 type Listener = Rc<RefCell<dyn FnMut(&WebViewEvent)>>;
 type Policy = Rc<dyn Fn(&NavigationRequest) -> bool>;
+type DownloadHandler = Rc<dyn Fn(DownloadRequest, DownloadResponder)>;
 struct Inner {
     id: u64,
     options: WebViewOptions,
@@ -439,6 +907,37 @@ struct Inner {
     /// The last `set_src`, so an unchanged reactive source navigates once.
     src: RefCell<Option<String>>,
     policy: RefCell<Option<Policy>>,
+    /// What answers the page's file inputs: the latest node showing it.
+    chooser: RefCell<Option<Chooser>>,
+    downloads: RefCell<Option<DownloadHandler>>,
+    certificates: RefCell<Option<CertificateHandler>>,
+    auth: RefCell<Option<AuthHandler>>,
+}
+type CertificateHandler = Rc<dyn Fn(&CertificateError, CertificateResponder)>;
+type AuthHandler = Rc<dyn Fn(&AuthChallenge, AuthResponder)>;
+/// The window's file dialogs and the component that waits on them, from
+/// the node showing a page (`WebView::choose_files`).
+struct Chooser {
+    platform: Rc<crate::platform::PlatformService>,
+    tasks: crate::compose::Tasks,
+}
+/// A reply that's given once: `None` if dropped unanswered (the node went
+/// first), as a page's file input must hear back.
+struct Reply(Option<ReplyFn>);
+type ReplyFn = Box<dyn FnOnce(Option<Vec<std::path::PathBuf>>)>;
+impl Reply {
+    fn give(mut self, files: Option<Vec<std::path::PathBuf>>) {
+        if let Some(reply) = self.0.take() {
+            reply(files);
+        }
+    }
+}
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(reply) = self.0.take() {
+            reply(None);
+        }
+    }
 }
 /// A web page's controller; clones share it.
 #[derive(Clone)]
@@ -505,7 +1004,61 @@ impl WebView {
             next_listener: Cell::new(0),
             src: RefCell::new(None),
             policy: RefCell::new(None),
+            chooser: RefCell::new(None),
+            certificates: RefCell::new(None),
+            auth: RefCell::new(None),
+            downloads: RefCell::new(None),
         }))
+    }
+    /// Files for the page's file input (`<input type=file>`), chosen in the
+    /// window's own file dialog (a sheet on macOS, the desktop portal's on
+    /// Linux): `reply` gets them, or `None` if the person cancelled or no
+    /// window shows the page. `multiple` lets several be chosen, `folder`
+    /// asks for a folder instead. For desktop hosts.
+    pub fn choose_files(
+        &self,
+        multiple: bool,
+        folder: bool,
+        reply: impl FnOnce(Option<Vec<std::path::PathBuf>>) + 'static,
+    ) {
+        use crate::platform::FilePicker;
+        let reply = Reply(Some(Box::new(reply)));
+        let chooser = self.0.chooser.borrow();
+        let Some(Chooser { platform, tasks }) = &*chooser else {
+            return reply.give(None);
+        };
+        let picker = FilePicker {
+            title: if folder {
+                "Choose a Folder"
+            } else if multiple {
+                "Choose Files"
+            } else {
+                "Choose a File"
+            }
+            .into(),
+            multiple,
+            ..FilePicker::default()
+        };
+        let platform = platform.clone();
+        tasks.spawn(async move {
+            let files = if folder {
+                platform
+                    .0
+                    .open_folder(picker)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|folder| vec![folder])
+            } else {
+                platform
+                    .0
+                    .open_files(picker)
+                    .await
+                    .ok()
+                    .filter(|files| !files.is_empty())
+            };
+            reply.give(files);
+        });
     }
     /// Unique per controller in this thread.
     pub fn id(&self) -> u64 {
@@ -546,6 +1099,18 @@ impl WebView {
     /// Whether there is a page to go forward to (reactive).
     pub fn can_go_forward(&self) -> bool {
         self.0.state.with(|state| state.can_go_forward)
+    }
+    /// The link under the pointer (see [`WebViewState::hovered_link`])
+    /// (reactive).
+    #[doc(hidden)]
+    pub fn hovered_link(&self) -> Option<String> {
+        self.0.state.with(|state| state.hovered_link.clone())
+    }
+    /// The page's theme colour (see [`WebViewState::theme_color`])
+    /// (reactive).
+    #[doc(hidden)]
+    pub fn theme_color(&self) -> Option<crate::scene::Color> {
+        self.0.state.with(|state| state.theme_color)
     }
     /// Whether the page has keyboard focus (reactive).
     pub fn focused(&self) -> bool {
@@ -683,6 +1248,148 @@ impl WebView {
     pub fn blur(&self) {
         self.run(WebViewCommand::Focus(false));
     }
+    /// End the page's full screen (see [`WebViewState::full_screen`]), as
+    /// Escape does in a browser.
+    pub fn exit_full_screen(&self) {
+        self.run_js("document.fullscreenElement && document.exitFullscreen()");
+    }
+    /// Print the page: the platform's print dialog for it, as the page's
+    /// own `window.print()` shows (a sheet on the window on macOS, WebView2's
+    /// print preview on Windows, GTK's print dialog on Linux). A page not
+    /// showing yet prints nothing.
+    pub fn print(&self) {
+        if let Some(backend) = self.backend() {
+            backend.print();
+        }
+    }
+    /// Find `text` in the page, as a browser's find bar does: the next
+    /// match from the current one (the previous with
+    /// [`FindOptions::backwards`]), wrapping past the end, is selected and
+    /// scrolled into view. `reply` gets whether there is one and, where the
+    /// platform counts them, how many. Asking again with the same text steps
+    /// to the next match. A page not showing yet finds nothing.
+    pub fn find(&self, text: &str, options: FindOptions, reply: impl FnOnce(FindResult) + 'static) {
+        match self.backend() {
+            Some(backend) if !text.is_empty() => backend.find(text, &options, Box::new(reply)),
+            _ => reply(FindResult::default()),
+        }
+    }
+    /// Forget `url`'s site, as a browser's "Remove site data": everything
+    /// the page's profile keeps for its registrable domain and the
+    /// subdomains under it (cookies, local and session storage, IndexedDB,
+    /// caches, service workers), for every web view on that profile. `done`
+    /// gets how many of the platform's records went (on Windows, cookies
+    /// and the host's two origins: there, storage of another subdomain of
+    /// the same site, and cookies another subdomain set for itself alone,
+    /// stay), or why none could; on the UI thread. Pages open keep what
+    /// they hold in memory until they load again: reload them. A page not
+    /// showing yet clears nothing. (Hidden until its API is settled.)
+    #[doc(hidden)]
+    pub fn clear_site_data(&self, url: &str, done: impl FnOnce(Result<usize, String>) + 'static) {
+        match (self.backend(), site_host(url)) {
+            (_, None) => done(Err(format!("{url} has no site"))),
+            (None, _) => done(Err("the web view isn't showing yet".into())),
+            (Some(backend), Some(_)) => backend.clear_site_data(url, Box::new(done)),
+        }
+    }
+    /// Carry out `command` in the page, as a browser's Edit menu does
+    /// (copy and cut go to the system's clipboard, paste comes from it).
+    /// `Err` where the page isn't showing or the engine can't.
+    #[doc(hidden)]
+    pub fn edit(&self, command: EditCommand) -> Result<(), String> {
+        match self.backend() {
+            Some(backend) => backend.edit(command),
+            None => Err("the page isn't showing yet".into()),
+        }
+    }
+    /// Reload the page, fetching it and what it loads again rather than from
+    /// the cache (a browser's Shift+reload). `Err` where the page isn't
+    /// showing or the engine can't.
+    #[doc(hidden)]
+    pub fn reload_ignoring_cache(&self) -> Result<(), String> {
+        match self.backend() {
+            Some(backend) => backend.reload_ignoring_cache(),
+            None => Err("the page isn't showing yet".into()),
+        }
+    }
+    /// The page's pixels, `area` of it, straight from its engine (not the
+    /// window's frame: what covers the page isn't in it), to `reply` once.
+    /// A page not yet showing, or an engine that can't, answers why not.
+    #[doc(hidden)]
+    pub fn snapshot(&self, area: SnapshotArea, reply: impl FnOnce(SnapshotResult) + 'static) {
+        match self.backend() {
+            Some(backend) => backend.snapshot(area, Box::new(reply)),
+            None => reply(Err("the page isn't showing yet".into())),
+        }
+    }
+    /// Stop finding: the match goes unselected and the platform's
+    /// highlights of the others go.
+    pub fn clear_find(&self) {
+        if let Some(backend) = self.backend() {
+            backend.clear_find();
+        }
+    }
+    /// Decide each download the page starts: `handler` gets what it is and a
+    /// responder to save it ([`DownloadResponder::save_to`], at a file the
+    /// person chose, as in the app's save dialog) or not. Without a handler,
+    /// or with a responder dropped, the download is cancelled: a page never
+    /// saves a file into the person's folders without the app deciding.
+    pub fn set_download_handler(
+        &self,
+        handler: impl Fn(DownloadRequest, DownloadResponder) + 'static,
+    ) {
+        *self.0.downloads.borrow_mut() = Some(Rc::new(handler));
+    }
+    /// A download the page started, for the app's handler (for hosts):
+    /// cancelled at once without one.
+    pub fn download(&self, request: DownloadRequest, responder: DownloadResponder) {
+        let handler = self.0.downloads.borrow().clone();
+        match handler {
+            Some(handler) => handler(request, responder),
+            None => responder.cancel(),
+        }
+    }
+    /// Decide each certificate error a load meets: `handler` gets it and a
+    /// responder to load past it (this load alone, where
+    /// `CertificateError::can_proceed`) or cancel. Without a handler, or
+    /// with a responder dropped, the load is cancelled.
+    #[doc(hidden)]
+    pub fn set_certificate_handler(
+        &self,
+        handler: impl Fn(&CertificateError, CertificateResponder) + 'static,
+    ) {
+        *self.0.certificates.borrow_mut() = Some(Rc::new(handler));
+    }
+    /// A certificate error, for the app's handler (for hosts): cancelled at
+    /// once without one.
+    #[doc(hidden)]
+    pub fn certificate_error(&self, error: CertificateError, responder: CertificateResponder) {
+        let handler = self.0.certificates.borrow().clone();
+        match handler {
+            Some(handler) => handler(&error, responder),
+            None => responder.cancel(),
+        }
+    }
+    /// Answer each server asking a page for credentials: `handler` gets the
+    /// challenge and a responder to give a user name and password, or to
+    /// cancel. Without a handler, or with a responder dropped, it's
+    /// cancelled and the page gets the refusal. Credentials the app gives
+    /// are stored nowhere, but the engine may reuse them for that server
+    /// for the session, so a later load from it may not be asked.
+    #[doc(hidden)]
+    pub fn set_auth_handler(&self, handler: impl Fn(&AuthChallenge, AuthResponder) + 'static) {
+        *self.0.auth.borrow_mut() = Some(Rc::new(handler));
+    }
+    /// A credentials challenge, for the app's handler (for hosts): cancelled
+    /// at once without one.
+    #[doc(hidden)]
+    pub fn auth_challenge(&self, challenge: AuthChallenge, responder: AuthResponder) {
+        let handler = self.0.auth.borrow().clone();
+        match handler {
+            Some(handler) => handler(&challenge, responder),
+            None => responder.cancel(),
+        }
+    }
     /// Open Web Inspector, when [`WebViewOptions::inspectable`].
     pub fn open_devtools(&self) {
         self.run(WebViewCommand::OpenDevtools);
@@ -755,10 +1462,15 @@ impl WebView {
             .iter()
             .map(|(_, listener)| listener.clone())
             .collect();
-        for listener in listeners {
+        for listener in &listeners {
             if let Ok(mut listener) = listener.try_borrow_mut() {
                 listener(&event);
             }
+        }
+        // Each finished navigation is a visit, whichever engine reported it.
+        if let WebViewEvent::NavigationFinished { url } = event {
+            let title = self.0.state.with_untracked(|state| state.title.clone());
+            self.emit(WebViewEvent::Visited { url, title });
         }
     }
 }
@@ -887,6 +1599,7 @@ impl Focusable {
             NativeContent::Web(web) => Some(Self::Web(web.clone())),
             NativeContent::Terminal(term) => Some(Self::Terminal(term.clone())),
             NativeContent::Platform(_) => Some(Self::Platform),
+            NativeContent::Glass(_) => None,
         }
     }
     fn focused(&self) -> bool {
@@ -906,12 +1619,50 @@ impl Focusable {
         }
     }
 }
+/// Makes the boxes showing pages where the host draws pages into the window
+/// itself, as images it is given, rather than as native views (Linux's
+/// WebKitGTK pages): provided by the desktop host, asked before a native
+/// view is mounted. `None` (no engine on this system): a native view, or
+/// its placeholder.
+#[derive(Clone)]
+pub struct PageViews(Rc<MakePage>);
+type MakePage = dyn Fn(&WebView) -> Option<View>;
+impl PageViews {
+    /// Boxes for pages, made by `make`.
+    pub fn new(make: impl Fn(&WebView) -> Option<View> + 'static) -> Self {
+        Self(Rc::new(make))
+    }
+    /// The box for `web`'s page, or `None` for a native view: so a host's
+    /// service can hand the pages it doesn't draw to another.
+    #[doc(hidden)]
+    pub fn make(&self, web: &WebView) -> Option<View> {
+        (self.0)(web)
+    }
+}
+/// What a page shows where its engine is missing, filling its box: a host's
+/// [`PageViews`] gives it for an engine it was asked for and doesn't have.
+#[doc(hidden)]
+pub fn placeholder_view(web: &WebView) -> View {
+    div()
+        .relative()
+        .w_full()
+        .h_full()
+        .child(placeholder(NativeContent::Web(web.clone())))
+}
 fn native(
     content: NativeContent,
     web: Option<WebView>,
     src: Option<Box<dyn FnMut() -> String>>,
 ) -> View {
     component(move |cx| {
+        // The page's file inputs open this window's dialogs.
+        if let Some(web) = &web
+            && let Some(platform) = cx.try_service::<crate::platform::PlatformService>()
+            && cx.try_service::<crate::compose::TaskRunner>().is_some()
+        {
+            let tasks = cx.tasks();
+            *web.0.chooser.borrow_mut() = Some(Chooser { platform, tasks });
+        }
         let natives = cx.try_service::<NativeViews>();
         let supported = natives.as_ref().is_some_and(|natives| natives.supported());
         if let (Some(web), Some(mut src)) = (web.clone(), src) {
@@ -920,6 +1671,11 @@ fn native(
                 web.set_src(&url);
             });
             cx.retain(effect);
+        }
+        if let (Some(web), Some(pages)) = (&web, cx.try_service::<PageViews>())
+            && let Some(view) = (pages.0)(web)
+        {
+            return view;
         }
         let focus = Focusable::of(&content);
         let mut root = div().focusable(focus.is_some()).on_event(move |event| {
@@ -975,7 +1731,7 @@ fn placeholder(content: NativeContent) -> View {
                 }
             })
         }
-        NativeContent::Platform(_) => text(content.label()),
+        NativeContent::Platform(_) | NativeContent::Glass(_) => text(content.label()),
     };
     placeholder_box(label)
 }
@@ -1005,6 +1761,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_sites_records_are_its_domain_and_those_it_is_under() {
+        assert_eq!(
+            site_host("https://a@Mail.Example.com:8080/x?q#f").as_deref(),
+            Some("mail.example.com")
+        );
+        assert_eq!(
+            site_host("http://127.0.0.1:9000/").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(site_host("http://[::1]:9000/").as_deref(), Some("::1"));
+        assert_eq!(site_host("about:blank"), None);
+        assert_eq!(site_host("https:///x"), None);
+        let host = "mail.example.com";
+        assert!(site_matches(host, "example.com"));
+        assert!(site_matches(host, "Mail.Example.com."));
+        assert!(!site_matches(host, "ample.com"), "not a suffix of a label");
+        assert!(!site_matches(host, "other.com"));
+        assert!(!site_matches(host, ""));
+        assert!(site_matches("127.0.0.1", "127.0.0.1"));
+        assert!(!site_matches("127.0.0.1", "localhost"));
+    }
+
+    #[test]
     fn an_app_scheme_is_its_own_and_well_formed() {
         assert!(is_app_scheme("myapp"));
         assert!(is_app_scheme("zgx-ui.v2+x"));
@@ -1014,6 +1793,151 @@ mod tests {
         for malformed in ["", "MyApp", "2app", "my app", "my:app", "app/x"] {
             assert!(!is_app_scheme(malformed), "{malformed:?}");
         }
+    }
+
+    #[test]
+    fn a_finished_navigation_is_a_visit_with_the_title_then() {
+        let runtime = crate::reactive::Runtime::new();
+        let web = WebView::new(&runtime, WebViewOptions::default());
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let log = heard.clone();
+        let _subscription = web.on_event(move |event| log.borrow_mut().push(event.clone()));
+        web.update_state(|state| state.title = "Home".into());
+        web.emit(WebViewEvent::NavigationFinished {
+            url: "https://a.test/".into(),
+        });
+        web.emit(WebViewEvent::NavigationFailed {
+            url: "https://b.test/".into(),
+            error: "no".into(),
+        });
+        assert_eq!(
+            *heard.borrow(),
+            [
+                WebViewEvent::NavigationFinished {
+                    url: "https://a.test/".into()
+                },
+                WebViewEvent::Visited {
+                    url: "https://a.test/".into(),
+                    title: "Home".into()
+                },
+                WebViewEvent::NavigationFailed {
+                    url: "https://b.test/".into(),
+                    error: "no".into()
+                },
+            ],
+            "a failure visits nothing"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_says_why_there_is_none() {
+        struct Plain;
+        impl WebViewBackend for Plain {
+            fn run(&self, _: WebViewCommand) {}
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+        let runtime = crate::reactive::Runtime::new();
+        let web = WebView::new(&runtime, WebViewOptions::default());
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let take = |got: &Rc<RefCell<Vec<String>>>| {
+            let got = got.clone();
+            move |result: SnapshotResult| got.borrow_mut().push(result.err().unwrap_or_default())
+        };
+        web.snapshot(SnapshotArea::Visible, take(&got));
+        web.attach(Rc::new(Plain));
+        web.snapshot(SnapshotArea::Visible, take(&got));
+        web.snapshot(SnapshotArea::FullPage, take(&got));
+        assert_eq!(
+            *got.borrow(),
+            [
+                "the page isn't showing yet",
+                "this platform's web view can't take a snapshot",
+                "this platform's web view can't take a snapshot of the whole page",
+            ]
+        );
+    }
+
+    #[test]
+    fn commands_an_engine_lacks_say_so() {
+        struct Plain;
+        impl WebViewBackend for Plain {
+            fn run(&self, _: WebViewCommand) {}
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+        let runtime = crate::reactive::Runtime::new();
+        let web = WebView::new(&runtime, WebViewOptions::default());
+        assert_eq!(
+            web.edit(EditCommand::Copy),
+            Err("the page isn't showing yet".into())
+        );
+        assert_eq!(
+            web.reload_ignoring_cache(),
+            Err("the page isn't showing yet".into())
+        );
+        web.attach(Rc::new(Plain));
+        assert_eq!(
+            web.edit(EditCommand::Paste),
+            Err("this platform's web view takes no editing commands".into())
+        );
+        assert_eq!(
+            web.reload_ignoring_cache(),
+            Err("this platform's web view can't reload ignoring its cache".into())
+        );
+    }
+
+    #[test]
+    fn certificate_errors_cancel_unless_the_app_proceeds_where_it_can() {
+        let runtime = crate::reactive::Runtime::new();
+        let web = WebView::new(&runtime, WebViewOptions::default());
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let responder = |can: bool| {
+            let heard = heard.clone();
+            CertificateResponder::new(can, move |proceed| heard.borrow_mut().push(proceed))
+        };
+        let error =
+            |can: bool| CertificateError::new("https://a.test/", "a.test", "unknown issuer", can);
+        // No handler: cancelled.
+        web.certificate_error(error(true), responder(true));
+        // A handler that drops the responder: cancelled.
+        web.set_certificate_handler(|_, responder| drop(responder));
+        web.certificate_error(error(true), responder(true));
+        // Proceeding: loads past it where it can, cancels where it can't.
+        web.set_certificate_handler(|_, responder| responder.proceed());
+        web.certificate_error(error(true), responder(true));
+        web.certificate_error(error(false), responder(false));
+        // An explicit cancel.
+        web.set_certificate_handler(|_, responder| responder.cancel());
+        web.certificate_error(error(true), responder(true));
+        assert_eq!(*heard.borrow(), [false, false, true, false, false]);
+    }
+
+    #[test]
+    fn auth_challenges_cancel_unless_the_app_answers() {
+        let runtime = crate::reactive::Runtime::new();
+        let web = WebView::new(&runtime, WebViewOptions::default());
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let responder = || {
+            let heard = heard.clone();
+            AuthResponder::new(move |answer| heard.borrow_mut().push(answer))
+        };
+        let challenge =
+            || AuthChallenge::new("https://a.test/x", "a.test", "Staff", "basic", false, false);
+        web.auth_challenge(challenge(), responder());
+        web.set_auth_handler(|_, responder| drop(responder));
+        web.auth_challenge(challenge(), responder());
+        web.set_auth_handler(|challenge, responder| {
+            assert_eq!(challenge.realm, "Staff");
+            responder.credentials("ada", "secret");
+        });
+        web.auth_challenge(challenge(), responder());
+        assert_eq!(
+            *heard.borrow(),
+            [None, None, Some(("ada".to_owned(), "secret".to_owned()))]
+        );
     }
 
     #[test]

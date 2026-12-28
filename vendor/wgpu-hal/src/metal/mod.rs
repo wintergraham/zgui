@@ -476,7 +476,8 @@ impl Queue {
     ) -> Self {
         Self {
             shared: Arc::new(QueueShared {
-                raw,
+                device: raw.device(),
+                raw: Mutex::new(Some(raw)),
                 command_buffer_created_not_submitted: atomic::AtomicUsize::new(0),
                 last_committed: Mutex::new(None),
             }),
@@ -484,14 +485,53 @@ impl Queue {
         }
     }
 
-    pub fn as_raw(&self) -> &ProtocolObject<dyn MTLCommandQueue> {
-        &self.shared.raw
+    /// zgx patch: the Metal queue now (`renew` replaces it).
+    pub fn as_raw(&self) -> Retained<ProtocolObject<dyn MTLCommandQueue>> {
+        self.shared.raw()
+    }
+
+    /// zgx patch: this Metal queue let go of, once all it was given has finished;
+    /// the next command buffer makes another. Metal's driver keeps a queue's memory
+    /// for as long as it lives: a pool of command buffers' resources, as many as
+    /// were ever in flight at once, and its render scratch, 174 MB on an M5 Max. A
+    /// window at rest gives them back so, at once and wholly, and its next frame
+    /// takes no longer on a new queue than on one that has sat a few seconds. (The
+    /// new one comes later, not here: a queue that exists as the old one goes
+    /// inherits all of it, and what's autoreleased on this thread holds the old one
+    /// until the run loop turns.) False, doing nothing, while a command buffer is
+    /// being encoded.
+    pub fn renew(&self) -> bool {
+        if self
+            .shared
+            .command_buffer_created_not_submitted
+            .load(atomic::Ordering::Acquire)
+            != 0
+        {
+            return false;
+        }
+        let mut raw = self.shared.raw.lock();
+        let Some(old) = raw.take() else {
+            return false;
+        };
+        autoreleasepool(|_| {
+            // A queue runs its command buffers in order: this last is all of them.
+            if let Some(last) = old.commandBufferWithUnretainedReferences() {
+                last.commit();
+                last.waitUntilCompleted();
+            }
+            drop(old);
+        });
+        true
     }
 }
 
 #[derive(Debug)]
 pub struct QueueShared {
-    raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    /// zgx patch: behind a lock, as `Queue::renew` lets it go. None since then,
+    /// until a command buffer is next wanted (`raw`).
+    raw: Mutex<Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>>,
+    /// zgx patch: what makes the next one.
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
     // Tracks command buffers created via `CommandEncoder::begin_encoding` that
     // have not yet been submitted or discarded. Used to proactively fail
     // before hitting Metal's `maxCommandBufferCount`.
@@ -503,6 +543,20 @@ pub struct QueueShared {
     /// zgx patch: presentation handoff for the most recent submission, so
     /// `present` needs neither an extra command buffer nor a blocking wait.
     last_committed: Mutex<Option<Arc<PresentHandoff>>>,
+}
+
+impl QueueShared {
+    /// zgx patch: the Metal queue now.
+    fn raw(&self) -> Retained<ProtocolObject<dyn MTLCommandQueue>> {
+        self.raw
+            .lock()
+            .get_or_insert_with(|| {
+                self.device
+                    .newCommandQueueWithMaxCommandBufferCount(adapter::MAX_COMMAND_BUFFERS)
+                    .expect("a Metal queue")
+            })
+            .clone()
+    }
 }
 
 /// zgx patch: whichever happens second, the submission being scheduled or
@@ -605,12 +659,23 @@ impl crate::Queue for Queue {
         autoreleasepool(|_| {
             let extra_command_buffer = {
                 let completed_value = Arc::clone(&signal_fence.completed_value);
+                let pending = Arc::clone(&signal_fence.pending_command_buffers);
                 let block = block2::RcBlock::new(move |_cmd_buf| {
                     completed_value.store(signal_value, atomic::Ordering::Release);
+                    // (Dropped outside the lock: releasing one may run its handlers' drops.)
+                    let done: Vec<_> = {
+                        let mut pending = pending.lock();
+                        let split = pending.partition_point(|&(value, _)| value <= signal_value);
+                        pending.drain(..split).collect()
+                    };
+                    drop(done);
                 });
 
                 // zgx patch: empty command buffers are never committed.
-                let last = command_buffers.iter().rev().find_map(|cmd_buf| cmd_buf.raw.clone());
+                let last = command_buffers
+                    .iter()
+                    .rev()
+                    .find_map(|cmd_buf| cmd_buf.raw.clone());
                 let has_last = last.is_some();
                 let raw = match last {
                     Some(raw) => raw,
@@ -618,7 +683,7 @@ impl crate::Queue for Queue {
                         // We do not bother adjusting `command_buffer_created_not_submitted`
                         // because we immediately commit this buffer.
                         self.shared
-                            .raw
+                            .raw()
                             .commandBufferWithUnretainedReferences()
                             .unwrap()
                     }
@@ -629,13 +694,18 @@ impl crate::Queue for Queue {
                 signal_fence.maintain();
                 signal_fence
                     .pending_command_buffers
+                    .lock()
                     .push((signal_value, raw.clone()));
 
                 if let Some(shared_event) = &signal_fence.shared_event {
                     raw.encodeSignalEvent_value(shared_event.as_ref(), signal_value);
                 }
                 // only return an extra one if it's extra
-                if has_last { None } else { Some(raw) }
+                if has_last {
+                    None
+                } else {
+                    Some(raw)
+                }
             };
 
             // zgx patch: hand presentation off to the last buffer's
@@ -677,8 +747,7 @@ impl crate::Queue for Queue {
             if let Some(raw) = extra_command_buffer {
                 raw.commit();
             }
-            *self.shared.last_committed.lock() =
-                (!_surface_textures.is_empty()).then_some(handoff);
+            *self.shared.last_committed.lock() = (!_surface_textures.is_empty()).then_some(handoff);
         });
         Ok(())
     }
@@ -704,7 +773,7 @@ impl crate::Queue for Queue {
             }
             // We do not bother adjusting `command_buffer_created_not_submitted`
             // because we immediately commit this buffer.
-            let command_buffer = self.shared.raw.commandBuffer().unwrap();
+            let command_buffer = self.shared.raw().commandBuffer().unwrap();
             command_buffer.setLabel(Some(ns_string!("(wgpu internal) Present")));
 
             // https://developer.apple.com/documentation/quartzcore/cametallayer/1478157-presentswithtransaction?language=objc
@@ -975,6 +1044,46 @@ unsafe impl Sync for BindGroup {}
 pub enum ShaderModuleSource {
     Naga(crate::NagaShader),
     Passthrough(PassthroughShader),
+    /// zgx patch: a single-use module once a render pipeline was made from
+    /// it (`zgx_single_use_next_module`): its IR let go. Another pipeline
+    /// made from it parses its WGSL again (`ShaderModule::wgsl`).
+    Spent,
+}
+
+/// zgx patch: `wgsl` as a module's IR again, validated.
+fn naga_from_wgsl(wgsl: &str) -> Option<crate::NagaShader> {
+    let module = naga::front::wgsl::parse_str(wgsl).ok()?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .ok()?;
+    Some(crate::NagaShader {
+        module: std::borrow::Cow::Owned(module),
+        info,
+        debug_source: None,
+    })
+}
+
+std::thread_local! {
+    static NEXT_SINGLE_USE: core::cell::RefCell<Option<String>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// zgx patch: the next shader module this thread makes from WGSL is for one
+/// render pipeline, and `wgsl` is the source wgpu parses for it (`None`
+/// takes that back). Such a module's naga IR (its module and validation
+/// info, about 250 KB for zgx's quad shader) goes once its pipeline is made;
+/// wgpu-core holds the module as long as the pipeline lives, so the IR
+/// would otherwise stay with every pipeline. The module keeps `wgsl`, and a
+/// second pipeline made from it parses that again.
+pub fn zgx_single_use_next_module(wgsl: Option<String>) {
+    NEXT_SINGLE_USE.with(|next| *next.borrow_mut() = wgsl);
+}
+
+fn take_single_use() -> Option<String> {
+    NEXT_SINGLE_USE.with(|next| next.borrow_mut().take())
 }
 
 #[derive(Debug)]
@@ -988,8 +1097,35 @@ unsafe impl Sync for PassthroughShader {}
 
 #[derive(Debug)]
 pub struct ShaderModule {
-    source: ShaderModuleSource,
+    // zgx patch: behind a lock, so a single-use module's IR can go.
+    source: std::sync::RwLock<ShaderModuleSource>,
     bounds_checks: wgt::ShaderRuntimeChecks,
+    /// zgx patch: a single-use module's WGSL (`zgx_single_use_next_module`).
+    wgsl: Option<String>,
+}
+
+impl ShaderModule {
+    /// zgx patch: the source, read.
+    fn source(&self) -> std::sync::RwLockReadGuard<'_, ShaderModuleSource> {
+        self.source
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// zgx patch: a single-use module's IR let go, its pipeline made.
+    fn spend(&self) {
+        if self.wgsl.is_some() {
+            *self
+                .source
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = ShaderModuleSource::Spent;
+        }
+    }
+
+    /// zgx patch: a spent module's IR, made again from its WGSL.
+    fn rebuilt(&self) -> Option<ShaderModuleSource> {
+        naga_from_wgsl(self.wgsl.as_deref()?).map(ShaderModuleSource::Naga)
+    }
 }
 
 impl crate::DynShaderModule for ShaderModule {}
@@ -1121,11 +1257,17 @@ unsafe impl Sync for QuerySet {}
 #[derive(Debug)]
 pub struct Fence {
     completed_value: Arc<atomic::AtomicU64>,
-    /// The pending fence values have to be ascending.
-    pending_command_buffers: Vec<(
-        crate::FenceValue,
-        Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-    )>,
+    /// The pending fence values have to be ascending. zgx patch: each goes as it
+    /// completes (`submit`'s handler), rather than at the next submission: a command
+    /// buffer holds its queue, and `Queue::renew`'s queue must go.
+    pending_command_buffers: Arc<
+        Mutex<
+            Vec<(
+                crate::FenceValue,
+                Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+            )>,
+        >,
+    >,
     shared_event: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
 }
 
@@ -1137,7 +1279,7 @@ unsafe impl Sync for Fence {}
 impl Fence {
     fn get_latest(&self) -> crate::FenceValue {
         let mut max_value = self.completed_value.load(atomic::Ordering::Acquire);
-        for &(value, ref cmd_buf) in self.pending_command_buffers.iter() {
+        for &(value, ref cmd_buf) in self.pending_command_buffers.lock().iter() {
             if cmd_buf.status() == MTLCommandBufferStatus::Completed {
                 max_value = value;
             }
@@ -1148,6 +1290,7 @@ impl Fence {
     fn maintain(&mut self) {
         let latest = self.get_latest();
         self.pending_command_buffers
+            .lock()
             .retain(|&(value, _)| value > latest);
     }
 

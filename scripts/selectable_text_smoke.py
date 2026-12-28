@@ -35,7 +35,7 @@ def main():
         try:
             with (args.output / "xvfb.log").open("w") as log:
                 xvfb = subprocess.Popen(["Xvfb", "-r", "-noreset", "-displayfd", "1", "-screen", "0", "1200x900x24", "-ac"], stdout=subprocess.PIPE, stderr=log, text=True)
-                if not select.select([xvfb.stdout], [], [], 8)[0]:
+                if not select.select([xvfb.stdout], [], [], 30)[0]:
                     raise RuntimeError("owned Xvfb startup timed out")
                 display = ":" + xvfb.stdout.readline().strip()
             env = dict(os.environ, DISPLAY=display, WINIT_X11_SCALE_FACTOR="1", XDG_RUNTIME_DIR=runtime, XDG_CONFIG_HOME=runtime + "/config", XDG_CACHE_HOME=runtime + "/cache", GSETTINGS_BACKEND="memory", DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent")
@@ -112,7 +112,10 @@ def main():
                 reports["drag"] = report()
                 text = reports["drag"]["text"]
                 assert text.startswith("Selectable text\n\nDrag across"), reports
-                assert "Double-press a word" in text and "Press me" in text, reports
+                # The button's label stays out, as a browser's does; the
+                # text either side of it is kept.
+                assert "Double-press a word" in text and "Pressed 0 times" in text, reports
+                assert "Press me" not in text, reports
                 assert "left out of copies" not in text, reports
                 # Once the drag ends, the selection is the primary selection.
                 primary = subprocess.run(["python3", "-c", PRIMARY], env=env, text=True, capture_output=True, timeout=10)

@@ -179,6 +179,150 @@ pub(crate) fn forward_secondary_click(view: &NSView, event: &objc2_app_kit::NSEv
     });
 }
 
+/// Whether `event`, a key `view` (a native view, a terminal) would keep, is
+/// one of the app's shortcuts: a key binding zgx has where focus is, or
+/// above it. A key the app's menus take never gets here (AppKit offers them
+/// first).
+#[cfg(feature = "ghostty")]
+pub(crate) fn app_binds_key(view: &NSView, event: &objc2_app_kit::NSEvent) -> bool {
+    app_key(view, event, |input, scene, key, modifiers| {
+        input.binds_key(scene, key, modifiers)
+    })
+}
+
+/// Whether `event`, a key `view` (a page, a terminal) would get first, is a
+/// shortcut the app keeps whatever has the keyboard
+/// (`KeyBinding::reserved`, `Application::reserved_shortcuts`).
+pub(crate) fn app_reserves_key(view: &NSView, event: &objc2_app_kit::NSEvent) -> bool {
+    app_key(view, event, |input, scene, key, modifiers| {
+        input.reserves_key(scene, key, modifiers)
+    })
+}
+
+/// `ask` of the key `event` is, as zgx names the window's own key presses,
+/// with the input and scene of `view`'s window.
+fn app_key(
+    view: &NSView,
+    event: &objc2_app_kit::NSEvent,
+    ask: impl FnOnce(
+        &zgx::input::InputDispatcher,
+        &Scene,
+        &zgx::input::Key,
+        zgx::input::Modifiers,
+    ) -> bool,
+) -> bool {
+    use objc2_app_kit::NSEventModifierFlags as Flags;
+    let Some(router) = view
+        .window()
+        .and_then(|window| window.contentView())
+        .and_then(|content| router_of(&content))
+    else {
+        return false;
+    };
+    let Some(scene) = router.scene.upgrade() else {
+        return false;
+    };
+    let flags = event.modifierFlags();
+    let modifiers = zgx::input::Modifiers {
+        shift: flags.contains(Flags::Shift),
+        control: flags.contains(Flags::Control),
+        alt: flags.contains(Flags::Option),
+        meta: flags.contains(Flags::Command),
+    };
+    let Some(key) = shortcut_of(event, modifiers) else {
+        return false;
+    };
+    scene
+        .try_borrow()
+        .is_ok_and(|scene| ask(&router.input, &scene, &key, modifiers))
+}
+
+/// The shortcut `event` is, named as zgx names the window's own key presses.
+/// The names are the vendored winit's (`zgx_winit_patched`); crates.io's
+/// names no AppKit event, so with it no key a page or terminal gets is the
+/// app's, as its views never hand one back up anyway.
+#[cfg(not(zgx_winit_patched))]
+fn shortcut_of(_: &objc2_app_kit::NSEvent, _: zgx::input::Modifiers) -> Option<zgx::input::Key> {
+    None
+}
+#[cfg(zgx_winit_patched)]
+fn shortcut_of(
+    event: &objc2_app_kit::NSEvent,
+    modifiers: zgx::input::Modifiers,
+) -> Option<zgx::input::Key> {
+    // SAFETY: AppKit's live key event, on the main thread.
+    let key = unsafe { winit::platform::macos::key_event_of(std::ptr::from_ref(event).cast()) };
+    crate::application::shortcut_of(&key, modifiers)
+}
+
+/// A shortcut the app keeps (`app_reserves_key`), the app's first: its
+/// menus, and failing them zgx's view, up `view`'s responder chain, which
+/// hears it as a shortcut. Whether it was the app's.
+pub(crate) fn take_reserved_key(view: &NSView, event: &objc2_app_kit::NSEvent) -> bool {
+    // AppKit offers key equivalents to every view; only a focused one's
+    // keys are its to give up.
+    if event.r#type() != objc2_app_kit::NSEventType::KeyDown || !has_focus(view) {
+        return false;
+    }
+    if !app_reserves_key(view, event) {
+        if crate::app_menu::trace_keys() {
+            trace_native_key(view, event, "not reserved: the view's first");
+        }
+        return false;
+    }
+    let menu = crate::app_menu::offer_key(event);
+    if crate::app_menu::trace_keys() {
+        trace_native_key(
+            view,
+            event,
+            if menu {
+                "reserved: a menu item took it"
+            } else {
+                "reserved: no menu item took it, to the next responder"
+            },
+        );
+    }
+    if !menu {
+        // SAFETY: AppKit's own responder chain, on the main thread; the
+        // next responder is a live view or the window.
+        if let Some(next) = unsafe { view.nextResponder() } {
+            next.keyDown(event);
+        }
+    }
+    true
+}
+
+/// `ZGX_TRACE_KEYS`: what became of a ⌘ or Control key the focused native
+/// `view` was offered, as zgx names it, and whether its window has a
+/// router (zgx's key bindings are reachable from it). A page offered the
+/// same key twice left it alone: WebKit sent it on.
+#[cold]
+fn trace_native_key(view: &NSView, event: &objc2_app_kit::NSEvent, what: &str) {
+    use objc2_app_kit::NSEventModifierFlags as Flags;
+    let flags = event.modifierFlags();
+    let modifiers = zgx::input::Modifiers {
+        shift: flags.contains(Flags::Shift),
+        control: flags.contains(Flags::Control),
+        alt: flags.contains(Flags::Option),
+        meta: flags.contains(Flags::Command),
+    };
+    // Shortcuts, not the page's typing.
+    if !modifiers.meta && !modifiers.control {
+        return;
+    }
+    let routed = view
+        .window()
+        .and_then(|window| window.contentView())
+        .and_then(|content| router_of(&content))
+        .is_some();
+    eprintln!(
+        "TRACE native-key {:?} as {:?} {modifiers:?} view={} routed={routed}: {what}",
+        event.charactersIgnoringModifiers().map(|k| k.to_string()),
+        shortcut_of(event, modifiers),
+        view.class().name().to_string_lossy(),
+    );
+}
+
 /// The router of `content`'s window, if it has native views.
 fn router_of(content: &NSView) -> Option<Rc<Router>> {
     let key = content as *const NSView as usize;
@@ -220,6 +364,81 @@ fn watch_pointer() {
         )
     };
     std::mem::forget(monitor);
+}
+
+thread_local! {
+    /// Whether `watch_modifiers` installed its monitor.
+    static WATCHING_MODIFIERS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether `Ui::modifiers` follows the monitor (`watch_modifiers`), not
+/// winit: once native views are in the process, winit's report can be a
+/// key's that a page passed back, after the change it described.
+pub(crate) fn modifiers_watched() -> bool {
+    WATCHING_MODIFIERS.with(Cell::get)
+}
+
+/// Follow the modifier keys whatever holds the keyboard (once per process,
+/// as native views first show): AppKit sends `flagsChanged:` to the key
+/// window's first responder, so while a page or a terminal has keyboard
+/// focus winit hears no modifier change. And a key a page hands back
+/// (one it didn't take) reaches winit with the modifiers it was pressed
+/// with, which winit reports as a change after the fact: Command left held.
+/// A local monitor sees each `flagsChanged:` before it is sent, whoever it
+/// goes to, and takes nothing from it; from then on it alone writes
+/// `Ui::modifiers`.
+fn watch_modifiers() {
+    if WATCHING_MODIFIERS.replace(true) {
+        return;
+    }
+    let block = block2::RcBlock::new(
+        |event: std::ptr::NonNull<objc2_app_kit::NSEvent>| -> *mut objc2_app_kit::NSEvent {
+            // SAFETY: AppKit passes a valid event for the handler's duration.
+            modifiers_changed(unsafe { event.as_ref() });
+            event.as_ptr()
+        },
+    );
+    // The monitor lives as long as the app.
+    // SAFETY: the handler returns the event it was given (valid, or AppKit
+    // would not have passed it); its only caller, `Surfaces::new`, checked
+    // it runs on the main thread, where AppKit calls the handler.
+    let monitor = unsafe {
+        objc2_app_kit::NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+            objc2_app_kit::NSEventMask::FlagsChanged,
+            &block,
+        )
+    };
+    std::mem::forget(monitor);
+}
+
+/// The modifier keys changed in a window with native views, whatever holds
+/// its keyboard: `Ui::modifiers` follows (`zgx::input::set_held_modifiers`).
+fn modifiers_changed(event: &objc2_app_kit::NSEvent) {
+    use objc2_app_kit::NSEventModifierFlags as Flags;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(window) = event.window(mtm).filter(|window| window.isKeyWindow()) else {
+        return;
+    };
+    let Some(content) = window.contentView() else {
+        return;
+    };
+    let Some(router) = router_of(&content) else {
+        return;
+    };
+    let flags = event.modifierFlags();
+    let held = zgx::input::Modifiers {
+        shift: flags.contains(Flags::Shift),
+        control: flags.contains(Flags::Control),
+        alt: flags.contains(Flags::Option),
+        meta: flags.contains(Flags::Command),
+    };
+    zgx::native_view::post(move || {
+        if let Some(runtime) = router.runtime.upgrade() {
+            zgx::input::set_held_modifiers(&runtime, held);
+        }
+    });
 }
 
 /// A mouse move in a window with native views that zgx's view will not
@@ -320,7 +539,7 @@ pub(crate) fn zgx_cursor_at(
 }
 
 /// Whether `view` or a view in it has its window's keyboard focus.
-fn has_focus(view: &NSView) -> bool {
+pub(super) fn has_focus(view: &NSView) -> bool {
     view.window()
         .and_then(|window| window.firstResponder())
         .and_then(|responder| responder.downcast::<NSView>().ok())
@@ -361,6 +580,9 @@ pub(crate) struct Router {
     pub unheard: Cell<Option<(f32, f32)>>,
     /// The window's zoom (`Ui::zoom`): AppKit's points are zgx's times it.
     pub zoom: Cell<f32>,
+    /// Where the modifier keys a native view's focus hides from winit go
+    /// (`Ui::modifiers`).
+    pub runtime: zgx::reactive::WeakRuntime,
 }
 impl Router {
     /// The pointer moved to window point `(x, y)`: what zgx hears.
@@ -381,7 +603,7 @@ impl Router {
             return PointerRoute::Ui;
         };
         match scene.try_borrow() {
-            Ok(scene) => self.natives.route(&scene, &self.input, x, y),
+            Ok(scene) => split.route(&scene, &self.input, x, y),
             // Mid-frame: the front-most page whose visible box holds the point.
             Err(_) => split
                 .natives()
@@ -994,8 +1216,26 @@ struct Clip {
     term: Option<zgx::terminal::Terminal>,
     placed: Option<NativePlacement>,
     background: Option<Retained<objc2_app_kit::NSColor>>,
+    /// How much its node showed zoomed when it last painted
+    /// (`PlaneSplit::native_zoom`), which its content keeps while hidden.
+    zoom: f64,
+}
+/// Whether another clip than the one ending in `inner` (another window's: a
+/// window has one a page) holds `view`.
+fn held_elsewhere(view: &NSView, inner: &NSView) -> bool {
+    // SAFETY: a superview clears its subviews' back pointer as it lets them
+    // go, so one still set is alive (main thread).
+    unsafe { view.superview() }.is_some_and(|held| {
+        !std::ptr::eq(&*held, inner) && held.downcast_ref::<CutView>().is_some()
+    })
 }
 impl Clip {
+    /// Its content, unless another window has taken it since.
+    fn held(&self) -> Option<&Retained<NSView>> {
+        self.content
+            .as_ref()
+            .filter(|content| !held_elsewhere(content, self.inner()))
+    }
     fn outer(&self) -> &CutView {
         &self.cuts[0].view
     }
@@ -1075,6 +1315,18 @@ fn ns_window(window: &winit::window::Window) -> Option<Retained<objc2_app_kit::N
 pub fn disable_cursor_rects(window: &winit::window::Window) {
     if let Some(ns_window) = ns_window(window) {
         ns_window.disableCursorRects();
+    }
+}
+
+/// Hides the pointer or shows it again, for a locked pointer (`Host::
+/// sync_pointer_lock`). AppKit counts hides: each hide is matched by one
+/// show. winit's own hiding is an invisible cursor in a cursor rect, which
+/// does nothing with the window's rects off (`disable_cursor_rects`).
+pub fn show_cursor(shown: bool) {
+    if shown {
+        objc2_app_kit::NSCursor::unhide();
+    } else {
+        objc2_app_kit::NSCursor::hide();
     }
 }
 
@@ -1164,6 +1416,7 @@ impl Surfaces {
             unsafe { Retained::retain(handle.ns_view.as_ptr().cast()) }.ok_or("no content view")?;
         let parent_key = Retained::as_ptr(&parent) as usize;
         watch_pointer();
+        watch_modifiers();
         let overlay_root = CALayer::new();
         no_actions(&overlay_root);
         let overlay_host = CALayer::new();
@@ -1275,13 +1528,21 @@ impl Surfaces {
         // Unmounted: their cuts go (pages stay with their controllers). A
         // view with keyboard focus that is mounted again elsewhere (its node
         // rebuilt) gets it back once placed.
-        let views = natives.views();
+        // The split's mounts alone: one node a page, the one that shows
+        // (`NativeViews::shown_nodes`); a page's other nodes get no clip to
+        // take its view into. One that paints nothing now, or never has,
+        // keeps its view in the window, hidden.
+        let views: Vec<_> = natives
+            .views()
+            .into_iter()
+            .filter(|(node, _)| split.mounts().contains(node))
+            .collect();
         let mut order_changed = false;
         let mut refocus: Option<Retained<NSView>> = None;
         self.clips.retain(|(node, clip)| {
             let kept = views.iter().any(|(other, _)| other == node);
             if !kept {
-                if let Some(content) = &clip.content {
+                if let Some(content) = clip.held() {
                     if has_focus(content) {
                         refocus = Some(content.clone());
                     }
@@ -1304,9 +1565,20 @@ impl Surfaces {
                 .find(|(other, _)| other == node)
                 .unwrap()
                 .1;
-            // Mount what it shows (a page or a terminal is made on first mount).
+            // Mount what it shows (a page or a terminal is made on first mount),
+            // its content at the window's zoom and the zoomed nodes' around it.
+            let painted = split.is_native(*node);
+            if painted {
+                clip.zoom = f64::from(split.native_zoom(*node));
+            }
+            let zoom = self.zoom * clip.zoom;
+            let inner: Retained<NSView> =
+                Retained::into_super(clip.cuts.last().unwrap().view.clone());
+            // Shown by another window while it paints nothing here: left
+            // there, as that window has it.
+            let elsewhere = |view: &NSView| !painted && held_elsewhere(view, &inner);
             let mut term = None;
-            let (view, web): (Option<Retained<NSView>>, Option<zgx::web_view::WebView>) =
+            let (mut view, mut web): (Option<Retained<NSView>>, Option<zgx::web_view::WebView>) =
                 match content {
                     // A closed page shows nothing (and gets no new page).
                     NativeContent::Web(web) if web.is_closed() => (None, Some(web.clone())),
@@ -1317,24 +1589,28 @@ impl Surfaces {
                                 .as_any()
                                 .downcast_ref::<webkit::MacWebView>()
                                 .map(|page| {
-                                    page.set_window_zoom(self.zoom);
+                                    if !elsewhere(page.view()) {
+                                        page.set_window_zoom(zoom);
+                                    }
                                     page.view().retain()
                                 });
                         (page, Some(web.clone()))
                     }
                     NativeContent::Terminal(terminal) => {
                         term = Some(terminal.clone());
-                        (Self::terminal_view(terminal, self.zoom, self.mtm), None)
+                        let zoom = |view: &NSView| (!elsewhere(view)).then_some(zoom);
+                        (Self::terminal_view(terminal, zoom, self.mtm), None)
                     }
                     NativeContent::Platform(view) => {
                         (view.downcast_ref::<Retained<NSView>>().cloned(), None)
                     }
+                    NativeContent::Glass(pane) => (glass_view(pane, self.mtm), None),
                 };
-            let inner: Retained<NSView> =
-                Retained::into_super(clip.cuts.last().unwrap().view.clone());
+            if view.as_deref().is_some_and(elsewhere) {
+                (view, web, term) = (None, None, None);
+            }
             let held = |view: &NSView| {
-                // SAFETY: a superview clears its subviews' back pointer as it
-                // lets them go, so one still set is alive (main thread).
+                // SAFETY: as in `held_elsewhere`.
                 unsafe { view.superview() }.is_some_and(|parent| std::ptr::eq(&*parent, &*inner))
             };
             let same = match (&clip.content, &view) {
@@ -1450,10 +1726,10 @@ impl Surfaces {
     /// A terminal's view: its Ghostty surface (made on first mount), or
     /// none without the `ghostty` feature or once it closed.
     #[allow(unused_variables)]
-    /// `term`'s view, following the window's `zoom`.
+    /// `term`'s view, following the window's `zoom` where it gives one.
     fn terminal_view(
         term: &zgx::terminal::Terminal,
-        zoom: f64,
+        zoom: impl Fn(&NSView) -> Option<f64>,
         mtm: MainThreadMarker,
     ) -> Option<Retained<NSView>> {
         #[cfg(feature = "ghostty")]
@@ -1463,7 +1739,9 @@ impl Surfaces {
                 .as_any()
                 .downcast_ref::<super::ghostty::MacTerminal>()
                 .map(|terminal| {
-                    terminal.set_zoom(zoom);
+                    if let Some(zoom) = zoom(terminal.view()) {
+                        terminal.set_zoom(zoom);
+                    }
                     terminal.view().retain()
                 })
         }
@@ -1488,6 +1766,7 @@ impl Surfaces {
             term: None,
             placed: None,
             background: None,
+            zoom: 1.,
         }
     }
     fn place(clip: &mut Clip, bounds: &NSRect, placement: Option<NativePlacement>) {
@@ -1824,7 +2103,7 @@ impl Drop for Surfaces {
     fn drop(&mut self) {
         let transaction = Transaction::begin();
         for (_, clip) in &self.clips {
-            if let Some(content) = &clip.content {
+            if let Some(content) = clip.held() {
                 content.removeFromSuperview();
             }
             clip.outer().removeFromSuperview();
@@ -1885,6 +2164,26 @@ pub struct BackdropReport {
     /// The blur's radius, as its filter holds it.
     pub blur: Option<f64>,
 }
+/// The materials behind the popup windows over `parent`'s window, as
+/// `BackdropReport`s (`NativeDiagnostics::backdrops`).
+fn popup_backdrops(parent: &NSView) -> Vec<BackdropReport> {
+    let Some(window) = parent.window() else {
+        return Vec::new();
+    };
+    crate::popup_window::popup_backdrops(window.windowNumber())
+        .into_iter()
+        .map(|(frame, radius)| BackdropReport {
+            hidden: false,
+            frame,
+            alpha: 1.,
+            corner_radius: radius as f64,
+            masks: Vec::new(),
+            index: usize::MAX,
+            class: "NSVisualEffectView".into(),
+            blur: None,
+        })
+        .collect()
+}
 fn masks_of(cuts: &[Retained<CutView>], zoom: f32) -> Vec<(Rect, f64)> {
     cuts.iter()
         .filter_map(|cut| {
@@ -1940,7 +2239,10 @@ impl NativeDiagnostics {
         })
         .unwrap_or_default()
     }
-    /// Each backdrop blur the window shows.
+    /// Each backdrop blur the window shows, and AppKit's material behind
+    /// each translucent popup it shows in a window of its own (a menu past
+    /// its edge): class `NSVisualEffectView`, above all of the window's
+    /// (`index` `usize::MAX`).
     pub fn backdrops(&self) -> Vec<BackdropReport> {
         self.with(|shared| {
             let parent = shared.parent.as_ref().unwrap();
@@ -1985,6 +2287,7 @@ impl NativeDiagnostics {
                         blur,
                     }
                 })
+                .chain(popup_backdrops(parent))
                 .collect()
         })
         .unwrap_or_default()
@@ -2131,4 +2434,69 @@ impl NativeDiagnostics {
         })
         .unwrap_or_default()
     }
+}
+
+/// Whether this macOS has the system's glass (`NSGlassEffectView`, macOS 26).
+pub(crate) fn glass_available() -> bool {
+    objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
+}
+
+/// A glass pane's `NSGlassEffectView`, made the first time and styled as it
+/// now asks. Hidden from assistive technology: its node is what speaks.
+fn glass_view(
+    pane: &zgx::glass::GlassPane,
+    mtm: objc2::MainThreadMarker,
+) -> Option<Retained<NSView>> {
+    use zgx::glass::{GlassStyle, GlassVariant};
+    let style = pane.style();
+    let view = match pane.view() {
+        Some(view) => view
+            .downcast_ref::<(Retained<NSView>, std::cell::Cell<Option<GlassStyle>>)>()?
+            .0
+            .clone(),
+        None => {
+            let class = objc2::runtime::AnyClass::get(c"NSGlassEffectView")?;
+            let _ = mtm;
+            // SAFETY: `new` on an NSView subclass, on the main thread (`mtm`).
+            let view: Retained<NSView> = unsafe { msg_send![class, new] };
+            objc2_app_kit::NSAccessibility::setAccessibilityElement(&*view, false);
+            pane.set_view(Rc::new((
+                view.clone(),
+                std::cell::Cell::new(None::<GlassStyle>),
+            )));
+            view
+        }
+    };
+    let held = pane.view()?;
+    let (_, shown) =
+        held.downcast_ref::<(Retained<NSView>, std::cell::Cell<Option<GlassStyle>>)>()?;
+    if shown.get() != Some(style) {
+        shown.set(Some(style));
+        let variant: isize = match style.variant {
+            GlassVariant::Regular => 0,
+            GlassVariant::Clear => 1,
+        };
+        // A capsule's radius: half a box as large as any.
+        let radius = if style.radius.is_finite() {
+            f64::from(style.radius)
+        } else {
+            1e4
+        };
+        // SAFETY: NSGlassEffectView's setters, on the main thread; a tint is
+        // a fresh NSColor, kept by the view.
+        unsafe {
+            let _: () = msg_send![&*view, setStyle: variant];
+            let _: () = msg_send![&*view, setCornerRadius: radius];
+            let tint: Option<Retained<objc2_app_kit::NSColor>> = style.tint.map(|tint| {
+                objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
+                    f64::from(tint.0) / 255.,
+                    f64::from(tint.1) / 255.,
+                    f64::from(tint.2) / 255.,
+                    f64::from(tint.3) / 255.,
+                )
+            });
+            let _: () = msg_send![&*view, setTintColor: tint.as_deref()];
+        }
+    }
+    Some(view)
 }

@@ -33,6 +33,26 @@ use zgx::{
 };
 use zgx_gpu::{GpuContext, GpuRenderer};
 
+thread_local! {
+    /// Menu actions a window's keys chose (its shortcuts, bound in its input:
+    /// `bind_keys`) that nothing in the window took, in order, by window: the
+    /// app's to carry out. Carried out as soon as the window event that chose
+    /// them is handled (`WindowManager::window_event`), before the next; an
+    /// event posted to the loop (`Event::MenuFallback`) catches any chosen
+    /// outside a window event. Each with whether its key is held and
+    /// repeating.
+    static MENU_FALLBACKS: RefCell<VecDeque<(u64, crate::MenuAction, bool)>> = RefCell::default();
+}
+/// Native menu items chosen and not yet carried out, in order (macOS): AppKit
+/// calls muda's handler inside the dispatch of the key that chose one, and
+/// the event the handler posts to the loop (`Event::NativeMenuAction`) can
+/// arrive after input AppKit had queued behind that key. Every window event
+/// first carries these out (`WindowManager::window_event`). Each with whether
+/// its key is held and repeating.
+#[cfg(target_os = "macos")]
+static NATIVE_MENU_CHOSEN: std::sync::Mutex<VecDeque<(crate::MenuAction, bool)>> =
+    std::sync::Mutex::new(VecDeque::new());
+
 /// How a window is made: its title, size, chrome and placement.
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
@@ -52,6 +72,12 @@ pub struct WindowOptions {
     pub fullscreen: bool,
     /// Logical minimum client size.
     pub min_size: Option<(f64, f64)>,
+    /// Logical maximum client size. A window of fixed size that stays
+    /// `resizable` gives `min_size` and `max_size` the same: on macOS its
+    /// size then still reads as settable, so window managers (Raycast,
+    /// Rectangle) can move it, which they refuse for a window that isn't
+    /// resizable.
+    pub max_size: Option<(f64, f64)>,
     /// Initial physical bounds. Placement remains compositor policy on Wayland.
     pub bounds: Option<crate::WindowBounds>,
     /// The display it opens on; `None` lets the platform choose.
@@ -106,6 +132,40 @@ pub struct WindowOptions {
     /// main window, and Command keys go to it rather than the menu bar.
     /// Elsewhere it does nothing.
     pub panel: bool,
+    /// Shown as it is made (the default). False: made hidden, its content
+    /// laid out and its first frame drawn meanwhile, so that
+    /// `WindowHandle::set_visible(true)` shows it whole at once, its
+    /// changes since drawn before it appears; hidden, it draws nothing more.
+    /// Wayland maps a window as it first draws: there its first frame is
+    /// drawn as it shows. X11 keeps no picture of an unmapped window: there
+    /// its background shows from its mapping to its first frame.
+    pub visible: bool,
+    /// How tall `Titlebar::Inset`'s caption buttons are on Windows, and its
+    /// caption strip (`WindowInfo::titlebar_area`), in the content's points,
+    /// so they span a title bar of this height at any zoom: drawn, hit-tested
+    /// and reported alike. `None` (the default) is Windows' 32 points of the
+    /// display, whatever the zoom. Other platforms place their own.
+    pub caption_height: Option<f64>,
+    /// Which renderer it draws with (`None`, the default: `ZGX_RENDERER`'s
+    /// choice, else `Auto`, the software raster where the only adapter is a
+    /// software one): the GPU's, or the raster always.
+    #[doc(hidden)]
+    pub renderer: Option<crate::RendererChoice>,
+    /// Where `Titlebar::Inset`'s traffic lights go on macOS: the close
+    /// button's top left, in the content's points from the window's top
+    /// left (Electron's `trafficLightPosition`), so they line up with a
+    /// title bar of the app's own height. They stay there as the window
+    /// resizes, changes focus or appearance and comes back from full
+    /// screen, and move with the window's zoom as the content does. `None`
+    /// (the default) is AppKit's place, centred in a 40-point strip. Other
+    /// platforms and title bars place their own.
+    #[doc(hidden)]
+    pub traffic_lights: Option<(f64, f64)>,
+}
+/// A window's smallest and largest sizes are the same.
+#[cfg(any(windows, test))]
+fn fixed_size(options: &WindowOptions) -> bool {
+    options.min_size.is_some() && options.min_size == options.max_size
 }
 impl WindowOptions {
     /// Whether the window is transparent where zgx paints nothing.
@@ -124,6 +184,7 @@ impl Default for WindowOptions {
             decorations: true,
             fullscreen: false,
             min_size: None,
+            max_size: None,
             bounds: None,
             display: None,
             max_frame_rate: None,
@@ -138,32 +199,197 @@ impl Default for WindowOptions {
             covers_display: false,
             background_blur: 0,
             panel: false,
+            visible: true,
+            caption_height: None,
+            renderer: None,
+            traffic_lights: None,
         }
+    }
+}
+/// Some window has an `on_close_requested`: a quit waits for it.
+/// When the compositor says the scroll being handled happened, on
+/// `Instant`'s clock. winit says it in the compositor's milliseconds, which
+/// are `CLOCK_MONOTONIC`'s (libinput's), as `Instant` is on Linux: an app
+/// busy drawing takes a swipe's events together, and paged views measure
+/// the fingers' speed by these (`Ui::set_scroll_time`), as macOS's by
+/// `coast::event_time`. None where it doesn't say, or says more than a
+/// second off.
+#[cfg(all(target_os = "linux", zgx_winit_patched))]
+fn wayland_scroll_time() -> Option<std::time::Instant> {
+    let time = winit::platform::wayland::event_time()?;
+    let now = std::time::Instant::now();
+    let mut clock = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `clock` is a valid out-pointer for the duration of the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } != 0 {
+        return None;
+    }
+    let ms = (clock.tv_sec as u64 * 1000 + clock.tv_nsec as u64 / 1_000_000) as u32;
+    let age = ms.wrapping_sub(time);
+    (age < 1000).then(|| now - std::time::Duration::from_millis(age.into()))
+}
+
+#[cfg(all(target_os = "macos", zgx_winit_patched))]
+static CLOSE_HANDLERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether AppKit may quit the app now. A session that ends (a logout, a
+/// restart, a shutdown) is never refused, which would cancel it for the
+/// whole system: nothing is asked, and each window's `on_closed` runs
+/// before the answer (`close_all`), as nothing of ours need run after it.
+/// Any other quit waits for the windows' `on_close_requested`, if one is set
+/// (`ask`).
+#[cfg(any(test, all(target_os = "macos", zgx_winit_patched)))]
+fn may_quit(
+    reason: Option<[u8; 4]>,
+    close_handlers: bool,
+    close_all: impl FnOnce(),
+    ask: impl FnOnce(),
+) -> Quit {
+    if reason.is_some_and(ends_session) {
+        close_all();
+        return Quit::EndSession;
+    }
+    if close_handlers {
+        ask();
+        return Quit::Cancel;
+    }
+    Quit::Now
+}
+/// `may_quit`'s answer (`winit::platform::macos::Terminate`).
+#[cfg(any(test, all(target_os = "macos", zgx_winit_patched)))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Quit {
+    Cancel,
+    Now,
+    EndSession,
+}
+/// The order a quit asks windows in, given each with whether it is the key
+/// window: that one, then the rest as they opened.
+fn ask_order(windows: impl Iterator<Item = (u64, bool)>) -> Vec<u64> {
+    let mut windows: Vec<_> = windows.collect();
+    windows.sort_by_key(|(token, key)| (!key, *token));
+    windows.into_iter().map(|(token, _)| token).collect()
+}
+/// Whether a quit for `reason` (`kAEQuitReason`) ends the session. Apple's
+/// AERegistry.h documents four reasons: `rlgo` (kAEReallyLogOut), `rest`
+/// (kAERestart), `shut` (kAEShutDown), and `quia` (kAEQuitAll), which quits
+/// the apps and goes on. The others ask for the dialogs (kAELogOut,
+/// kAEShowRestartDialog, kAEShowShutdownDialog) and aren't documented as
+/// reasons; one given as a reason could only mean the same.
+#[cfg(any(test, all(target_os = "macos", zgx_winit_patched)))]
+fn ends_session(reason: [u8; 4]) -> bool {
+    matches!(
+        &reason,
+        b"rlgo" | b"rest" | b"shut" | b"logo" | b"rrst" | b"rsdn"
+    )
+}
+/// Why the quit `event` was sent (`kAEQuitReason`), if it says: a parameter
+/// by AERegistry.h, an attribute as AppKit's callers read it.
+#[cfg(target_os = "macos")]
+#[cfg_attr(not(zgx_winit_patched), allow(dead_code))]
+fn quit_reason(event: &objc2_foundation::NSAppleEventDescriptor) -> Option<[u8; 4]> {
+    let key = u32::from_be_bytes(*b"why?");
+    event
+        .attributeDescriptorForKeyword(key)
+        .or_else(|| event.paramDescriptorForKeyword(key))
+        .map(|reason| reason.typeCodeValue().to_be_bytes())
+}
+#[cfg(all(target_os = "macos", zgx_winit_patched))]
+fn current_quit_reason() -> Option<[u8; 4]> {
+    let event =
+        objc2_foundation::NSAppleEventManager::sharedAppleEventManager().currentAppleEvent()?;
+    quit_reason(&event)
+}
+/// A window's `on_closed` handlers, each run once, whichever comes first:
+/// the window's closing, the app's exit, or a session's end.
+#[derive(Default)]
+struct ClosedHandlers(RefCell<std::collections::VecDeque<Box<dyn FnOnce()>>>);
+impl ClosedHandlers {
+    /// Run those not run yet, in the order given. One that panics stops
+    /// none after it; its panic goes on once they ran.
+    fn run(&self) {
+        let mut panic = None;
+        loop {
+            let Some(handler) = self.0.borrow_mut().pop_front() else {
+                break;
+            };
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(handler)) {
+                panic.get_or_insert(payload);
+            }
+        }
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+#[cfg(any(test, all(target_os = "macos", zgx_winit_patched)))]
+thread_local! {
+    /// Each window's `on_closed`, in the order they opened, for a session's
+    /// end: AppKit asks outside the event loop's turns, where the window
+    /// manager isn't at hand.
+    static CLOSED_HANDLERS: RefCell<Vec<std::rc::Weak<ClosedHandlers>>> =
+        const { RefCell::new(Vec::new()) };
+}
+/// Run every open window's `on_closed`, one window's panic stopping no other's.
+#[cfg(any(test, all(target_os = "macos", zgx_winit_patched)))]
+fn run_all_closed() {
+    let windows = CLOSED_HANDLERS.with(|all| {
+        all.borrow()
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .collect::<Vec<_>>()
+    });
+    for window in windows {
+        // (The panic hook has logged it.)
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| window.run()));
     }
 }
 #[derive(Debug)]
 enum Event {
     Quit,
+    /// ⌘Q or the app menu's Quit (macOS): every window's `on_close_requested`
+    /// is asked before the app exits.
+    #[cfg_attr(not(all(target_os = "macos", zgx_winit_patched)), allow(dead_code))]
+    QuitRequested,
     /// An event, with the token of the launch that sent it (Linux).
     Application(crate::ApplicationEvent, Option<String>),
     MenuAction(u64, crate::MenuAction),
-    /// With whether its key is held and repeating.
-    MenuFallback(u64, crate::MenuAction, bool),
+    /// Menu actions a window's keys chose and nothing in it took
+    /// (`MENU_FALLBACKS`): carry them out.
+    MenuFallback,
     MenusChanged,
+    /// A font was replaced (`WindowFactory::replace_font`): every window's
+    /// text shapes and draws again.
+    FontsReplaced,
+    /// Pixels a frame went without were decoded (`zgx::image::set_decoded_wake`):
+    /// windows that waited for them draw again whole.
+    ImagesDecoded,
     #[cfg(target_os = "linux")]
     NativeFiles(u64, crate::wayland_data::FileEvent),
-    /// The desktop's appearance settings changed (`linux_appearance`).
-    #[cfg(target_os = "linux")]
+    /// The desktop's appearance settings changed (`linux_appearance`;
+    /// on Windows `UISettings`' events, `system_colors::watch`).
+    #[cfg(any(target_os = "linux", windows))]
     AppearanceChanged,
+    /// Native menu items were chosen (`NATIVE_MENU_CHOSEN`): carry them out.
     #[cfg(target_os = "macos")]
-    /// With whether its key is held and repeating.
-    NativeMenuAction(crate::MenuAction, bool),
+    NativeMenuAction,
+    /// AppKit said a window goes into or out of full screen, or is there
+    /// (`window_chrome::watch_full_screen`).
+    #[cfg(target_os = "macos")]
+    FullScreen,
     Wake(u64),
+    /// Another thread woke the loop ([`RemoteWake`]): run the remote
+    /// deliveries.
+    Posted,
     /// The window's zoom changed (`Ui::set_zoom`): its content scale follows.
     Zoom(u64),
     /// A sleep on another thread is now the earliest timer: see `zgx::timer::host`.
     Timers,
     Redraw(u64),
+    /// A window's IBus input context said something (`ibus.rs`).
+    #[cfg(all(target_os = "linux", zgx_winit_patched))]
+    Ibus(u64),
     /// A native display refresh (macOS and Windows; other platforms use timers).
     #[cfg(any(target_os = "macos", windows))]
     Frame(u64, Frame),
@@ -180,10 +406,15 @@ enum Event {
     /// The platform's drag, handed it by the window as the drag left it
     /// (`native_drag`).
     NativeDrag(u64, crate::native_drag::NativeDrag),
+    /// The sound engine's voices ended (`audio`): their ids to take.
+    #[cfg(feature = "audio")]
+    AudioVoicesEnded,
 }
 /// Commands are queued onto the UI thread; the operating system may decline requests.
 #[derive(Debug)]
 enum WindowCommand {
+    Glass(Option<crate::Glass>),
+    Theme(Option<zgx::theme::Appearance>),
     Bounds(crate::WindowBounds),
     PointerPassthrough(bool),
     Level(crate::WindowLevel),
@@ -193,6 +424,7 @@ enum WindowCommand {
     Fullscreen(bool),
     Decorations(bool),
     MinSize(Option<(f64, f64)>),
+    MaxSize(Option<(f64, f64)>),
     Drag,
     RefreshInfo,
     Title(String),
@@ -208,6 +440,7 @@ enum WindowCommand {
         dy: f64,
     },
     LoseGpu,
+    Composition(std::sync::mpsc::Sender<crate::WindowComposition>),
     ContextMenu {
         entries: Vec<crate::AppMenuEntry>,
         x: f64,
@@ -220,6 +453,9 @@ struct WindowState {
     minimized: bool,
     maximized: bool,
     focus_requested: bool,
+    /// The light or dark the app asked of the window (`set_theme`), kept
+    /// for a window made again; none: the system's.
+    theme: Option<zgx::theme::Appearance>,
 }
 impl Default for WindowState {
     fn default() -> Self {
@@ -228,12 +464,15 @@ impl Default for WindowState {
             minimized: false,
             maximized: false,
             focus_requested: false,
+            theme: None,
         }
     }
 }
 impl WindowState {
     fn apply(&mut self, options: &mut WindowOptions, command: &WindowCommand) {
         match command {
+            WindowCommand::Glass(glass) => options.glass = *glass,
+            WindowCommand::Theme(theme) => self.theme = *theme,
             WindowCommand::Bounds(bounds) => options.bounds = Some(*bounds),
             WindowCommand::Fullscreen(value) => options.fullscreen = *value,
             WindowCommand::Decorations(value) => options.decorations = *value,
@@ -243,10 +482,12 @@ impl WindowState {
             WindowCommand::BackgroundBlur(radius) => options.background_blur = *radius,
             WindowCommand::Opaque(value) => options.transparent = !*value,
             WindowCommand::MinSize(value) => options.min_size = *value,
+            WindowCommand::MaxSize(value) => options.max_size = *value,
             WindowCommand::Drag
             | WindowCommand::RefreshInfo
             | WindowCommand::LoseGpu
             | WindowCommand::WindowButtons { .. }
+            | WindowCommand::Composition(_)
             | WindowCommand::ContextMenu { .. } => {}
             WindowCommand::Title(title) => options.title.clone_from(title),
             WindowCommand::Size(width, height) => {
@@ -260,6 +501,20 @@ impl WindowState {
             WindowCommand::MaxFrameRate(hz) => options.max_frame_rate = *hz,
         }
     }
+}
+/// Whether a window on the raster (`raster_window`) could draw on a GPU:
+/// neither the app nor the environment asked for software, and the system
+/// lists a GPU now (it may not have when the window opened, while a driver
+/// was resetting). Opens no device.
+#[cfg(windows)]
+fn raster_could_use_gpu(choice: Option<crate::raster_window::RendererChoice>) -> bool {
+    use crate::raster_window::RendererChoice;
+    choice.unwrap_or_else(RendererChoice::from_env) != RendererChoice::Raster
+        && zgx::env::var_os("ZGX_GPU_SOFTWARE").is_none_or(|value| value == "0")
+        && std::env::var_os("WGPU_FORCE_FALLBACK_ADAPTER").is_none_or(|value| value != "1")
+        && zgx_gpu::system::adapters().iter().any(|adapter| {
+            adapter.kind != "software" && !adapter.name.contains("Basic Render Driver")
+        })
 }
 /// An opaque window's clear colour: the theme's background at full alpha
 /// (a translucent one would leave its presented layers non-opaque).
@@ -314,6 +569,23 @@ impl TaskSpawner {
         let _ = self.proxy.send_event(Event::Wake(self.token));
     }
 }
+/// What runs on the UI thread as another thread wakes it ([`RemoteWake`]).
+type RemoteDelivery = Box<dyn FnMut()>;
+/// Wakes the app's loop from any thread to run what it was given
+/// ([`WindowFactory::remote_wake`]) on its UI thread, at its next turn. It
+/// sends nothing until woken: an idle app stays idle.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct RemoteWake {
+    proxy: EventLoopProxy<Event>,
+}
+impl RemoteWake {
+    /// Runs the app's remote deliveries at its loop's next turn (nothing,
+    /// once the app has ended).
+    pub fn wake(&self) {
+        let _ = self.proxy.send_event(Event::Posted);
+    }
+}
 /// A handle addresses exactly one native window and becomes inert once it closes.
 #[derive(Clone)]
 pub struct WindowHandle {
@@ -346,6 +618,25 @@ impl WindowHandle {
     /// `WindowOptions::level`).
     pub fn set_level(&self, level: crate::WindowLevel) {
         self.command(WindowCommand::Level(level));
+    }
+    /// Show `glass` behind the window in place of its glass (`None`: no
+    /// glass), as `WindowOptions::glass` asks at its start. The content
+    /// shows it only where the window is transparent: a window that will
+    /// gain glass later is made `transparent` (or with glass) to begin
+    /// with. A window stays as transparent as it was made: with `None`,
+    /// what is behind it shows through, unblurred, where its content paints
+    /// nothing or paints translucent, so an app that drops its glass paints
+    /// its background opaque (its theme's `background`). A window made
+    /// again keeps it.
+    pub fn set_glass(&self, glass: Option<crate::Glass>) {
+        self.command(WindowCommand::Glass(glass));
+    }
+    /// Show the window light or dark whatever the system shows (`None`:
+    /// as the system does again): its title bar and controls, and zgx's
+    /// themes that follow the system (`Themes::follow_system`). A window
+    /// made again keeps it.
+    pub fn set_theme(&self, theme: Option<zgx::theme::Appearance>) {
+        self.command(WindowCommand::Theme(theme));
     }
     /// Show or drop the platform's shadow (see `WindowOptions::shadow`).
     pub fn set_shadow(&self, shadow: bool) {
@@ -380,6 +671,13 @@ impl WindowHandle {
     pub fn set_window_buttons(&self, visible: bool, dx: f64, dy: f64) {
         self.command(WindowCommand::WindowButtons { visible, dx, dy });
     }
+    /// The largest logical client size the person can resize to; `None`
+    /// removes the limit. A size that isn't finite and positive is ignored.
+    pub fn set_max_inner_size(&self, size: Option<(f64, f64)>) {
+        if size.is_none_or(|(w, h)| valid_window_size(w, h)) {
+            self.command(WindowCommand::MaxSize(size));
+        }
+    }
     /// Start a native move gesture from a primary-pointer press on a custom titlebar.
     /// Rejections are reported through WindowInfo::last_request_error.
     pub fn drag_window(&self) {
@@ -395,6 +693,14 @@ impl WindowHandle {
     /// draws on. Other windows on the same device recover alike.
     pub fn debug_lose_gpu(&self) {
         self.command(WindowCommand::LoseGpu);
+    }
+    /// What the window server composites of the window, read in the
+    /// process once the window handles the request (see
+    /// [`crate::WindowComposition`]); nothing arrives for a closed window.
+    pub fn debug_composition(&self) -> std::sync::mpsc::Receiver<crate::WindowComposition> {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.command(WindowCommand::Composition(send));
+        receive
     }
     /// Queue a validated application menu action for this window's focused UI.
     pub fn dispatch_menu_action(&self, action: impl Into<crate::MenuAction>) {
@@ -506,8 +812,18 @@ pub struct WindowFactory {
     /// notification on X11), for the next window made.
     #[cfg(target_os = "linux")]
     activation: Rc<RefCell<Option<winit::window::ActivationToken>>>,
-    fonts: Rc<Vec<zgx_gpu::text::FontData>>,
+    /// The app's fonts (`Application::font`, `WindowFactory::replace_font`).
+    fonts: Rc<RefCell<Vec<zgx_gpu::text::FontData>>>,
+    /// The language the app's text is in (`set_text_language`), for the
+    /// GPU contexts made later too.
+    text_language: Rc<RefCell<Option<String>>>,
     menus: Rc<RefCell<Vec<crate::AppMenu>>>,
+    /// What the last `set_menus` left out, and why: said again only as it
+    /// changes, as an app sets its menus at every state change.
+    menus_left_out: Rc<RefCell<Vec<String>>>,
+    /// The keystrokes the app keeps whatever has the keyboard
+    /// (`set_reserved_shortcuts`).
+    reserved: Rc<RefCell<Vec<zgx::actions::Keystroke>>>,
     pending: Rc<RefCell<VecDeque<WindowRequest>>>,
     next: Rc<Cell<u64>>,
     alive: Rc<Cell<bool>>,
@@ -518,18 +834,129 @@ pub struct WindowFactory {
     #[cfg(any(target_os = "macos", windows))]
     early_gpu: Rc<RefCell<Option<zgx_gpu::PendingGpuContext>>>,
     proxy: EventLoopProxy<Event>,
+    /// What runs on the UI thread as another thread wakes it
+    /// ([`RemoteWake`]).
+    remote: Rc<RefCell<Vec<RemoteDelivery>>>,
     /// What every window's `Ui` runs on: one runtime, so state one window
     /// shows the others follow (`Ui::with_runtime`).
     runtime: zgx::reactive::Runtime,
 }
 impl WindowFactory {
-    /// Replace the application menu model for existing and future windows.
+    /// Shape the families `font` holds with it, in every window from now on,
+    /// in place of the font they had (a bundled font registered with
+    /// `Application::font`, or a system one): their text measures, lays out
+    /// and draws again. A family not had before is added. Costs nothing
+    /// until called.
+    pub fn replace_font(&self, font: zgx_gpu::text::FontData) -> Result<(), &'static str> {
+        if !self.alive.get() {
+            return Err("application is closed");
+        }
+        {
+            let mut fonts = self.fonts.borrow_mut();
+            fonts.retain(|old| !old.families().iter().any(|f| font.families().contains(f)));
+            fonts.push(font.clone());
+        }
+        for context in self.gpu_contexts.borrow().iter() {
+            context.replace_font(&font);
+        }
+        self.proxy
+            .send_event(Event::FontsReplaced)
+            .map_err(|_| "application event loop is closed")
+    }
+    /// Shape text with `font` too, in every window from now on, beside the
+    /// faces its families have (another weight of one): text that fell back
+    /// for want of its family measures, lays out and draws in it. zgx-script
+    /// calls it for `ui.load_font`.
+    pub fn add_font(&self, font: zgx_gpu::text::FontData) -> Result<(), &'static str> {
+        if !self.alive.get() {
+            return Err("application is closed");
+        }
+        // The same file again adds nothing: not another copy held, nor
+        // every window's text laid out again (a script loading it in a loop).
+        let bytes = font.bytes();
+        if (self.fonts.borrow().iter()).any(|held| *held.bytes() == *bytes) {
+            return Ok(());
+        }
+        for context in self.gpu_contexts.borrow().iter() {
+            context.add_font(&font);
+        }
+        self.fonts.borrow_mut().push(font);
+        self.proxy
+            .send_event(Event::FontsReplaced)
+            .map_err(|_| "application event loop is closed")
+    }
+    /// The app's fonts' files, in the order every window installs them
+    /// (`Platform::fonts`).
+    pub(crate) fn font_files(&self) -> Vec<std::sync::Arc<[u8]>> {
+        self.fonts
+            .borrow()
+            .iter()
+            .map(zgx_gpu::text::FontData::bytes)
+            .collect()
+    }
+    /// Shape every window's text as in `language` from now on (an i18n
+    /// locale; `None`: the system's), as CSS's `lang` on a document's root:
+    /// Han characters take that language's fonts, a Japanese app's kanji a
+    /// Japanese face where an English system would give them a Chinese one.
+    /// Every text measures, lays out and draws again. Costs nothing until
+    /// called; zgx-script calls it as its `ui.i18n` locale changes.
+    pub fn set_text_language(&self, language: Option<String>) -> Result<(), &'static str> {
+        if !self.alive.get() {
+            return Err("application is closed");
+        }
+        if *self.text_language.borrow() == language {
+            return Ok(());
+        }
+        for context in self.gpu_contexts.borrow().iter() {
+            context.set_text_language(language.as_deref());
+        }
+        *self.text_language.borrow_mut() = language;
+        self.proxy
+            .send_event(Event::FontsReplaced)
+            .map_err(|_| "application event loop is closed")
+    }
+    /// Replace the application's menus, **for every window at once**: the
+    /// macOS menu bar, each window's bar elsewhere, and the shortcuts they
+    /// bind in every window, existing and future. One window's call (a
+    /// sheet's, a plugin's panel) replaces the main window's menus too, so
+    /// pass the whole app's each time, never one window's part.
+    ///
+    /// What can't be shown is left out and the rest shown, so one bad item
+    /// never costs the bar: a menu or item with no label, an item whose
+    /// action is another's, and an accelerator no key names (⌘é) or that
+    /// another item has, dropped from its item alone. Each is written on
+    /// stderr (`zgx: menus: …`) as it first appears. An error only when the
+    /// application is closed.
     pub fn set_menus(&self, menus: Vec<crate::AppMenu>) -> Result<(), crate::AppMenuError> {
-        crate::app_menu::validate(&menus)?;
         if !self.alive.get() {
             return Err(crate::AppMenuError("application is closed".into()));
         }
+        let (menus, left_out) = crate::app_menu::sanitize(menus);
+        {
+            let mut said = self.menus_left_out.borrow_mut();
+            for problem in left_out.iter().filter(|problem| !said.contains(problem)) {
+                eprintln!("zgx: menus: {problem}");
+            }
+            *said = left_out;
+        }
         *self.menus.borrow_mut() = menus;
+        self.proxy
+            .send_event(Event::MenusChanged)
+            .map_err(|_| crate::AppMenuError("application event loop is closed".into()))
+    }
+    /// Keep `shortcuts` the app's whatever has the keyboard, for existing
+    /// and future windows: the menu items and key bindings on them come
+    /// before a focused web page or terminal (as a browser keeps ⌘T from
+    /// its pages), where other shortcuts reach the app only if the page or
+    /// terminal leaves them alone. Each call replaces the last.
+    pub fn set_reserved_shortcuts(
+        &self,
+        shortcuts: Vec<crate::MenuAccelerator>,
+    ) -> Result<(), crate::AppMenuError> {
+        if !self.alive.get() {
+            return Err(crate::AppMenuError("application is closed".into()));
+        }
+        *self.reserved.borrow_mut() = shortcuts.into_iter().map(|key| key.0).collect();
         self.proxy
             .send_event(Event::MenusChanged)
             .map_err(|_| crate::AppMenuError("application event loop is closed".into()))
@@ -552,6 +979,41 @@ impl WindowFactory {
         self.set_menus(menus)
     }
 
+    /// The application's sound engine (the `audio` feature): one for every
+    /// window, made by the first call. Making it opens nothing; the device
+    /// starts with the first sound and stops after the last (zgx-audio's
+    /// `Config::hold`). Its `ui` bus follows the user's interface-sound
+    /// setting, and voices ending wake the app ([`on_audio`](Self::on_audio)
+    /// hears them).
+    #[cfg(feature = "audio")]
+    pub fn audio(&self) -> zgx_audio::Audio {
+        let proxy = self.proxy.clone();
+        crate::audio::engine(move || {
+            let _ = proxy.send_event(Event::AudioVoicesEnded);
+        })
+    }
+    /// Calls `listener` on the main thread with what the engine says
+    /// (voices that ended, the interface-sound setting changing) while
+    /// what this returns is held: what a script host's `playing` states
+    /// and `audio.ui_sounds_enabled` follow.
+    #[cfg(feature = "audio")]
+    pub fn on_audio(
+        &self,
+        listener: impl Fn(&crate::AudioEvent<'_>) + 'static,
+    ) -> crate::AudioListening {
+        crate::audio::listen(listener)
+    }
+
+    /// `deliver`, run on the UI thread at its next turn whenever any thread
+    /// wakes it through what this returns: what another thread hands over
+    /// (a queue of its own) is taken in there.
+    #[doc(hidden)]
+    pub fn remote_wake(&self, deliver: impl FnMut() + 'static) -> RemoteWake {
+        self.remote.borrow_mut().push(Box::new(deliver));
+        RemoteWake {
+            proxy: self.proxy.clone(),
+        }
+    }
     /// Exit the application, including when it is retained with no open windows.
     pub fn quit(&self) {
         if self.alive.get() {
@@ -581,9 +1043,13 @@ impl WindowFactory {
             handle.closed.store(true, Ordering::Release);
             return handle;
         }
+        let state = WindowState {
+            visible: options.visible,
+            ..Default::default()
+        };
         self.pending.borrow_mut().push_back(WindowRequest {
             options,
-            state: WindowState::default(),
+            state,
             handle: handle.clone(),
             build: Box::new(build),
         });
@@ -647,6 +1113,13 @@ pub struct WindowContext {
     pub dialogs: crate::FileDialogs,
     /// The window's bounds, displays and capabilities, kept current.
     pub window_info: crate::WindowInfo,
+    /// While the window goes into or out of full screen (macOS's
+    /// animation), which way and about how long it takes; `None` otherwise,
+    /// and always on Linux and Windows. `window_info.fullscreen` says
+    /// whether it is in full screen, on every platform.
+    pub full_screen_transition: Signal<Option<crate::FullScreenTransition>>,
+    /// Whether the window is maximized, as the system says, kept current.
+    pub maximized: Signal<bool>,
     menu_model: Signal<Vec<crate::AppMenu>>,
     /// The window's UI: its scene, input and reactive runtime.
     pub ui: Ui,
@@ -676,7 +1149,7 @@ pub struct WindowContext {
     #[allow(dead_code)]
     native_diagnostics: crate::native_host::NativeDiagnosticsHandle,
     close_requested: Option<Box<dyn FnMut() -> bool>>,
-    closed: Option<Box<dyn FnOnce()>>,
+    closed: Rc<ClosedHandlers>,
     menu_action: Option<Box<dyn FnMut(crate::MenuAction, bool)>>,
 }
 impl WindowContext {
@@ -750,7 +1223,42 @@ impl WindowContext {
         let platform = zgx::platform::PlatformService(Rc::new(crate::platform::Desktop {
             clipboard: self.windows.clipboard.clone(),
             dialogs: self.dialogs.clone(),
+            windows: Some(self.windows.clone()),
         }));
+        // Pages as images of WebKitGTK's (`web_view` asks it first).
+        let pages: Option<zgx::web_view::PageViews> = None;
+        #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+        let pages = pages.or(Some(crate::native_host::webkitgtk::page_views(
+            self.windows.clipboard.clone(),
+            {
+                let dialogs = self.dialogs.clone();
+                Rc::new(move || {
+                    dialogs
+                        .window()
+                        .and_then(|window| crate::x11_nudge::xid(&window))
+                })
+            },
+        )));
+        // Ladybird's pages (`WebEngine::Ladybird`), the others as above, or
+        // native views.
+        #[cfg(all(unix, feature = "ladybird"))]
+        let pages = Some(crate::native_host::ladybird::page_views(
+            pages,
+            self.windows.clipboard.clone(),
+        ));
+        let view = match pages {
+            Some(pages) => zgx::compose::provide(pages, view),
+            None => view,
+        };
+        // Terminals zgx draws, where Ghostty doesn't.
+        #[cfg(all(
+            feature = "terminal",
+            not(all(target_os = "macos", feature = "ghostty"))
+        ))]
+        let view = zgx::compose::provide(
+            zgx::terminal::TerminalRenderer::new(zgx_terminal::terminal_view),
+            view,
+        );
         self.ui.render(zgx::compose::provide(
             self.frames.clone(),
             zgx::compose::provide(
@@ -778,12 +1286,33 @@ impl WindowContext {
     }
 
     /// Return false to keep the window open, for example while asking about unsaved data.
+    ///
+    /// The app menu's Quit (⌘Q, macOS) asks every window's handler too, the
+    /// key window's first and then the rest as they opened, and quits only if
+    /// all agree: the first refusal stops the asking. `WindowFactory::quit`
+    /// asks none.
     pub fn on_close_requested(&mut self, handler: impl FnMut() -> bool + 'static) {
+        #[cfg(all(target_os = "macos", zgx_winit_patched))]
+        CLOSE_HANDLERS.store(true, std::sync::atomic::Ordering::Relaxed);
         self.close_requested = Some(Box::new(handler));
     }
-    /// Called once before UI state is disposed. Pending tasks are cancelled on closure.
+    /// Called once before UI state is disposed. Pending tasks are cancelled
+    /// on closure. Each handler given runs, in the order given: a second
+    /// doesn't replace the first.
+    ///
+    /// A session's end on macOS (a logout, a restart, a shutdown) closes the
+    /// windows without asking `on_close_requested`: save here, before
+    /// returning, as nothing need run after. Every window's handlers run one
+    /// after another on the main thread. How long they have is no promise:
+    /// Apple's archived Daemons and Services Programming Guide ("Terminating
+    /// Processes") says a foreground app that hasn't quit in 45 seconds makes
+    /// the system cancel the logout (it isn't killed), of apps that aren't
+    /// Cocoa's; for Cocoa it documents only two minutes after
+    /// `NSTerminateLater`, which zgx doesn't answer. zgx sets no limit of its
+    /// own, so a longer save still finishes. One that runs the run loop (a
+    /// native modal dialog) when the session ends is cut off where it is.
     pub fn on_closed(&mut self, handler: impl FnOnce() + 'static) {
-        self.closed = Some(Box::new(handler));
+        self.closed.0.borrow_mut().push_back(Box::new(handler));
     }
 }
 /// A GPU context being prepared on a background thread before
@@ -810,12 +1339,24 @@ pub fn prepare_early_gpu() -> EarlyGpu {
     }
 }
 
+/// A new window's `on_closed` handlers, found at a session's end.
+fn closed_handlers() -> Rc<ClosedHandlers> {
+    let handlers = Rc::new(ClosedHandlers::default());
+    #[cfg(any(test, all(target_os = "macos", zgx_winit_patched)))]
+    CLOSED_HANDLERS.with(|all| {
+        let mut all = all.borrow_mut();
+        all.retain(|window| window.strong_count() > 0);
+        all.push(Rc::downgrade(&handlers));
+    });
+    handlers
+}
 /// A desktop application: its fonts, first window, menus and native
 /// events. [`Application::run`] starts the event loop.
 pub struct Application {
     fonts: Vec<zgx_gpu::text::FontData>,
     options: WindowOptions,
     menus: Vec<crate::AppMenu>,
+    reserved: Vec<zgx::actions::Keystroke>,
     application_id: Option<String>,
     // Read on Linux only.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -835,10 +1376,16 @@ impl Application {
     pub fn new() -> Self {
         // Dates' "today" is the local one.
         zgx::local_time::set_offset(crate::local_time::offset);
+        // Localized text follows the user's preferred languages.
+        #[cfg(any(target_os = "macos", windows))]
+        zgx::i18n::set_system_languages(crate::system_colors::preferred_languages);
+        #[cfg(feature = "mimalloc")]
+        zgx::idle::set_heap_returns_whole_runs();
         Self {
             fonts: Vec::new(),
             options: WindowOptions::default(),
             menus: Vec::new(),
+            reserved: Vec::new(),
             application_id: None,
             desktop_id: None,
             x11: false,
@@ -869,11 +1416,21 @@ impl Application {
         self.options = options;
         self
     }
-    /// The application menu (validated now), for every window.
+    /// The application menu, for every window: what can't be shown is left
+    /// out and said on stderr, as `WindowFactory::set_menus` does.
     pub fn menus(mut self, menus: Vec<crate::AppMenu>) -> Result<Self, crate::AppMenuError> {
-        crate::app_menu::validate(&menus)?;
+        let (menus, left_out) = crate::app_menu::sanitize(menus);
+        for problem in &left_out {
+            eprintln!("zgx: menus: {problem}");
+        }
         self.menus = menus;
         Ok(self)
+    }
+    /// The keystrokes the app keeps whatever has the keyboard (see
+    /// `WindowFactory::set_reserved_shortcuts`).
+    pub fn reserved_shortcuts(mut self, shortcuts: Vec<crate::MenuAccelerator>) -> Self {
+        self.reserved = shortcuts.into_iter().map(|key| key.0).collect();
+        self
     }
     /// Register native URL/reopen delivery. Linux exports org.freedesktop.Application;
     /// macOS owns GetURL, OpenDocuments, and Reopen AppleEvent routes for the
@@ -911,6 +1468,13 @@ impl Application {
         self.x11 = true;
         self
     }
+    /// How the sound engine is made when it first is
+    /// ([`WindowFactory::audio`]): zgx-audio's defaults otherwise.
+    #[cfg(feature = "audio")]
+    pub fn audio_config(self, config: zgx_audio::Config) -> Self {
+        crate::audio::configure(config);
+        self
+    }
     /// Call `handler` for each URL or reopen request the system delivers
     /// (requires [`Application::application_id`]).
     pub fn on_application_event(
@@ -918,6 +1482,20 @@ impl Application {
         handler: impl FnMut(crate::ApplicationEvent, &WindowFactory) + 'static,
     ) -> Self {
         self.application_event = Some(Box::new(handler));
+        self
+    }
+    /// Windows: whether editors take input methods and text services through
+    /// the Text Services Framework (the default: a text store they read,
+    /// reconversion, input scopes, each clause underlined) or through winit's
+    /// IMM32 path (`false`), the older interface, without them
+    /// (docs/windows.md). For every window; one where the framework does not
+    /// start uses IMM32. `ZGX_TSF=0` or `ZGX_TSF=1` in the environment
+    /// overrides it, for the user. Elsewhere it does nothing.
+    pub fn text_services(self, on: bool) -> Self {
+        #[cfg(windows)]
+        crate::tsf::ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(windows))]
+        let _ = on;
         self
     }
     /// Retain the event loop for native reopen/open-URL delivery after the last
@@ -934,6 +1512,23 @@ impl Application {
         // reports it (and `Ui::prepare_frame` panics); a released app logs it and keeps the last allocation, still
         // drawing and taking input.
         zgx::widgets::keep_unsettled_layouts(!cfg!(debug_assertions));
+        // `ZGX_FREEZE_TIME=1`: every animation, timer, caret and frame stands
+        // at one time until `zgx inspect clock advance` moves it, so a
+        // screenshot run is the same each time.
+        if zgx::env::var_os("ZGX_FREEZE_TIME").is_some_and(|v| !v.is_empty() && v != "0") {
+            zgx::clock::freeze();
+        }
+        // A contained panic's banner names where it was.
+        note_panic_sites();
+        // Who the app is to the system's notifications and badge.
+        crate::notify::set_identity(crate::notify::Identity {
+            application_id: self.application_id.clone(),
+            desktop_id: self.desktop_id.clone(),
+            name: std::env::current_exe()
+                .ok()
+                .and_then(|exe| Some(exe.file_stem()?.to_string_lossy().into_owned()))
+                .unwrap_or_default(),
+        });
         // The GPU device, its pipelines and the fonts are made beside the
         // launch and the first window, which hold the main thread
         // meanwhile. Metal's adapter draws to any window, and Windows takes
@@ -957,9 +1552,54 @@ impl Application {
         if self.x11 && std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()) {
             winit::platform::x11::EventLoopBuilderExtX11::with_x11(&mut event_loop);
         }
+        // A probe's window beside someone's work: shown, not taken to the front.
+        #[cfg(target_os = "macos")]
+        if zgx::env::var_os("ZGX_NO_ACTIVATE").is_some() || *crate::window_chrome::OFFSCREEN {
+            winit::platform::macos::EventLoopBuilderExtMacOS::with_activate_ignoring_other_apps(
+                &mut event_loop,
+                false,
+            );
+        }
+        // Offscreen: no Dock icon and no place in Cmd-Tab either.
+        #[cfg(target_os = "macos")]
+        if *crate::window_chrome::OFFSCREEN {
+            winit::platform::macos::EventLoopBuilderExtMacOS::with_activation_policy(
+                &mut event_loop,
+                winit::platform::macos::ActivationPolicy::Accessory,
+            );
+        }
+        // IBus over D-Bus, where GTK would talk to it: the loop opens no XIM.
+        #[cfg(all(target_os = "linux", zgx_winit_patched))]
+        if crate::ibus::choose() {
+            winit::platform::x11::disable_input_method();
+        }
         let event_loop = event_loop.build()?;
+        // zgx reads no device events (raw motion, keys and buttons beside a
+        // window's own): asked for, X11 sends each move twice, once raw
+        // (XInput2), and Windows posts a `WM_INPUT` for each move and key.
+        event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
         zgx::profile::mark("event loop");
+        zgx::memory::set_hosted();
         let proxy = event_loop.create_proxy();
+        #[cfg(all(target_os = "macos", zgx_winit_patched))]
+        {
+            let quit = proxy.clone();
+            winit::platform::macos::set_terminate_gate(Some(Rc::new(move || {
+                let answer = may_quit(
+                    current_quit_reason(),
+                    CLOSE_HANDLERS.load(std::sync::atomic::Ordering::Relaxed),
+                    run_all_closed,
+                    || {
+                        let _ = quit.send_event(Event::QuitRequested);
+                    },
+                );
+                match answer {
+                    Quit::Cancel => winit::platform::macos::Terminate::Cancel,
+                    Quit::Now => winit::platform::macos::Terminate::Quit,
+                    Quit::EndSession => winit::platform::macos::Terminate::EndSession,
+                }
+            })));
+        }
         let native_events = if let Some(id) = &self.application_id {
             let wake = proxy.clone();
             let events = crate::native_events::NativeApplicationEvents::new(
@@ -982,8 +1622,10 @@ impl Application {
             let wake = proxy.clone();
             muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
                 let held = crate::app_menu::current_key_held();
-                let _ =
-                    wake.send_event(Event::NativeMenuAction(crate::MenuAction(event.id.0), held));
+                if let Ok(mut chosen) = NATIVE_MENU_CHOSEN.lock() {
+                    chosen.push_back((crate::MenuAction(event.id.0), held));
+                }
+                let _ = wake.send_event(Event::NativeMenuAction);
             }));
             // With none of the app's own, still the application and Window
             // menus every Mac app has: checked now, made once the first frame
@@ -991,7 +1633,8 @@ impl Application {
             crate::app_menu::validate(&self.menus)?;
         }
         let factory = WindowFactory {
-            fonts: Rc::new(self.fonts),
+            fonts: Rc::new(RefCell::new(self.fonts)),
+            text_language: Rc::default(),
             #[cfg(target_os = "linux")]
             file_routes: Default::default(),
             #[cfg(target_os = "linux")]
@@ -1003,6 +1646,8 @@ impl Application {
             #[cfg(target_os = "linux")]
             activation: Rc::default(),
             menus: Rc::new(RefCell::new(self.menus)),
+            menus_left_out: Rc::default(),
+            reserved: Rc::new(RefCell::new(self.reserved)),
             pending: Rc::new(RefCell::new(VecDeque::new())),
             next: Rc::new(Cell::new(1)),
             alive: Rc::new(Cell::new(true)),
@@ -1011,6 +1656,7 @@ impl Application {
             #[cfg(any(target_os = "macos", windows))]
             early_gpu: Rc::new(RefCell::new(early_gpu)),
             proxy: proxy.clone(),
+            remote: Rc::default(),
             runtime: zgx::reactive::Runtime::new(),
         };
         zgx::profile::mark("menus");
@@ -1032,7 +1678,7 @@ impl Application {
         let mut host = WindowManager {
             #[cfg(target_os = "linux")]
             native_data: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             appearance: None,
             _native_events: native_events,
             application_event: self.application_event,
@@ -1041,15 +1687,22 @@ impl Application {
             native_menu: None,
             #[cfg(target_os = "macos")]
             menu_bar_due: Some(std::time::Instant::now() + MENU_BAR_LATEST),
+            #[cfg(target_os = "macos")]
+            menus_dirty: false,
             hosts: HashMap::from([(token, root)]),
             panics: Vec::new(),
             native: HashMap::new(),
             drag_over: Cell::new(None),
             carrying: None,
+            focus_moved: false,
+            app_was_active: true,
             #[cfg(target_os = "linux")]
             last_focused: None,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            pending_move: HeldMove::default(),
             factory,
             active: false,
+            device_events: false,
             error: None,
             layout_feedback_logged: None,
             timers,
@@ -1066,6 +1719,106 @@ impl Default for Application {
         Self::new()
     }
 }
+/// `ZGX_RENDER_WHEN_COVERED=1`: a covered window goes on drawing, for test
+/// sessions: input and hot reloads don't stall, and automated UI and memory
+/// tests needn't have the screen to themselves. Never by default: a window
+/// nobody can see does no work. No effect on Windows, where winit reports no
+/// `Occluded` and a covered window goes on drawing with or without it.
+static RENDER_WHEN_COVERED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    zgx::env::var_os("ZGX_RENDER_WHEN_COVERED").is_some_and(|v| !v.is_empty() && v != "0")
+        || *crate::window_chrome::OFFSCREEN
+});
+/// The idle trim armed at `now` (`TRIM_DELAY` on), with no frame presented to
+/// arm it: unless a trim is due already (only what goes at rest, `Rest`,
+/// counts as none). Re-armed as it runs while frames stay away, it trims
+/// again `TRIM_DELAY` after each.
+fn armed_trim(
+    trim_at: Option<std::time::Instant>,
+    stage: TrimStage,
+    now: std::time::Instant,
+) -> Option<(std::time::Instant, TrimStage)> {
+    (trim_at.is_none() || stage == TrimStage::Rest).then_some((now + TRIM_DELAY, TrimStage::Trim))
+}
+/// What the rest trim of pictures gives back at `now`
+/// (`Host::release_images_at`): nothing while a scroll runs (by input, or a
+/// list's offset animated: rows built ahead ask for their pictures' pixels
+/// again once these go); kept files' decoded copies once it stops, drawing
+/// or not (an animated page); and the textures of pictures far from the
+/// window only once no frame was drawn for `TRIM_DELAY` either (a scroll
+/// view an animation scrolls keeps drawing from them).
+fn images_release(
+    now: std::time::Instant,
+    scrolling: bool,
+    drawn_at: Option<std::time::Instant>,
+) -> ImagesRelease {
+    if scrolling {
+        ImagesRelease::Wait
+    } else if drawn_at.is_some_and(|at| now < at + TRIM_DELAY) {
+        ImagesRelease::Decoded
+    } else {
+        ImagesRelease::All
+    }
+}
+/// What `images_release` gives back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ImagesRelease {
+    Wait,
+    Decoded,
+    All,
+}
+/// What a window's next trim is for (`Host::trim_at`): the trim of what
+/// animation alone used, or what goes later at rest (`Rest`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TrimStage {
+    Trim,
+    Rest,
+}
+/// What a window at rest still gives back, each at its own delay past the
+/// trim (`at`): the glyph atlas it grew, and Metal's queue.
+#[derive(Clone, Copy, Debug)]
+struct Rest {
+    at: std::time::Instant,
+    atlas: bool,
+    queue: bool,
+}
+impl Rest {
+    fn none() -> Self {
+        Self {
+            at: std::time::Instant::now(),
+            atlas: false,
+            queue: false,
+        }
+    }
+    /// What a trim at `now` leaves owed. A trim with no frame since the last
+    /// (kept rows let go of, an idle request) keeps what that one still owes, and
+    /// when: no frame drew, so the atlas and the queue are as cold as they were.
+    /// Only a frame starts their delays again (`Rest::none` as it presents).
+    fn after_trim(self, now: std::time::Instant, atlas_grown: bool, queue: bool) -> Self {
+        if self.atlas || self.queue {
+            Self {
+                atlas: self.atlas || atlas_grown,
+                ..self
+            }
+        } else {
+            Self {
+                at: now,
+                atlas: atlas_grown,
+                queue,
+            }
+        }
+    }
+    /// When the next of what's owed is due, if anything is.
+    fn next(&self) -> Option<std::time::Instant> {
+        [
+            self.atlas.then_some(ATLAS_TRIM_DELAY),
+            self.queue.then_some(QUEUE_REST_DELAY),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|delay| self.at + delay)
+    }
+}
 /// A window that has presented nothing for this long releases animation-only
 /// renderer memory.
 const TRIM_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -1075,6 +1828,73 @@ const HIDDEN_TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(5)
 /// Damage area (logical px²) at or below which a non-forced frame counts as a
 /// tiny caret blink and does not push back an already-armed `trim_at` timer.
 const TINY_DAMAGE_AREA: f32 = 2000.;
+/// Minimum interval between repeated idle trims while a window still has
+/// active frame demand (e.g. a continuous `anime.createTimer` such as an FPS
+/// counter that only repaints when its number dips). Without this floor, a
+/// full script GC + drawable teardown stall causes the timer to dip and repaint,
+/// re-arming another trim 1.5 s later in an infinite stutter loop.
+const ANIMATING_TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// When an overdue trim should be deferred instead of running right now.
+fn defer_trim_until(
+    now: std::time::Instant,
+    scrolling: bool,
+    wants_frame: bool,
+    stage: TrimStage,
+    last_trim_at: Option<std::time::Instant>,
+) -> Option<std::time::Instant> {
+    if scrolling {
+        return Some(now + TRIM_DELAY);
+    }
+    if wants_frame
+        && stage == TrimStage::Trim
+        && let Some(last) = last_trim_at
+        && now.saturating_duration_since(last) < ANIMATING_TRIM_INTERVAL
+    {
+        return Some(last + ANIMATING_TRIM_INTERVAL);
+    }
+    None
+}
+/// A window idle this long past that gives back its GPU queue
+/// (`GpuRenderer::rest_queue`): idle that long, a queue starts as slowly as a
+/// new one, so the next frame pays no more for it than it would anyway.
+const QUEUE_REST_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
+/// A wake whose first frame came to a queue given back at least
+/// `QUEUE_REST_DELAY` before (`rested`, when), with no input since: a lone
+/// wake (a clock's tick, an update from elsewhere). Its queue goes back at its
+/// trim, not `QUEUE_REST_DELAY` later: the next lone wake finds it cold
+/// either way, and Metal's driver holds ~200 MB for a queue while it's kept.
+/// A wake soon after another keeps the queue as before (its first frame comes
+/// to a queue given back less than `QUEUE_REST_DELAY` before).
+fn lone_wake(
+    rested: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    rested.filter(|rested| now.saturating_duration_since(*rested) >= QUEUE_REST_DELAY)
+}
+/// Whether a lone wake (`lone_wake`'s `rested`) gives its queue back at its
+/// trim: not if input has acted since the queue rested (someone is here, and
+/// the next frame may follow soon).
+/// `ZGX_QUEUE_REST_LONE=0` keeps a lone wake's queue for `QUEUE_REST_DELAY`,
+/// as before (to compare).
+static QUEUE_REST_LONE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_QUEUE_REST_LONE").is_none_or(|v| v != "0"));
+fn queue_rests_at_trim(
+    lone: Option<std::time::Instant>,
+    acted_at: Option<std::time::Instant>,
+) -> bool {
+    lone.is_some_and(|rested| !acted_since(acted_at, Some(rested)))
+}
+/// Whether a window holds a GPU queue its rest gives back (`Rest::queue`):
+/// one that has one (`gives_back`, Metal's), unless it gave it back already
+/// with no frame since (`rested`, `Host::queue_rested`). A trim with nothing
+/// drawn since the queue went (kept rows let go of 30 s on) owes no rest for
+/// it: that was a wake 10 s later for nothing.
+fn queue_held(gives_back: bool, rested: Option<std::time::Instant>) -> bool {
+    gives_back && rested.is_none()
+}
+/// A window idle this long past that gives back a glyph atlas it grew: what
+/// it costs is a slow first frame, for someone who has been away a while.
+const ATLAS_TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
 /// A window's frame is saved this long after it last moved or resized
 /// (`frame_autosave`, Linux): once for a drag, not for each of its steps.
 #[cfg(target_os = "linux")]
@@ -1082,6 +1902,61 @@ const FRAME_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(5
 /// Frames presented this close together are a steady run.
 #[cfg(target_os = "macos")]
 const STEADY_GAP: std::time::Duration = std::time::Duration::from_millis(50);
+/// Whether a frame hands over as a live one's (`Latch::decide`: at once if
+/// ready past its refresh's point), `live` being a scroll's or input's
+/// (`Host::input_live`). A whole notch's frame
+/// (`ScrollResampler::notch_applied`) doesn't: notches come near a refresh's
+/// start, and one ready just before a refresh handed over beside the frame
+/// already waiting for it, leaving the next refresh nothing new.
+#[cfg(target_os = "macos")]
+fn hands_over_live(live: bool, notched: bool) -> bool {
+    live && !notched
+}
+/// How a frame keeps to the refresh grid (`Latch::decide_for`).
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pace {
+    /// Made by the app's own timing: it keeps the last frame's cadence, and
+    /// waits for its point.
+    Steady,
+    /// A whole wheel notch's (`hands_over_live`): it answers input, so it
+    /// keeps no later cadence, but ready past its point it waits for the
+    /// next, never beside the frame already handed over.
+    Notch,
+    /// A live scroll's or input's: no later cadence, and ready past its
+    /// point it hands over at once.
+    Live,
+    /// The display link's (an animation at full rate), above 60 Hz: as
+    /// `Steady`'s, its point `Latch::FAST_LEAD` before the refresh.
+    Paced,
+}
+/// The pace of a frame made now: `live` input, `notched` (`hands_over_live`),
+/// `paced` by the display link (`takes_grid`).
+#[cfg(target_os = "macos")]
+fn pace_of(live: bool, notched: bool, paced: bool) -> Pace {
+    match (live, hands_over_live(live, notched)) {
+        (false, _) if paced => Pace::Paced,
+        (false, _) => Pace::Steady,
+        (true, true) => Pace::Live,
+        (true, false) => Pace::Notch,
+    }
+}
+/// Frames this soon after input that acts (`Ui::acted_at`) answer it, and
+/// show as soon as each is ready (`Host::input_live`).
+#[cfg(target_os = "macos")]
+const INPUT_LIVE: std::time::Duration = std::time::Duration::from_millis(50);
+/// Whether a frame made at `now` answers input that acted at `acted_at`
+/// (`Host::input_live`).
+#[cfg(target_os = "macos")]
+fn answers_input(acted_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    acted_at.is_some_and(|at| now.saturating_duration_since(at) < INPUT_LIVE)
+}
+/// Whether input acted after the frame last shown (`shown`): the next draws
+/// at once, not at the refresh's tick (`Host::process`). Also whether a lone
+/// wake's queue rests at its trim (`queue_rests_at_trim`), on every platform.
+fn acted_since(acted_at: Option<std::time::Instant>, shown: Option<std::time::Instant>) -> bool {
+    acted_at.is_some_and(|at| shown.is_none_or(|shown| at > shown))
+}
 /// Frames the display link paces at a fast refresh (120 Hz) are ready about
 /// 1.5 ms before a refresh point, the link firing about 2.5 ms before it:
 /// the window server shows them on the refresh after it. A few are ready
@@ -1103,7 +1978,65 @@ const ALIGN_AT: std::time::Duration = std::time::Duration::from_micros(1600);
 const ALIGN_PERIOD: std::time::Duration = std::time::Duration::from_millis(12);
 /// How long a frame paced by the display link, `left` before the next
 /// refresh point of a refresh `period` long, waits before it is handed over
+/// `ZGX_NATIVE_CARET=0`: the editor paints the caret, blinking through
+/// frames, as before Core Animation drew it (2026-10-27).
+/// When a GPU view's plane frame owed is drawn again if the wake its
+/// drawable brings (`Host::draw_owed_planes`) did not come.
+#[cfg(target_os = "macos")]
+const PLANE_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+#[cfg(target_os = "macos")]
+static NATIVE_CARET: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_NATIVE_CARET").is_none_or(|v| v != "0"));
+
+/// Give the renderer the caret Core Animation draws (`Ui::native_caret`),
+/// once for each change: its box from window points to the view's (the
+/// window's zoom undone) on the pixels the editor's would fill (those whose
+/// centres it covers, as the GPU fills a rectangle), shown or hidden as the
+/// document's blink says.
+#[cfg(target_os = "macos")]
+fn sync_caret(
+    ui: &zgx::widgets::Ui,
+    renderer: &mut GpuRenderer,
+    applied: &mut Option<u64>,
+    scale: f64,
+) {
+    let (serial, caret) = ui.native_caret();
+    if *applied == Some(serial) {
+        return;
+    }
+    *applied = Some(serial);
+    // `scale`, the window's pixels a point, holds its zoom: a view point is
+    // `scale / zoom` pixels.
+    let view = scale / ui.zoom();
+    // A pixel's edge: where pixels from `at` (window points) on are filled.
+    let edge = |at: f32| (f64::from(at) * scale - 0.5).ceil() / view;
+    renderer.set_caret(caret.map(|caret| {
+        let rect = caret.rect;
+        let zgx::scene::Color(r, g, b, a) = caret.color;
+        let (left, top) = (edge(rect.x), edge(rect.y));
+        let (right, bottom) = (edge(rect.x + rect.width), edge(rect.y + rect.height));
+        zgx_gpu::present_log::log(|| {
+            format!("caret {rect:?} scale={scale} -> {left},{top} {right},{bottom}")
+        });
+        zgx_gpu::Caret {
+            rect: (left, top, right - left, bottom - top),
+            color: [r, g, b, a].map(|channel| f64::from(channel) / 255.),
+            shown: caret.shown,
+        }
+    }));
+}
+
 /// (see `ALIGN_EARLY`).
+/// Whether a steady frame keeps to the refresh grid (`Latch`). One the
+/// display link paces (an animation at full rate) does above 60 Hz
+/// (`Pace::Paced`): it starts about 4 ms before a refresh, and handed over
+/// as soon as ready, 1.6 ms before it (`align_wait`), each frame landed on
+/// one side of the window server's latch or the other. At 60 Hz it still
+/// goes when ready.
+#[cfg(target_os = "macos")]
+fn takes_grid(link_paced: bool, period: std::time::Duration) -> bool {
+    !link_paced || period < crate::scroll_resample::SLOW_REFRESH
+}
 #[cfg(any(target_os = "macos", test))]
 fn align_wait(
     left: std::time::Duration,
@@ -1194,6 +2127,83 @@ fn momentum_start(window: Option<isize>, delta: MouseScrollDelta, scale: f64) ->
         None
     }
 }
+/// When a scroll's frames start at a slow refresh (`scroll_resample::SLOW_REFRESH`).
+/// Started as a refresh begins, what a frame shows is a whole refresh old by the
+/// next, 16.7 ms at 60 Hz, however fast the app. Started as late as it still
+/// makes that refresh, as a system scroll view's does, it's the frame's work
+/// and a few milliseconds old. One that runs long shows on the refresh after,
+/// no older than a frame started as the refresh began would be by then, and
+/// the frames after it start earlier. Ready, it still hands over at the grid's
+/// point (`Latch::decide`), as other steady frames do: handed over as soon as
+/// drawn, 6.5 ms before the refresh, each cost the window server 10-20% more
+/// (M1 Max at 60 Hz), the same frames held there the same as frames started
+/// as the refresh began.
+/// Whether a frame drawn now started late (`LateSample`): a scroll's, at a slow
+/// refresh. At a faster one (120 Hz) frames keep the grid's own timing.
+#[cfg(target_os = "macos")]
+fn starts_late(refresh: std::time::Duration, scrolling: bool) -> bool {
+    scrolling && refresh >= crate::scroll_resample::SLOW_REFRESH
+}
+#[cfg(target_os = "macos")]
+struct LateSample {
+    /// How long frames lately took from starting to ready to hand over (the
+    /// most, forgotten over seconds): their wait at the grid's point not
+    /// counted, or it would start them ever earlier, until as the refresh
+    /// begins.
+    work: std::time::Duration,
+    started: Option<std::time::Instant>,
+}
+#[cfg(target_os = "macos")]
+impl Default for LateSample {
+    fn default() -> Self {
+        Self {
+            work: Self::FIRST,
+            started: None,
+        }
+    }
+}
+#[cfg(target_os = "macos")]
+impl LateSample {
+    /// What the first frame is taken to need.
+    const FIRST: std::time::Duration = std::time::Duration::from_millis(8);
+    /// Room left for a frame longer than any lately, and a timer waking late.
+    /// Modeled at 60 Hz, frames of 5 ms (9 at p95): 14.5 ms from sampled to
+    /// shown against 16.4, 1.1% of gaps long against 0.2; of 1.5 ms: 7.9 ms.
+    const MARGIN: std::time::Duration = std::time::Duration::from_millis(3);
+    /// How long into a refresh a frame starts.
+    fn wait(&self, period: std::time::Duration) -> std::time::Duration {
+        if period < crate::scroll_resample::SLOW_REFRESH {
+            return std::time::Duration::ZERO;
+        }
+        period.saturating_sub(Latch::LEAD + Self::MARGIN + self.work)
+    }
+    /// When the next frame starts, `next` being the first refresh after `now`:
+    /// in the refresh under way if that's still to come, else the next.
+    fn deadline(
+        &self,
+        now: std::time::Instant,
+        next: std::time::Instant,
+        period: std::time::Duration,
+    ) -> std::time::Instant {
+        let wait = self.wait(period);
+        match (next + wait).checked_sub(period) {
+            Some(this) if this > now => this,
+            _ => next + wait,
+        }
+    }
+    /// A frame started at `at`.
+    fn start(&mut self, at: std::time::Instant) {
+        self.started = Some(at);
+    }
+    /// The frame was handed over at `at`.
+    fn handed_over(&mut self, at: std::time::Instant) {
+        if let Some(started) = self.started.take() {
+            self.work = at
+                .saturating_duration_since(started)
+                .max(self.work.mul_f64(0.99));
+        }
+    }
+}
 /// The refresh point steady frames present at (see `Host::refresh_grid`),
 /// and when they render before it.
 #[cfg(target_os = "macos")]
@@ -1239,6 +2249,31 @@ impl Latch {
     /// intervals late, p99 28 ms); at 2 ms none (p99 21 ms), lighter windows
     /// alike or better. Closer than 2 ms gained nothing.
     const LEAD: std::time::Duration = std::time::Duration::from_micros(2000);
+    /// How long before a refresh a live scroll's or an animation's frame
+    /// presents above 60 Hz. At `LEAD` frames of a 120 Hz display (M5,
+    /// macOS 26) handed over on the window server's latch: one composite
+    /// shown 2 ms after, the next 6.5, and each switch between them a
+    /// refresh missed or a frame never shown, 40 in a 10 s scroll (4 rounds,
+    /// `scripts/macos_scroll_probe.py`) against AppKit's 18. At 3.5 and 4 ms
+    /// 3, at 5 ms none, input to present 13.7 → 10.5 ms (AppKit's 14.4), the
+    /// window server's CPU the same. A live frame not ready by then hands
+    /// over at once, as before. An animation's frames (`Pace::Paced`; an
+    /// animated list offset and a moving column, 10 s each, 5 rounds) missed
+    /// 82 and 58 refreshes handed over when ready (`align_wait`), 77 at
+    /// `LEAD`, 13 and 8 at 3.5 ms, 6 and 4 at 5 ms, against AppKit's 1 and
+    /// Core Animation's 11: starting at the link's tick, about 4 ms before a
+    /// refresh, they now always show on the refresh after. Other steady
+    /// frames keep to `LEAD`: started at a refresh, a stream of 3.5 ms
+    /// frames would otherwise show every other refresh.
+    const FAST_LEAD: std::time::Duration = std::time::Duration::from_micros(5000);
+    /// How long before a refresh of `period` a frame at `pace` presents.
+    fn lead(period: std::time::Duration, pace: Pace) -> std::time::Duration {
+        let fast = matches!(pace, Pace::Live | Pace::Paced);
+        match fast && period < crate::scroll_resample::SLOW_REFRESH {
+            true => Self::FAST_LEAD,
+            false => Self::LEAD,
+        }
+    }
     /// How early before its point a frame must be ready, `RETURN` frames in a
     /// row, before a later cadence gives way to the coming point: a stream
     /// ready near a point, some frames just before and some just after, all
@@ -1253,13 +2288,43 @@ impl Latch {
     /// frame is late either way.
     const SEND_MAX: std::time::Duration = std::time::Duration::from_millis(8);
     /// When a frame complete at `now` presents, on the refresh grid through
-    /// `origin` with `period`.
+    /// `origin` with `period`. `live`: a scroll is live, or input the frame
+    /// answers came just now (`Host::input_live`), and the frame never waits
+    /// past its point: it keeps no later cadence,
+    /// and one ready after its point hands over at once. Waiting for the next
+    /// point instead held the main thread a refresh, and the next frame,
+    /// starting after, missed its own start: at 120 Hz, frames ready near
+    /// their point (5 ms of work) kept to every other refresh for the rest
+    /// of the gesture, as no 8 in a row came ready 1.5 ms early. (Tests'
+    /// shorthand: the host decides at a frame's `Pace`, `decide_for`.)
+    #[cfg(test)]
     fn decide(
         &mut self,
         now: std::time::Instant,
         origin: std::time::Instant,
         period: std::time::Duration,
+        live: bool,
     ) -> std::time::Instant {
+        let pace = match live {
+            true => Pace::Live,
+            false => Pace::Steady,
+        };
+        self.decide_for(now, origin, period, pace)
+    }
+    /// `decide` at a frame's `pace`. A wheel notch's frame (`Pace::Notch`)
+    /// keeps no later cadence, as it answers input: keeping one, a scroll's
+    /// frame ready on time waited a refresh more (a frame finished in 2 ms
+    /// held 11-16), until eight in a row came 1.5 ms early. Ready past its
+    /// point, it still waits for the next (#2068), so each point takes one
+    /// frame.
+    fn decide_for(
+        &mut self,
+        now: std::time::Instant,
+        origin: std::time::Instant,
+        period: std::time::Duration,
+        pace: Pace,
+    ) -> std::time::Instant {
+        let live = pace == Pace::Live;
         if let Some(started) = self.started.take() {
             self.work = now
                 .saturating_duration_since(started)
@@ -1272,11 +2337,24 @@ impl Latch {
         let ready = now
             .checked_sub(std::mem::take(&mut self.held))
             .unwrap_or(now);
-        let (mut at, early, kept) = self.choose(ready, origin, period);
+        let lead = Self::lead(period, pace);
+        let keeps_cadence = matches!(pace, Pace::Steady | Pace::Paced);
+        let (mut at, early, kept) = self.choose(ready, origin, period, !keeps_cadence, lead);
         let chosen = at;
         while at < now {
             at += period;
         }
+        // Ready past its own refresh's point, `at` is the next's, nearly a
+        // refresh away: a live scroll's hands over now instead, and shows on
+        // the refresh it just missed (the point is `lead` ahead of it, more
+        // than the window server needs) or the one `at` is for, as it would
+        // have; the main thread is free for the next frame meanwhile. `at`
+        // stays the cadence frames keep to once the scroll ends.
+        let missed = at.saturating_duration_since(now) > period.saturating_sub(lead);
+        let hand_over = match live && missed {
+            true => now,
+            false => at,
+        };
         self.early = early;
         // Why it waits, for devtools (`zgx inspect frames`).
         if kept {
@@ -1297,6 +2375,13 @@ impl Latch {
                 )
             });
         }
+        if live && missed {
+            zgx::profile::note(|| {
+                "ready after its refresh's point while scrolling: handed over at once, not \
+                 held a refresh"
+                    .into()
+            });
+        }
         // Held into a later refresh than planned: hold none for a while.
         if self
             .planned
@@ -1315,7 +2400,7 @@ impl Latch {
         }
         self.pointed = Some(at);
         self.last = Some((ready, at));
-        at
+        hand_over
     }
     /// Where the wait for a handover at `at` should end: the send itself
     /// takes `send`, measured from the point to the transaction's end
@@ -1340,14 +2425,18 @@ impl Latch {
     fn cut_short(&mut self) {
         self.pointed = None;
     }
-    /// The point a frame ready at `ready` presents at, the count of frames
-    /// comfortably early on a later cadence that it leaves, and whether that
-    /// cadence put it a refresh later than it could have shown.
+    /// The point a frame ready at `ready` presents at, `lead` before a
+    /// refresh, the count of frames comfortably early on a later cadence that
+    /// it leaves, and whether that cadence put it a refresh later than it
+    /// could have shown. `live` (a scroll, or input just now): no later
+    /// cadence holds it.
     fn choose(
         &self,
         ready: std::time::Instant,
         origin: std::time::Instant,
         period: std::time::Duration,
+        live: bool,
+        lead: std::time::Duration,
     ) -> (std::time::Instant, u8, bool) {
         // The phase of `ready` on the grid, either side of `origin`.
         let period_ns = period.as_nanos().max(1);
@@ -1356,7 +2445,7 @@ impl Latch {
             None => (period_ns - origin.duration_since(ready).as_nanos() % period_ns) % period_ns,
         };
         let phase = std::time::Duration::from_nanos(since as u64);
-        let point = ready - phase + period.saturating_sub(Self::LEAD);
+        let point = ready - phase + period.saturating_sub(lead);
         let first = if point >= ready {
             point
         } else {
@@ -1364,13 +2453,14 @@ impl Latch {
         };
         // A later cadence (the last frame's, whole refreshes after it) holds
         // until frames come comfortably early, several in a row.
-        let late = self.last.is_some_and(|(last, at)| {
-            let refreshes = (ready.saturating_duration_since(last).as_secs_f64()
-                / period.as_secs_f64())
-            .round();
-            let cadence = at + period.mul_f64(refreshes);
-            cadence > first + period / 2 && cadence < first + period * 3 / 2
-        });
+        let late = !live
+            && self.last.is_some_and(|(last, at)| {
+                let refreshes = (ready.saturating_duration_since(last).as_secs_f64()
+                    / period.as_secs_f64())
+                .round();
+                let cadence = at + period.mul_f64(refreshes);
+                cadence > first + period / 2 && cadence < first + period * 3 / 2
+            });
         let early = if late && first - ready >= Self::KEEP {
             self.early + 1
         } else {
@@ -1401,9 +2491,10 @@ impl Latch {
         now: std::time::Instant,
         origin: std::time::Instant,
         period: std::time::Duration,
+        pace: Pace,
     ) -> std::time::Instant {
         let ready = now + self.work;
-        let (point, _, _) = self.choose(ready, origin, period);
+        let (point, _, _) = self.choose(ready, origin, period, false, Self::lead(period, pace));
         self.room = point
             .saturating_duration_since(ready)
             .saturating_sub(Self::KEEP);
@@ -1459,6 +2550,13 @@ enum StartupTrim {
     At(std::time::Instant),
     Done,
 }
+/// The window theme for zgx's `theme`.
+fn native_theme(theme: zgx::theme::Appearance) -> winit::window::Theme {
+    match theme {
+        zgx::theme::Appearance::Light => winit::window::Theme::Light,
+        zgx::theme::Appearance::Dark => winit::window::Theme::Dark,
+    }
+}
 /// The system's light or dark appearance, as zgx's themes take it.
 fn appearance_of(theme: winit::window::Theme) -> zgx::theme::Appearance {
     match theme {
@@ -1469,12 +2567,48 @@ fn appearance_of(theme: winit::window::Theme) -> zgx::theme::Appearance {
 /// The menus' shortcuts as `options`' window binds them. A panel binds none:
 /// its Command keys are its own (`WindowOptions::panel`), and bound here they
 /// would be taken before its views hear them.
-fn menu_keys(options: &WindowOptions, menus: &[crate::AppMenu]) -> zgx::actions::Keymap {
+fn menu_keys(
+    options: &WindowOptions,
+    menus: &[crate::AppMenu],
+    reserved: &[zgx::actions::Keystroke],
+) -> zgx::actions::Keymap {
     if cfg!(target_os = "macos") && options.panel {
         return zgx::actions::Keymap::new();
     }
-    crate::app_menu::keymap(menus)
+    crate::app_menu::keymap(menus, reserved)
 }
+/// The pointer held for a node that locked it (`Host::sync_pointer_lock`).
+#[derive(Clone, Copy)]
+struct LockedPointer {
+    node: zgx::scene::NodeId,
+    /// Where it was as it locked, in the window's points: where it goes
+    /// back to as the lock ends.
+    at: (f32, f32),
+}
+/// Shows the pointer over `window` or hides it. On macOS zgx sets cursors
+/// through AppKit with the window's cursor rects off, where winit's hiding
+/// (an invisible cursor in a rect) would do nothing.
+fn show_pointer(window: &Window, shown: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        crate::native_host::show_cursor(shown);
+    }
+    #[cfg(not(target_os = "macos"))]
+    window.set_cursor_visible(shown);
+}
+fn make_accessibility_adapter(
+    event_loop: &ActiveEventLoop,
+    window: &Window,
+    proxy: EventLoopProxy<Event>,
+) -> Option<accesskit_winit::Adapter> {
+    // ZGX_ACCESSIBILITY=0: no provider at all, to size what assistive
+    // clients cost (a measurement's diagnostic: users get one).
+    zgx::env::var_os("ZGX_ACCESSIBILITY")
+        .is_none_or(|value| value != "0")
+        .then(|| accesskit_winit::Adapter::with_event_loop_proxy(event_loop, window, proxy))
+}
+
 struct Host {
     #[cfg(target_os = "linux")]
     file_surface: Option<u32>,
@@ -1488,6 +2622,15 @@ struct Host {
     context: WindowContext,
     window: Option<Arc<Window>>,
     renderer: Option<GpuRenderer>,
+    /// The software raster it draws with instead, where the GPU renderer's
+    /// adapter is a software one (`raster_window`): `renderer` is then none.
+    raster: Option<crate::raster_window::RasterWindow>,
+    /// A GPU renderer couldn't be made for content only it draws: the
+    /// raster draws on without it, and none is tried again.
+    gpu_refused: bool,
+    /// Its GPU renderer took over from the raster (`raster_to_gpu`): what
+    /// the first present's line says of the path it drew by.
+    from_raster: bool,
     /// When to try making a renderer again after the GPU device was lost
     /// (`recover_renderer`), while none could be made.
     renderer_retry: Option<std::time::Instant>,
@@ -1514,6 +2657,18 @@ struct Host {
     frame_failure_logged: Option<std::time::Instant>,
     /// The banner saying something failed (`show_error`), once one has.
     error_banner: Option<(Signal<String>, zgx::compose::ViewHandle)>,
+    /// The window's frame's and the popup host's last contained panics,
+    /// and the damaged frames tried (`contain::run`).
+    render_fault: Option<crate::contain::Fault>,
+    /// The window's frame left undrawn by one (`render_fault`): when it is
+    /// tried again. Nothing else need wake the loop for it: a window with
+    /// no input or animation would sit on its last frame however long.
+    render_retry: Option<std::time::Instant>,
+    popups_fault: Option<crate::contain::Fault>,
+    _layout_issues: zgx::issues::IssueListener,
+    /// What its listener heard, for its own banner (`show_issues`).
+    issues: crate::contain::WindowIssues,
+    frames_tried: u64,
     adapter: Option<accesskit_winit::Adapter>,
     tree: AccessibilityTree,
     proxy: EventLoopProxy<Event>,
@@ -1528,25 +2683,76 @@ struct Host {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     title_press: Option<(f32, f32)>,
     cursor: (f32, f32),
+    /// Where winit last put the pointer, while a popup's input has moved
+    /// `cursor` since (`own_event`).
+    window_cursor: WindowCursor,
     pending_file_drops: crate::file_drop::FileDropBatch,
+    /// The files dragged over the window, while they are: a drag holds the
+    /// pointer, and each move it reports (`CursorMoved`) hovers them where
+    /// it now is, so what would take them follows it.
+    hovered_files: Vec<std::path::PathBuf>,
     modifiers: Modifiers,
     ime_active: bool,
     ime_restart: crate::native_ime::RestartBarrier,
     ime_cancellation: crate::native_ime::CancellationTracker,
+    /// IBus over D-Bus for this window (`ibus.rs`), where the process chose
+    /// it: made as an editor first takes an input method.
+    #[cfg(all(target_os = "linux", zgx_winit_patched))]
+    ibus: Option<crate::ibus::Context>,
+    /// Keys held for IBus's answer, in the order they came.
+    #[cfg(all(target_os = "linux", zgx_winit_patched))]
+    ibus_keys: VecDeque<HeldKey>,
+    /// The engine reads the text around the caret (`RequireSurroundingText`),
+    /// and what it was last told.
+    #[cfg(all(target_os = "linux", zgx_winit_patched))]
+    ibus_surrounding: Option<Option<(String, u32, u32)>>,
+    /// The composition IBus shows in commit mode, for the field losing
+    /// focus to take (`ibus_target`).
+    #[cfg(all(target_os = "linux", zgx_winit_patched))]
+    ibus_commit_preedit: Option<String>,
+    /// The caret IBus was last told (`sync_ime_area`).
+    #[cfg(all(target_os = "linux", zgx_winit_patched))]
+    ibus_cursor: Option<[i32; 4]>,
     native_focused: bool,
     x11: bool,
     /// The scale its content draws at: the display's times the window's
     /// zoom (`Ui::zoom`), the display's itself at 100%.
     scale_factor: f64,
+    /// Per-axis physical-to-logical pointer scale `(scale_x, scale_y)`. Equals
+    /// `(scale_factor, scale_factor)` whenever the window fits within the GPU's
+    /// texture limit (or on 1:1 non-stretched swapchains), and tracks the exact
+    /// stretched-swapchain axis scales when an oversized window is downscaled.
+    pointer_scale: (f64, f64),
     /// The display's scale: window frames, sizes and screen positions.
     display_scale: f64,
+    /// Last nonzero native physical window size observed from the platform.
+    /// Tracked separately from the clamped GPU target so a real native resize
+    /// that leaves the clamped target unchanged still schedules a presentation
+    /// (recovering an outdated swapchain) while duplicate resize notifications
+    /// remain no-ops.
+    native_size: Option<PhysicalSize<u32>>,
     /// What the window last showed, and its scale, for `Ui::snapshot`.
     #[cfg(target_os = "macos")]
     shown: std::rc::Rc<std::cell::RefCell<Option<Shown>>>,
+    /// The next frame repaints the whole window, and its popups.
     force: bool,
+    /// Damage the scene reported while the window waited for a frame
+    /// (Wayland, `frame_paced`): painted with the next frame's.
+    held_damage: FrameDamage,
     presentation: Presentation,
     native_occluded: bool,
     frame_paced: bool,
+    /// `zgx::gpu_view::plane_frames` as last drawn (`GpuRenderer::render_planes`).
+    plane_frames: u64,
+    /// When planes' frames were last drawn: once a refresh at most.
+    #[cfg(target_os = "macos")]
+    planes_drawn_at: Option<std::time::Instant>,
+    /// When to draw again a plane's frame left for a tick (its last drawable
+    /// not yet shown: `GpuRenderer::planes_owed`), though nothing else asks.
+    plane_retry: Option<std::time::Instant>,
+    /// Until when the script holds the window's frame (`Ui::hold_frames`):
+    /// no frame is drawn before then unless it lets go.
+    frames_held: Option<std::time::Instant>,
     /// Until when input keeps frames at the display's full rate (`INPUT_FULL_RATE`).
     #[cfg(any(target_os = "macos", windows))]
     input_until: Option<std::time::Instant>,
@@ -1576,6 +2782,20 @@ struct Host {
     /// the stream's next tick — not one per event.
     #[cfg(any(target_os = "macos", windows))]
     input_draw_at: Option<std::time::Instant>,
+    /// Windows: the frame being drawn shows input (it presents at once).
+    #[cfg(windows)]
+    input_draw: bool,
+    /// Windows: the last frame waited out the compositor's latch
+    /// (`frame_source::latch_wait`).
+    #[cfg(windows)]
+    latch_holding: bool,
+    /// A hidden window's next frame draws all the same (`show_drawn`): its
+    /// first, as it is made hidden, and the one that shows it.
+    draw_hidden: bool,
+    /// Made hidden on Wayland and not yet shown: there a window maps as it
+    /// first draws, so it draws nothing until it is shown, and then its
+    /// first frame maps it whole.
+    unmapped: bool,
     present_ready: bool,
     frames: FrameClock,
     #[cfg(any(target_os = "macos", windows))]
@@ -1607,6 +2827,10 @@ struct Host {
     /// (see `Host::refresh_grid`; Windows: `input_draw_hold` only).
     #[cfg(any(target_os = "macos", windows))]
     presented_at: Option<std::time::Instant>,
+    /// The `Ui::native_caret` change the renderer was last given
+    /// (`sync_caret`): each is applied once.
+    #[cfg(target_os = "macos")]
+    caret_applied: Option<u64>,
     /// When the window last changed size: live-resize frames are drawn
     /// inside AppKit's resize transaction, which shows them with the new
     /// frame, so they skip the refresh-point wait (`refresh_grid`) that
@@ -1620,12 +2844,35 @@ struct Host {
     reported_size: Option<PhysicalSize<u32>>,
     #[cfg(target_os = "macos")]
     latch: Latch,
+    #[cfg(target_os = "macos")]
+    late_sample: LateSample,
+    #[cfg(target_os = "macos")]
+    current_refresh_start: Option<std::time::Instant>,
+    #[cfg(target_os = "macos")]
+    frame_input_at: Option<std::time::Instant>,
     frame_timer: crate::frame_source::FrameTimer,
     frame_interval: std::time::Duration,
+    /// The display the window shows on and its rate (`refresh_frame_interval`).
+    #[cfg(target_os = "macos")]
+    display_key: String,
+    /// Ticks skipped to put drawables back in phase (`rephased`), and the
+    /// latest frames' starts, kept for its log only.
+    #[cfg(target_os = "macos")]
+    rephases: u64,
+    #[cfg(target_os = "macos")]
+    frame_starts: std::collections::VecDeque<std::time::Instant>,
     /// A display refresh arrived since the last paint. While the display link
     /// runs, paints wait for it so input between refreshes cannot present
     /// extra frames (which would queue drawables and block the UI thread).
     frame_arrived: bool,
+    /// The refresh metadata delivered with `frame_arrived`, used so scroll
+    /// resampling and coasting advance on the display's exact refresh clock
+    /// rather than jittery CPU wake-up times.
+    current_frame: Option<Frame>,
+    /// While dispatching an event from a `wheel_tape` replay, when the tape
+    /// has it (`Tape::played_at`): its time, as macOS stamps a real one's
+    /// (`coast::event_time`), not an unrelated hardware `NSEvent`'s.
+    replaying_tape: Option<std::time::Instant>,
     /// The frame being drawn is the one a display refresh asked for (not
     /// input's, drawn at once): it may wait to be handed over (`align_wait`).
     #[cfg(target_os = "macos")]
@@ -1644,6 +2891,30 @@ struct Host {
     /// not force `draw_frame()` on unrelated wakeups.
     last_popups: Vec<(NodeId, u64, Option<Rect>)>,
     last_popups_scale: f64,
+    /// When kept images' decoded pixels go, `TRIM_DELAY` past the last
+    /// upload, whether or not the window keeps presenting (an animated page),
+    /// and the textures of pictures far from the window once it rests too
+    /// (`images_release`).
+    release_images_at: Option<std::time::Instant>,
+    /// When a frame was last presented, on every platform (`images_release`).
+    drawn_at: Option<std::time::Instant>,
+    /// `Ui::lists_moved` as the images' rest trim last looked.
+    lists_moved_seen: u64,
+    /// When lists let go of rows kept out of view, `KEPT_REST` past the
+    /// last frame presented.
+    release_rows_at: Option<std::time::Instant>,
+    /// What `trim_at` is for: renderer memory, then the GPU queue
+    /// (`QUEUE_REST_DELAY`), then the glyph atlas (`ATLAS_TRIM_DELAY`).
+    trim_stage: TrimStage,
+    /// When `TrimStage::Trim` last ran (`ANIMATING_TRIM_INTERVAL`).
+    last_trim_at: Option<std::time::Instant>,
+    /// What's owed at rest after the trim (`TrimStage::Rest`).
+    rest: Rest,
+    /// When this window last gave its GPU queue back, while no frame has used
+    /// it since (`lone_wake`).
+    queue_rested: Option<std::time::Instant>,
+    /// This wake is a lone one: when its queue had rested (`lone_wake`).
+    lone_wake: Option<std::time::Instant>,
     /// When to save the window's frame (`frame_autosave`, Linux): once its
     /// moves and resizes settle.
     frame_save_at: Option<std::time::Instant>,
@@ -1659,6 +2930,8 @@ struct Host {
     /// The refresh the timer last made a frame for.
     #[cfg(target_os = "macos")]
     refresh_served: Option<std::time::Instant>,
+    /// `frame_deadline` is the native source's watchdog (`arm_watchdog`).
+    frame_watchdog: bool,
     /// When frames started being wanted, or the last native tick since.
     frame_heartbeat: Option<std::time::Instant>,
     /// A Wayland redraw is pending on the compositor's frame callback.
@@ -1666,12 +2939,31 @@ struct Host {
     focus_memory: crate::focus_memory::FocusMemory,
     last_accessibility: Option<(u64, Option<NodeId>)>,
     accessibility_geometry_dirty: bool,
+    /// A reader asked to scroll a node in: the tree its new place is in
+    /// goes out at once, not paced as geometry is.
+    accessibility_revealed: bool,
+    /// The popups' layer revisions, summed: what changes in them damages
+    /// nothing in this window (`Scene::set_popup`), so their geometry is
+    /// dirty when these move.
+    popup_revisions: u64,
     /// Geometry alone reaches assistive technology at most every 100 ms.
     accessibility_pacer: crate::accessibility::GeometryPacer,
+    /// What a client was sent, for a test standing in for one.
+    #[cfg(test)]
+    accessibility_read: Option<Vec<accesskit::TreeUpdate>>,
     /// The display text selection last published as the primary selection.
     #[cfg(target_os = "linux")]
     primary_revision: u64,
     native_cursor: Option<CursorIcon>,
+    /// The pointer held for a node that locked it (`sync_pointer_lock`):
+    /// grabbed and hidden, put back where it locked as it ends.
+    pointer_lock: Option<LockedPointer>,
+    /// The mouse's motion heard since it was last dispatched, while the
+    /// pointer is locked (`WindowManager::flush_motion`).
+    pending_motion: (f64, f64),
+    /// A page's image cursor the window shows (`sync_cursor`).
+    #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+    page_cursor: Option<crate::native_host::webkitgtk::WindowCursor>,
     /// The window's cursor rects are off (see `disable_cursor_rects`).
     #[cfg(target_os = "macos")]
     cursor_rects_off: bool,
@@ -1680,8 +2972,20 @@ struct Host {
     /// matter, so animating geometry need not be hit-tested every frame.
     pointer_inside: bool,
     ime_geometry: Option<Rect>,
+    /// The focused editor's selection and composition (text and caret) as
+    /// the view's input context was last told they moved
+    /// (`sync_ime_area`).
+    #[cfg(target_os = "macos")]
+    ime_marked: Option<((usize, usize), Option<zgx::text_edit::Preedit>)>,
+    /// Windows' system caret, at the focused editor's (`sync_ime_area`).
+    #[cfg(windows)]
+    system_caret: crate::system_caret::SystemCaret,
     ime_target: Option<NodeId>,
+    /// A password field has the keyboard (`native_ime::password_focused`):
+    /// on macOS, secure keyboard entry is on meanwhile.
+    password: bool,
     gpu_stats: Option<crate::gpu_stats::GpuStatsLog>,
+    /// (`ZGX_DAMAGE_DUMP=dir` writes both frames of one that differs.)
     /// `ZGX_DAMAGE_CHECK=1`: compare every damaged frame with a full
     /// repaint and report stale pixels (slow; for debugging damage).
     damage_check: Option<u64>,
@@ -1700,6 +3004,13 @@ struct Host {
     /// zgx brought the touch keyboard up, and puts it away.
     #[cfg(windows)]
     touch_keyboard: bool,
+    /// Windows' Text Services Framework for this window (unless
+    /// `text_services(false)` or `ZGX_TSF=0`), made
+    /// when an editor first takes an input method; `tsf_tried` once tried.
+    #[cfg(windows)]
+    tsf: Option<crate::tsf::Tsf>,
+    #[cfg(windows)]
+    tsf_tried: bool,
     /// Where the trackpad's scroll gesture is: what its phases report
     /// (`InputEvent::ScrollGesture`, for elastic scrolling).
     trackpad: Trackpad,
@@ -1709,6 +3020,10 @@ struct Host {
     touchpad: Option<crate::touchpad::Touchpad>,
     #[cfg(windows)]
     touchpad_momentum: Option<bool>,
+    /// A trackpad scroll's momentum, made here as AppKit's scroll views make
+    /// it: the system's momentum events go unused (`coast`).
+    #[cfg(target_os = "macos")]
+    coast: crate::coast::Coast,
     /// Devtools' wheel recordings, and what they play back (`Ui::wheel_tape`).
     wheel_tape: std::rc::Rc<std::cell::RefCell<crate::wheel_tape::Tape>>,
     /// Native views (web pages) over and under this window's zgx content.
@@ -1720,6 +3035,14 @@ struct Host {
     /// It was in fullscreen as its geometry last changed: popups close as
     /// it goes in or out.
     popups_fullscreen: bool,
+    /// The full-screen transition it last began (`window_chrome::FullScreenNote`):
+    /// a `Settled` of an earlier one leaves a newer one be.
+    #[cfg(target_os = "macos")]
+    full_screen_seq: u64,
+    /// The title bar's area and buttons as they were when the window last
+    /// began going into full screen: where they are once it is out again.
+    #[cfg(target_os = "macos")]
+    chrome_out: Option<crate::window_info::Chrome>,
     /// Its content's top-left in global coordinates, and its number with
     /// the window server (macOS), for drags between windows: kept as the
     /// window moves, so a drag asks AppKit nothing as it moves.
@@ -1751,6 +3074,12 @@ impl Host {
         // No reader has asked for the window's tree yet: names and values
         // made from state wait for one (`InitialTreeRequested`).
         ui.set_assistive_technology(false);
+        // What a refresh has to spare goes to what comes next (`Host::draw`).
+        ui.host_spare_time();
+        // A layout that doesn't settle is reported, and the app goes on.
+        ui.contain_layout_feedback();
+        // Each issue logged once, and kept for this window's banner alone.
+        let (layout_issues, issues) = crate::contain::window_issues(&ui.runtime);
         let viewport = ui.signal((options.width as f32, options.height as f32));
         let frames = FrameClock::new();
         frames.set_max_rate(options.max_frame_rate);
@@ -1758,9 +3087,10 @@ impl Host {
         let clipboard = windows.clipboard.clone();
         let root = ui.scene.borrow().root();
         let menu_model = ui.signal(windows.menus());
-        let menu_binding = ui
-            .input
-            .bind_keys(root, menu_keys(&options, &windows.menus()));
+        let menu_binding = ui.input.bind_keys(
+            root,
+            menu_keys(&options, &windows.menus(), &windows.reserved.borrow()),
+        );
         let fallback = proxy.clone();
         let menus = windows.menus.clone();
         let closed = handle.closed.clone();
@@ -1777,11 +3107,16 @@ impl Host {
                 && let Some(action) = action.downcast_ref::<crate::MenuAction>()
                 && crate::app_menu::enabled_action(&menus.borrow(), action)
             {
-                let _ = fallback.send_event(Event::MenuFallback(
-                    token,
-                    action.clone(),
-                    menu_held.get(),
-                ));
+                // Carried out as soon as the event dispatching it is done
+                // (`WindowManager::window_event`), before the input after
+                // it: a key typed just after ⌘N is the new chat's. (Posted
+                // too, for an action dispatched outside a window event.)
+                MENU_FALLBACKS.with(|queued| {
+                    queued
+                        .borrow_mut()
+                        .push_back((token, action.clone(), menu_held.get()));
+                });
+                let _ = fallback.send_event(Event::MenuFallback);
                 event.prevent_default();
             }
         });
@@ -1791,6 +3126,18 @@ impl Host {
                 let _ = wake.send_event(Event::Wake(token));
             }
         });
+        // Kept images' pixels decoded off the main thread: the windows that
+        // went without them draw again (`Event::ImagesDecoded`).
+        {
+            let wake = proxy.clone();
+            zgx::image::set_decoded_wake(move || {
+                let _ = wake.send_event(Event::ImagesDecoded);
+            });
+            // The decoding thread's heap collected once the copies it made
+            // are given back at rest: freed by this thread, their pages
+            // wait for that one.
+            zgx::image::set_decoder_rest(crate::release_thread_heap);
+        }
         let popups = crate::popup_window::PopupHost::new({
             let proxy = proxy.clone();
             move |input| {
@@ -1821,7 +3168,7 @@ impl Host {
             ui.on_snapshot(move |rect, max_width| {
                 let shown = shown.borrow();
                 let shown = shown.as_ref()?;
-                let (x, y, w, h) = snapshot_region(rect, shown.scale);
+                let (x, y, w, h) = zgx_gpu::pixel_region(rect, shown.scale);
                 let (w, h, mut bgra) = shown.frame.read(x, y, w, h)?;
                 // What paints over native views shows on the overlay plane:
                 // laid over the base's pixels, as the window shows them.
@@ -1830,6 +3177,22 @@ impl Host {
                 {
                     over_plane(&mut bgra, (x, y, w, h), overlay, *plane, f64::from(*scale));
                 }
+                let (w, h) = (w as usize, h as usize);
+                crate::thumbnail::image(&bgra, w, h, w * 4, max_width as usize)
+            });
+            // A popup is in a surface of its own, past the window or not.
+            let frames = popups.frames();
+            ui.on_popup_snapshot(move |root, rect, max_width| {
+                let frames = frames.borrow();
+                let (_, frame, scale, shown) = frames.iter().find(|frame| frame.0 == root)?;
+                let inside = zgx::scene::Rect::new(
+                    rect.x - shown.x,
+                    rect.y - shown.y,
+                    rect.width,
+                    rect.height,
+                );
+                let (x, y, w, h) = zgx_gpu::pixel_region(inside, f64::from(*scale));
+                let (w, h, bgra) = frame.read(x, y, w, h)?;
                 let (w, h) = (w as usize, h as usize);
                 crate::thumbnail::image(&bgra, w, h, w * 4, max_width as usize)
             });
@@ -1852,14 +3215,24 @@ impl Host {
                     zgx::widgets::WheelTape::Play { tape: text, at } => {
                         let entries = crate::wheel_tape::parse(&text)?;
                         let (count, last) = (entries.len(), entries.last().map(|e| e.after));
-                        tape.play(std::time::Instant::now(), entries, at);
+                        let as_timed = crate::wheel_tape::notches_as_timed(&text);
+                        tape.play(std::time::Instant::now(), entries, at, as_timed);
+                        // When it starts, on the clock a capture's display
+                        // times are on (scripts/macos_scroll_probe.swift).
+                        #[cfg(target_os = "macos")]
+                        let since = format!(
+                            ", from host time {:.6} s",
+                            crate::frame_source::host_seconds()
+                        );
+                        #[cfg(not(target_os = "macos"))]
+                        let since = String::new();
                         // The loop wakes for the first event, and paints what it
                         // changes: `request_redraw` would repaint the whole
                         // window, which a wheel does not (a measured gesture's
                         // first frame read as a whole repaint).
                         handle.wake();
                         Ok(format!(
-                            "playing {count} events over {:.0} ms",
+                            "playing {count} events over {:.0} ms{since}",
                             last.unwrap_or_default().as_secs_f64() * 1e3
                         ))
                     }
@@ -1871,11 +3244,16 @@ impl Host {
             let handle = handle.clone();
             inspector.set_wake(move || handle.request_redraw());
         }
+        inspector.set_native_views(native.natives.clone());
+        let full_screen_transition = ui.signal(None);
+        let maximized = ui.signal(false);
         let context = WindowContext {
             inspector,
             natives: native.natives.clone(),
             native_diagnostics: native.diagnostics.clone(),
             window_info,
+            full_screen_transition,
+            maximized,
             menu_model,
             dialogs: crate::FileDialogs::new(handle.clone()),
             menu_action: None,
@@ -1885,7 +3263,7 @@ impl Host {
             presents: PresentStats::default(),
             frame_mode: Rc::default(),
             close_requested: None,
-            closed: None,
+            closed: closed_handlers(),
             tasks: TaskSpawner {
                 pending: pending.clone(),
                 proxy: proxy.clone(),
@@ -1901,11 +3279,17 @@ impl Host {
             menu_binding,
             _menu_listener: menu_listener,
             key_held,
+            state: WindowState {
+                visible: options.visible,
+                ..Default::default()
+            },
             options,
-            state: WindowState::default(),
             context,
             window: None,
             renderer: None,
+            raster: None,
+            gpu_refused: false,
+            from_raster: false,
             renderer_retry: None,
             #[cfg(windows)]
             gpu_return: None,
@@ -1918,6 +3302,12 @@ impl Host {
             rebuilds: Vec::new(),
             frame_failure_logged: None,
             error_banner: None,
+            render_fault: None,
+            render_retry: None,
+            popups_fault: None,
+            _layout_issues: layout_issues,
+            issues: issues.clone(),
+            frames_tried: 0,
             adapter: None,
             tree: AccessibilityTree::new(),
             proxy,
@@ -1939,7 +3329,13 @@ impl Host {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             title_press: None,
             cursor: (0., 0.),
-            scroll: Default::default(),
+            window_cursor: WindowCursor::default(),
+            scroll: {
+                let mut scroll = crate::scroll_resample::ScrollResampler::default();
+                scroll.set_wheel_eases(crate::scrollers::wheel_eases());
+                scroll.set_wheel_ease_out(crate::scrollers::wheel_ease_out());
+                scroll
+            },
             #[cfg(target_os = "macos")]
             scroll_sent: Default::default(),
             touch: Default::default(),
@@ -1948,27 +3344,52 @@ impl Host {
             touch_last: false,
             #[cfg(windows)]
             touch_keyboard: false,
+            #[cfg(windows)]
+            tsf: None,
+            #[cfg(windows)]
+            tsf_tried: false,
             trackpad: Trackpad::Idle,
             #[cfg(windows)]
             touchpad: None,
             #[cfg(windows)]
             touchpad_momentum: None,
+            #[cfg(target_os = "macos")]
+            coast: Default::default(),
             wheel_tape,
             pending_file_drops: Default::default(),
+            hovered_files: Vec::new(),
             modifiers: Modifiers::default(),
             ime_active: false,
             ime_restart: Default::default(),
             ime_cancellation: Default::default(),
+            #[cfg(all(target_os = "linux", zgx_winit_patched))]
+            ibus: None,
+            #[cfg(all(target_os = "linux", zgx_winit_patched))]
+            ibus_keys: VecDeque::new(),
+            #[cfg(all(target_os = "linux", zgx_winit_patched))]
+            ibus_surrounding: None,
+            #[cfg(all(target_os = "linux", zgx_winit_patched))]
+            ibus_commit_preedit: None,
+            #[cfg(all(target_os = "linux", zgx_winit_patched))]
+            ibus_cursor: None,
             native_focused: false,
             x11: false,
             scale_factor: 1.,
+            pointer_scale: (1., 1.),
             display_scale: 1.,
+            native_size: None,
             #[cfg(target_os = "macos")]
             shown,
             force: true,
+            held_damage: FrameDamage::default(),
             presentation: Presentation::default(),
             native_occluded: false,
             frame_paced: false,
+            plane_frames: 0,
+            #[cfg(target_os = "macos")]
+            planes_drawn_at: None,
+            plane_retry: None,
+            frames_held: None,
             #[cfg(any(target_os = "macos", windows))]
             input_until: None,
             #[cfg(any(target_os = "macos", windows))]
@@ -1981,6 +3402,12 @@ impl Host {
             input_seen: None,
             #[cfg(any(target_os = "macos", windows))]
             input_draw_at: None,
+            #[cfg(windows)]
+            input_draw: false,
+            #[cfg(windows)]
+            latch_holding: false,
+            draw_hidden: false,
+            unmapped: false,
             present_ready: false,
             gpu_stats: crate::gpu_stats::GpuStatsLog::from_env(),
             damage_check: zgx::env::var_os("ZGX_DAMAGE_CHECK").map(|_| 0),
@@ -2002,12 +3429,22 @@ impl Host {
             #[cfg(any(target_os = "macos", windows))]
             presented_at: None,
             #[cfg(target_os = "macos")]
+            caret_applied: None,
+            #[cfg(target_os = "macos")]
             resized_at: None,
             #[cfg(target_os = "macos")]
             reported_size: None,
             #[cfg(target_os = "macos")]
             latch: Latch::default(),
+            #[cfg(target_os = "macos")]
+            late_sample: LateSample::default(),
+            #[cfg(target_os = "macos")]
+            current_refresh_start: None,
+            #[cfg(target_os = "macos")]
+            frame_input_at: None,
             frame_arrived: false,
+            current_frame: None,
+            replaying_tape: None,
             #[cfg(target_os = "macos")]
             refresh_frame: false,
             trim_at: None,
@@ -2015,35 +3452,68 @@ impl Host {
             hidden_trim_at: None,
             last_popups: Vec::new(),
             last_popups_scale: 0.,
+            trim_stage: TrimStage::Trim,
+            last_trim_at: None,
+            rest: Rest::none(),
+            queue_rested: None,
+            lone_wake: None,
+            release_images_at: None,
+            drawn_at: None,
+            lists_moved_seen: 0,
+            release_rows_at: None,
             frame_save_at: None,
             startup_trim: StartupTrim::Pending,
             frame_timer: crate::frame_source::FrameTimer::new(std::time::Instant::now()),
             frame_interval: crate::frame_source::DEFAULT_INTERVAL,
+            #[cfg(target_os = "macos")]
+            display_key: String::new(),
+            #[cfg(target_os = "macos")]
+            rephases: 0,
+            #[cfg(target_os = "macos")]
+            frame_starts: std::collections::VecDeque::new(),
             frame_deadline: None,
             refresh_due: None,
             #[cfg(target_os = "macos")]
             exact_until: None,
             #[cfg(target_os = "macos")]
             refresh_served: None,
+            frame_watchdog: false,
             frame_heartbeat: None,
             frame_redraw_requested: false,
             focus_memory: crate::focus_memory::FocusMemory::default(),
             last_accessibility: None,
             accessibility_geometry_dirty: true,
+            accessibility_revealed: false,
+            popup_revisions: 0,
             accessibility_pacer: Default::default(),
+            #[cfg(test)]
+            accessibility_read: None,
             #[cfg(target_os = "linux")]
             primary_revision: 0,
             native_cursor: None,
+            pointer_lock: None,
+            pending_motion: (0., 0.),
+            #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+            page_cursor: None,
             #[cfg(target_os = "macos")]
             cursor_rects_off: false,
             cursor_query: None,
             pointer_inside: false,
             ime_geometry: None,
+            #[cfg(target_os = "macos")]
+            ime_marked: None,
+            #[cfg(windows)]
+            system_caret: Default::default(),
             ime_target: None,
+            password: false,
             native,
             popups,
             native_drag: Default::default(),
             popups_fullscreen: false,
+            #[cfg(target_os = "macos")]
+            full_screen_seq: 0,
+            #[cfg(target_os = "macos")]
+            chrome_out: None,
             content_origin: None,
             window_number: None,
             window_grab: None,
@@ -2064,6 +3534,10 @@ impl Host {
         for step in steps {
             match step {
                 crate::touch::Step::Dispatch(event) => self.dispatch(event)?,
+                crate::touch::Step::PanLifted => {
+                    let ui = &self.context.ui;
+                    ui.paging_gesture(zgx::input::ScrollGesture::Ended);
+                }
                 crate::touch::Step::Unpress => {
                     self.dispatch(InputEvent::PointerCancel)?;
                     let ui = &self.context.ui;
@@ -2072,18 +3546,46 @@ impl Host {
                     }
                 }
                 crate::touch::Step::TryPan { x, y, dx, dy } => {
+                    // A gesture's, not a wheel's: a paged view follows it.
+                    self.context
+                        .ui
+                        .paging_gesture(zgx::input::ScrollGesture::Began);
                     let panned = self.dispatch_prevented(InputEvent::Scroll {
                         x,
                         y,
                         delta_x: dx,
                         delta_y: dy,
                     })?;
+                    if !panned {
+                        self.context
+                            .ui
+                            .paging_gesture(zgx::input::ScrollGesture::Ended);
+                    }
                     let next = self.touch.decided(panned);
                     self.touch_steps(next)?;
                 }
             }
         }
         Ok(())
+    }
+    /// After a scroll: a gesture that became a swipe between pages is
+    /// AppKit's to track from its next scroll (`swipes`).
+    fn after_scroll(&self) {
+        #[cfg(all(target_os = "macos", zgx_winit_patched))]
+        crate::swipes::after_scroll(&self.context.ui, self.window.as_deref());
+    }
+    /// Dispatch a scroll, `wheel` when it's a mouse wheel's notches.
+    fn dispatch_wheel(
+        &mut self,
+        event: InputEvent,
+        wheel: bool,
+    ) -> Result<(), zgx::widgets::LayoutFeedbackError> {
+        if wheel {
+            let shift = self.modifiers.shift;
+            zgx::input::mouse_wheel(shift, || self.dispatch(event))
+        } else {
+            self.dispatch(event)
+        }
     }
     fn dispatch_prevented(
         &mut self,
@@ -2098,6 +3600,17 @@ impl Host {
         #[cfg(windows)]
         {
             self.input_arrived = true;
+        }
+        // A person's press, release or key: what a pointer lock may come
+        // just after (`InputDispatcher::note_gesture`).
+        if matches!(
+            event,
+            InputEvent::PointerDown { .. }
+                | InputEvent::PointerUp { .. }
+                | InputEvent::KeyDown { repeat: false, .. }
+                | InputEvent::KeyUp { .. }
+        ) {
+            self.context.ui.input.note_gesture();
         }
         // macOS: typing draws at once even mid-animation (see `update`),
         // and clicks do too through the input stamp (`Ui::last_input_stamp`,
@@ -2120,6 +3633,7 @@ impl Host {
         if result.focus_changed {
             self.ime_active = false;
         }
+        self.sync_pointer_lock();
         #[cfg(target_os = "linux")]
         self.publish_primary();
         Ok(result.default_prevented)
@@ -2168,35 +3682,264 @@ impl Host {
         // host, voice access) read names as they need them: for them names
         // and values are paced as geometry is, and a dashboard's live values
         // no longer rebuild the tree every frame.
-        let urgent =
-            crate::accessibility::urgent(focused, semantics, crate::accessibility::screen_reader);
-        if !self.accessibility_pacer.update_now(
-            std::time::Instant::now(),
-            urgent,
-            geometry || semantics,
-        ) {
-            return;
+        let revealed = std::mem::take(&mut self.accessibility_revealed);
+        let urgent = crate::accessibility::urgent(
+            focused,
+            revealed,
+            semantics,
+            crate::accessibility::screen_reader,
+        );
+        let now = std::time::Instant::now();
+        // During active scrolling, rebuilding and pushing a large AccessKit
+        // tree every 100 ms blocks the main thread for 10–15 ms on dense lists
+        // (dropping 10 fps even when frame work is < 0.5 ms). Defer non-urgent
+        // geometry rebuilds until scrolling settles; urgent screen-reader text
+        // changes still go out as `Names` only.
+        let scrolling = self.scroll_live(now);
+        if scrolling && !focused && !revealed {
+            if !urgent {
+                if geometry || semantics || self.accessibility_pacer.deadline().is_some() {
+                    self.accessibility_pacer
+                        .defer(now + crate::accessibility::GEOMETRY_EVERY);
+                }
+                return;
+            }
+            self.accessibility_pacer
+                .defer(now + crate::accessibility::GEOMETRY_EVERY);
         }
+        // A reveal moves what it shows: its geometry goes with it, at once.
+        let Some(kind) = (match revealed {
+            true => Some(self.accessibility_pacer.full(now)),
+            false if scrolling && !focused => Some(crate::accessibility::TreeUpdateKind::Names),
+            false => self
+                .accessibility_pacer
+                .update_kind(now, urgent, geometry || semantics),
+        }) else {
+            return;
+        };
         self.last_accessibility = Some(state);
-        self.accessibility_geometry_dirty = false;
+        // Names alone: the geometry still to send stays to send.
+        let full = kind == crate::accessibility::TreeUpdateKind::Full;
+        if full {
+            self.accessibility_geometry_dirty = false;
+        }
         if let (Some(adapter), Some(_)) = (&mut self.adapter, &self.window) {
             let ui = &self.context.ui;
-            adapter.update_if_active(|| {
-                self.tree.update(
-                    &ui.scene.borrow(),
-                    &ui.semantics.borrow(),
-                    ui.input.focused(),
-                    &self.options.title,
-                    self.scale_factor,
-                )
-            });
+            let (tree, scale) = (&mut self.tree, self.scale_factor);
+            let title = &self.options.title;
+            let update = || {
+                let (scene, semantics) = (ui.scene.borrow(), ui.semantics.borrow());
+                let focused = ui.input.focused();
+                match full {
+                    true => tree.update(&scene, &semantics, focused, title, scale),
+                    false => tree.update_names(&scene, &semantics, focused, title, scale),
+                }
+            };
+            #[cfg(test)]
+            match &mut self.accessibility_read {
+                Some(read) => read.extend(std::iter::once_with(update)),
+                None => adapter.update_if_active(update),
+            }
+            #[cfg(not(test))]
+            adapter.update_if_active(update);
+        }
+        // Pages focus entered send what they held, after the focus above.
+        #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+        crate::native_host::webkitgtk::accessibility_sent();
+    }
+    /// What AppKit said of this window's full screen (`phase`, of the
+    /// transition numbered `seq`, its animation about `duration` long):
+    /// `full_screen_transition` begins or ends with it, and once it ends
+    /// the window's full screen and title bar buttons are read again
+    /// (`WindowInfo::fullscreen`, `controls`: none in full screen).
+    #[cfg(target_os = "macos")]
+    fn full_screen(
+        &mut self,
+        phase: crate::window_info::FullScreenPhase,
+        duration: std::time::Duration,
+        seq: u64,
+    ) {
+        use crate::window_info::FullScreenPhase;
+        if matches!(
+            phase,
+            FullScreenPhase::WillEnter | FullScreenPhase::WillExit
+        ) {
+            self.full_screen_seq = seq;
+            // Into or out of full screen, its popups go at once, as AppKit's:
+            // no frame comes through the transition to take them down.
+            self.context.ui.dismiss_popups();
+            if let Some(window) = &self.window {
+                self.popups.hide_all(window);
+            }
+        } else if phase == FullScreenPhase::Settled && seq != self.full_screen_seq {
+            return;
+        }
+        // The title bar's area and buttons, where they end up, before the
+        // transition says it begins (a slide timed to it reads its target):
+        // none going in; going out, where they were before going in (the
+        // window takes its frame back). Once it is there, as the window has
+        // them, before the transition says it is over.
+        let info = &self.context.window_info;
+        match phase {
+            FullScreenPhase::WillEnter => {
+                self.chrome_out = Some(info.chrome());
+                info.set_chrome((None, None));
+            }
+            FullScreenPhase::WillExit => {
+                if let Some(out) = self.chrome_out {
+                    info.set_chrome(out);
+                }
+            }
+            _ => {}
+        }
+        let mut covered = false;
+        if phase.settles()
+            && let Some(window) = &self.window
+        {
+            // Out of full screen AppKit lays the traffic lights out in its
+            // own places again, as the inset toolbar shows.
+            let (zoom, traffic_lights) = (self.context.ui.zoom(), self.options.traffic_lights);
+            if zoom != 1. || traffic_lights.is_some() {
+                crate::window_chrome::place_buttons(
+                    window,
+                    self.options.titlebar,
+                    zoom,
+                    traffic_lights,
+                );
+            }
+            info.refresh(window, self.options.titlebar);
+            // Covered after all, once the transition is over: an occlusion
+            // it went on drawing through is counted now.
+            covered = !*RENDER_WHEN_COVERED
+                && !self.native_occluded
+                && crate::window_chrome::occluded(window) == Some(true);
+        }
+        let transition = phase.transition(duration);
+        let signal = &self.context.full_screen_transition;
+        if signal.with_untracked(|now| *now != transition) {
+            signal.set(transition);
+        }
+        if covered {
+            self.occlude();
+        }
+    }
+    /// Minimized, or on a Space no longer shown: its menus and popovers
+    /// close, as AppKit's do (they would show again with it, still open),
+    /// and it stops presenting until it shows again.
+    fn occlude(&mut self) {
+        self.context.ui.dismiss_popups();
+        // With no frame to come, what shows goes now: a menu or a tooltip
+        // isn't its window's child, to go with it (macOS).
+        if let Some(window) = &self.window {
+            self.popups.hide_all(window);
+        }
+        self.context.ui.cancel_interactions();
+        self.native_occluded = true;
+        self.context.ui.set_presented(false);
+        self.presentation.occlude();
+        self.hidden_trim_at
+            .get_or_insert_with(|| std::time::Instant::now() + HIDDEN_TRIM_DELAY);
+        #[cfg(windows)]
+        {
+            self.shown_check = None;
+        }
+    }
+    /// Whether the window is going into or out of full screen (macOS).
+    fn in_full_screen_transition(&self) -> bool {
+        self.context
+            .full_screen_transition
+            .with_untracked(Option::is_some)
+    }
+    /// The title bar's area and buttons to show while the window's geometry
+    /// changes, if not as AppKit has them: through a full-screen transition,
+    /// where they end up (`full_screen`).
+    fn chrome_held(&self) -> Option<crate::window_info::Chrome> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::window_info::held_chrome(
+                self.context
+                    .full_screen_transition
+                    .with_untracked(|now| *now),
+                self.chrome_out,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
     fn sync_ime_cancellation(&mut self) {
+        let password = crate::native_ime::password_focused(&self.context.ui, self.native_focused);
+        if password != std::mem::replace(&mut self.password, password) {
+            #[cfg(target_os = "macos")]
+            crate::native_ime::secure_input(password);
+        }
         // Update native permission before event delivery and before hidden-window
         // drawing gates. Read-only editors retain logical focus but no IME context.
-        let target = crate::native_ime::editable_editor(&self.context.ui, self.native_focused)
-            .map(|editor| editor.node);
+        let editor = crate::native_ime::editable_editor(&self.context.ui, self.native_focused);
+        // A page's editable, where no editor of zgx's has focus: the page's
+        // box takes the input method (`webkitgtk::ime_page`).
+        #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+        let page = (editor.is_none() && self.native_focused)
+            .then(|| crate::native_host::webkitgtk::ime_page(&self.context.ui))
+            .flatten();
+        #[cfg(not(all(target_os = "linux", feature = "webkitgtk")))]
+        let page: Option<NodeId> = None;
+        let target = editor.as_ref().map(|editor| editor.node).or(page);
+        // What kind of text it takes, for the input method (Wayland's content
+        // purpose; Windows' input scope through the framework, `tsf.rs`).
+        let purpose = crate::native_ime::ime_purpose(
+            editor
+                .as_ref()
+                .map_or(zgx::text_edit::InputMode::Text, |editor| {
+                    editor.input_mode()
+                }),
+        );
+        let spellcheck = editor
+            .as_ref()
+            .is_some_and(zgx::widgets::EditorHandle::spelling_checked);
+        // A field with its own keys (`InputMode::None`) shows no touch keyboard.
+        #[cfg(windows)]
+        let keyboard = target.is_some()
+            && editor
+                .as_ref()
+                .is_none_or(|editor| editor.input_mode() != zgx::text_edit::InputMode::None);
+        // On Windows with the Text Services Framework, it takes the editor
+        // instead of IMM32's context (`tsf.rs`).
+        #[cfg(windows)]
+        if let Some(window) = &self.window
+            && target.is_some()
+            && !std::mem::replace(&mut self.tsf_tried, true)
+        {
+            self.tsf = crate::tsf::Tsf::for_window(window, self.scale_factor);
+        }
+        #[cfg(windows)]
+        if let Some(tsf) = &mut self.tsf {
+            if target != self.ime_target {
+                tsf.focus(editor);
+                self.ime_target = target;
+                if let Some(window) = &self.window {
+                    if keyboard && self.touch_last {
+                        self.touch_keyboard = crate::input_pane::show(window);
+                    } else if !keyboard && std::mem::take(&mut self.touch_keyboard) {
+                        crate::input_pane::hide(window);
+                    }
+                }
+            }
+            tsf.after_dispatch();
+            return;
+        }
+        // IBus over D-Bus: its context focused on the editor.
+        #[cfg(all(target_os = "linux", zgx_winit_patched))]
+        if self.window.is_some() && target != self.ime_target {
+            self.ibus_target(
+                self.ime_target.is_some(),
+                target.is_some(),
+                editor.as_ref().filter(|editor| target == Some(editor.node)),
+            );
+        }
+        #[cfg(not(windows))]
+        let _ = editor;
         if let Some(window) = &self.window
             && target != self.ime_target
         {
@@ -2215,27 +3958,35 @@ impl Host {
                 crate::native_ime::discard_native_composition(window);
             }
             if target.is_some() {
+                crate::native_ime::set_ime_spellcheck(window, spellcheck);
+                window.set_ime_purpose(purpose);
                 window.set_ime_allowed(true);
             }
             #[cfg(windows)]
-            if target.is_some() && self.touch_last {
+            if keyboard && self.touch_last {
                 self.touch_keyboard = crate::input_pane::show(window);
-            } else if target.is_none() && std::mem::take(&mut self.touch_keyboard) {
+            } else if !keyboard && std::mem::take(&mut self.touch_keyboard) {
                 crate::input_pane::hide(window);
             }
             self.ime_target = target;
         }
-        if self.ime_cancellation.sync(
-            &self.context.ui,
-            self.native_focused,
-            self.ime_target,
-            &mut self.ime_restart,
-            &mut self.ime_active,
-        ) {
+        if page.is_none()
+            && self.ime_cancellation.sync(
+                &self.context.ui,
+                self.native_focused,
+                self.ime_target,
+                &mut self.ime_restart,
+                &mut self.ime_active,
+            )
+        {
             crate::native_ime::trace(|| {
                 "host: editor cancelled composition, native discarded".into()
             });
             self.ime_geometry = None;
+            #[cfg(all(target_os = "linux", zgx_winit_patched))]
+            if let Some(ibus) = &self.ibus {
+                ibus.reset();
+            }
             if let Some(window) = &self.window {
                 window.set_ime_allowed(false);
                 crate::native_ime::discard_native_composition(window);
@@ -2250,6 +4001,8 @@ impl Host {
         result
     }
     fn draw_inner(&mut self) -> Result<(), Box<dyn Error>> {
+        #[cfg(target_os = "macos")]
+        self.take_rescaled_text();
         if self
             .renderer_retry
             .is_some_and(|at| at <= std::time::Instant::now())
@@ -2258,7 +4011,21 @@ impl Host {
         }
         #[cfg(windows)]
         self.return_to_gpu();
-        match self.draw_frame() {
+        // When presenting into CAMetalLayer drawables, commit the current
+        // frame to the GPU first and run spare row-building after it in
+        // parallel with GPU execution: `draw_frame` does not block waiting for
+        // the GPU, so spare work never steals from the current refresh deadline.
+        #[cfg(target_os = "macos")]
+        let spare_after = self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.wants_drawables() || renderer.drawables_showing());
+        #[cfg(not(target_os = "macos"))]
+        let spare_after = false;
+        if !spare_after {
+            self.spend_spare_time()?;
+        }
+        let result = match self.draw_frame() {
             // Whatever failed while the device is lost (a swap chain call
             // that reported the loss its own way) is the loss too.
             Err(error)
@@ -2293,19 +4060,79 @@ impl Host {
                 self.force = true;
                 Ok(())
             }
-            // Any other GPU failure is this frame's, not the app's: the frame
-            // is skipped and the next paints the whole window. Failing again
+            // Any other GPU failure (a frame's render, a present, a plane's
+            // frame, a popup's) is this frame's, not the app's: the frame is
+            // skipped and the next paints the whole window. Failing again
             // and again, the window's renderer (its target, caches, images
             // and layers, on the shared device) is made afresh; still failing
             // after a few of those, frames keep being skipped, no faster than
-            // something else wakes the window, and the app is told, so it can
-            // choose.
-            Err(error) if error.downcast_ref::<zgx_gpu::GpuError>().is_some() => {
+            // `contain::run_frame` lets them be tried, and the app is told, so
+            // it can choose.
+            Err(error) if error.is::<zgx_gpu::GpuError>() => {
+                let error = error.downcast_ref::<zgx_gpu::GpuError>().unwrap();
+                crate::contain::failed(
+                    &mut self.render_fault,
+                    self.frames_tried,
+                    std::time::Instant::now(),
+                    "the window's frame",
+                    error,
+                );
+                crate::contain::report_issues(&self.context.ui.runtime);
+                self.show_issues();
                 self.frame_failed(&error.to_string());
                 Ok(())
             }
             other => other,
+        };
+        if spare_after && result.is_ok() {
+            self.spend_spare_time()?;
         }
+        result
+    }
+    /// A scale that changed the faces text falls back to (Core Text's Han
+    /// by device pixels): its text laid out again before it draws, and before
+    /// a layout that comes first (a zoom's), which would otherwise be done
+    /// twice.
+    #[cfg(target_os = "macos")]
+    fn take_rescaled_text(&mut self) {
+        if self
+            .renderer
+            .as_mut()
+            .is_some_and(GpuRenderer::take_text_rescaled)
+        {
+            self.text_rescaled();
+        }
+    }
+    /// Its text laid out again, in the faces its renderer's new scale falls
+    /// back to (`GpuRenderer::take_text_rescaled`).
+    #[cfg(target_os = "macos")]
+    #[cold]
+    #[inline(never)]
+    fn text_rescaled(&mut self) {
+        self.context.ui.scene.borrow_mut().fonts_replaced();
+        self.context.ui.refresh_text_geometry();
+    }
+    /// The first half of a refresh just delivered, on the rows about to come
+    /// into view (`zgx::spare`): the frame then draws what that changed, its
+    /// wait for its point in the refresh that much shorter. What the frame
+    /// has to do itself is done first, as its own. A draw that isn't a
+    /// refresh's (input, drawn at once) has no time to spare.
+    fn spend_spare_time(&mut self) -> Result<(), Box<dyn Error>> {
+        if !self.context.ui.spare_work_wanted() || !self.frames_presented() {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        let Some(started) = self
+            .frame_heartbeat
+            .filter(|at| now.duration_since(*at) < self.frame_interval / 2)
+        else {
+            return Ok(());
+        };
+        self.context.ui.try_prepare_frame_ahead()?;
+        self.context
+            .ui
+            .run_spare_work(started, self.frame_interval)?;
+        Ok(())
     }
     fn frame_failed(&mut self, message: &str) {
         use std::time::{Duration, Instant};
@@ -2325,12 +4152,17 @@ impl Host {
                 eprintln!("zgx: {message}; skipping the frame");
                 recovered(Recovery::FrameSkipped, message);
             }
+            // Tried again at once, not when its fault next allows.
+            crate::contain::hurry(&mut self.render_fault);
+            self.render_retry = crate::contain::retry_at(self.render_fault.as_ref());
         } else if self.rebuilds.len() < REBUILDS_A_MINUTE {
             self.frame_failures.clear();
             self.rebuilds.push(now);
             self.frame_failure_logged = Some(now);
             eprintln!("zgx: {message}, again and again; making a new renderer");
             recovered(Recovery::RendererRebuilt, message);
+            self.render_fault = None;
+            self.render_retry = None;
             self.recover_renderer();
         } else {
             if !quiet {
@@ -2363,6 +4195,24 @@ impl Host {
             }
             return Ok(());
         }
+        #[cfg(target_os = "macos")]
+        {
+            let now = std::time::Instant::now();
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_frame_start(now);
+                renderer.set_frame_timing(
+                    self.current_refresh_start.take(),
+                    self.frame_input_at.take(),
+                    self.frame_interval.as_secs_f64() * 1e3,
+                );
+            }
+            if cfg!(debug_assertions) || zgx::profile::enabled() {
+                self.frame_starts.push_back(now);
+                if self.frame_starts.len() > 32 {
+                    self.frame_starts.pop_front();
+                }
+            }
+        }
         self.sync_ime_cancellation();
         let Some(window) = self.window.clone() else {
             self.context.ui.cancel_interactions();
@@ -2374,7 +4224,14 @@ impl Host {
             .get_or_insert_with(|| window.inner_size());
         #[cfg(not(target_os = "macos"))]
         let size = window.inner_size();
-        let visible = window.is_visible();
+        let visible = match (self.draw_hidden, self.unmapped) {
+            (true, _) => Some(true),
+            (false, true) => Some(false),
+            // Off-screen, never ordered in: it draws as the app has it
+            // shown or hidden.
+            (false, false) if !crate::window_chrome::may_show() => Some(self.state.visible),
+            (false, false) => window.is_visible(),
+        };
         // X11's minimized query is a synchronous property roundtrip. Focused
         // windows cannot be minimized, and known-hidden windows need no query.
         let minimized = if window.has_focus()
@@ -2407,13 +4264,49 @@ impl Host {
             return Ok(());
         }
         zgx_gpu::diagnostics::set_held(None);
+        // The caret is Core Animation's where frames show through the
+        // renderer's layer and no native view splits them into planes.
+        #[cfg(target_os = "macos")]
+        self.context.ui.set_native_caret(
+            *NATIVE_CARET
+                && !self.native.splits_planes()
+                && self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(GpuRenderer::shows_carets),
+        );
         self.context
             .ui
             .advance_interactions(std::time::Instant::now())?;
         self.context.ui.try_prepare_frame()?;
+        // What preparing it held back from the window (`Ui::contain_layout_feedback`).
+        for message in crate::contain::take_reported() {
+            self.show_error(&message);
+        }
+        self.show_issues();
+        // The script holds the frame (`Ui::hold_frames`: a page waiting on
+        // its content): nothing drawn, what changed kept for the frame that
+        // shows as it lets go, or as the hold runs out (`about_to_wait`).
+        self.frames_held = self.context.ui.frames_held(std::time::Instant::now());
+        if self.frames_held.is_some() {
+            zgx_gpu::present_log::log(|| "frame held".into());
+            return Ok(());
+        }
         // A large removal's effects are freed a chunk per frame (`Ui::reclaim`,
-        // as the frame is prepared): frames keep coming until they are.
-        if self.context.ui.reclaiming() {
+        // as the frame is prepared): frames keep coming until they are. While
+        // a display link or refresh timer is already pacing frames, let the
+        // next scheduled refresh reclaim the next chunk instead of injecting
+        // an unpaced `RedrawRequested` mid-refresh.
+        #[cfg(target_os = "macos")]
+        let paced_reclaim = self.link_paced || self.vsync_paced;
+        #[cfg(windows)]
+        let paced_reclaim = self
+            .display_link
+            .as_ref()
+            .is_some_and(|link| link.running());
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let paced_reclaim = false;
+        if self.context.ui.reclaiming() && !paced_reclaim {
             window.request_redraw();
         }
         // The layout inspector's overlay and warnings follow layout (and
@@ -2426,30 +4319,63 @@ impl Host {
         if let Some(color) = self.theme_background.take().map(opaque_background)
             && !self.options.is_transparent()
             && self.applied_background != Some(color)
-            && let Some(renderer) = &mut self.renderer
+            && (self.renderer.is_some() || self.raster.is_some())
         {
             self.applied_background = Some(color);
-            renderer.set_background(color);
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_background(color);
+            }
+            if let Some(raster) = &mut self.raster {
+                raster.set_background(color);
+            }
             if let Some(window) = &self.window {
                 crate::window_chrome::set_opaque(window, Some(color));
             }
             self.force = true;
+            self.hidden_background(&window, color);
+        }
+        // Content the raster doesn't draw (a GPU view, a layer shader): the
+        // window goes to the GPU, this frame drawn whole there.
+        if self.raster.is_some()
+            && !self.gpu_refused
+            && crate::raster_window::needs_gpu(&self.context.ui.scene.borrow())
+        {
+            self.raster_to_gpu();
         }
         let scene = self.context.ui.scene.clone();
         let mut scene = scene.borrow_mut();
         let report = scene.flush();
-        self.accessibility_geometry_dirty |= !report.damage.is_empty();
+        // Reading it is a list a client's update needs and no other update:
+        // not with none reading the tree.
+        if self.context.ui.assistive_technology() {
+            self.tree.note_flush(&scene);
+        }
+        let popup_revisions = scene.popups().iter().fold(0u64, |sum, root| {
+            sum.wrapping_add(scene.layer_revision(*root))
+        });
+        self.accessibility_geometry_dirty |= !report.damage.is_empty()
+            || std::mem::replace(&mut self.popup_revisions, popup_revisions) != popup_revisions;
         let full = [scene.bounds(scene.root())];
         let forced = self.force;
+        let popups_forced = self.force;
         // Painting only what changed can be switched off, to compare
         // (`zgx inspect switch partial_repaint off`): a frame that changes
         // anything then paints the whole window.
         let whole = !zgx::switches::PARTIAL_REPAINT.on() && !report.damage.is_empty();
-        let damage = if self.force || whole {
+        let joined;
+        let damage = if forced || whole {
             &full[..]
+        } else if self.held_damage.is_empty() {
+            &report.damage[..]
         } else {
-            &report.damage
+            joined = self.held_damage.with(&report.damage, full[0]);
+            &joined[..]
         };
+        // What a hold kept back shows with this frame, unless it too waits
+        // for one to be granted.
+        if damage.is_empty() || !self.frame_paced || self.present_ready {
+            self.context.ui.held_frame_drawn();
+        }
         // Native views: split this frame's paint into the planes under and
         // over them; paint moving between planes repaints on both.
         let planned = match &mut self.renderer {
@@ -2458,28 +4384,66 @@ impl Host {
                 self.native
                     .plan(&scene, &window, renderer, self.scale_factor as f32, zoom)?
             }
-            _ => Vec::new(),
+            Some(renderer) => {
+                renderer.present_with_native_views(false);
+                Vec::new()
+            }
+            None => Vec::new(),
         };
         let extended;
-        let damage = if planned.is_empty() || self.force {
+        let damage = if planned.is_empty() || forced {
             damage
         } else {
             extended = [damage, &planned[..]].concat();
             &extended[..]
         };
+        // Panics contained in this frame's pieces (`contain::run`), and
+        // whether the window's own frame was left undrawn by one.
+        let mut faults: Vec<String> = Vec::new();
+        let mut undrawn = false;
+        // The error its render returned (`Host::draw` answers it).
+        let mut failure: Option<zgx_gpu::GpuError> = None;
         if !damage.is_empty() {
             if self.frame_paced && !self.present_ready {
-                // Layout/model work proceeds, but defer GPU work until a frame
-                // is granted. A full repaint retains damage across scene flushes.
-                self.force = true;
+                // Layout/model work proceeds, but GPU work waits until a
+                // frame is granted: its damage is the next frame's too, and
+                // so is every view it scrolled (`hold_frame`).
+                hold_frame(&mut self.held_damage, damage, &scene);
                 window.request_redraw();
+                // And what that layout shaped is trimmed as a frame would have
+                // it trimmed, if none comes (a window hidden or covered under
+                // its updates): the trim armed, unless one is due already.
+                if let Some((at, stage)) =
+                    armed_trim(self.trim_at, self.trim_stage, std::time::Instant::now())
+                {
+                    self.trim_at = Some(at);
+                    self.trim_stage = stage;
+                }
             } else {
                 // Steady frames render at a time of their own within their
-                // wait for the refresh point (`Latch::hold`).
+                // wait for the refresh point (`Latch::hold`); a scroll's at a
+                // slow refresh started late already (`LateSample`), and every
+                // live frame (a scroll's, or one answering input) renders at
+                // once: held, one the GPU then takes longer over misses its
+                // refresh.
                 #[cfg(target_os = "macos")]
-                if let Some((origin, period)) = self.refresh_grid() {
+                let started_late = starts_late(
+                    self.frame_interval,
+                    self.scroll.active(std::time::Instant::now()),
+                );
+                #[cfg(target_os = "macos")]
+                let live = self.input_live(std::time::Instant::now())
+                    || self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|renderer| renderer.frame_presents_itself());
+                #[cfg(target_os = "macos")]
+                if let Some((origin, period)) =
+                    self.refresh_grid().filter(|_| !started_late && !live)
+                {
+                    let pace = pace_of(false, false, self.link_paced);
                     let now = std::time::Instant::now();
-                    let at = self.latch.hold(now, origin, period);
+                    let at = self.latch.hold(now, origin, period, pace);
                     if self.input_at.is_some() && at > now {
                         zgx_gpu::present_log::log(|| {
                             format!(
@@ -2507,19 +4471,116 @@ impl Host {
                         .map(|r| r.width.max(0.) * r.height.max(0.))
                         .sum();
                     self.last_frame_heavy |= forced || damage_area > TINY_DAMAGE_AREA;
-                    let stats = renderer.render(&scene, damage)?;
-                    first_mark(&FIRST_RENDER, "first frame rendered");
-                    self.native.render(&scene, damage)?;
-                    if let Some(frame) = &mut self.damage_check {
-                        *frame += 1;
-                        check_damage(renderer, &scene, damage, &full, size.width as usize, *frame)?;
+                    // A panic in it skips the window's frames (their damage
+                    // kept: the next drawn is whole) until it changes,
+                    // reported once; the rest of the app runs on. So does an
+                    // error no frame can go on through.
+                    self.frames_tried += 1;
+                    let rendered = crate::contain::run_frame(
+                        &mut self.render_fault,
+                        self.frames_tried,
+                        std::time::Instant::now(),
+                        "the window's frame",
+                        |message| faults.push(message.to_string()),
+                        || {
+                            renderer.render(&scene, damage).inspect_err(|error| {
+                                failure = Some(zgx_gpu::GpuError(error.0.clone()));
+                            })
+                        },
+                    );
+                    for issue in renderer.take_issues() {
+                        crate::contain::queue_issue(issue);
                     }
-                    if let Some(log) = &mut self.gpu_stats {
-                        log.record(stats, renderer);
+                    crate::contain::report_issues(&self.context.ui.runtime);
+                    if let Some(stats) = rendered {
+                        // A frame that failed shows no looping layer over
+                        // the one before it.
+                        #[cfg(target_os = "macos")]
+                        if stats.is_err() {
+                            renderer.hide_loops();
+                        }
+                        let stats = stats?;
+                        first_mark(&FIRST_RENDER, "first frame rendered");
+                        self.native.render(&scene, damage)?;
+                        if let Some(frame) = &mut self.damage_check {
+                            *frame += 1;
+                            check_damage(
+                                renderer,
+                                &scene,
+                                damage,
+                                &full,
+                                size.width as usize,
+                                *frame,
+                            )?;
+                        }
+                        if let Some(log) = &mut self.gpu_stats {
+                            log.record(stats, renderer);
+                        }
+                        self.presentation.damaged();
+                    } else {
+                        undrawn = true;
+                        #[cfg(target_os = "macos")]
+                        renderer.hide_loops();
                     }
-                    self.presentation.damaged();
+                } else if let Some(raster) = &mut self.raster {
+                    // Drawn and shown at once (`raster_window`), contained
+                    // as the GPU renderer's frames are.
+                    self.frames_tried += 1;
+                    window.pre_present_notify();
+                    let rendered = crate::contain::run_frame(
+                        &mut self.render_fault,
+                        self.frames_tried,
+                        std::time::Instant::now(),
+                        "the window's frame",
+                        |message| faults.push(message.to_string()),
+                        || {
+                            raster
+                                .render(&scene, damage)
+                                .map_err(|error| zgx_gpu::GpuError(error.to_string()))
+                        },
+                    );
+                    crate::contain::report_issues(&self.context.ui.runtime);
+                    match rendered {
+                        Some(result) => {
+                            result?;
+                            first_mark(&FIRST_RENDER, "first frame rendered");
+                            self.native.render(&scene, damage)?;
+                            // Drawn and shown at once: presented.
+                            note_first_present(|| "the raster".into());
+                            // Shown: the next waits for the compositor's
+                            // frame, as a GPU present's does.
+                            self.present_ready = false;
+                            // And the window's idle trims are armed, as a GPU
+                            // present arms them: unarmed, a window on the
+                            // raster never came to rest.
+                            let now = std::time::Instant::now();
+                            self.trim_at = Some(now + TRIM_DELAY);
+                            self.release_rows_at = Some(now + zgx::spare::KEPT_REST);
+                            self.trim_stage = TrimStage::Trim;
+                            self.rest = Rest::none();
+                            if self.startup_trim == StartupTrim::Pending {
+                                self.startup_trim = StartupTrim::At(now + STARTUP_TRIM_DELAY);
+                            }
+                            self.context.presents.presented(now);
+                            // Unlimited: the next frame starts as this one shows.
+                            if self.context.frame_mode.get() == FrameMode::Unlimited {
+                                let _ = self
+                                    .proxy
+                                    .send_event(Event::Redraw(self.context.window.token));
+                            }
+                        }
+                        None => undrawn = true,
+                    }
                 }
-                self.force = false;
+                self.force = undrawn;
+                // Undrawn: tried again when the fault allows, the loop woken
+                // for it (`about_to_wait`); drawn: nothing owed.
+                self.render_retry = if undrawn {
+                    crate::contain::retry_at(self.render_fault.as_ref())
+                } else {
+                    None
+                };
+                self.held_damage.clear();
             }
         } else if zgx::profile::has_frame_work() {
             // Nothing on screen changed (an animation of something out of
@@ -2530,6 +4591,53 @@ impl Host {
             // with zero UI work) are not counted as frames.
             zgx::profile::note(|| "nothing on screen changed: not drawn".into());
             zgx::profile::frame();
+        }
+        // GPU views on planes of their own: their new frames, which damage
+        // nothing in the window (each presents itself). One a refresh at
+        // most: a frame input asks for while the display link runs waits for
+        // its next refresh (a plane's next drawable would else wait on the
+        // main thread), however many come before it.
+        #[cfg(target_os = "macos")]
+        let planes_due = !self
+            .display_link
+            .as_ref()
+            .is_some_and(|link| link.running())
+            || self
+                .planes_drawn_at
+                .is_none_or(|at| at.elapsed() >= self.frame_interval / 2);
+        #[cfg(not(target_os = "macos"))]
+        let planes_due = true;
+        let plane_frames = zgx::gpu_view::plane_frames();
+        // A frame left for a tick draws as soon as there is room: it is the
+        // one due, not one more.
+        if (plane_frames != self.plane_frames && planes_due || self.plane_retry.is_some())
+            && (!self.frame_paced || self.present_ready)
+            && let Some(renderer) = &mut self.renderer
+        {
+            self.plane_frames = plane_frames;
+            renderer.render_planes(&scene)?;
+            // Drawn, not left for a tick: the next waits a half refresh.
+            #[cfg(target_os = "macos")]
+            if !renderer.planes_owed() {
+                self.planes_drawn_at = Some(std::time::Instant::now());
+            }
+        }
+        // A plane's frame owed: drawn when its drawable comes (the wake), or,
+        // that missed, `PLANE_RETRY` on, so an animating view never stalls in
+        // a window drawing nothing else.
+        #[cfg(target_os = "macos")]
+        {
+            self.plane_retry = self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.planes_owed())
+                .then(|| std::time::Instant::now() + PLANE_RETRY);
+        }
+        // Looping layers go where the scene has them after every flush, frame
+        // or none. (Not over a frame that failed: it hid them.)
+        #[cfg(target_os = "macos")]
+        if !undrawn && let Some(renderer) = &mut self.renderer {
+            renderer.loops_after_flush(&scene);
         }
         if self.presentation.ready(std::time::Instant::now()) && self.renderer.is_some() {
             if self.frame_paced && !self.present_ready {
@@ -2544,6 +4652,29 @@ impl Host {
                 #[cfg(target_os = "macos")]
                 let grid = self.refresh_grid();
                 #[cfg(target_os = "macos")]
+                let pace = pace_of(
+                    self.input_live(std::time::Instant::now()),
+                    self.scroll.notched(),
+                    self.link_paced,
+                );
+                // A frame that presents itself (a live scroll's drawable,
+                // `GpuRenderer::set_scrolling`) shows once the GPU is done
+                // with it: waiting here would only hold the main thread, and
+                // the next frame's input with it.
+                #[cfg(target_os = "macos")]
+                let presents_itself = self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|renderer| renderer.frame_presents_itself());
+                #[cfg(target_os = "macos")]
+                let grid = match presents_itself {
+                    true => {
+                        self.latch.reset();
+                        None
+                    }
+                    false => grid,
+                };
+                #[cfg(target_os = "macos")]
                 let latch = &mut self.latch;
                 #[cfg(target_os = "macos")]
                 let input_pending = self.input_at.is_some();
@@ -2556,7 +4687,11 @@ impl Host {
                     .display_link
                     .as_ref()
                     .filter(|_| {
-                        *INPUT_LATCH && grid.is_none() && self.link_paced && self.refresh_frame
+                        *INPUT_LATCH
+                            && grid.is_none()
+                            && !presents_itself
+                            && self.link_paced
+                            && self.refresh_frame
                     })
                     .filter(|_| {
                         self.resized_at
@@ -2579,12 +4714,38 @@ impl Host {
                 // Checked above; `self` is borrowed in between, so no `if let`.
                 #[allow(clippy::unnecessary_unwrap)]
                 let renderer = self.renderer.as_mut().expect("checked above");
+                // Windows: a frame of the app's own timing ready near the
+                // compositor's latch waits until just past it, as macOS's
+                // steady frames keep to the refresh grid (input shows at
+                // once; `zgx inspect switch refresh_grid off`: never waits).
+                #[cfg(windows)]
+                let hold = (!std::mem::take(&mut self.input_draw)
+                    && zgx::switches::REFRESH_GRID.on())
+                .then(crate::frame_source::refresh_phase)
+                .flatten()
+                .and_then(|(phase, period)| {
+                    crate::frame_source::latch_wait(phase, period, self.latch_holding)
+                });
+                #[cfg(windows)]
+                {
+                    self.latch_holding = hold.is_some();
+                }
+                // When the frame was ready to hand over, before any wait for
+                // the grid's point (`LateSample::handed_over`).
+                #[cfg(target_os = "macos")]
+                let ready_at = std::cell::Cell::new(None);
                 let status = renderer.present_with_notify(|| {
                     window.pre_present_notify();
+                    #[cfg(windows)]
+                    if let Some(wait) = hold {
+                        let _wait = zgx::profile::span(zgx::profile::Phase::Wait);
+                        crate::frame_source::sleep_precisely(wait);
+                    }
                     #[cfg(target_os = "macos")]
                     if let Some((origin, period)) = grid {
+                        ready_at.set(Some(std::time::Instant::now()));
                         let now = std::time::Instant::now();
-                        let at = latch.decide(now, origin, period);
+                        let at = latch.decide_for(now, origin, period, pace);
                         let send = latch.send_from(at);
                         if input_pending && send > now {
                             zgx_gpu::present_log::log(|| {
@@ -2622,8 +4783,27 @@ impl Host {
                 })?;
                 #[cfg(target_os = "macos")]
                 self.native.present_overlay()?;
+                // In the frame's transaction: the editor's caret and Core
+                // Animation's never show together, nor neither.
+                #[cfg(target_os = "macos")]
+                sync_caret(
+                    &self.context.ui,
+                    renderer,
+                    &mut self.caret_applied,
+                    self.scale_factor,
+                );
                 self.native.apply();
-                first_mark(&FIRST_PRESENT, "first frame presented");
+                let from_raster = self.from_raster;
+                note_first_present(|| {
+                    let info = renderer.adapter_info();
+                    format!(
+                        "the GPU on {} ({:?}, {:?}){}",
+                        info.name,
+                        info.device_type,
+                        info.backend,
+                        if from_raster { ", from the raster" } else { "" }
+                    )
+                });
                 // Commits the transaction (macOS; elsewhere there is none).
                 #[allow(dropping_copy_types)]
                 drop(transaction);
@@ -2657,6 +4837,11 @@ impl Host {
                     if grid.is_some() {
                         self.latch.sent(now);
                     }
+                    zgx_gpu::present_log::log(|| {
+                        format!("handed over live={}", pace == Pace::Live)
+                    });
+                    self.late_sample
+                        .handed_over(ready_at.get().unwrap_or_else(std::time::Instant::now));
                     // What it shows now, for `Ui::snapshot` (the last frame's
                     // surface is the renderer's to reuse again).
                     *self.shown.borrow_mut() = renderer.shown_frame().map(|frame| Shown {
@@ -2675,12 +4860,24 @@ impl Host {
                     self.present_ready = false;
                     let now = std::time::Instant::now();
                     self.context.presents.presented(now);
+                    self.drawn_at = Some(now);
+                    self.release_rows_at = Some(now + zgx::spare::KEPT_REST);
+                    if renderer.take_images_uploaded() {
+                        self.release_images_at = Some(now + TRIM_DELAY);
+                    }
                     // Don't let tiny caret-blink frames push back an already
                     // armed trim timer forever while a text field is focused.
                     if self.last_frame_heavy || self.trim_at.is_none() {
                         self.trim_at = Some(now + TRIM_DELAY);
+                        self.trim_stage = TrimStage::Trim;
+                        self.rest = Rest::none();
                     }
                     self.last_frame_heavy = false;
+                    // The wake's first frame: a lone wake if the queue had
+                    // rested long (the rest of the wake's frames keep it).
+                    if let Some(rested) = self.queue_rested.take() {
+                        self.lone_wake = lone_wake(Some(rested), now);
+                    }
                     // Startup's garbage (shader compilation, first layout)
                     // is freed once, even if the window never goes idle.
                     if self.startup_trim == StartupTrim::Pending {
@@ -2697,22 +4894,69 @@ impl Host {
                 }
             }
         }
+        // A caret moved or restarted with nothing to draw: alone.
+        #[cfg(target_os = "macos")]
+        if let Some(renderer) = &mut self.renderer {
+            sync_caret(
+                &self.context.ui,
+                renderer,
+                &mut self.caret_applied,
+                self.scale_factor,
+            );
+        }
         // Popups past the window: their own frames, in their own windows
         // (nothing at all while none shows).
         if let Some(renderer) = &self.renderer
             && (self.popups.showing() || !scene.popups().is_empty())
         {
-            let full = forced || report.damage.first() == full.first();
-            self.popups.update(
-                &window,
-                &scene,
-                &self.context.ui.semantics.borrow(),
-                &renderer.context(),
-                self.scale_factor as f32,
-                full,
-                self.context.ui.input.drag_state().as_ref(),
-                self.context.ui.input.take_drag_ended(),
-            )?;
+            let full = popups_forced || report.damage.first() == full.first();
+            // Each popup's frame is contained (`contain::run`); what else
+            // the host does (placing, materials) is contained as a whole.
+            self.frames_tried += 1;
+            let popups = &mut self.popups;
+            let updated = crate::contain::run(
+                &mut self.popups_fault,
+                self.frames_tried,
+                std::time::Instant::now(),
+                "the popups' update",
+                |message| faults.push(message.to_string()),
+                || {
+                    popups.update(
+                        &window,
+                        &scene,
+                        &self.context.ui.semantics.borrow(),
+                        &renderer.context(),
+                        self.scale_factor as f32,
+                        full,
+                        self.context.ui.input.drag_state().as_ref(),
+                        self.context.ui.input.take_drag_ended(),
+                        // Where a popup takes the pointer, as the window's hit
+                        // test has it (`popup_window::wayland::input_rect`).
+                        &|node| {
+                            let input = &self.context.ui.input;
+                            let options = input.options(node);
+                            if options.is_some_and(|options| options.pass_through) {
+                                Some(false)
+                            } else if input.has_listeners(node)
+                                || options.is_some_and(|options| options.disabled)
+                            {
+                                Some(true)
+                            } else {
+                                None
+                            }
+                        },
+                        #[cfg(any(windows, target_os = "linux"))]
+                        renderer,
+                        #[cfg(any(windows, target_os = "linux"))]
+                        &report.damage,
+                    )
+                },
+            );
+            if let Some(updated) = updated {
+                updated?;
+            }
+            crate::contain::report_issues(&self.context.ui.runtime);
+            faults.extend(crate::contain::take_reported());
             self.last_popups.clear();
             self.last_popups.extend(
                 scene
@@ -2725,6 +4969,11 @@ impl Host {
             self.last_popups.clear();
         }
         drop(scene);
+        // Banners for what was contained, now that nothing is borrowed.
+        for message in faults {
+            self.show_error(&message);
+        }
+        self.show_issues();
         // Native geometry that changed without zgx pixels to show with it.
         self.native.flush();
         // A native view's window hides a frame after the frame replacing it (Windows): one more frame.
@@ -2732,40 +4981,16 @@ impl Host {
             window.request_redraw();
         }
         self.sync_cursor(&window);
-        let ui = &self.context.ui;
-        let editor = crate::native_ime::editable_editor(ui, self.native_focused);
-        // The clause an input method converts, else the caret: where its
-        // candidates show, as under a native field's marked text.
-        let caret = editor.map(|editor| {
-            editor
-                .composition_area()
-                .unwrap_or_else(|| ui.scene.borrow().bounds(editor.caret))
-        });
-        if caret != self.ime_geometry {
-            if let Some(r) = caret {
-                // XIM takes a baseline spot and ignores the supplied rectangle
-                // height; Wayland/macOS consume the actual caret rectangle.
-                let y = if self.x11 { r.y + r.height } else { r.y };
-                zgx_gpu::present_log::log(|| format!("ime area {r:?}"));
-                window.set_ime_cursor_area(
-                    LogicalPosition::new(r.x as f64, y as f64)
-                        .to_physical::<f64>(self.scale_factor),
-                    LogicalSize::new(r.width.max(1.) as f64, r.height as f64)
-                        .to_physical::<f64>(self.scale_factor),
-                );
-                // winit's X11 sends the spot when it next handles an event.
-                #[cfg(target_os = "linux")]
-                if self.x11 {
-                    crate::x11_nudge::nudge(&window);
-                }
-            }
-            self.ime_geometry = caret;
-        }
+        self.sync_ime_area(&window);
         self.sync_accessibility();
-        Ok(())
+        // What its render returned, for `draw` to answer.
+        match failure {
+            Some(error) => Err(Box::new(error)),
+            None => Ok(()),
+        }
     }
-    /// Update the native window cursor from the hovered/captured node, reusing
-    /// `InputDispatcher`'s cached hit test for `(cursor, interaction_revision)`.
+    /// Set the window's cursor: the captured or hovered node's, a page's, or
+    /// none over a native view (which sets its own).
     fn sync_cursor(&mut self, window: &Window) {
         let ui = &self.context.ui;
         let scene = ui.scene.borrow();
@@ -2775,21 +5000,27 @@ impl Host {
             .filter(|id| ui.input.is_enabled(&scene, *id));
         let role = pointer.and_then(|id| ui.semantics.borrow().get(id).map(|node| node.role));
         let revision = scene.interaction_revision();
+        // Where the interface has the pointer: winit's point, or where a
+        // driver moved it into the interface alone (`zgx inspect`, an agent,
+        // a test), so the cursor is what hover is over, and asks from the
+        // walk that found it (`Scene::with_hits`) rather than walk again.
+        let at = ui.input.pointer().unwrap_or(self.cursor);
         if self.pointer_inside
             && self
                 .cursor_query
                 .as_ref()
-                .is_none_or(|(point, version, _)| *point != self.cursor || *version != revision)
+                .is_none_or(|(point, version, _)| *point != at || *version != revision)
         {
             self.cursor_query = Some((
-                self.cursor,
+                at,
                 revision,
-                ui.input
-                    .hover_cursor_at(&scene, self.cursor.0, self.cursor.1),
+                ui.input.hover_cursor_at(&scene, at.0, at.1),
             ));
         }
+        // A press keeps the cursor hovering its point showed, whichever node
+        // captures it.
         let explicit = if ui.input.captured().is_some_and(|id| scene.contains(id)) {
-            ui.input.cursor_at(&scene, self.cursor.0, self.cursor.1)
+            ui.input.cursor_at(&scene, at.0, at.1)
         } else {
             self.cursor_query.and_then(|(_, _, cursor)| cursor)
         };
@@ -2797,25 +5028,329 @@ impl Host {
         let cursor = explicit
             .map(native_cursor)
             .unwrap_or_else(|| cursor_for_role(role));
+        // Over a native view, the view sets the cursor.
         let over_native = self.native.pointer_over_native()
             || ui
                 .input
                 .hovered()
                 .is_some_and(|node| self.native.is_native(node));
+        // Over an undecorated window's resize band, the band sets it.
         #[cfg(target_os = "linux")]
         let over_native = over_native || self.resize_edge.is_some();
         #[cfg(target_os = "macos")]
         if !std::mem::replace(&mut self.cursor_rects_off, true) {
             crate::native_host::disable_cursor_rects(window);
         }
+        // A page's own image (`cursor: url(…)`), made for the window as the
+        // page set it (`sync_page_cursor`).
+        #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+        {
+            let page = (!over_native)
+                .then(|| crate::native_host::webkitgtk::hovered_cursor(ui))
+                .flatten();
+            if let Some(own) = page {
+                if self.page_cursor.as_ref() != Some(&own) {
+                    match &own {
+                        crate::native_host::webkitgtk::WindowCursor::Custom(custom) => {
+                            window.set_cursor(custom.clone())
+                        }
+                        crate::native_host::webkitgtk::WindowCursor::X11(cursor) => {
+                            crate::x11_nudge::define_cursor(window, *cursor)
+                        }
+                    }
+                    self.page_cursor = Some(own);
+                }
+                self.native_cursor = None;
+                return;
+            }
+            if let Some(own) = self.page_cursor.take() {
+                // winit set none of it: shown again, its own cursor is.
+                if matches!(own, crate::native_host::webkitgtk::WindowCursor::X11(_)) {
+                    window.set_cursor_visible(false);
+                    window.set_cursor_visible(true);
+                }
+                self.native_cursor = None;
+            }
+        }
         if over_native {
             self.native_cursor = None;
         } else if Some(cursor) != self.native_cursor {
+            // Only when zgx's own choice changes, so at a page's edge it never
+            // takes back a cursor the page has just set.
             #[cfg(target_os = "macos")]
             crate::native_host::set_cursor(window, cursor);
             #[cfg(not(target_os = "macos"))]
             window.set_cursor(cursor);
+            // (And over its popups, which Windows asks apart.)
+            #[cfg(windows)]
+            self.popups.set_cursor(cursor);
             self.native_cursor = Some(cursor);
+        }
+    }
+    /// Hold the pointer for the node that locked it (`lock_pointer`), or
+    /// let it go: grabbed (locked in place where the platform can: macOS,
+    /// Windows, Wayland; kept in the window on X11, whose raw motion still
+    /// comes at its edges) and hidden, its moves no longer the content's
+    /// while its motion comes as `PointerMotion`; shown again where it
+    /// locked as it ends. After every input event and every turn of the
+    /// loop, so a lock a script ends from a timer, or a node gone, lets
+    /// it go.
+    #[inline]
+    fn sync_pointer_lock(&mut self) {
+        // No lock asked for or held, as nearly always: nothing to look at
+        // (inlined where every event calls it).
+        if self.pointer_lock.is_some() || self.context.ui.input.pointer_locked() {
+            self.sync_held_pointer_lock();
+        }
+    }
+    #[inline(never)]
+    fn sync_held_pointer_lock(&mut self) {
+        let ui = &self.context.ui;
+        let mut want = ui.input.pointer_lock(&ui.scene.borrow());
+        // A window without the keyboard doesn't take the pointer (a lock
+        // asked for as its focus went, or a seat with no keyboard); one
+        // losing it lets go (`Focused`).
+        if want.is_some() && !self.native_focused {
+            ui.input.refuse_pointer_lock(&ui.scene);
+            want = None;
+        }
+        if want.is_none() {
+            // Its node left or was disabled: the lock ends, heard if it can be.
+            ui.input.unlock_pointer(&ui.scene);
+        }
+        if want == self.pointer_lock.map(|held| held.node) {
+            return;
+        }
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        use winit::window::CursorGrabMode;
+        match (want, self.pointer_lock) {
+            (Some(node), Some(held)) => self.pointer_lock = Some(LockedPointer { node, ..held }),
+            (Some(node), None) => {
+                if window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
+                    let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+                }
+                show_pointer(&window, false);
+                self.pending_motion = (0., 0.);
+                self.pointer_lock = Some(LockedPointer {
+                    node,
+                    at: self.cursor,
+                });
+            }
+            (None, Some(held)) => {
+                // Put back before it's let go: Wayland moves a pointer only
+                // while it's locked (a hint to the compositor).
+                let (x, y) = held.at;
+                let _ =
+                    window.set_cursor_position(LogicalPosition::new(f64::from(x), f64::from(y)));
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                show_pointer(&window, true);
+                self.pending_motion = (0., 0.);
+                // Shown again, it takes zgx's cursor afresh.
+                self.native_cursor = None;
+                self.pointer_lock = None;
+            }
+            (None, None) => {}
+        }
+    }
+    /// The mouse's motion heard while the pointer is locked, as one
+    /// `PointerMotion` (a turn of the loop can bring dozens).
+    fn flush_motion(&mut self) -> Result<(), zgx::widgets::LayoutFeedbackError> {
+        let (dx, dy) = std::mem::take(&mut self.pending_motion);
+        if self.pointer_lock.is_none() || (dx == 0. && dy == 0.) {
+            return Ok(());
+        }
+        self.dispatch(InputEvent::PointerMotion {
+            dx: dx as f32,
+            dy: dy as f32,
+        })
+    }
+    /// A page's cursor changed, maybe with no frame to come (WebKit sets it
+    /// after its web process placed the pointer): its image, if it is one,
+    /// made a cursor of the window's, and the window's cursor set now.
+    #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+    fn sync_page_cursor(&mut self, event_loop: &ActiveEventLoop) {
+        if !crate::native_host::webkitgtk::cursor_changed(&self.context.ui) {
+            return;
+        }
+        crate::native_host::webkitgtk::make_cursors(&self.context.ui, |source| {
+            event_loop.create_custom_cursor(source)
+        });
+        if let Some(window) = self.window.clone() {
+            self.sync_cursor(&window);
+        }
+    }
+    /// Tell the input method where the focused editor or page edits.
+    fn sync_ime_area(&mut self, window: &Window) {
+        // The view's logical points per point, for where an input method's
+        // composition is asked (`services::marked_text_area`).
+        #[cfg(all(target_os = "macos", zgx_winit_patched))]
+        {
+            let factor = window.scale_factor();
+            crate::services::set_scale(
+                window.id(),
+                (self.pointer_scale.0 / factor, self.pointer_scale.1 / factor),
+            );
+        }
+        let ui = &self.context.ui;
+        // Windows' system caret at any focused editor's caret, read-only
+        // and password fields too, as a Win32 edit has it.
+        #[cfg(windows)]
+        {
+            let caret = self
+                .native_focused
+                .then(|| ui.focused_editor())
+                .flatten()
+                .map(|editor| editor.input_method_area())
+                .filter(|r| r.height > 0.)
+                .map(|r| {
+                    let at = self.logical_to_pointer(r.x, r.y);
+                    let height = f64::from(r.height) * self.pointer_scale.1;
+                    (
+                        at.x.round() as i32,
+                        at.y.round() as i32,
+                        height.round() as i32,
+                    )
+                });
+            if let Some(hwnd) = crate::system_caret::hwnd_of(window) {
+                self.system_caret.place(hwnd, caret);
+            }
+        }
+        let editor = crate::native_ime::editable_editor(ui, self.native_focused);
+        #[cfg(target_os = "macos")]
+        self.tell_characters_moved(window, editor.as_ref());
+        // The clause an input method converts, else the caret, where they
+        // show (zoomed too): where its candidates go, as under a native
+        // field's marked text.
+        #[cfg(not(windows))]
+        let caret = editor.as_ref().map(|editor| editor.input_method_area());
+        // IMM32's at the composition's start while it is typed (TSF asks
+        // for itself, `GetTextExt`).
+        #[cfg(windows)]
+        let caret = editor.as_ref().map(crate::native_ime::candidate_area);
+        #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+        let caret = caret.or_else(|| crate::native_host::webkitgtk::ime_area(ui));
+        // Wayland's text input: a new area committed while an input method's
+        // updates are in flight moves the state serial on, so the compositor
+        // takes those updates as stale and drops them (a burst of typing
+        // stopped at its first preedit). While a composition shows, the area
+        // stays where it began, the caret then, as candidates stay under a
+        // native field's marked text; the composition ending moves it again.
+        #[cfg(target_os = "linux")]
+        let caret = if !self.x11
+            && self.ime_geometry.is_some()
+            && editor
+                .as_ref()
+                .is_some_and(|editor| editor.editor.borrow().preedit().is_some())
+        {
+            self.ime_geometry
+        } else {
+            caret
+        };
+        if caret != self.ime_geometry {
+            // The Text Services Framework asks where (`GetTextExt`) when told.
+            #[cfg(windows)]
+            if let Some(tsf) = &self.tsf {
+                tsf.layout_changed();
+                tsf.after_dispatch();
+            }
+            if let Some(r) = caret {
+                // XIM takes a baseline spot and ignores the supplied rectangle
+                // height; Wayland/macOS consume the actual caret rectangle.
+                let y = if self.x11 { r.y + r.height } else { r.y };
+                zgx_gpu::present_log::log(|| format!("ime area {r:?}"));
+                // A caret none wide, as GTK tells Wayland's text input (its
+                // GtkEntry and GtkTextView, `scripts/linux_ime_survey.py`).
+                #[cfg(target_os = "linux")]
+                let width = if r.width <= 1. { 0. } else { r.width };
+                #[cfg(not(target_os = "linux"))]
+                let width = r.width.max(1.);
+                window.set_ime_cursor_area(
+                    self.logical_to_pointer(r.x, y),
+                    PhysicalSize::new(
+                        f64::from(width) * self.pointer_scale.0,
+                        f64::from(r.height) * self.pointer_scale.1,
+                    ),
+                );
+                // winit's X11 sends the spot when it next handles an event.
+                #[cfg(target_os = "linux")]
+                if self.x11 {
+                    crate::x11_nudge::nudge(window);
+                }
+            }
+            self.ime_geometry = caret;
+        }
+        // IBus takes the caret in the root window's pixels, none wide:
+        // within a composition its caret, a converted clause's too, as
+        // GTK's IBus module tells it (its GtkEntry and GtkTextView,
+        // `scripts/linux_ime_survey.py`), the engine choosing where its
+        // candidates go by where it puts the caret; a page's editable its
+        // caret.
+        #[cfg(all(target_os = "linux", zgx_winit_patched))]
+        if self.ibus.is_some() {
+            let area = match &editor {
+                Some(editor) => {
+                    let scene = self.context.ui.scene.borrow();
+                    scene
+                        .contains(editor.caret)
+                        .then(|| scene.transformed_bounds(editor.caret))
+                }
+                None => self.ime_geometry,
+            };
+            let cursor = area
+                .filter(|r| r.height > 0.)
+                .zip(window.inner_position().ok())
+                .map(|(r, origin)| {
+                    let at = self.logical_to_pointer(r.x, r.y);
+                    [
+                        origin.x + at.x.round() as i32,
+                        origin.y + at.y.round() as i32,
+                        0,
+                        (f64::from(r.height) * self.pointer_scale.1).round() as i32,
+                    ]
+                });
+            if let Some(cursor) = cursor
+                && self.ibus_cursor != Some(cursor)
+                && let Some(ibus) = &self.ibus
+            {
+                ibus.cursor(cursor);
+                self.ibus_cursor = Some(cursor);
+            }
+        }
+    }
+    /// AppKit's text view tells its input context its characters moved
+    /// whenever its selection or marked text changes (NSTextView's
+    /// setSelectedRanges: sends invalidateCharacterCoordinates, inside
+    /// setMarkedText: too), and an input method asks again where they are
+    /// (`firstRectForCharacterRange:`): so does a field of zgx's, after each
+    /// composition change (`WindowEvent::Ime`, inside the input method's
+    /// call) and caret move (`sync_ime_area`). The IME area, whose changes
+    /// winit tells, stays at the clause while one is composed.
+    #[cfg(target_os = "macos")]
+    fn tell_characters_moved(
+        &mut self,
+        window: &Window,
+        editor: Option<&zgx::widgets::EditorHandle>,
+    ) {
+        let moved = match (editor, &self.ime_marked) {
+            (None, None) => false,
+            (Some(handle), Some((selection, marked))) => {
+                let editor = handle.editor.borrow();
+                let now = editor.selection();
+                (now.anchor, now.focus) != *selection || editor.preedit() != marked.as_ref()
+            }
+            _ => true,
+        };
+        if moved {
+            self.ime_marked = editor.map(|handle| {
+                let editor = handle.editor.borrow();
+                let now = editor.selection();
+                ((now.anchor, now.focus), editor.preedit().cloned())
+            });
+            if editor.is_some() {
+                crate::native_ime::invalidate_character_coordinates(window);
+            }
         }
     }
     /// X11's and Wayland's primary selection follows what is selected in
@@ -2853,7 +5388,7 @@ impl Host {
                 .ui
                 .input
                 .focus(&self.context.ui.scene, Some(node));
-            editor.paste(&text);
+            self.context.ui.paste_into(&editor, Some(&text));
         }
     }
     /// ⌃⌘D: the selection's definition over it (Look Up), as AppKit's
@@ -2869,10 +5404,50 @@ impl Host {
         let platform = zgx::platform::PlatformService(Rc::new(crate::platform::Desktop {
             clipboard: self.context.windows.clipboard.clone(),
             dialogs: self.context.dialogs.clone(),
+            windows: None,
         }));
         match self.context.ui.focused_editor() {
             Some(editor) => editor.look_up(&platform),
             None => self.context.ui.look_up_selection(&platform),
+        }
+    }
+    /// What a standard edit item does, as its shortcut does it: the
+    /// clipboard's commands as `clipboard_command`, Select All as
+    /// `Ui::select_all`, Undo and Redo as their keys to it; full screen
+    /// toggles the window. Whether anything took it.
+    fn standard_edit(&mut self, item: crate::app_menu::StandardItem) -> bool {
+        use crate::app_menu::StandardItem;
+        let undo = |shift| InputEvent::KeyDown {
+            key: Key::Character("z".into()),
+            modifiers: zgx::input::Modifiers {
+                shift,
+                control: !cfg!(target_os = "macos"),
+                meta: cfg!(target_os = "macos"),
+                alt: false,
+            },
+            repeat: false,
+        };
+        match item {
+            StandardItem::Copy => self.clipboard_command("c"),
+            StandardItem::Cut => self.clipboard_command("x"),
+            StandardItem::Paste => self.clipboard_command("v"),
+            // The focused editor's text, else a selectable region's, as ⌘A.
+            StandardItem::SelectAll => self.context.ui.select_all(),
+            StandardItem::Undo | StandardItem::Redo => {
+                self.context.ui.focused_editor().is_some()
+                    && self
+                        .dispatch_prevented(undo(item == StandardItem::Redo))
+                        .unwrap_or(false)
+            }
+            StandardItem::ToggleFullScreen => {
+                let Some(window) = &self.window else {
+                    return false;
+                };
+                self.context
+                    .window
+                    .set_fullscreen(window.fullscreen().is_none());
+                true
+            }
         }
     }
     fn clipboard_key(&mut self, key: &Key) -> bool {
@@ -2895,37 +5470,75 @@ impl Host {
         {
             return false;
         }
-        let Some(editor) = self.context.ui.focused_editor() else {
+        let k = k.to_owned();
+        self.clipboard_command(&k)
+    }
+    /// Copy (`c`), cut (`x`) or paste (`v`) in the focused editor, or copy
+    /// the selected display text; whether anything took it.
+    fn clipboard_command(&mut self, k: &str) -> bool {
+        let editor = self.context.ui.focused_editor();
+        self.clipboard_command_in(k, editor)
+    }
+    /// `clipboard_command` in `editor`: the focused one, or the one a
+    /// screen reader asked (AT-SPI's `EditableText`).
+    fn clipboard_command_in(
+        &mut self,
+        k: &str,
+        editor: Option<zgx::widgets::EditorHandle>,
+    ) -> bool {
+        let Some(editor) = editor else {
             // Selected display text (`View::selectable`) copies.
             if !k.eq_ignore_ascii_case("c") || !self.context.ui.has_text_selection() {
                 return false;
             }
-            let (text, html) = (
-                self.context.ui.selected_text(),
-                self.context.ui.selected_html(),
-            );
-            if let Some(clipboard) = self.clipboard.borrow_mut().as_mut() {
-                let _ = clipboard.set_rich_text(text, html);
-            }
+            // Through the region's `View::on_selection_copy`, the clipboard
+            // taken only to write.
+            let clipboard = self.clipboard.clone();
+            self.context.ui.copy_selection_from(|content| {
+                (clipboard.borrow_mut().as_mut()).is_some_and(|clipboard| clipboard.write(content))
+            });
             return true;
         };
         if !["c", "x", "v"].iter().any(|v| k.eq_ignore_ascii_case(v)) {
             return false;
         }
-        let mut clipboard = self.clipboard.borrow_mut();
-        let Some(clipboard) = clipboard.as_mut() else {
-            return true;
-        };
         if k.eq_ignore_ascii_case("v") {
-            if let Ok(t) = clipboard.get_text() {
-                editor.paste(&t);
-            }
-        } else {
-            let text = editor.copy();
-            if !text.is_empty() && clipboard.set_text(text).is_ok() && k.eq_ignore_ascii_case("x") {
-                editor.cut();
-            }
+            let (text, atoms) = match self.clipboard.borrow_mut().as_mut() {
+                Some(clipboard) => {
+                    // A copy's atoms, read only for a text area that takes them.
+                    let atoms = editor
+                        .takes_atoms()
+                        .then(|| clipboard.get_types().ok())
+                        .flatten()
+                        .and_then(|types| {
+                            types.into_iter().find_map(|(kind, value)| {
+                                (kind == zgx::widgets::ATOMS_TYPE).then_some(value)
+                            })
+                        });
+                    (clipboard.get_text().ok(), atoms)
+                }
+                None => return true,
+            };
+            // With the clipboard let go: what hears the paste may read it.
+            self.context
+                .ui
+                .paste_into_with(&editor, text.as_deref(), atoms.as_deref());
+            return true;
         }
+        if self.clipboard.borrow().is_none() {
+            return true;
+        }
+        // The clipboard taken only to write: what the app's `View::on_copy`
+        // does first may read it.
+        let clipboard = self.clipboard.clone();
+        copy_or_cut_editor(
+            &self.context.ui,
+            &editor,
+            k.eq_ignore_ascii_case("x"),
+            |content| {
+                (clipboard.borrow_mut().as_mut()).is_some_and(|clipboard| clipboard.write(content))
+            },
+        );
         true
     }
     fn accessibility_action(&mut self, request: accesskit::ActionRequest) {
@@ -2940,17 +5553,44 @@ impl Host {
         }
         match request.action {
             accesskit::Action::Focus => {
+                let (input, scene) = (&self.context.ui.input, &self.context.ui.scene);
+                // An assistive technology moving focus into a single-line
+                // field selects its text where the platform's own fields do
+                // (AppKit's for VoiceOver, GTK's for Orca), as Tab does; not
+                // on Windows, where UI Automation's SetFocus on a Win32 or
+                // WPF edit leaves its caret.
+                if cfg!(target_os = "windows") {
+                    input.focus(scene, Some(node));
+                } else {
+                    input.navigate_focus(scene, Some(node));
+                }
+            }
+            accesskit::Action::ScrollIntoView => {
+                match request.data {
+                    // A range of its text (AppKit's settable
+                    // `AXVisibleCharacterRange`).
+                    Some(accesskit::ActionData::SetTextSelection(selection)) => {
+                        if let Some((owner, anchor, focus)) =
+                            self.tree.resolve_selection(&selection)
+                        {
+                            self.context
+                                .ui
+                                .scroll_text_into_view(owner, anchor.min(focus)..anchor.max(focus));
+                        }
+                    }
+                    _ => self.context.ui.scroll_into_view(node),
+                }
+                self.accessibility_revealed = true;
+            }
+            accesskit::Action::Click => {
+                let event = crate::accessibility::click_event(&self.context.ui, node);
                 self.context
                     .ui
                     .input
-                    .focus(&self.context.ui.scene, Some(node));
+                    .dispatch_to(&self.context.ui.scene, node, event);
             }
-            accesskit::Action::Click => {
-                self.context.ui.input.dispatch_to(
-                    &self.context.ui.scene,
-                    node,
-                    InputEvent::Activate,
-                );
+            accesskit::Action::ShowContextMenu => {
+                crate::accessibility::show_context_menu(&self.context.ui, node);
             }
             accesskit::Action::SetValue => match request.data {
                 Some(accesskit::ActionData::Value(value)) => {
@@ -2980,6 +5620,32 @@ impl Host {
                     }
                 }
             }
+            // AT-SPI's `EditableText`: an insertion or deletion, on the range
+            // the adapter selected first, as typed over it.
+            accesskit::Action::ReplaceSelectedText => {
+                if let Some(accesskit::ActionData::Value(text)) = request.data {
+                    self.context.ui.input.dispatch_to(
+                        &self.context.ui.scene,
+                        node,
+                        InputEvent::Text(text.into()),
+                    );
+                }
+            }
+            accesskit::Action::CustomAction => {
+                if let Some(accesskit::ActionData::CustomAction(action)) = request.data
+                    && let Some(k) = crate::accessibility::clipboard_action(action)
+                    && let Some(editor) = self.context.ui.editor(node)
+                {
+                    self.clipboard_command_in(k, Some(editor));
+                }
+            }
+            accesskit::Action::Expand | accesskit::Action::Collapse => {
+                crate::accessibility::expand_action(
+                    &self.context.ui,
+                    node,
+                    request.action == accesskit::Action::Expand,
+                );
+            }
             accesskit::Action::Increment => {
                 self.context.ui.input.dispatch_to(
                     &self.context.ui.scene,
@@ -3003,6 +5669,43 @@ impl Host {
     /// A renderer for `window`: on a context another window made, when its
     /// adapter suits the window, else on one of its own, which the app's
     /// fonts are installed in and other windows may share.
+    /// A GPU view's plane frame owed, drawn now its drawable has come
+    /// (`GpuRenderer::planes_room`), with nothing else of the window's.
+    #[cfg(target_os = "macos")]
+    fn draw_owed_planes(&mut self) {
+        if self.plane_retry.is_none() {
+            return;
+        }
+        let scene = self.context.ui.scene.clone();
+        let Some(renderer) = self
+            .renderer
+            .as_mut()
+            .filter(|renderer| renderer.planes_room())
+        else {
+            return;
+        };
+        if renderer.render_planes(&scene.borrow()).is_err() {
+            return;
+        }
+        self.plane_retry = renderer
+            .planes_owed()
+            .then(|| std::time::Instant::now() + PLANE_RETRY);
+        if self.plane_retry.is_none() {
+            self.planes_drawn_at = Some(std::time::Instant::now());
+        }
+    }
+    /// Wakes this window's loop from another thread, when a GPU view's plane
+    /// has room for a frame it owes (`GpuRenderer::set_plane_waker`).
+    #[cfg(target_os = "macos")]
+    fn plane_waker(&self) -> zgx_gpu::PlaneWaker {
+        let proxy = std::sync::Mutex::new(self.proxy.clone());
+        let token = self.context.window.token;
+        Arc::new(move || {
+            if let Ok(proxy) = proxy.lock() {
+                let _ = proxy.send_event(Event::Wake(token));
+            }
+        })
+    }
     fn make_renderer(&mut self, window: &Arc<Window>) -> Result<GpuRenderer, Box<dyn Error>> {
         // The context made while the window was (`Application::run`): the
         // first shared one. Failing, a context is made for the window as
@@ -3011,8 +5714,11 @@ impl Host {
         let early = self.context.windows.early_gpu.borrow_mut().take();
         #[cfg(any(target_os = "macos", windows))]
         if let Some(Ok(context)) = early.map(zgx_gpu::PendingGpuContext::join) {
-            for font in self.context.windows.fonts.iter() {
+            for font in self.context.windows.fonts.borrow().iter() {
                 font.install(&mut context.text_system().borrow_mut());
+            }
+            if let Some(language) = &*self.context.windows.text_language.borrow() {
+                context.set_text_language(Some(language));
             }
             self.context.windows.gpu_contexts.borrow_mut().push(context);
         }
@@ -3038,8 +5744,11 @@ impl Host {
             }
             renderer => renderer?,
         };
-        for font in self.context.windows.fonts.iter() {
+        for font in self.context.windows.fonts.borrow().iter() {
             font.install(&mut renderer.text_system().borrow_mut());
+        }
+        if let Some(language) = &*self.context.windows.text_language.borrow() {
+            renderer.context().set_text_language(Some(language));
         }
         self.context
             .windows
@@ -3047,6 +5756,69 @@ impl Host {
             .borrow_mut()
             .push(renderer.context());
         Ok(renderer)
+    }
+    /// The GPU renderer the window draws with, or none when it draws on the
+    /// software raster (`raster_window`), as asked (`WindowOptions::renderer`,
+    /// `ZGX_RENDERER`): always, or (`Auto`) where the only adapter is a
+    /// software one. Opaque 1x windows only.
+    fn make_window_renderer(
+        &mut self,
+        window: &Arc<Window>,
+    ) -> Result<Option<GpuRenderer>, Box<dyn Error>> {
+        use crate::raster_window::{
+            RasterWindow, RendererChoice, can_draw, raster_shows, software_adapter,
+        };
+        let choice = self
+            .options
+            .renderer
+            .unwrap_or_else(RendererChoice::from_env);
+        // Where the raster's frames would show nothing (a window made for
+        // DirectComposition alone, its adapter found software only after),
+        // the GPU, WARP or not.
+        let drawable =
+            can_draw(self.options.is_transparent(), window.scale_factor()) && raster_shows(window);
+        // Software alone, known without a device (`zgx_gpu::software_only`):
+        // none made. Otherwise a renderer, let go below if its adapter is
+        // software after all (a driver that falls back to llvmpipe): its
+        // driver keeps some memory, but each frame costs a fraction.
+        let renderer = match (choice, drawable) {
+            (RendererChoice::Raster, true) => None,
+            (RendererChoice::Auto, true) if zgx_gpu::software_only() => None,
+            _ => Some(self.make_renderer(window)?),
+        };
+        let renderer = match renderer {
+            Some(renderer)
+                if choice == RendererChoice::Auto && drawable && {
+                    let info = renderer.adapter_info();
+                    software_adapter(&info.name, info.device_type)
+                } =>
+            {
+                let context = renderer.context();
+                drop(renderer);
+                self.context
+                    .windows
+                    .gpu_contexts
+                    .borrow_mut()
+                    .retain(|kept| !kept.same_as(&context));
+                None
+            }
+            renderer => renderer,
+        };
+        if renderer.is_none() {
+            let fonts = self.context.windows.fonts.borrow().clone();
+            let language = self.context.windows.text_language.borrow().clone();
+            self.raster = Some(RasterWindow::new(window, &fonts, language.as_deref())?);
+            zgx::profile::mark("raster window made");
+        }
+        Ok(renderer)
+    }
+    /// This window's issues since the last call: errors in its banner, and
+    /// what the renderer went on without (`IssueKind::Degraded`) there in
+    /// debug builds alone; release builds have logged them, once.
+    fn show_issues(&mut self) {
+        for message in crate::contain::banner(&self.issues, cfg!(debug_assertions)) {
+            self.show_error(&message);
+        }
     }
     /// Say in the window that something failed (a contained panic): a
     /// banner over its content, read out by assistive technology, which a
@@ -3107,10 +5879,17 @@ impl Host {
         /// A GPU that is listed and still doesn't open (too old for Direct3D
         /// 12) isn't tried for good: each try makes the renderer again.
         const TRIES: u32 = 6;
-        let Some(context) = self.renderer.as_ref().map(GpuRenderer::context) else {
+        let context = self.renderer.as_ref().map(GpuRenderer::context);
+        // A window opened while only a software adapter was listed is on the
+        // raster (`make_window_renderer`), with no renderer to ask.
+        let raster = context.is_none() && self.raster.is_some();
+        if context.is_none() && !raster {
             return;
-        };
-        if !context.is_software() {
+        }
+        if context
+            .as_ref()
+            .is_some_and(|context| !context.is_software())
+        {
             self.gpu_return = None;
             return;
         }
@@ -3119,18 +5898,75 @@ impl Host {
         if now < at || tries >= TRIES {
             return;
         }
-        if !context.could_use_gpu() {
+        let usable = match &context {
+            Some(context) => context.could_use_gpu(),
+            None => raster_could_use_gpu(self.options.renderer),
+        };
+        if !usable {
             self.gpu_return = Some((now + LOOK, tries));
             return;
         }
         self.gpu_return = Some((now + LOOK * 2u32.pow(tries), tries + 1));
         eprintln!("zgx: drawing on the processor though there is a GPU; trying it");
+        if raster {
+            // Opened first, so one that is software after all (a GPU too old
+            // for Direct3D 12) leaves the window on the raster, which draws
+            // for less than WARP does.
+            if let Ok(context) = zgx_gpu::GpuContext::new()
+                && !context.is_software()
+            {
+                for font in self.context.windows.fonts.borrow().iter() {
+                    font.install(&mut context.text_system().borrow_mut());
+                }
+                if let Some(language) = &*self.context.windows.text_language.borrow() {
+                    context.set_text_language(Some(language));
+                }
+                self.context.windows.gpu_contexts.borrow_mut().push(context);
+                self.gpu_refused = false;
+                self.raster_to_gpu();
+            }
+            return;
+        }
         self.context
             .windows
             .gpu_contexts
             .borrow_mut()
             .retain(|context| !context.is_software());
         self.recover_renderer();
+    }
+    /// The screens its popups show on in windows of their own
+    /// (`popup_window::popup_screens`), none while it draws on the raster:
+    /// popup windows are drawn by GPU renderers, so its popups draw in it.
+    fn popup_screens(&self, window: &Window) -> Vec<zgx::scene::Rect> {
+        match self.raster {
+            Some(_) => Vec::new(),
+            None => crate::popup_window::popup_screens(window),
+        }
+    }
+    /// A raster window (`raster_window`) moves to the GPU: a renderer made
+    /// as after a lost device (`recover_renderer`), its text and background
+    /// set up and the window drawn whole on it. None made, the raster draws
+    /// on.
+    fn raster_to_gpu(&mut self) {
+        let raster = self.raster.take();
+        self.recover_renderer();
+        if self.renderer.is_some() {
+            self.from_raster = true;
+            zgx_gpu::present_log::log(|| "raster to gpu".into());
+            // Its popups in windows of their own again, where the platform
+            // shows them so.
+            if let Some(window) = self.window.clone() {
+                self.context
+                    .ui
+                    .set_popup_screens(self.popup_screens(&window));
+            }
+            return;
+        }
+        eprintln!("zgx: no GPU renderer for what only it draws; the raster draws on without it");
+        self.renderer_retry = None;
+        self.gpu_refused = true;
+        self.raster = raster;
+        self.force = true;
     }
     /// The GPU device was lost (a driver reset, a GPU removed): a renderer
     /// on a new context, its text and background set up again, and the
@@ -3142,6 +5978,10 @@ impl Host {
             return;
         };
         self.renderer = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.caret_applied = None;
+        }
         self.context
             .windows
             .gpu_contexts
@@ -3155,7 +5995,31 @@ impl Host {
                 .unwrap_or_else(|_| Err("making it panicked".into()));
         match made {
             Ok(mut renderer) => {
+                let size = window.inner_size();
+                let plan = plan_window_target(
+                    size,
+                    self.scale_factor,
+                    Some(renderer.max_texture_dimension()),
+                    renderer.stretches_swapchain(),
+                );
+                self.pointer_scale = plan.pointer_scale;
                 renderer.set_scale_factor(self.scale_factor as f32);
+                self.context
+                    .ui
+                    .scene
+                    .borrow_mut()
+                    .set_pixel_scale(plan.gpu_scale as f32);
+                if apply_viewport(
+                    &mut self.options,
+                    &self.context.ui,
+                    &self.context.viewport,
+                    plan.viewport_size,
+                    plan.viewport_scale,
+                ) {
+                    renderer.resize(size.width, size.height);
+                }
+                #[cfg(target_os = "macos")]
+                renderer.set_zoom(self.context.ui.zoom());
                 if self.options.is_transparent() {
                     renderer.set_background(zgx::scene::Color(0, 0, 0, 0));
                 } else if let Some(background) = self.applied_background {
@@ -3163,6 +6027,10 @@ impl Host {
                 }
                 renderer.install_text(&mut self.context.ui.scene.borrow_mut());
                 self.context.ui.refresh_text_geometry();
+                #[cfg(target_os = "macos")]
+                renderer.set_display_key(&self.display_key);
+                #[cfg(target_os = "macos")]
+                renderer.set_plane_waker(self.plane_waker());
                 self.renderer = Some(renderer);
                 self.force = true;
                 eprintln!("zgx: drawing again on a new GPU renderer");
@@ -3219,6 +6087,14 @@ impl Host {
             None => attributes,
         };
         let window = Arc::new(event_loop.create_window(attributes)?);
+        // On macOS, attach AccessKit's subclassing adapter right after creating
+        // the hidden window, before chrome/toolbar/placement calls touch AppKit.
+        #[cfg(target_os = "macos")]
+        let adapter = make_accessibility_adapter(event_loop, &window, self.proxy.clone());
+        // Made again, it keeps the light or dark it was asked for.
+        if let Some(theme) = self.state.theme {
+            window.set_theme(Some(native_theme(theme)));
+        }
         #[cfg(target_os = "macos")]
         {
             content_never_moves_window();
@@ -3233,8 +6109,26 @@ impl Host {
         );
         // Left maximized, it opens so (`frame_autosave`).
         self.state.maximized |= placed.maximized;
-        let radius =
-            crate::window_chrome::apply(&window, self.options.titlebar, self.options.glass);
+        if *crate::window_chrome::OFFSCREEN {
+            crate::window_chrome::send_offscreen(&window);
+        }
+        let radius = crate::window_chrome::apply(
+            &window,
+            self.options.titlebar,
+            self.options.glass,
+            self.options.caption_height,
+        );
+        // Opened zoomed or with its buttons placed: where its title bar has them.
+        let zoom = self.context.ui.zoom();
+        let traffic_lights = self.options.traffic_lights;
+        if zoom != 1. || traffic_lights.is_some() {
+            crate::window_chrome::place_buttons(
+                &window,
+                self.options.titlebar,
+                zoom,
+                traffic_lights,
+            );
+        }
         if self.options.background_blur > 0 {
             crate::window_chrome::set_background_blur(&window, self.options.background_blur);
         }
@@ -3291,6 +6185,9 @@ impl Host {
                 crate::window_chrome::CaptionHost::new(&window, &self.context.ui, move || {
                     let _ = proxy.send_event(Event::Wake(token));
                 });
+            if let Some(caption) = &self.caption {
+                caption.set_fixed_size(fixed_size(&self.options));
+            }
             let proxy = self.proxy.clone();
             self.touchpad = crate::touchpad::Touchpad::new(&window, move || {
                 let _ = proxy.send_event(Event::Wake(token));
@@ -3326,24 +6223,15 @@ impl Host {
         self.context
             .ui
             .set_popup_previews(self.x11 && crate::popup_window::enabled());
-        // ZGX_ACCESSIBILITY=0: no provider at all, to size what assistive
-        // clients cost (a measurement's diagnostic: users get one).
-        let adapter = zgx::env::var_os("ZGX_ACCESSIBILITY")
-            .is_none_or(|value| value != "0")
-            .then(|| {
-                accesskit_winit::Adapter::with_event_loop_proxy(
-                    event_loop,
-                    &window,
-                    self.proxy.clone(),
-                )
-            });
+        #[cfg(not(target_os = "macos"))]
+        let adapter = make_accessibility_adapter(event_loop, &window, self.proxy.clone());
         zgx::profile::mark("window created");
         // A process that never draws (`set_draw_disabled`: Ask's split engine) makes no renderer: compiling its
         // shaders and uploading its images held about 30 MB for nothing.
         let mut renderer = if !self.draws() {
             None
         } else {
-            Some(self.make_renderer(&window)?)
+            self.make_window_renderer(&window)?
         };
         zgx::profile::mark("renderer made");
         self.display_scale = window.scale_factor();
@@ -3356,31 +6244,57 @@ impl Host {
             .and_then(crate::zoom_store::load)
         {
             self.context.ui.set_zoom(zoom);
-            crate::popup_window::set_zoom(window.id(), self.context.ui.zoom());
         }
+        // Its zoom, for its popups' windows: restored, or set by the app
+        // before its window was made (which `apply_zoom` then finds already
+        // applied, and returns before telling them).
+        crate::popup_window::set_zoom(window.id(), self.context.ui.zoom());
         self.scale_factor = self.content_scale();
-        if let Some(renderer) = renderer.as_mut() {
-            renderer.set_scale_factor(self.scale_factor as f32);
-        }
-        self.context
-            .ui
-            .scene
-            .borrow_mut()
-            .set_pixel_scale(self.scale_factor as f32);
         // Its first frame lays out at the size it opened at (a display it
         // covers, bounds, a saved frame, the platform's choice), not at the
         // size asked for and again as `Resized` reports it: one layout, and
         // the app never sees a size the window never had.
         let size = window.inner_size();
+        if size.width > 0 && size.height > 0 {
+            self.native_size = Some(size);
+        }
+        let plan = plan_window_target(
+            size,
+            self.scale_factor,
+            renderer.as_ref().map(GpuRenderer::max_texture_dimension),
+            renderer
+                .as_ref()
+                .is_some_and(GpuRenderer::stretches_swapchain),
+        );
+        self.pointer_scale = plan.pointer_scale;
+        if let Some(renderer) = &mut renderer {
+            renderer.set_scale_factor(self.scale_factor as f32);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(renderer) = &mut renderer {
+            renderer.set_zoom(self.context.ui.zoom());
+        }
+        self.context
+            .ui
+            .scene
+            .borrow_mut()
+            .set_pixel_scale(plan.gpu_scale as f32);
         if apply_viewport(
             &mut self.options,
             &self.context.ui,
             &self.context.viewport,
-            size,
-            self.scale_factor,
-        ) && let Some(renderer) = renderer.as_mut()
-        {
-            renderer.resize(size.width, size.height);
+            plan.viewport_size,
+            plan.viewport_scale,
+        ) {
+            match (&mut renderer, &mut self.raster) {
+                (Some(renderer), _) => {
+                    renderer.resize(size.width, size.height);
+                }
+                (None, Some(raster)) => {
+                    raster.resize(plan.viewport_size.width, plan.viewport_size.height);
+                }
+                (None, None) => {}
+            }
         }
         let themes = self.context.ui.theme().clone();
         // Glass windows are transparent too (`WindowOptions::is_transparent`).
@@ -3393,26 +6307,50 @@ impl Host {
             if let Some(renderer) = renderer.as_mut() {
                 renderer.set_background(background);
             }
+            if let Some(raster) = &mut self.raster {
+                raster.set_background(background);
+            }
             crate::window_chrome::set_opaque(&window, Some(background));
+            self.hidden_background(&window, background);
         }
         if let Some(appearance) = window.theme() {
             themes.set_system_appearance(appearance_of(appearance));
         }
         crate::system_colors::sync(&self.context.ui);
         crate::scrollers::sync(&self.context.ui);
+        crate::keyboard_access::sync(&self.context.ui);
         // A trackpad pushed past an edge stretches it, as AppKit's views do
         // (and, on Windows, Edge's pages under a touchpad).
         self.context
             .ui
             .set_elastic_scrolling(cfg!(any(target_os = "macos", windows)));
-        if let Some(renderer) = renderer.as_mut() {
-            renderer.install_text(&mut self.context.ui.scene.borrow_mut());
+        let installed = match (&renderer, &self.raster) {
+            (Some(renderer), _) => {
+                renderer.install_text(&mut self.context.ui.scene.borrow_mut());
+                true
+            }
+            (None, Some(raster)) => {
+                raster.install_text(&mut self.context.ui.scene.borrow_mut());
+                true
+            }
+            // It never draws (`set_draw_disabled`).
+            (None, None) => false,
+        };
+        if installed {
             self.context.ui.refresh_text_geometry();
         }
         zgx::profile::mark("text installed");
+        #[cfg(target_os = "macos")]
+        if let Some(renderer) = &mut renderer {
+            renderer.set_display_key(&self.display_key);
+            renderer.set_plane_waker(self.plane_waker());
+        }
         self.renderer = renderer;
         self.adapter = adapter;
-        window.set_maximized(self.state.maximized);
+        // Off-screen (`ZGX_OFFSCREEN`), not zoomed either: it is never shown.
+        if crate::window_chrome::may_show() {
+            window.set_maximized(self.state.maximized);
+        }
         // Not shown yet, an X11 window's state is its own to set.
         #[cfg(target_os = "linux")]
         if self.state.maximized {
@@ -3431,7 +6369,8 @@ impl Host {
                 self.options.bounds = Some(crate::WindowBounds::read(&window));
             }
         }
-        if self.options.fullscreen {
+        let may_show = crate::window_chrome::may_show();
+        if self.options.fullscreen && may_show {
             let display = self
                 .options
                 .display
@@ -3439,12 +6378,15 @@ impl Host {
                 .and_then(|selector| crate::window_info::select_monitor(event_loop, selector));
             window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(display)));
         }
-        window.set_visible(self.state.visible);
-        if self.state.minimized {
+        // Off-screen (`ZGX_OFFSCREEN`), made hidden, it stays so.
+        window.set_visible(self.state.visible && may_show);
+        if self.state.minimized && may_show {
             window.set_minimized(true);
         }
         if self.state.focus_requested {
-            window.focus_window();
+            if may_show {
+                window.focus_window();
+            }
             self.state.focus_requested = false;
         }
         window.request_redraw();
@@ -3458,7 +6400,7 @@ impl Host {
             .refresh(&window, self.options.titlebar);
         self.context
             .ui
-            .set_popup_screens(crate::popup_window::popup_screens(&window));
+            .set_popup_screens(self.popup_screens(&window));
         self.content_origin = crate::popup_window::content_origin(&window);
         self.window_number = crate::popup_window::window_number(&window);
         self.frame_paced = matches!(
@@ -3494,6 +6436,13 @@ impl Host {
         }
         #[cfg(all(target_os = "macos", zgx_winit_patched))]
         crate::services::add(window.id(), &self.context.ui);
+        #[cfg(all(target_os = "macos", zgx_winit_patched))]
+        {
+            let (proxy, token) = (self.proxy.clone(), self.context.window.token);
+            crate::swipes::add(&window, &self.context.ui, move || {
+                let _ = proxy.send_event(Event::Wake(token));
+            });
+        }
         #[cfg(all(
             any(target_os = "macos", windows, target_os = "linux"),
             zgx_winit_patched
@@ -3510,6 +6459,7 @@ impl Host {
                 let _ = proxy.send_event(Event::Zoom(token));
             });
         }
+        self.context.ui.set_window_active(window.has_focus());
         self.window = Some(window);
         #[cfg(target_os = "macos")]
         {
@@ -3521,6 +6471,11 @@ impl Host {
 
         self.tree.reset();
         self.last_accessibility = None;
+        // Made hidden: its first frame drawn now, so it shows whole.
+        if !self.state.visible {
+            self.unmapped = self.frame_paced;
+            self.draw_hidden_frame()?;
+        }
         Ok(())
     }
     /// The theme's background, as an opaque window is cleared to (and its
@@ -3555,12 +6510,60 @@ impl Host {
         };
         let background =
             (!self.options.is_transparent()).then(|| self.follow_theme_background(&window));
+        // The raster only draws opaque windows (`raster_window::can_draw`).
+        if background.is_none() && self.raster.is_some() {
+            self.raster_to_gpu();
+        }
         if let Some(renderer) = &mut self.renderer {
             renderer.set_background(background.unwrap_or(zgx::scene::Color(0, 0, 0, 0)));
+        }
+        if let (Some(raster), Some(background)) = (&mut self.raster, background) {
+            raster.set_background(background);
+        }
+        if let Some(background) = background {
+            self.hidden_background(&window, background);
         }
         crate::window_chrome::set_opaque(&window, background);
         self.force = true;
         window.request_redraw();
+    }
+    /// Draw a frame while the window is hidden (`WindowOptions::visible`):
+    /// as it is made, so that it shows whole, and just before it shows, with
+    /// what changed while it was hidden. Not on Wayland, where a window shows
+    /// as it first draws: there it draws nothing until shown (`unmapped`).
+    /// A hidden X11 window shows `color` from its mapping until its first
+    /// frame after (`window_place::set_background`); shown windows, and
+    /// other platforms, have nothing to do.
+    fn hidden_background(&self, window: &Window, color: zgx::scene::Color) {
+        #[cfg(target_os = "linux")]
+        if !self.state.visible && !self.frame_paced {
+            crate::window_place::set_background(window, color);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (window, color);
+    }
+    fn draw_hidden_frame(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.frame_paced {
+            return Ok(());
+        }
+        self.draw_hidden = true;
+        let drawn = self.draw();
+        self.draw_hidden = false;
+        drawn
+    }
+    /// Whether the size limits now make the window one of fixed size: its
+    /// caption shows no Maximize and answers no resize bands.
+    #[cfg(windows)]
+    fn size_limits_changed(&mut self) {
+        if let Some(caption) = &self.caption {
+            caption.set_fixed_size(fixed_size(&self.options));
+        }
+        if let Some(window) = &self.window {
+            self.context
+                .window_info
+                .refresh(window, self.options.titlebar);
+            window.request_redraw();
+        }
     }
     fn command(&mut self, command: WindowCommand) {
         self.state.apply(&mut self.options, &command);
@@ -3597,11 +6600,22 @@ impl Host {
                 let _ = window.request_inner_size(size);
             }
             WindowCommand::Fullscreen(value) => {
-                window.set_fullscreen(value.then_some(winit::window::Fullscreen::Borderless(None)))
+                if crate::window_chrome::may_show() {
+                    window.set_fullscreen(
+                        value.then_some(winit::window::Fullscreen::Borderless(None)),
+                    )
+                }
             }
             WindowCommand::ContextMenu { entries, x, y } => {
                 #[cfg(target_os = "macos")]
-                {
+                if !crate::window_chrome::may_show() {
+                    // Off-screen: no native menu, which would show on a screen.
+                    let _ = (entries, x, y);
+                    self.context
+                        .window_info
+                        .last_request_error
+                        .set(Some("off-screen: no native menu shows".into()));
+                } else {
                     let shown = crate::app_menu::show_context_menu(window, &entries, x, y);
                     self.context
                         .window_info
@@ -3617,6 +6631,18 @@ impl Host {
                 #[cfg(not(target_os = "macos"))]
                 let _ = (entries, x, y);
             }
+            WindowCommand::Glass(glass) => {
+                crate::window_chrome::set_glass(window, glass);
+                window.request_redraw();
+            }
+            WindowCommand::Theme(theme) => {
+                window.set_theme(theme.map(native_theme));
+                if let Some(appearance) = theme.or_else(|| window.theme().map(appearance_of)) {
+                    self.context.ui.theme().set_system_appearance(appearance);
+                }
+                // What is drawn for the window's own (Windows' caption buttons).
+                window.request_redraw();
+            }
             WindowCommand::Decorations(value) => window.set_decorations(value),
             WindowCommand::PointerPassthrough(value) => {
                 let _ = window.set_cursor_hittest(!value);
@@ -3630,8 +6656,15 @@ impl Host {
             WindowCommand::WindowButtons { visible, dx, dy } => {
                 crate::window_chrome::set_window_buttons(window, visible, dx, dy)
             }
+            WindowCommand::MaxSize(value) => {
+                window.set_max_inner_size(value.map(|(w, h)| LogicalSize::new(w, h)));
+                #[cfg(windows)]
+                self.size_limits_changed();
+            }
             WindowCommand::MinSize(value) => {
-                window.set_min_inner_size(value.map(|(w, h)| LogicalSize::new(w, h)))
+                window.set_min_inner_size(value.map(|(w, h)| LogicalSize::new(w, h)));
+                #[cfg(windows)]
+                self.size_limits_changed();
             }
             WindowCommand::Drag => {
                 #[cfg(target_os = "macos")]
@@ -3653,6 +6686,9 @@ impl Host {
                 .context
                 .window_info
                 .refresh(window, self.options.titlebar),
+            WindowCommand::Composition(reply) => {
+                let _ = reply.send(crate::composition::read(window, self.renderer.as_ref()));
+            }
             WindowCommand::LoseGpu => {
                 if let Some(renderer) = &self.renderer {
                     renderer.context().debug_lose_device();
@@ -3667,20 +6703,49 @@ impl Host {
                     .map_or((width, height), |(min_w, min_h)| {
                         (width.max(min_w), height.max(min_h))
                     });
+                let (width, height) = self
+                    .options
+                    .max_size
+                    .map_or((width, height), |(max_w, max_h)| {
+                        (width.min(max_w), height.min(max_h))
+                    });
                 if let Some(size) = window.request_inner_size(
                     LogicalSize::new(width, height).to_physical::<u32>(self.display_scale),
-                ) && apply_viewport(
-                    &mut self.options,
-                    &self.context.ui,
-                    &self.context.viewport,
-                    size,
-                    self.scale_factor,
                 ) {
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.resize(size.width, size.height);
+                    let plan = plan_window_target(
+                        size,
+                        self.scale_factor,
+                        self.renderer
+                            .as_ref()
+                            .map(GpuRenderer::max_texture_dimension),
+                        self.renderer
+                            .as_ref()
+                            .is_some_and(GpuRenderer::stretches_swapchain),
+                    );
+                    if apply_viewport(
+                        &mut self.options,
+                        &self.context.ui,
+                        &self.context.viewport,
+                        plan.viewport_size,
+                        plan.viewport_scale,
+                    ) {
+                        self.native_size = Some(size);
+                        self.pointer_scale = plan.pointer_scale;
+                        self.context
+                            .ui
+                            .scene
+                            .borrow_mut()
+                            .set_pixel_scale(plan.gpu_scale as f32);
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.set_scale_factor(self.scale_factor as f32);
+                            renderer.resize(size.width, size.height);
+                        }
+                        if let Some(raster) = &mut self.raster {
+                            raster.resize(plan.viewport_size.width, plan.viewport_size.height);
+                        }
+                        self.force = true;
+                        self.presentation.expose();
                     }
-                    self.force = true;
-                    self.presentation.expose();
                 }
             }
             WindowCommand::Minimized(value) => {
@@ -3693,7 +6758,9 @@ impl Host {
                         self.shown_check = None;
                     }
                 }
-                window.set_minimized(value);
+                if crate::window_chrome::may_show() {
+                    window.set_minimized(value);
+                }
                 self.context
                     .ui
                     .set_presented(self.state.visible && !value && !self.native_occluded);
@@ -3703,7 +6770,11 @@ impl Host {
                     self.maybe_arm_shown_check();
                 }
             }
-            WindowCommand::Maximized(value) => window.set_maximized(value),
+            WindowCommand::Maximized(value) => {
+                if crate::window_chrome::may_show() {
+                    window.set_maximized(value)
+                }
+            }
             WindowCommand::Visible(value) => {
                 if !value {
                     self.context.ui.cancel_interactions();
@@ -3714,25 +6785,41 @@ impl Host {
                         self.shown_check = None;
                     }
                 }
-                window.set_visible(value);
+                let window = window.clone();
+                let showing = value && window.is_visible() == Some(false);
                 if value {
-                    window.request_redraw();
+                    self.unmapped = false;
                 }
                 self.context
                     .ui
                     .set_presented(value && !self.state.minimized && !self.native_occluded);
+                if value && self.frames_presented() {
+                    self.hidden_trim_at = None;
+                    #[cfg(windows)]
+                    self.maybe_arm_shown_check();
+                }
+                // Shown from hidden: what changed while it was hidden is
+                // drawn first, so it appears whole (`WindowOptions::visible`).
+                if showing && let Err(error) = self.draw_hidden_frame() {
+                    eprintln!("zgx: {error}");
+                }
+                window.set_visible(value && crate::window_chrome::may_show());
                 if value {
-                    if self.frames_presented() {
-                        self.hidden_trim_at = None;
-                        #[cfg(windows)]
-                        self.maybe_arm_shown_check();
-                    }
+                    window.request_redraw();
+                }
+                if showing {
+                    zgx_gpu::present_log::log(|| "window shown".into());
+                    zgx::profile::mark("window shown");
+                    self.presentation.expose();
+                } else if value {
                     self.presentation.expose();
                     self.force = true;
                 }
             }
             WindowCommand::Focus => {
-                window.focus_window();
+                if crate::window_chrome::may_show() {
+                    window.focus_window();
+                }
                 self.state.focus_requested = false;
             }
             // Applies without a native window too: the clock outlives it.
@@ -3818,19 +6905,16 @@ impl Host {
                 match TitlebarAction::current() {
                     TitlebarAction::ToggleMaximize => crate::window_chrome::double_click(&window),
                     TitlebarAction::Minimize => window.set_minimized(true),
-                    TitlebarAction::Menu => window.show_window_menu(
-                        LogicalPosition::new(f64::from(self.cursor.0), f64::from(self.cursor.1))
-                            .to_physical::<f64>(self.scale_factor),
-                    ),
+                    TitlebarAction::Menu => window
+                        .show_window_menu(self.logical_to_pointer(self.cursor.0, self.cursor.1)),
                     TitlebarAction::Nothing => {}
                 }
             }
             #[cfg(not(target_os = "linux"))]
             WindowGesture::DoubleClick => crate::window_chrome::double_click(&window),
-            WindowGesture::Menu => window.show_window_menu(
-                LogicalPosition::new(f64::from(self.cursor.0), f64::from(self.cursor.1))
-                    .to_physical::<f64>(self.scale_factor),
-            ),
+            WindowGesture::Menu => {
+                window.show_window_menu(self.logical_to_pointer(self.cursor.0, self.cursor.1))
+            }
         }
         Ok(())
     }
@@ -3863,7 +6947,7 @@ impl Host {
             return;
         };
         let (dx, dy) = (self.cursor.0 - x, self.cursor.1 - y);
-        if dx.hypot(dy) <= self.context.ui.input.drag_threshold() {
+        if !zgx::input::past_drag_threshold(dx, dy, self.context.ui.input.drag_threshold()) {
             return;
         }
         self.title_press = None;
@@ -3900,6 +6984,10 @@ impl Host {
         self.ime_active = false;
         self.ime_restart = Default::default();
         self.ime_cancellation = Default::default();
+        #[cfg(all(target_os = "linux", zgx_winit_patched))]
+        if self.ime_target.is_some() {
+            self.ibus_target(true, false, None);
+        }
         if self.ime_target.take().is_some()
             && let Some(window) = &self.window
         {
@@ -3907,7 +6995,9 @@ impl Host {
             crate::native_ime::discard_native_composition(window);
         }
         self.ime_geometry = None;
+        // Released elsewhere (Command-Tab away): none held here.
         self.modifiers = Modifiers::default();
+        zgx::input::set_held_modifiers(&self.context.ui.runtime, self.modifiers);
         if cancel_pointer {
             self.focus_memory.deactivate(&self.context.ui);
         } else {
@@ -3926,8 +7016,8 @@ impl Host {
         self.context.window_info.ready.set(false);
         self.context.dialogs.attach(None);
         if let Some(window) = &self.window {
-            window.set_visible(false);
             self.popups.hide_all(window);
+            window.set_visible(false);
         }
         self.deactivate();
         self.native_cursor = None;
@@ -3935,6 +7025,7 @@ impl Host {
         self.ime_target = None;
         self.adapter = None;
         self.renderer = None;
+        self.raster = None;
         self.presentation = Presentation::default();
         self.native_occluded = false;
         self.present_ready = false;
@@ -3966,7 +7057,69 @@ impl Host {
         self.window = None;
         self.force = true;
     }
+    /// Hover through where the pointer passed in a turn whose moves folded
+    /// into its last (`WindowManager::held_move_now`): each place moves
+    /// hover, telling what it enters and leaves, and nothing else of a move
+    /// happens there (its listeners, a drag: the last move's). Not while
+    /// the pointer is locked, a title bar is held, or native views share
+    /// the window (they keep pointer state of their own).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn pointer_passed(&mut self, passed: &[WindowEvent]) -> Result<(), Box<dyn Error>> {
+        if self.pointer_lock.is_some() || self.native.active() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if self.title_press.is_some() {
+            return Ok(());
+        }
+        for event in passed {
+            if let WindowEvent::CursorMoved { position, .. } = event {
+                let (x, y) = self.pointer_to_logical(*position);
+                self.context.ui.try_pointer_passed(x, y)?;
+            }
+        }
+        Ok(())
+    }
+    /// A window event winit reported, as `window_event` has it, though a
+    /// button or wheel heard after a popup moved the cursor is where winit
+    /// last put the pointer, the popup's point restored after. Winit's events
+    /// are the window's surface's: a release ending a press there (its grab)
+    /// is the window's though the pointer then went into a popup. On Wayland
+    /// a popup's pointer is heard on zgx's own queue, which can be dispatched
+    /// before winit's when a read between them took both (a GPU present
+    /// waiting on its queue): the popup's enter heard first, the release that
+    /// came before it was a drag to there, and a menu opened by its press
+    /// closed.
+    fn own_event(&mut self, event: WindowEvent) -> Result<(), Box<dyn Error>> {
+        let Some(own) = self.window_cursor.heard(&event) else {
+            return self.window_event(event);
+        };
+        let popup = std::mem::replace(&mut self.cursor, own);
+        // (`wayland_popups_smoke.py` counts these: the order that closed a
+        // menu opened by its press, now heard where it was.)
+        zgx_gpu::present_log::log(|| format!("window button at {own:?}, a popup's at {popup:?}"));
+        self.window_event(event)?;
+        let position = self.logical_to_pointer(popup.0, popup.1);
+        self.window_event(WindowEvent::CursorMoved {
+            device_id: winit::event::DeviceId::dummy(),
+            position,
+        })?;
+        self.window_cursor.popup_moved(own);
+        Ok(())
+    }
     fn window_event(&mut self, event: WindowEvent) -> Result<(), Box<dyn Error>> {
+        // A Wayland scroll's own time, while it is handled.
+        #[cfg(all(target_os = "linux", zgx_winit_patched))]
+        if matches!(event, WindowEvent::MouseWheel { .. }) {
+            self.context.ui.set_scroll_time(wayland_scroll_time());
+            let handled = self.window_event_untimed(event);
+            self.context.ui.set_scroll_time(None);
+            return handled;
+        }
+        self.window_event_untimed(event)
+    }
+
+    fn window_event_untimed(&mut self, event: WindowEvent) -> Result<(), Box<dyn Error>> {
         // Windows never reports `Occluded`: a minimized window is resized to
         // nothing (and back to its size as it is restored), which stands in
         // for it, so a minimized window presents and animates nothing (its
@@ -3983,6 +7136,19 @@ impl Host {
                 self.window_event(WindowEvent::Occluded(minimized))?;
             }
         }
+        // On Wayland the compositor holds the pointer while it has the drag,
+        // and gives it back at the drop, before the drop's target finishes
+        // with it: a press then is a new gesture, which that drag's end must
+        // not end (`native_drag_event`). Elsewhere no press comes meanwhile.
+        #[cfg(target_os = "linux")]
+        if self.frame_paced
+            && let WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } = event
+        {
+            self.native_drag.pressed();
+        }
         // The GPU wakes while the frame the input makes is built, or while a
         // scroll waits for the refresh it starts on.
         if acts(&event)
@@ -3997,12 +7163,13 @@ impl Host {
                 | WindowEvent::ScaleFactorChanged { .. }
         ) && let Some(window) = &self.window
         {
+            let held = self.chrome_held();
             self.context
                 .window_info
-                .refresh(window, self.options.titlebar);
+                .refresh_holding(window, self.options.titlebar, held);
             self.context
                 .ui
-                .set_popup_screens(crate::popup_window::popup_screens(window));
+                .set_popup_screens(self.popup_screens(window));
             self.content_origin = crate::popup_window::content_origin(window);
             let window = window.clone();
             self.refresh_frame_interval(&window);
@@ -4017,6 +7184,13 @@ impl Host {
                 self.state.maximized,
                 || window.is_maximized(),
             );
+            if self
+                .context
+                .maximized
+                .with_untracked(|was| *was != maximized)
+            {
+                self.context.maximized.set(maximized);
+            }
             // Into or out of fullscreen: its popups close, as AppKit's do.
             let fullscreen = window.fullscreen().is_some();
             if std::mem::replace(&mut self.popups_fullscreen, fullscreen) != fullscreen {
@@ -4044,24 +7218,20 @@ impl Host {
         }
         match event {
             WindowEvent::CloseRequested => {}
-            WindowEvent::Occluded(true) => {
-                // Minimized, or on a Space no longer shown: its menus and
-                // popovers close, as AppKit's do (they would show again
-                // with it, still open).
-                self.context.ui.dismiss_popups();
-                self.context.ui.cancel_interactions();
-                self.native_occluded = true;
-                self.context.ui.set_presented(false);
-                self.presentation.occlude();
-                self.hidden_trim_at
-                    .get_or_insert_with(|| std::time::Instant::now() + HIDDEN_TRIM_DELAY);
-                #[cfg(windows)]
-                {
-                    self.shown_check = None;
-                }
-            }
+            WindowEvent::Occluded(_) if *RENDER_WHEN_COVERED => {}
+            // Going into or out of full screen, AppKit counts the window
+            // covered while it animates: it goes on drawing (its content
+            // resizes through the transition, and shows current as it ends),
+            // and is counted covered only if it still is once the transition
+            // is over (`full_screen`).
+            WindowEvent::Occluded(true) if self.in_full_screen_transition() => {}
+            WindowEvent::Occluded(true) => self.occlude(),
             WindowEvent::Occluded(false) => {
                 self.native_occluded = false;
+                // Shown again: what its swap chain kept is not trusted.
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.forget_presented();
+                }
                 if self.frames_presented() {
                     self.hidden_trim_at = None;
                     #[cfg(windows)]
@@ -4085,8 +7255,12 @@ impl Host {
                 self.present_ready = true;
                 self.presentation.expose();
                 // Other platforms may have lost the window's contents; on
-                // macOS and Windows with a retained DXGI flip swap chain that
-                // has already presented, a redraw repaints only what changed.
+                // macOS a redraw AppKit asks for (as the window first shows)
+                // repaints only what changed, and on Windows so does one whose
+                // DXGI flip swap chain is retained and has already presented.
+                // So does a frame Wayland's compositor grants: each present
+                // copies the whole retained target, which holds every frame
+                // drawn (what waited for this one is `held_damage`).
                 #[cfg(windows)]
                 let retained = self
                     .renderer
@@ -4094,54 +7268,109 @@ impl Host {
                     .is_some_and(|renderer| renderer.has_retained_swap_chain());
                 #[cfg(not(windows))]
                 let retained = cfg!(target_os = "macos");
-                self.force |= !retained;
+                if !self.frame_paced {
+                    self.force |= !retained;
+                    // An expose (X11, Windows): the swap chain's images too,
+                    // unless it still holds them.
+                    if (!retained || cfg!(target_os = "macos"))
+                        && let Some(renderer) = &mut self.renderer
+                    {
+                        renderer.forget_presented();
+                    }
+                }
                 if std::mem::take(&mut self.frame_redraw_requested) {
-                    // Wayland: the compositor granted this frame. Let animations
-                    // step before painting it.
+                    // Wayland granted this frame. The upcoming update samples
+                    // the scroll and polls frame tasks before drawing it.
                     let now = std::time::Instant::now();
                     let mut frame = self.frame_timer.frame(now, self.frame_interval);
                     frame.time = now + self.frame_interval;
                     self.deliver_frame(frame);
-                    if self.tasks.has_ready() {
-                        self.tasks.tick();
-                    }
+                } else {
+                    self.draw()?;
                 }
-                self.draw()?;
             }
             WindowEvent::Resized(size) => {
                 #[cfg(target_os = "macos")]
                 {
                     self.reported_size = Some(size);
                 }
+                // AppKit lays the window's buttons out again: zoomed or placed,
+                // they go back where the title bar has them, now and once its
+                // layout for the new size is done.
+                let zoom = self.context.ui.zoom();
+                let traffic_lights = self.options.traffic_lights;
+                if (zoom != 1. || traffic_lights.is_some())
+                    && let Some(window) = &self.window
+                {
+                    let titlebar = self.options.titlebar;
+                    crate::window_chrome::place_buttons(window, titlebar, zoom, traffic_lights);
+                    self.context.window_info.refresh(window, titlebar);
+                    #[cfg(target_os = "macos")]
+                    {
+                        let window = window.clone();
+                        dispatch2::DispatchQueue::main().exec_async(move || {
+                            let zoom = crate::popup_window::zoom_of(window.id());
+                            crate::window_chrome::place_buttons(
+                                &window,
+                                titlebar,
+                                zoom,
+                                traffic_lights,
+                            );
+                        });
+                    }
+                }
                 if size.width > 0 && size.height > 0 {
                     self.presentation.expose();
                 }
+                let native_changed = native_size_changed(&mut self.native_size, size);
                 let scale = self.scale_factor;
+                let plan = plan_window_target(
+                    size,
+                    scale,
+                    self.renderer
+                        .as_ref()
+                        .map(GpuRenderer::max_texture_dimension),
+                    self.renderer
+                        .as_ref()
+                        .is_some_and(GpuRenderer::stretches_swapchain),
+                );
                 let viewport = self.context.viewport.with_untracked(|viewport| *viewport);
                 if apply_viewport(
                     &mut self.options,
                     &self.context.ui,
                     &self.context.viewport,
-                    size,
-                    scale,
-                ) && (self
-                    .renderer
-                    .as_mut()
-                    .is_some_and(|renderer| renderer.resize(size.width, size.height))
-                    || self.context.viewport.with_untracked(|v| *v != viewport))
-                {
-                    // AppKit reports the size again as a window shows and as
-                    // it reaches its display: the same size repaints nothing.
-                    #[cfg(target_os = "macos")]
+                    plan.viewport_size,
+                    plan.viewport_scale,
+                ) {
+                    self.pointer_scale = plan.pointer_scale;
+                    self.context
+                        .ui
+                        .scene
+                        .borrow_mut()
+                        .set_pixel_scale(plan.gpu_scale as f32);
+                    if self.renderer.as_mut().is_some_and(|renderer| {
+                        renderer.set_scale_factor(scale as f32);
+                        renderer.resize(size.width, size.height)
+                    }) || self.raster.as_mut().is_some_and(|raster| {
+                        raster.resize(plan.viewport_size.width, plan.viewport_size.height)
+                    }) || self.context.viewport.with_untracked(|v| *v != viewport)
+                        || native_changed
                     {
-                        self.resized_at = Some(std::time::Instant::now());
-                    }
-                    self.force = true;
-                    // AppKit delivers live resizes synchronously and commits the
-                    // new window frame when this callback returns. Paint now so
-                    // the matching frame joins that commit instead of trailing it.
-                    if cfg!(target_os = "macos") {
-                        self.draw()?;
+                        // AppKit reports the size again as a window shows and as
+                        // it reaches its display: the same size repaints nothing.
+                        #[cfg(target_os = "macos")]
+                        {
+                            self.resized_at = Some(std::time::Instant::now());
+                        }
+                        self.force = true;
+                        // AppKit delivers live resizes synchronously and commits the
+                        // new window frame when this callback returns. Paint now so
+                        // the matching frame joins that commit instead of trailing it.
+                        if cfg!(target_os = "macos") {
+                            self.draw()?;
+                        } else if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
                     }
                 }
             }
@@ -4159,14 +7388,45 @@ impl Host {
                     self.cursor.1 *= ratio;
                 }
                 self.scale_factor = scale_factor;
+                #[cfg(windows)]
+                if let Some(tsf) = &self.tsf {
+                    tsf.set_scale(scale_factor);
+                }
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_scale_factor(scale_factor as f32);
                 }
+                // The raster draws at 1x alone: at another scale, the GPU.
+                if self.raster.is_some()
+                    && !crate::raster_window::can_draw(self.options.is_transparent(), scale_factor)
+                {
+                    self.raster = None;
+                    self.recover_renderer();
+                    // Its popups in windows of their own again, where the
+                    // platform shows them so.
+                    if let Some(window) = self.window.clone() {
+                        self.context
+                            .ui
+                            .set_popup_screens(self.popup_screens(&window));
+                    }
+                }
+                let final_plan = plan_window_target(
+                    self.window
+                        .as_ref()
+                        .map_or(PhysicalSize::new(1, 1), |w| w.inner_size()),
+                    scale_factor,
+                    self.renderer
+                        .as_ref()
+                        .map(GpuRenderer::max_texture_dimension),
+                    self.renderer
+                        .as_ref()
+                        .is_some_and(GpuRenderer::stretches_swapchain),
+                );
+                self.pointer_scale = final_plan.pointer_scale;
                 self.context
                     .ui
                     .scene
                     .borrow_mut()
-                    .set_pixel_scale(scale_factor as f32);
+                    .set_pixel_scale(final_plan.gpu_scale as f32);
                 // The native resize follows this notification. Applying the
                 // new scale to the old physical size creates a false logical resize.
                 self.context.ui.refresh_text_geometry();
@@ -4181,9 +7441,24 @@ impl Host {
                     alt: s.alt_key(),
                     meta: s.super_key(),
                 };
+                // A modifier alone too: `Ui::modifiers` changes with it. On
+                // macOS with native views, their monitor writes it instead
+                // (`modifiers_watched`): this can be a key a page handed back.
+                #[cfg(target_os = "macos")]
+                let watched = crate::native_host::modifiers_watched();
+                #[cfg(not(target_os = "macos"))]
+                let watched = false;
+                if !watched {
+                    zgx::input::set_held_modifiers(&self.context.ui.runtime, self.modifiers);
+                }
             }
+            // Locked, the pointer stays where it was for the content: its
+            // motion comes raw (`flush_motion`), its moves go nowhere.
+            WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. }
+                if self.pointer_lock.is_some() => {}
             WindowEvent::CursorMoved { position, .. } => {
-                let p = position.to_logical::<f32>(self.scale_factor);
+                let (x, y) = self.pointer_to_logical(position);
+                let p = LogicalPosition::new(x, y);
                 self.cursor = (p.x, p.y);
                 // Behind another app's window it still hears the pointer
                 // pass: nothing there is hovered, or its tooltips (windows
@@ -4204,6 +7479,17 @@ impl Host {
                         });
                     }
                     return Ok(());
+                }
+                // Files dragged in hover where the drag now is: a target
+                // they move onto hears them, the one left behind its cancel.
+                if !self.hovered_files.is_empty() {
+                    for path in self.hovered_files.clone() {
+                        self.dispatch(InputEvent::FileHover {
+                            x: p.x,
+                            y: p.y,
+                            path,
+                        })?;
+                    }
                 }
 
                 self.pointer_inside = true;
@@ -4269,6 +7555,13 @@ impl Host {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                // Onto one of its popups (Wayland): its moves come from
+                // there, so the content keeps the pointer rather than
+                // hearing it leave after (or before) the popup's first move.
+                #[cfg(target_os = "linux")]
+                if crate::popup_window::pointer_over_popup() {
+                    return Ok(());
+                }
                 self.pointer_inside = false;
                 #[cfg(target_os = "linux")]
                 {
@@ -4287,12 +7580,16 @@ impl Host {
             | WindowEvent::DroppedFile(_)
             | WindowEvent::HoveredFileCancelled
                 if crate::native_drag::handed_off() => {}
-            WindowEvent::HoveredFile(path) => self.dispatch(InputEvent::FileHover {
-                x: self.cursor.0,
-                y: self.cursor.1,
-                path,
-            })?,
+            WindowEvent::HoveredFile(path) => {
+                self.hovered_files.push(path.clone());
+                self.dispatch(InputEvent::FileHover {
+                    x: self.cursor.0,
+                    y: self.cursor.1,
+                    path,
+                })?
+            }
             WindowEvent::DroppedFile(path) => {
+                self.hovered_files.clear();
                 self.pending_file_drops.push(path.clone());
                 self.dispatch(InputEvent::FileDrop {
                     x: self.cursor.0,
@@ -4300,7 +7597,10 @@ impl Host {
                     path,
                 })?;
             }
-            WindowEvent::HoveredFileCancelled => self.dispatch(InputEvent::FileHoverCancelled)?,
+            WindowEvent::HoveredFileCancelled => {
+                self.hovered_files.clear();
+                self.dispatch(InputEvent::FileHoverCancelled)?
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 #[cfg(windows)]
                 {
@@ -4369,7 +7669,8 @@ impl Host {
                 }
             }
             WindowEvent::Touch(touch) => {
-                let p = touch.location.to_logical::<f32>(self.scale_factor);
+                let (x, y) = self.pointer_to_logical(touch.location);
+                let p = LogicalPosition::new(x, y);
                 self.cursor = (p.x, p.y);
                 let pen = crate::touch::is_pen(touch.id);
                 #[cfg(windows)]
@@ -4414,7 +7715,7 @@ impl Host {
                     #[cfg(target_os = "macos")]
                     let momentum = if phase == winit::event::TouchPhase::Started
                         && matches!(self.trackpad, Trackpad::Lifted(_))
-                        && self.wheel_tape.borrow().happened.is_none()
+                        && self.replaying_tape.is_none()
                     {
                         momentum_start(self.window_number, delta, self.scale_factor)
                     } else {
@@ -4428,24 +7729,87 @@ impl Host {
                 } else {
                     None
                 };
+                // The system's momentum goes unused on macOS: the fingers'
+                // speed as they lifted made one already (`coast`), as an
+                // `NSScrollView` ignores the system's.
+                #[cfg(target_os = "macos")]
+                if matches!(delta, MouseScrollDelta::PixelDelta(_))
+                    && (self.trackpad == Trackpad::Momentum
+                        || gesture == Some(zgx::input::ScrollGesture::MomentumEnded))
+                {
+                    return Ok(());
+                }
+                #[cfg(target_os = "macos")]
+                if gesture == Some(zgx::input::ScrollGesture::Began) {
+                    self.stop_coast()?;
+                    self.coast.touched(std::time::Instant::now());
+                    crate::coast::fingers_down(true);
+                }
+                #[cfg(target_os = "macos")]
+                if gesture == Some(zgx::input::ScrollGesture::Ended) {
+                    crate::coast::fingers_down(false);
+                }
+                // A touchpad's scroll is a gesture to a paged view, not a wheel's
+                // notches (Wayland says when: libinput's axis stop). Paged views
+                // alone hear it: elsewhere it scrolls as ever.
+                #[cfg(target_os = "linux")]
+                if matches!(delta, MouseScrollDelta::PixelDelta(_))
+                    && phase == winit::event::TouchPhase::Started
+                {
+                    let ui = &self.context.ui;
+                    ui.paging_gesture(zgx::input::ScrollGesture::Began);
+                }
                 if let Some(
                     gesture @ (zgx::input::ScrollGesture::Began
                     | zgx::input::ScrollGesture::MomentumBegan),
                 ) = gesture
                 {
+                    #[cfg(all(target_os = "macos", zgx_winit_patched))]
+                    if gesture == zgx::input::ScrollGesture::Began {
+                        crate::swipes::gesture_began(&self.context.ui);
+                    }
                     self.dispatch(InputEvent::ScrollGesture(gesture))?;
                 }
-                let step = crate::scrollers::wheel_step(
-                    self.context.viewport.with_untracked(|viewport| *viewport),
+                let step = self.wheel_step_for(delta);
+                let (dx, dy) = shift_wheel(
+                    delta,
+                    wheel_delta(delta, self.scale_factor, step),
+                    self.modifiers.shift && !self.modifiers.control,
                 );
-                let (dx, dy) = wheel_delta(delta, self.scale_factor, step);
+                #[cfg(target_os = "macos")]
+                let event_at = self.replaying_tape.unwrap_or_else(crate::coast::event_time);
+                #[cfg(not(target_os = "macos"))]
+                let event_at = self.replaying_tape.unwrap_or_else(std::time::Instant::now);
+                #[cfg(target_os = "macos")]
+                if self.trackpad == Trackpad::Fingers {
+                    self.coast.scrolled((dx, dy), event_at);
+                }
+                // Receipt, application and presentation share the log's host
+                // clock. This is host receipt, not the native event timestamp.
+                zgx_gpu::present_log::log(|| {
+                    format!(
+                        "scroll-received window={:?} dx={dx:.3} dy={dy:.3} phase={phase:?}",
+                        self.window.as_ref().map(|window| window.id())
+                    )
+                });
                 // A touchpad's scroll coasts on after the fingers lift
                 // (Wayland says when: libinput's axis stop).
                 #[cfg(target_os = "linux")]
-                if matches!(delta, MouseScrollDelta::PixelDelta(_)) {
-                    self.touch
-                        .wheel(phase, self.cursor, (dx, dy), std::time::Instant::now());
-                }
+                let settle = if matches!(delta, MouseScrollDelta::PixelDelta(_)) {
+                    self.touch.wheel(
+                        phase,
+                        self.cursor,
+                        (dx, dy),
+                        std::time::Instant::now(),
+                        self.device_pixel(),
+                    )
+                } else {
+                    None
+                };
+                // Lifted without a fling: the scroll's last step rests its view
+                // on a whole device pixel, as the wheel's ease does.
+                #[cfg(target_os = "linux")]
+                let (dx, dy) = settle.map_or((dx, dy), |(x, y)| (dx + x, dy + y));
                 // Control with the wheel zooms the window, a level a notch, as
                 // browsers on Windows and Linux do, unless what is under the
                 // pointer takes it (scroll views leave it). On macOS neither
@@ -4462,8 +7826,37 @@ impl Host {
                         delta_x: dx,
                         delta_y: dy,
                     };
-                    if !zgx::zoom::wheel(|| self.dispatch_prevented(event))? {
+                    if !zgx::zoom::wheel_notched(step.1, || self.dispatch_prevented(event))? {
                         self.context.ui.zoom_wheel(-dy / step.1);
+                    }
+                } else if crate::scroll_resample::enabled()
+                    && matches!(delta, MouseScrollDelta::LineDelta(x, y) if !continuous_lines(x, y))
+                    && self.scroll.notches_whole()
+                {
+                    // A notch that moves whole goes in as it comes and draws at
+                    // once, as an `NSScrollView` takes it. The system hands a
+                    // wheel's notches over about once a refresh, near its
+                    // start: applied at the next refresh's tick instead, one
+                    // coming just after a tick waited a refresh, and that
+                    // refresh showed nothing new (notches at 144 Hz: 104-113
+                    // refreshes a second at 120 Hz showed a new frame, as they
+                    // come 118-120).
+                    self.scroll.position = self.cursor;
+                    self.scroll.notch_applied(std::time::Instant::now());
+                    zgx_gpu::present_log::log(|| {
+                        format!("scroll-applied source=notch dx={dx:.3} dy={dy:.3}")
+                    });
+                    let event = InputEvent::Scroll {
+                        x: self.cursor.0,
+                        y: self.cursor.1,
+                        delta_x: dx,
+                        delta_y: dy,
+                    };
+                    self.dispatch_wheel(event, true)?;
+                    self.after_scroll();
+                    #[cfg(any(target_os = "macos", windows))]
+                    {
+                        self.input_arrived = true;
                     }
                 } else if crate::scroll_resample::enabled() {
                     // Applied on display refreshes; see `update`.
@@ -4474,7 +7867,7 @@ impl Host {
                         None => now,
                     };
                     // A tape's event happened when the tape says.
-                    let now = self.wheel_tape.borrow().happened.unwrap_or(now);
+                    let now = self.replaying_tape.unwrap_or(now);
                     #[cfg(target_os = "macos")]
                     if continuing_touch {
                         if let Some((last, (delta_x, delta_y))) = self.scroll.drain_stalled_touch(now) {
@@ -4491,19 +7884,56 @@ impl Host {
                     }
                     self.scroll.position = self.cursor;
                     match delta {
-                        MouseScrollDelta::PixelDelta(_) => self.scroll.push_precise(now, (dx, dy)),
+                        MouseScrollDelta::PixelDelta(_) => {
+                            self.scroll.push_precise(event_at, (dx, dy))
+                        }
                         MouseScrollDelta::LineDelta(x, y) if continuous_lines(x, y) => {
-                            self.scroll.push_precise(now, (dx, dy))
+                            self.scroll.push_precise(event_at, (dx, dy))
                         }
                         MouseScrollDelta::LineDelta(..) => self.scroll.push_wheel(now, (dx, dy)),
                     }
                 } else {
-                    self.dispatch(InputEvent::Scroll {
+                    zgx_gpu::present_log::log(|| {
+                        format!("scroll-applied source=direct dx={dx:.3} dy={dy:.3}")
+                    });
+                    let event = InputEvent::Scroll {
                         x: self.cursor.0,
                         y: self.cursor.1,
                         delta_x: dx,
                         delta_y: dy,
-                    })?;
+                    };
+                    let wheel = matches!(delta, MouseScrollDelta::LineDelta(x, y) if !continuous_lines(x, y));
+                    self.dispatch_wheel(event, wheel)?;
+                    self.after_scroll();
+                }
+                #[cfg(target_os = "linux")]
+                if matches!(delta, MouseScrollDelta::PixelDelta(_))
+                    && matches!(
+                        phase,
+                        winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled
+                    )
+                {
+                    // The motion the refreshes have not applied yet, first:
+                    // an app busy drawing takes the fingers' last scrolls with
+                    // their lift, and a paged view measures the lift by them.
+                    let wheel = self.scroll.wheel_only();
+                    if let Some((delta_x, delta_y)) = self.scroll.flush() {
+                        zgx_gpu::present_log::log(|| {
+                            format!("scroll-applied source=lift dx={delta_x:.3} dy={delta_y:.3}")
+                        });
+                        let (x, y) = self.scroll.position;
+                        self.dispatch_wheel(
+                            InputEvent::Scroll {
+                                x,
+                                y,
+                                delta_x,
+                                delta_y,
+                            },
+                            wheel,
+                        )?;
+                    }
+                    let ui = &self.context.ui;
+                    ui.paging_gesture(zgx::input::ScrollGesture::Ended);
                 }
                 if let Some(
                     gesture @ (zgx::input::ScrollGesture::Ended
@@ -4511,21 +7941,45 @@ impl Host {
                 ) = gesture
                 {
                     // What the refreshes have not applied yet, first.
+                    let wheel = self.scroll.wheel_only();
                     if let Some((delta_x, delta_y)) = self.scroll.flush() {
+                        zgx_gpu::present_log::log(|| {
+                            format!("scroll-applied source=end dx={delta_x:.3} dy={delta_y:.3}")
+                        });
                         let (x, y) = self.scroll.position;
-                        self.dispatch(InputEvent::Scroll {
-                            x,
-                            y,
-                            delta_x,
-                            delta_y,
-                        })?;
+                        self.dispatch_wheel(
+                            InputEvent::Scroll {
+                                x,
+                                y,
+                                delta_x,
+                                delta_y,
+                            },
+                            wheel,
+                        )?;
                     }
                     self.dispatch(InputEvent::ScrollGesture(gesture))?;
+                    // Lifted: the coast starts from the fingers' speed.
+                    #[cfg(target_os = "macos")]
+                    if gesture == zgx::input::ScrollGesture::Ended
+                        && self.coast.lifted(std::time::Instant::now())
+                    {
+                        self.dispatch(InputEvent::ScrollGesture(
+                            zgx::input::ScrollGesture::MomentumBegan,
+                        ))?;
+                        self.sync_frames();
+                    }
                 }
             }
             WindowEvent::Focused(false) => {
                 crate::native_ime::trace(|| "host Focused(false)".into());
                 zgx_gpu::present_log::log(|| "window-focus false".into());
+                // The thread's one caret goes with focus, for the window
+                // taking it.
+                #[cfg(windows)]
+                self.system_caret.hide();
+                // The pointer is the system's again, the lock heard ending.
+                self.context.ui.input.unlock_pointer(&self.context.ui.scene);
+                self.sync_pointer_lock();
                 #[cfg(target_os = "linux")]
                 if let Some(caption) = &mut self.caption {
                     caption.sync(&mut self.context.ui);
@@ -4571,6 +8025,7 @@ impl Host {
                 // The user may have changed the accent while it was at the back.
                 crate::system_colors::sync(&self.context.ui);
                 crate::scrollers::sync(&self.context.ui);
+                crate::keyboard_access::sync(&self.context.ui);
                 zgx_gpu::present_log::log(|| "window-focus true".into());
                 // AppKit may have reset the cursor while another app had it.
                 self.native_cursor = None;
@@ -4581,6 +8036,36 @@ impl Host {
                 #[cfg(target_os = "linux")]
                 if let Some(caption) = &mut self.caption {
                     caption.sync(&mut self.context.ui);
+                }
+            }
+            // Composing into a page's editable: the page has it.
+            #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+            WindowEvent::Ime(event)
+                if crate::native_host::webkitgtk::page_ime(
+                    &self.context.ui,
+                    self.ime_target,
+                    &event,
+                ) =>
+            {
+                let began = !self.ime_active;
+                self.ime_active =
+                    matches!(&event, winit::event::Ime::Preedit(text, _) if !text.is_empty());
+                // IBus (over XIM) forgets the spot as a composition begins,
+                // and puts its candidates at the window's corner: a field of
+                // zgx's moves its area as its preedit shows, but the page's
+                // caret comes later, from WebKit's web process, maybe after
+                // the candidates showed. So the spot goes again now: a pixel
+                // below first, as winit sends only a spot that moved.
+                if began
+                    && self.ime_active
+                    && self.x11
+                    && let (Some(window), Some(r)) = (self.window.clone(), self.ime_geometry)
+                {
+                    let mut below = self.logical_to_pointer(r.x, r.y + r.height);
+                    below.y += 1.;
+                    window.set_ime_cursor_area(below, PhysicalSize::new(1., 1.));
+                    self.ime_geometry = None;
+                    self.sync_ime_area(&window);
                 }
             }
             WindowEvent::Ime(event) => {
@@ -4603,6 +8088,12 @@ impl Host {
                 } else {
                     crate::native_ime::trace(|| "host dropped it".into());
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(window) = self.window.clone() {
+                    let editor =
+                        crate::native_ime::editable_editor(&self.context.ui, self.native_focused);
+                    self.tell_characters_moved(&window, editor.as_ref());
+                }
             }
             // Winit synthesizes held-key presses/releases on X11 focus changes.
             // FocusMemory already cancels pressed controls; these are not user actions.
@@ -4622,6 +8113,9 @@ impl Host {
                     }
                 }
             }
+            // To IBus first, held for its answer (`ibus_signals`).
+            #[cfg(all(target_os = "linux", zgx_winit_patched))]
+            WindowEvent::KeyboardInput { event, .. } if self.ibus_holds(&event) => {}
             WindowEvent::KeyboardInput { event, .. } => {
                 crate::native_ime::trace(|| {
                     format!(
@@ -4629,73 +8123,132 @@ impl Host {
                         event.logical_key, event.state, self.ime_active
                     )
                 });
-                let key = map_key(&event.logical_key)
-                    .map(|key| shortcut_key(key, event.physical_key, self.modifiers));
-                let mut prevented = false;
-                if let Some(key) = key
-                    && !self.ime_active
+                // A key an input method let through while it composes
+                // commits the composition first (`Tsf::before_key`).
+                #[cfg(windows)]
+                if let Some(tsf) = &self.tsf
+                    && event.state == ElementState::Pressed
                 {
-                    // The physical key, as the DOM's `KeyboardEvent.code`.
-                    self.context
-                        .ui
-                        .input
-                        .set_key_code(match event.physical_key {
-                            PhysicalKey::Code(KeyCode::SuperLeft) => Some("MetaLeft".into()),
-                            PhysicalKey::Code(KeyCode::SuperRight) => Some("MetaRight".into()),
-                            PhysicalKey::Code(code) => Some(format!("{code:?}").into()),
-                            PhysicalKey::Unidentified(_) => None,
-                        });
-                    if event.state == ElementState::Pressed {
-                        // Windows' Shift+Delete cuts a selection, before the
-                        // editor would only delete it.
-                        #[cfg(windows)]
-                        let cut = windows_clipboard_alias(&key, self.modifiers) == Some("x")
-                            && self.clipboard_key(&key);
-                        #[cfg(not(windows))]
-                        let cut = false;
-                        self.key_held.set(event.repeat);
-                        let dispatched = if cut {
-                            Ok(true)
-                        } else {
-                            self.dispatch_prevented(InputEvent::KeyDown {
-                                key: key.clone(),
-                                modifiers: self.modifiers,
-                                repeat: event.repeat,
-                            })
-                        };
-                        self.key_held.set(false);
-                        prevented = dispatched?;
-                        if !prevented {
-                            prevented = self.clipboard_key(&key);
-                        }
-                        #[cfg(target_os = "macos")]
-                        if !prevented {
-                            prevented = self.look_up_key(&key);
-                        }
-                        #[cfg(target_os = "linux")]
-                        self.publish_editor_primary();
-                    } else {
-                        self.dispatch(InputEvent::KeyUp {
-                            key,
-                            modifiers: self.modifiers,
-                        })?;
-                    }
-                    self.context.ui.input.set_key_code(None);
+                    tsf.before_key(&event.logical_key);
                 }
-                if event.state == ElementState::Pressed
-                    && (!prevented || self.context.ui.input.has_pending_keys())
-                    && !self.modifiers.control
-                    && !self.modifiers.meta
-                    && !self.ime_active
-                    && let Some(text) = event.text
-                    && !text.chars().any(char::is_control)
-                {
-                    self.dispatch(InputEvent::Text(text.to_string()))?;
+                self.key_input(event, true)?;
+                // What it typed is told at once: an input method has its
+                // next key before any event of the window's.
+                #[cfg(windows)]
+                if let Some(tsf) = &self.tsf {
+                    tsf.after_dispatch();
                 }
             }
             _ => {}
         }
 
+        Ok(())
+    }
+    /// A key from the window: to the page whose box has focus first, unless
+    /// `to_page` is off (a key a page left alone, come back for the app's
+    /// shortcuts), then to zgx.
+    fn key_input(
+        &mut self,
+        event: winit::event::KeyEvent,
+        to_page: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let key = map_key(&event.logical_key)
+            .map(|key| shortcut_key(key, event.physical_key, self.modifiers));
+        // A page whose box has focus has keys before zgx does, but for
+        // those the app reserves; those it leaves alone come back.
+        #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+        if to_page && !self.ime_active {
+            self.context
+                .ui
+                .input
+                .set_key_code(key_code(event.physical_key));
+            let taken = crate::native_host::webkitgtk::page_key(
+                &self.context.ui,
+                &event,
+                self.modifiers,
+                key.as_ref(),
+            );
+            self.context.ui.input.set_key_code(None);
+            if taken {
+                return Ok(());
+            }
+        }
+        #[cfg(not(all(target_os = "linux", feature = "webkitgtk")))]
+        let _ = to_page;
+        self.key_to_zgx(
+            key,
+            event.physical_key,
+            event.state == ElementState::Pressed,
+            event.repeat,
+            event.text.map(|text| text.to_string()),
+        )
+    }
+    /// A key's part zgx handles: its key down or up, then what it types.
+    fn key_to_zgx(
+        &mut self,
+        key: Option<Key>,
+        physical_key: PhysicalKey,
+        pressed: bool,
+        repeat: bool,
+        text: Option<String>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut prevented = false;
+        if let Some(key) = key
+            && !self.ime_active
+        {
+            self.context.ui.input.set_key_code(key_code(physical_key));
+            if pressed {
+                // Windows' Shift+Delete cuts a selection, before the
+                // editor would only delete it.
+                #[cfg(windows)]
+                let cut = windows_clipboard_alias(&key, self.modifiers) == Some("x")
+                    && self.clipboard_key(&key);
+                #[cfg(not(windows))]
+                let cut = false;
+                // A page's box focused by this key is tabbed into.
+                #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+                let _tabbing = crate::native_host::webkitgtk::tabbing(&key, self.modifiers);
+                // A menu item its fallback chooses hears whether the key is
+                // held (`menu_fallbacks`).
+                self.key_held.set(repeat);
+                let dispatched = if cut {
+                    Ok(true)
+                } else {
+                    self.dispatch_prevented(InputEvent::KeyDown {
+                        key: key.clone(),
+                        modifiers: self.modifiers,
+                        repeat,
+                    })
+                };
+                self.key_held.set(false);
+                prevented = dispatched?;
+                if !prevented {
+                    prevented = self.clipboard_key(&key);
+                }
+                #[cfg(target_os = "macos")]
+                if !prevented {
+                    prevented = self.look_up_key(&key);
+                }
+                #[cfg(target_os = "linux")]
+                self.publish_editor_primary();
+            } else {
+                self.dispatch(InputEvent::KeyUp {
+                    key,
+                    modifiers: self.modifiers,
+                })?;
+            }
+            self.context.ui.input.set_key_code(None);
+        }
+        if pressed
+            && (!prevented || self.context.ui.input.has_pending_keys())
+            && !self.modifiers.control
+            && !self.modifiers.meta
+            && !self.ime_active
+            && let Some(text) = text
+            && !text.chars().any(char::is_control)
+        {
+            self.dispatch(InputEvent::Text(text))?;
+        }
         Ok(())
     }
     /// The window's drag moved: a preview in a window of its own moves with
@@ -4709,6 +8262,80 @@ impl Host {
         if !self.native_drag.active() || cfg!(target_os = "linux") {
             self.popups.follow(window, &drag);
         }
+    }
+    /// A device pixel, in the window's zoomed points: where scrolled content
+    /// rests crisp (`Touches::coast`, `Touches::wheel`, `Coast::sample_step`).
+    /// `scale_factor` is already `display_scale * zoom` (`content_scale`).
+    /// A wheel's step across and down for `delta`, in logical pixels, where
+    /// the pointer is (`scrollers::wheel_step`): on macOS a list's row under
+    /// it, on a GTK desktop GTK's step for the view under it.
+    fn wheel_step_for(&self, delta: MouseScrollDelta) -> (f32, f32) {
+        let viewport = self.context.viewport.with_untracked(|viewport| *viewport);
+        let step = crate::scrollers::wheel_step(viewport);
+        // On Windows a notch is a share of the page of the view under the
+        // pointer, as WinUI's ScrollViewer's, in whole device pixels.
+        #[cfg(windows)]
+        let step = match delta {
+            MouseScrollDelta::LineDelta(x, y) if continuous_lines(x, y) => {
+                crate::scrollers::touchpad_step()
+            }
+            MouseScrollDelta::LineDelta(..) => {
+                let page = self
+                    .context
+                    .ui
+                    .wheel_page_at(self.cursor.0, self.cursor.1)
+                    .unwrap_or(viewport);
+                let (across, down) = crate::scrollers::wheel_step(page);
+                let unit = self.device_pixel();
+                let whole = |step: f32| {
+                    if unit > 0. {
+                        (step / unit).round() * unit
+                    } else {
+                        step
+                    }
+                };
+                (whole(across), whole(down))
+            }
+            _ => step,
+        };
+        // On a GTK desktop a notch steps by the page of the view under
+        // the pointer (`scrollers::gtk_step`), as GTK 4's does: 62 in
+        // a 488-pixel view, where a browser's line moved 40.
+        #[cfg(target_os = "linux")]
+        let step = match delta {
+            MouseScrollDelta::LineDelta(..) if crate::scrollers::gtk_wheel() => {
+                let (across, down) = self
+                    .context
+                    .ui
+                    .wheel_page_at(self.cursor.0, self.cursor.1)
+                    .unwrap_or(viewport);
+                // In whole device pixels, so a view a notch moves
+                // rests crisp (pow(500, 2/3) is 62.996).
+                let unit = self.device_pixel();
+                let whole = |page: f32| {
+                    let step = crate::scrollers::gtk_step(page);
+                    if unit > 0. {
+                        (step / unit).round() * unit
+                    } else {
+                        step
+                    }
+                };
+                (whole(across), whole(down))
+            }
+            _ => step,
+        };
+        // A list's line is its row (`Ui::wheel_line_at`), as a table's
+        // is an `NSTableView`'s: measured, 3 lines of 24-point rows
+        // scrolled 72 points where a scroll view's moved 30.
+        #[cfg(target_os = "macos")]
+        let step = match self.context.ui.wheel_line_at(self.cursor.0, self.cursor.1) {
+            Some(line) if matches!(delta, MouseScrollDelta::LineDelta(..)) => (step.0, line),
+            _ => step,
+        };
+        step
+    }
+    fn device_pixel(&self) -> f32 {
+        1. / self.scale_factor as f32
     }
     /// Whether its drag, in its own window, carries what other apps take
     /// (`View::drag_export`) over a native view showing there.
@@ -4743,7 +8370,9 @@ impl Host {
             None if internal => &[],
             None => return,
         };
-        if self.native_drag.active() {
+        // One drag at a time, though a drop the platform has, performed and
+        // only finishing, doesn't hold back the next (Wayland).
+        if !self.native_drag.may_begin() {
             return;
         }
         let image = self.popups.preview_image(drag);
@@ -4752,12 +8381,14 @@ impl Host {
         #[cfg(target_os = "linux")]
         let image = image.or_else(|| self.drawn_preview(drag));
         let (proxy, token) = (self.proxy.clone(), self.context.window.token);
-        let send = move |drag| {
+        // Heard while it is the window's hand-off: an earlier drop finishing
+        // after this one began is not this drag's.
+        let (generation, send) = self.native_drag.events(move |drag| {
             let _ = proxy.send_event(Event::NativeDrag(token, drag));
-        };
+        });
         // Handed off from the start: AppKit may ask where it can drop as
         // it begins (`native_drag::handed_off`).
-        self.native_drag.begun();
+        self.native_drag.begun(generation);
         #[cfg(target_os = "linux")]
         let begun =
             crate::native_drag::begin(&window, items, image, (drag.x as f64, drag.y as f64), send);
@@ -4860,8 +8491,32 @@ impl Host {
             .map_or(1., crate::popup_window::global_scale);
         zoomed(base, self.context.ui.zoom())
     }
+    /// Per-axis global units per logical point, matching `self.pointer_scale`
+    /// when a stretched swapchain is fitted below the GPU texture limit.
+    fn global_pointer_scale(&self) -> (f64, f64) {
+        global_pointer_scale_for(self.global_scale(), self.scale_factor, self.pointer_scale)
+    }
+    fn global_to_logical(&self, at: (f64, f64), origin: (f64, f64)) -> (f32, f32) {
+        let scale = self.global_pointer_scale();
+        (
+            ((at.0 - origin.0) / scale.0) as f32,
+            ((at.1 - origin.1) / scale.1) as f32,
+        )
+    }
     /// The scale its content draws at: the display's at 100%, exactly (no
     /// multiply), else the display's times the zoom.
+    fn pointer_to_logical(&self, position: winit::dpi::PhysicalPosition<f64>) -> (f32, f32) {
+        (
+            (position.x / self.pointer_scale.0) as f32,
+            (position.y / self.pointer_scale.1) as f32,
+        )
+    }
+    fn logical_to_pointer(&self, x: f32, y: f32) -> winit::dpi::PhysicalPosition<f64> {
+        winit::dpi::PhysicalPosition::new(
+            f64::from(x) * self.pointer_scale.0,
+            f64::from(y) * self.pointer_scale.1,
+        )
+    }
     fn content_scale(&self) -> f64 {
         zoomed(self.display_scale, self.context.ui.zoom())
     }
@@ -4886,24 +8541,71 @@ impl Host {
         self.cursor.0 *= ratio;
         self.cursor.1 *= ratio;
         self.scale_factor = scale;
+        let window_size = self.window.as_ref().map(|window| window.inner_size());
+        let zoom_plan = window_size.map(|size| {
+            plan_window_target(
+                size,
+                scale,
+                self.renderer
+                    .as_ref()
+                    .map(GpuRenderer::max_texture_dimension),
+                self.renderer
+                    .as_ref()
+                    .is_some_and(GpuRenderer::stretches_swapchain),
+            )
+        });
+        let gpu_scale = zoom_plan.map_or(scale, |plan| plan.gpu_scale);
+        self.pointer_scale = zoom_plan.map_or((scale, scale), |plan| plan.pointer_scale);
         if let Some(renderer) = &mut self.renderer {
             renderer.set_scale_factor(scale as f32);
+            #[cfg(target_os = "macos")]
+            renderer.set_zoom(self.context.ui.zoom());
         }
         self.context
             .ui
             .scene
             .borrow_mut()
-            .set_pixel_scale(scale as f32);
+            .set_pixel_scale(gpu_scale as f32);
         if let Some(window) = self.window.clone() {
-            apply_viewport(
+            let size = window_size.unwrap_or_else(|| window.inner_size());
+            let plan = zoom_plan.unwrap_or_else(|| {
+                plan_window_target(
+                    size,
+                    scale,
+                    self.renderer
+                        .as_ref()
+                        .map(GpuRenderer::max_texture_dimension),
+                    self.renderer
+                        .as_ref()
+                        .is_some_and(GpuRenderer::stretches_swapchain),
+                )
+            });
+            self.pointer_scale = plan.pointer_scale;
+            if apply_viewport(
                 &mut self.options,
                 &self.context.ui,
                 &self.context.viewport,
-                window.inner_size(),
-                scale,
+                plan.viewport_size,
+                plan.viewport_scale,
+            ) && let Some(renderer) = &mut self.renderer
+            {
+                renderer.resize(size.width, size.height);
+            }
+            // The platform's buttons where the zoomed title bar has them.
+            crate::window_chrome::place_buttons(
+                &window,
+                self.options.titlebar,
+                self.context.ui.zoom(),
+                self.options.traffic_lights,
             );
+            // And where scripts read them (`ui.window.controls`).
+            self.context
+                .window_info
+                .refresh(&window, self.options.titlebar);
             window.request_redraw();
         }
+        #[cfg(target_os = "macos")]
+        self.take_rescaled_text();
         self.context.ui.refresh_text_geometry();
         self.ime_geometry = None;
         self.force = true;
@@ -4932,22 +8634,42 @@ impl Host {
             // Over another of the app's windows: that window's to hear
             // (`WindowManager::native_drag`).
             NativeDrag::MovedIn { .. } => return Ok(()),
+            // Taken: zgx's drag ends, the platform finishing with it.
+            NativeDrag::Performed { x, y } => (x, y, Some(true)),
             // Dropped in another window (the manager dropped it there), or
             // let go past every window: the platform's part ends untaken.
             NativeDrag::DroppedIn { x, y, .. } | NativeDrag::Left { x, y } => (x, y, Some(false)),
         };
         let origin = crate::popup_window::content_origin(&window).unwrap_or((0., 0.));
-        let (x, y) = crate::popup_window::points_at((x, y), origin, self.global_scale());
-        let at = (x as f32, y as f32);
+        let at = self.global_to_logical((x, y), origin);
         let device_id = winit::event::DeviceId::dummy();
-        let position = LogicalPosition::new(at.0, at.1).to_physical(self.scale_factor);
+        let position = self.logical_to_pointer(at.0, at.1);
         let Some(taken) = ended else {
             return self.window_event(WindowEvent::CursorMoved {
                 device_id,
                 position,
             });
         };
-        let deactivate = self.native_drag.ended();
+        // Performed (Wayland): zgx's drag ends as taken now, and the
+        // hand-off goes on until the target is done (`Handoff::may_begin`).
+        let performed_now = matches!(event, NativeDrag::Performed { .. });
+        let (superseded, performed) = (
+            self.native_drag.superseded(),
+            self.native_drag.is_performed() && !performed_now,
+        );
+        let deactivate = !performed_now && self.native_drag.ended();
+        if !performed_now {
+            zgx_gpu::present_log::log(|| "native drag end".into());
+        }
+        // A drag of the window's own began since (a press after the drop,
+        // Wayland), or zgx's drag ended as it was performed: the end is
+        // only the hand-off's.
+        if superseded || performed {
+            if deactivate {
+                self.deactivate();
+            }
+            return Ok(());
+        }
         if let Some(drag) = self.context.ui.input.drag_state() {
             if taken {
                 let ui = &self.context.ui;
@@ -4975,6 +8697,7 @@ impl Host {
     /// The platform's drag ended after zgx's had (its source went): the
     /// window's next drag hands off again.
     fn native_drag_gone(&mut self) {
+        zgx_gpu::present_log::log(|| "native drag end".into());
         if self.native_drag.ended() {
             self.deactivate();
         }
@@ -5039,7 +8762,20 @@ impl Host {
         use crate::popup_window::PopupInput;
         // Winit's placeholder device, for events it did not report.
         let device_id = winit::event::DeviceId::dummy();
-        let at = |x: f32, y: f32| LogicalPosition::new(x, y).to_physical(self.scale_factor);
+        let pointer_scale = self.pointer_scale;
+        let at = |x: f32, y: f32| {
+            winit::dpi::PhysicalPosition::new(
+                f64::from(x) * pointer_scale.0,
+                f64::from(y) * pointer_scale.1,
+            )
+        };
+        // Winit's point, kept for the window's own buttons (`own_event`).
+        if matches!(
+            input,
+            PopupInput::Moved { .. } | PopupInput::Button { .. } | PopupInput::Wheel { .. }
+        ) {
+            self.window_cursor.popup_moved(self.cursor);
+        }
         match input {
             PopupInput::Moved { x, y } => {
                 let moved = self.window_event(WindowEvent::CursorMoved {
@@ -5094,7 +8830,7 @@ impl Host {
                 if let Some(window) = &self.window {
                     self.context
                         .ui
-                        .set_popup_screens(crate::popup_window::popup_screens(window));
+                        .set_popup_screens(self.popup_screens(window));
                 }
                 Ok(())
             }
@@ -5127,9 +8863,63 @@ impl Host {
             }
         }
     }
+    /// Runs the tasks that are ready; one may have asked for the window's
+    /// lines of a memory report (`zgx inspect memory`).
+    fn tick_tasks(&mut self) {
+        self.tasks.tick();
+        if zgx::memory::asked() {
+            self.answer_memory();
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn answer_memory(&self) {
+        let mut report = zgx::memory::Report::default();
+        crate::memory::process(&mut report);
+        if let Some(renderer) = &self.renderer {
+            renderer.memory(&mut report);
+        }
+        self.tree.memory(&mut report);
+        self.popups.memory(&mut report);
+        // Popups the scene has open but no window has drawn yet (the next
+        // frame makes it): said, so a reading between the two isn't taken
+        // for none.
+        let open = self.context.ui.scene.borrow().popups().len();
+        let drawn = report
+            .lines
+            .iter()
+            .find(|line| line.area == "gpu" && line.name == "popup windows")
+            .and_then(|line| line.entries);
+        if let Some(drawn) = drawn
+            && open > drawn
+        {
+            report.add(
+                "gpu",
+                "popup windows not yet drawn",
+                Some(open - drawn),
+                None,
+            );
+        }
+        zgx::memory::answer(report);
+    }
+    /// A coast cut short (the fingers back down): its momentum ends there.
+    #[cfg(target_os = "macos")]
+    fn stop_coast(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.coast.active() {
+            self.coast.stop();
+            self.dispatch(InputEvent::ScrollGesture(
+                zgx::input::ScrollGesture::MomentumEnded,
+            ))?;
+        }
+        Ok(())
+    }
     fn update(&mut self) -> Result<bool, Box<dyn Error>> {
         // Native views' reports (navigation, script replies), and keyboard
         // focus they took or gave back, at this safe point.
+        #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+        crate::native_host::webkitgtk::deliver_pages();
+        #[cfg(all(unix, feature = "ladybird"))]
+        crate::native_host::ladybird::deliver();
         zgx::native_view::deliver_posted();
         // Moves zgx heard through the native views' pointer monitor.
         if let Some(pointer) = self.native.take_unheard_pointer() {
@@ -5137,50 +8927,120 @@ impl Host {
             self.pointer_inside = true;
         }
         self.native.sync_focus(&self.context.ui);
+        #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+        {
+            crate::native_host::webkitgtk::sync_focus(&self.context.ui);
+            // Keys pages left alone: the app's shortcuts have them now.
+            // With the modifiers held as each was pressed, not now.
+            for (event, held) in
+                crate::native_host::webkitgtk::take_unhandled_keys(&self.context.ui)
+            {
+                let now = std::mem::replace(&mut self.modifiers, held);
+                let replayed = self.key_input(event, false);
+                self.modifiers = now;
+                replayed?;
+            }
+            // A page's caret moved: the input method hears now, as no frame
+            // may follow.
+            if crate::native_host::webkitgtk::ime_moved(&self.context.ui)
+                && let Some(window) = self.window.clone()
+            {
+                self.sync_ime_area(&window);
+            }
+        }
         self.poll_frame_deadline(std::time::Instant::now());
         // A paced accessibility update falling due between frames goes out
         // now (frames send theirs as they draw): its deadline past, the
-        // loop would otherwise wake for it at once, again and again.
+        // loop would otherwise wake for it at once, again and again. While
+        // scrolling, defer it so the main thread never stalls mid-gesture.
+        let now_a11y = std::time::Instant::now();
         if self
             .accessibility_pacer
             .deadline()
-            .is_some_and(|at| at <= std::time::Instant::now())
+            .is_some_and(|at| at <= now_a11y)
         {
-            self.sync_accessibility();
+            if self.scroll_live(now_a11y) {
+                self.accessibility_pacer
+                    .defer(now_a11y + crate::accessibility::GEOMETRY_EVERY);
+            } else {
+                self.sync_accessibility();
+            }
         }
         // A timed interaction due (a drag resting on a destination long
         // enough to spring it open, a key sequence timing out, a caret
         // blinking): the event loop woke for it, and a frame runs it
-        // (`Ui::advance_interactions`) below, as input draws at once, paced
-        // or not. Not a redraw request: elsewhere than macOS that repaints
-        // the whole window.
+        // (`Ui::advance_interactions`) below, as input draws at once when
+        // unpaced. While a display link paces frames, interactions advance on
+        // the next tick instead of injecting an extra unpaced drawable.
         let due = self
             .context
             .ui
             .next_interaction_deadline()
             .is_some_and(|at| at <= std::time::Instant::now());
-        // A tape playing back: its events due, as the platform's.
+        // A tape playing back: its events due, as the platform's (a wheel's
+        // notches at the start of their refresh, `wheel_tape`).
+        #[cfg(target_os = "macos")]
+        if self.wheel_tape.borrow().deadline().is_some()
+            && let Some((phase, period)) = self
+                .display_link
+                .as_ref()
+                .and_then(|link| link.refresh_phase(crate::frame_source::VSYNC_RESYNC * 3))
+        {
+            let start = std::time::Instant::now() - phase;
+            self.wheel_tape.borrow_mut().set_refresh(start, period);
+        }
         loop {
             let due = {
                 let mut tape = self.wheel_tape.borrow_mut();
                 let due = tape.due(std::time::Instant::now(), self.scale_factor);
-                due.map(|due| (due, tape.at))
+                due.map(|due| (due, tape.at, tape.played_at()))
             };
-            let Some(((delta, phase), at)) = due else {
+            let Some((due, at, played)) = due else {
                 break;
             };
-            self.cursor = at;
-            self.window_event(WindowEvent::MouseWheel {
-                device_id: winit::event::DeviceId::dummy(),
-                delta,
-                phase,
-            })?;
+            match due {
+                crate::wheel_tape::Due::Wheel(delta, phase) => {
+                    self.cursor = at;
+                    self.replaying_tape = Some(played.unwrap_or_else(std::time::Instant::now));
+                    let res = self.window_event(WindowEvent::MouseWheel {
+                        device_id: winit::event::DeviceId::dummy(),
+                        delta,
+                        phase,
+                    });
+                    self.replaying_tape = None;
+                    res?;
+                }
+                // A scripted pointer: moved there, then pressed or released,
+                // as the platform reports a hand's.
+                crate::wheel_tape::Due::Pointer((x, y), press) => {
+                    let position = self.logical_to_pointer(x, y);
+                    self.window_event(WindowEvent::CursorMoved {
+                        device_id: winit::event::DeviceId::dummy(),
+                        position,
+                    })?;
+                    let state = match press {
+                        crate::wheel_tape::Press::Down => Some(ElementState::Pressed),
+                        crate::wheel_tape::Press::Up => Some(ElementState::Released),
+                        crate::wheel_tape::Press::Moved => None,
+                    };
+                    if let Some(state) = state {
+                        self.window_event(WindowEvent::MouseInput {
+                            device_id: winit::event::DeviceId::dummy(),
+                            state,
+                            button: winit::event::MouseButton::Left,
+                        })?;
+                    }
+                }
+            }
         }
         #[cfg(windows)]
         self.touchpad_input()?;
+        let target_time = self.current_frame.map(|frame| frame.time);
+        let pixel_step = self.device_pixel();
         if self.scroll.pending() {
             // Each refresh applies the motion due by then; with no refreshes
             // coming (hidden, minimized), everything applies at once.
+            let wheel = self.scroll.wheel_only();
             let delta = if !self.frames_presented() {
                 zgx::profile::note(|| {
                     "scroll input applied at once: the window isn't presenting (hidden, \
@@ -5189,10 +9049,17 @@ impl Host {
                 });
                 self.scroll.flush()
             } else if self.frame_arrived {
-                let now = std::time::Instant::now();
-                let due = self.refresh_due.take();
-                let due = due.filter(|_| zgx::switches::SCROLL_DUE.on());
-                let delta = self.scroll.sample(due.unwrap_or(now));
+                // The refresh this frame is for, however late it started, or now.
+                let due = self
+                    .refresh_due
+                    .take()
+                    .filter(|_| zgx::switches::SCROLL_DUE.on());
+                let delta = self.scroll.sample_for(
+                    due.unwrap_or_else(std::time::Instant::now),
+                    target_time,
+                    self.frame_interval,
+                    pixel_step,
+                );
                 zgx_gpu::present_log::log(|| {
                     let (dx, dy) = delta.unwrap_or_default();
                     format!("scroll-step {dx:.2} {dy:.2}")
@@ -5202,13 +9069,33 @@ impl Host {
                 None
             };
             if let Some((delta_x, delta_y)) = delta {
+                zgx_gpu::present_log::log(|| {
+                    format!(
+                        "scroll-applied source={} dx={delta_x:.3} dy={delta_y:.3} delay_ms={:.3} refresh_ms={:.3}",
+                        if self.frames_presented() {
+                            "refresh"
+                        } else {
+                            "hidden"
+                        },
+                        self.scroll.sampling_delay().as_secs_f64() * 1000.,
+                        self.frame_interval.as_secs_f64() * 1000.
+                    )
+                });
+                #[cfg(target_os = "macos")]
+                {
+                    self.frame_input_at = self.scroll.last_input();
+                }
                 let (x, y) = self.scroll.position;
-                self.dispatch(InputEvent::Scroll {
-                    x,
-                    y,
-                    delta_x,
-                    delta_y,
-                })?;
+                self.dispatch_wheel(
+                    InputEvent::Scroll {
+                        x,
+                        y,
+                        delta_x,
+                        delta_y,
+                    },
+                    wheel,
+                )?;
+                self.after_scroll();
             }
         }
         // A finger held on selectable text selects the word there.
@@ -5220,11 +9107,45 @@ impl Host {
             // lifting there selects rather than clicks.
             self.dispatch(InputEvent::PointerMove { x, y })?;
         }
+        // A trackpad's coast moves to where it is when this refresh shows;
+        // with no refreshes coming, to its end at once.
+        #[cfg(target_os = "macos")]
+        if self.coast.active() && (self.frame_arrived || !self.frames_presented()) {
+            let shows = match self.frames_presented() {
+                true => {
+                    target_time.unwrap_or_else(|| std::time::Instant::now() + self.frame_interval)
+                }
+                false => self.coast.ends().unwrap_or_else(std::time::Instant::now),
+            };
+            if let Some(((delta_x, delta_y), done)) = self.coast.sample_step(shows, pixel_step) {
+                if delta_x != 0. || delta_y != 0. {
+                    zgx_gpu::present_log::log(|| {
+                        format!("scroll-applied source=coast dx={delta_x:.3} dy={delta_y:.3}")
+                    });
+                    let (x, y) = self.scroll.position;
+                    self.dispatch(InputEvent::Scroll {
+                        x,
+                        y,
+                        delta_x,
+                        delta_y,
+                    })?;
+                    self.after_scroll();
+                }
+                if done {
+                    self.dispatch(InputEvent::ScrollGesture(
+                        zgx::input::ScrollGesture::MomentumEnded,
+                    ))?;
+                }
+            }
+        }
         // A fling coasts a step each refresh, and stops at the end of what
         // it scrolls.
-        if self.touch.flinging()
+        let coasting = self.touch.flinging();
+        if coasting
             && (self.frame_arrived || !self.frames_presented())
-            && let Some((x, y, delta_x, delta_y)) = self.touch.coast(std::time::Instant::now())
+            && let Some((x, y, delta_x, delta_y)) = self
+                .touch
+                .coast(std::time::Instant::now(), self.device_pixel())
             && !self.dispatch_prevented(InputEvent::Scroll {
                 x,
                 y,
@@ -5233,6 +9154,16 @@ impl Host {
             })?
         {
             self.touch.stop();
+        }
+        // Its momentum, as a trackpad's: a paged view has gone to its page, and
+        // what coasts after moves nothing until it stops.
+        if self.touch.take_coast_began() {
+            let ui = &self.context.ui;
+            ui.paging_gesture(zgx::input::ScrollGesture::MomentumBegan);
+        }
+        if coasting && !self.touch.flinging() {
+            let ui = &self.context.ui;
+            ui.paging_gesture(zgx::input::ScrollGesture::MomentumEnded);
         }
         if let StartupTrim::At(at) = self.startup_trim
             && std::time::Instant::now() >= at
@@ -5247,16 +9178,117 @@ impl Host {
             self.frame_save_at = None;
             self.save_frame();
         }
-        if self
-            .trim_at
-            .is_some_and(|at| std::time::Instant::now() >= at)
-        {
-            self.trim_at = None;
-            if let Some(renderer) = &mut self.renderer {
-                renderer.trim();
+        let idle_now = std::time::Instant::now();
+        let scrolling_now = self.scroll_live(idle_now);
+        if self.release_images_at.is_some_and(|at| idle_now >= at) {
+            // A list whose offset an animation moves scrolls too, though
+            // no input does: it moved since the last look.
+            let moved = self.context.ui.lists_moved();
+            let list_moved = std::mem::replace(&mut self.lists_moved_seen, moved) != moved;
+            let release = images_release(idle_now, scrolling_now || list_moved, self.drawn_at);
+            if release != ImagesRelease::Wait {
+                zgx::image::release_decoded();
             }
-            self.native.trim();
-            release_freed_heap();
+            if release == ImagesRelease::All {
+                self.release_images_at = None;
+                // And their textures, but for those within a screen of
+                // the window: what a scroll resumed comes to first.
+                if let Some(renderer) = &mut self.renderer {
+                    let scene = self.context.ui.scene.borrow();
+                    let screen = scene.bounds(scene.root());
+                    renderer.trim_images(&scene, screen.width.max(screen.height));
+                }
+            } else {
+                self.release_images_at = Some(idle_now + TRIM_DELAY);
+            }
+        }
+        if self.release_rows_at.is_some_and(|at| idle_now >= at) {
+            if scrolling_now {
+                self.release_rows_at = Some(idle_now + TRIM_DELAY);
+            } else {
+                self.release_rows_at = None;
+                self.context.ui.release_kept_rows()?;
+                // And what that freed goes back to the system: a whole trim, which
+                // owes what goes later at rest again.
+                self.trim_at = Some(idle_now);
+                self.trim_stage = TrimStage::Trim;
+            }
+        }
+        if self.trim_at.is_some_and(|at| idle_now >= at) {
+            if let Some(until) = defer_trim_until(
+                idle_now,
+                scrolling_now,
+                self.frames.wants_frame(),
+                self.trim_stage,
+                self.last_trim_at,
+            ) {
+                self.trim_at = Some(until);
+            } else {
+                self.trim_at = None;
+                if self.trim_stage == TrimStage::Trim {
+                    self.last_trim_at = Some(idle_now);
+                    // What a large removal left where no frame came to free it,
+                    // and garbage scripts made (`zgx::idle`), first: what they
+                    // free, the trims below give back.
+                    while self.context.ui.reclaim(zgx::widgets::RECLAIM_BUDGET) {}
+                    zgx::idle::trim(&self.context.ui.runtime);
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.trim();
+                    }
+                    if let Some(raster) = &mut self.raster {
+                        // Core Text's glyphs (`trim`), and the text services'
+                        // words and prepared text but the last frame's (`rest`).
+                        raster.trim();
+                        raster.rest();
+                    }
+                    // What goes later, each at its own delay past this trim: the
+                    // glyph atlas (a window that grew one), and Metal's queue once
+                    // a frame would find it cold anyway.
+                    self.rest = self.rest.after_trim(
+                        std::time::Instant::now(),
+                        self.renderer.as_ref().is_some_and(|r| r.atlas_grown()),
+                        queue_held(
+                            self.renderer.is_some() && cfg!(target_os = "macos"),
+                            self.queue_rested,
+                        ),
+                    );
+                    // A lone wake gives the queue back now (`lone_wake`).
+                    if queue_rests_at_trim(self.lone_wake.take(), self.context.ui.acted_at())
+                        && *QUEUE_REST_LONE
+                        && self.rest.queue
+                    {
+                        self.rest.queue = false;
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.rest_queue();
+                        }
+                        self.queue_rested = Some(std::time::Instant::now());
+                    }
+                    self.trim_stage = TrimStage::Rest;
+                    self.native.trim();
+                    self.context.ui.scene.borrow_mut().rest();
+                    self.context.ui.semantics.borrow_mut().rest();
+                    zgx::theme::Themes::of(&self.context.ui.runtime).rest();
+                    self.tree.rest();
+                    release_freed_heap();
+                } else {
+                    let now = std::time::Instant::now();
+                    if self.rest.atlas && now >= self.rest.at + ATLAS_TRIM_DELAY {
+                        self.rest.atlas = false;
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.trim_atlas();
+                        }
+                    }
+                    if self.rest.queue && now >= self.rest.at + QUEUE_REST_DELAY {
+                        self.rest.queue = false;
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.rest_queue();
+                        }
+                        self.queue_rested = Some(now);
+                    }
+                }
+                // The next of what's still owed.
+                self.trim_at = self.rest.next();
+            }
         }
         if self
             .hidden_trim_at
@@ -5280,7 +9312,7 @@ impl Host {
             self.tasks.spawn(task);
         }
         if self.tasks.has_ready() {
-            self.tasks.tick();
+            self.tick_tasks();
         }
         #[cfg(any(windows, target_os = "linux"))]
         if let Some(caption) = &mut self.caption {
@@ -5318,6 +9350,12 @@ impl Host {
         // coalesce into one frame per display refresh, and skip `draw()`
         // completely when nothing is dirty, pending, or forced.
         let now = std::time::Instant::now();
+        // What was contained since the last frame shows its banner though
+        // nothing else is there to draw (the banner itself is).
+        for message in crate::contain::take_reported() {
+            self.show_error(&message);
+        }
+        self.show_issues();
         let a11y_dirty = self.context.ui.assistive_technology()
             && (self.accessibility_geometry_dirty
                 || self.last_accessibility
@@ -5334,8 +9372,20 @@ impl Host {
             || self.presentation.ready(now)
             || self.native.has_pending()
             || self.popups_dirty()
+            || self.popups.deadline().is_some_and(|at| at <= now)
             || self.renderer_retry.is_some_and(|at| at <= now)
+            || self.render_retry.is_some_and(|at| at <= now)
+            || self.plane_retry.is_some_and(|at| at <= now)
+            || (self.renderer.is_some()
+                && zgx::gpu_view::plane_frames() != self.plane_frames)
             || a11y_dirty;
+        // A caret Core Animation draws moved, or its blink started again,
+        // with no pixel of the window's to paint (`sync_caret`).
+        #[cfg(target_os = "macos")]
+        let needs_draw = needs_draw
+            || self
+                .caret_applied
+                .is_some_and(|applied| applied != self.context.ui.native_caret().0);
         #[cfg(target_os = "macos")]
         let paced = {
             let unlimited = self.context.frame_mode.get() == FrameMode::Unlimited;
@@ -5371,9 +9421,6 @@ impl Host {
                 hold.is_some()
             }
         };
-        // A timed interaction (a caret's blink) waits out the refresh too.
-        #[cfg(target_os = "macos")]
-        let due = due && self.input_draw_at.is_none_or(|at| at <= std::time::Instant::now());
         // Cap unpaced and input-triggered redraws on Windows to at most once
         // per display refresh (matching macOS), preventing high-rate pointer
         // events or shell wakes from flooding Mailbox/Present1(0) and blowing
@@ -5392,6 +9439,8 @@ impl Host {
             if input_ready {
                 self.input_arrived = false;
             }
+            // Its frame doesn't wait clear of the compositor's latch either.
+            self.input_draw = input_ready;
             let paced = !input_ready
                 && self
                     .display_link
@@ -5407,8 +9456,6 @@ impl Host {
             }
             paced || held.is_some()
         };
-        #[cfg(windows)]
-        let due = due && self.input_draw_at.is_none_or(|at| at <= std::time::Instant::now());
         #[cfg(not(any(target_os = "macos", windows)))]
         let paced = false;
         // A present found the window occluded and nothing from the platform
@@ -5440,14 +9487,22 @@ impl Host {
             self.check_shown(now);
             self.check_filtered(now);
         }
-        let needs_draw = needs_draw || self.force;
+        // A hold just over, let go or run out, draws now, whatever paces
+        // frames: nothing new need have changed since, so no refresh may be
+        // on its way.
+        let hold_over = hold_ended(&mut self.frames_held, &self.context.ui, now);
+        let needs_draw = needs_draw || self.force || hold_over;
         // Scene damage accumulates until the refresh paints it in one frame.
-        if needs_draw && (!paced || due || self.frame_arrived || self.force) {
+        // Do not let a timed interaction (`due`) bypass `paced` while the
+        // display link is running: that injected a second drawable 0.1 ms
+        // after the refresh's frame during elastic bounce and jammed the pool.
+        if needs_draw && (!paced || self.frame_arrived || self.force || hold_over) {
             #[cfg(target_os = "macos")]
             {
                 self.refresh_frame = paced && self.frame_arrived;
             }
             self.frame_arrived = false;
+            self.current_frame = None;
             self.draw()?;
             #[cfg(target_os = "macos")]
             {
@@ -5477,6 +9532,10 @@ impl Host {
     /// (new/removed popup roots, changed popup layer revisions or bounds,
     /// changed scale, or an active drag preview).
     fn popups_dirty(&self) -> bool {
+        // Only a GPU window's draw shows popups in windows of their own.
+        if self.renderer.is_none() {
+            return false;
+        }
         let scene = self.context.ui.scene.borrow();
         let popups = scene.popups();
         if !self.popups.showing() && popups.is_empty() {
@@ -5584,6 +9643,24 @@ impl Host {
         );
         // What the engine times itself steps by (springs, fades).
         self.context.ui.set_refresh_interval(self.frame_interval);
+        // Which display and rate, for the renderer's full-rate verdict
+        // (`GpuRenderer::set_display_key`).
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::MonitorHandleExtMacOS;
+            let monitor = window.current_monitor();
+            self.display_key = format!(
+                "{}@{:.0}",
+                monitor.as_ref().map_or(0, |m| m.native_id()),
+                monitor
+                    .as_ref()
+                    .and_then(crate::window_info::refresh_rate_hz)
+                    .unwrap_or(0.)
+            );
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_display_key(&self.display_key);
+            }
+        }
     }
     /// Deliver one display refresh. Hidden windows keep their requests pending.
     /// The link reported the grid while the timer paces frames: it takes
@@ -5599,9 +9676,64 @@ impl Host {
         if let Some(link) = &self.display_link {
             link.consumed();
         }
+        // If a previous drawable frame overran past when this display-link
+        // callback was dispatched (e.g. a queued `CVDisplayLink` event arrived
+        // while the main thread was still presenting), drop the stale tick
+        // instead of presenting a second frame immediately after. Use
+        // `last_dispatched_at` rather than `last_fired_at` (`link.timestamp`)
+        // because ProMotion's `CADisplayLink` dispatches ~3–3.5 ms after
+        // `link.timestamp`, so comparing against `link.timestamp` falsely
+        // drops live 120 Hz refreshes after any ~5 ms frame.
+        #[cfg(target_os = "macos")]
+        let fired_at = self
+            .display_link
+            .as_ref()
+            .and_then(|link| link.last_fired_at());
+        #[cfg(target_os = "macos")]
+        let dispatched_at = self
+            .display_link
+            .as_ref()
+            .and_then(|link| link.last_dispatched_at());
+        #[cfg(target_os = "macos")]
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.drawables_showing())
+            && stale_drawable_tick(dispatched_at, self.presented_at)
+        {
+            zgx_gpu::present_log::log(|| "stale-tick dropped".into());
+            return;
+        }
+        // Drawables a refresh behind (`zgx_gpu::GpuRenderer::take_rephase`):
+        // on the view's link, this refresh draws nothing, the pool gets a
+        // drawable back, and frames show a refresh sooner from the next.
+        #[cfg(target_os = "macos")]
+        if let Some(waited) = self
+            .renderer
+            .as_mut()
+            .and_then(|renderer| renderer.take_rephase())
+            && self
+                .display_link
+                .as_ref()
+                .is_some_and(|link| link.on_view_clock())
+        {
+            self.rephased(waited);
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.current_refresh_start = fired_at.or_else(|| Some(std::time::Instant::now()));
+            // The timer, taking over, doesn't make this refresh's frame again
+            // (`FrameTimer::missed`); its own ticks set their own.
+            self.refresh_served = self.current_refresh_start;
+        }
         self.frame_arrived = true;
         self.refresh_due = None;
-        self.frame_deadline = None;
+        self.current_frame = Some(frame);
+        // A native tick leaves the watchdog where it is (`arm_watchdog`).
+        if !self.frame_watchdog {
+            self.frame_deadline = None;
+        }
         self.frame_heartbeat = Some(std::time::Instant::now());
         if self.frames_presented() {
             self.frames.deliver(frame);
@@ -5614,16 +9746,55 @@ impl Host {
     fn continuous(&self) -> bool {
         self.context.frame_mode.get() != FrameMode::OnChange
     }
+    /// A tick skipped to put drawables back in phase. Profiling
+    /// (`ZGX_PROFILE`) or in a debug build, what led to it: the longest
+    /// gaps between this window's last frames, as the stall that filled the
+    /// pool would show.
+    #[cfg(target_os = "macos")]
+    fn rephased(&mut self, waited: std::time::Duration) {
+        self.scroll.on_rephase(self.frame_interval);
+        self.coast.on_rephase(self.frame_interval);
+        self.rephases += 1;
+        if cfg!(debug_assertions) || zgx::profile::enabled() {
+            let gaps: Vec<String> = self
+                .frame_starts
+                .iter()
+                .zip(self.frame_starts.iter().skip(1))
+                .map(|(a, b)| b.saturating_duration_since(*a))
+                .filter(|gap| *gap > self.frame_interval + self.frame_interval / 2)
+                .map(|gap| format!("{:.1}", gap.as_secs_f64() * 1e3))
+                .collect();
+            eprintln!(
+                "zgx: drawables back in phase ({}): {:.1} ms waits for a drawable; frame gaps over 1.5 refreshes before it: [{}] ms",
+                self.rephases,
+                waited.as_secs_f64() * 1e3,
+                gaps.join(", ")
+            );
+        }
+    }
     fn poll_frame_deadline(&mut self, now: std::time::Instant) {
         if let Some(deadline) = self.frame_deadline.filter(|deadline| now >= *deadline) {
+            // The watchdog, left where it was as the native source ticked
+            // (`arm_watchdog`): due `WATCHDOG` after its last tick.
+            #[cfg(any(target_os = "macos", windows))]
+            if self.frame_watchdog
+                && let Some(due) = watchdog_moved_on(self.frame_heartbeat, now)
+            {
+                self.frame_deadline = Some(due);
+                return;
+            }
+            self.frame_deadline = None;
+            #[cfg(target_os = "macos")]
+            self.late_sample.start(now);
             #[cfg(target_os = "macos")]
             let on_grid = self.vsync_paced;
             #[cfg(not(target_os = "macos"))]
             let on_grid = false;
             let frame = self.frame_timer.frame(now, self.frame_interval);
             self.deliver_frame(frame);
-            self.refresh_due =
-                on_grid.then(|| crate::scroll_resample::due(deadline, now, self.frame_interval));
+            // A refresh `deliver_frame` skipped served nothing.
+            self.refresh_due = (on_grid && self.frame_arrived)
+                .then(|| crate::scroll_resample::due(deadline, now, self.frame_interval));
             #[cfg(target_os = "macos")]
             {
                 self.refresh_served = self.refresh_due;
@@ -5645,7 +9816,7 @@ impl Host {
     /// or more away from that, runs again miss. Each frame keeps the last one's cadence (whole
     /// refreshes after it) while that stays ahead, so one ready near a point
     /// does not alternate between it and the next. Frames the link paces
-    /// start at a refresh and are left alone.
+    /// keep to it above 60 Hz (`takes_grid`).
     #[cfg(target_os = "macos")]
     fn refresh_grid(&mut self) -> Option<(std::time::Instant, std::time::Duration)> {
         let now = std::time::Instant::now();
@@ -5671,8 +9842,9 @@ impl Host {
         let refresh = self
             .display_link
             .as_ref()
-            .filter(|_| steady && !self.link_paced)
-            .and_then(|link| link.refresh_phase(crate::frame_source::VSYNC_RESYNC * 3));
+            .filter(|_| steady)
+            .and_then(|link| link.refresh_phase(crate::frame_source::VSYNC_RESYNC * 3))
+            .filter(|&(_, period)| takes_grid(self.link_paced, period));
         let Some((phase, period)) = refresh else {
             self.latch.reset();
             return None;
@@ -5684,9 +9856,7 @@ impl Host {
     /// `INPUT_FULL_RATE` of any other input.
     #[cfg(target_os = "macos")]
     fn frame_due(&self, now: std::time::Instant) -> Option<std::time::Instant> {
-        let moving = self.scroll.active(now)
-            || self.touch.flinging()
-            || self.input_until.is_some_and(|until| now < until);
+        let moving = self.scroll_live(now) || self.input_until.is_some_and(|until| now < until);
         if !moving || !self.frames_presented() {
             return None;
         }
@@ -5706,13 +9876,92 @@ impl Host {
         let refreshes = (since / self.frame_interval.as_secs_f64()).floor() + 1.;
         Some(last + self.frame_interval.mul_f64(refreshes))
     }
+    /// Whether a scroll is live in the window: a gesture, its momentum
+    /// (macOS's coast), a touch's fling, or an active elastic/paging/reveal
+    /// scroll animation.
+    fn scroll_live(&self, now: std::time::Instant) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.coast.active() {
+            return true;
+        }
+        self.scroll.active(now) || self.touch.flinging() || self.context.ui.has_scroll_animation()
+    }
+    /// Whether a frame waits out the refresh of the last one (`input_draw_hold`).
+    fn frame_waits(&self) -> bool {
+        #[cfg(any(target_os = "macos", windows))]
+        return self.input_draw_at.is_some();
+        #[cfg(not(any(target_os = "macos", windows)))]
+        false
+    }
+    /// Whether a native display link or aligned refresh timer is actively
+    /// pacing this window's frames.
+    fn is_refresh_paced(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.vsync_paced
+                || self
+                    .display_link
+                    .as_ref()
+                    .is_some_and(|link| link.running())
+        }
+        #[cfg(windows)]
+        {
+            self.display_link
+                .as_ref()
+                .is_some_and(|link| link.running())
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            false
+        }
+    }
+    /// Whether the frame being made answers someone: a scroll is live, or
+    /// input that acts (a key, text, a press) came within `INPUT_LIVE`. Its
+    /// frames keep no cadence of the frames before (`Latch::decide`), and
+    /// render at once (`Latch::hold`). Typing or clicking fast, frames ready
+    /// near their refresh point otherwise each waited for the next, the main
+    /// thread with them, and the window showed every other refresh. Frames
+    /// the app's own timers make keep the cadence, which keeps a stream from
+    /// alternating between one refresh and the next.
+    #[cfg(target_os = "macos")]
+    fn input_live(&self, now: std::time::Instant) -> bool {
+        self.scroll_live(now) || answers_input(self.context.ui.acted_at(), now)
+    }
+    /// The idle trim arms as a frame presents. With no frame coming, what asks
+    /// for it arms it here: `zgx::idle::request`, and a large removal's nodes,
+    /// which frames free, in a window that isn't presenting any. Once: the
+    /// trim frees them, and nothing arms it again.
+    fn arm_trim_without_frames(&mut self) {
+        let ui = &self.context.ui;
+        let asked = zgx::idle::take_request(&ui.runtime);
+        if (asked || (ui.reclaiming() && !self.frames_presented()))
+            && let Some((at, stage)) =
+                armed_trim(self.trim_at, self.trim_stage, std::time::Instant::now())
+        {
+            self.trim_at = Some(at);
+            self.trim_stage = stage;
+        }
+    }
+    /// The native source's watchdog: due `WATCHDOG` after its last tick
+    /// (`frame_heartbeat`). Left where it is as ticks come, each frame, and
+    /// moved on only as it falls due (`poll_frame_deadline`): moved each
+    /// tick, the event loop armed its timer again each frame.
+    #[cfg(any(target_os = "macos", windows))]
+    fn arm_watchdog(&mut self, now: std::time::Instant) {
+        let heartbeat = *self.frame_heartbeat.get_or_insert(now);
+        self.frame_deadline = watchdog_armed(self.frame_watchdog, self.frame_deadline, heartbeat);
+        self.frame_watchdog = true;
+    }
     /// Start, stop or schedule this window's frame source to match demand.
     fn sync_frames(&mut self) {
         let now = std::time::Instant::now();
-        let scrolling = self.scroll.active(now) || self.touch.flinging() || self.touchpad_active();
+        let scrolling = self.scroll_live(now) || self.touchpad_active();
         let continuous = self.continuous();
-        let wanted =
-            (self.frames.wants_frame() || scrolling || continuous) && self.frames_presented();
+        let wanted = (self.frames.wants_frame()
+            || scrolling
+            || continuous
+            || self.context.ui.spare_work_wanted())
+            && self.frames_presented();
         if !wanted {
             self.frame_heartbeat = None;
             self.frame_deadline = None;
@@ -5741,9 +9990,55 @@ impl Host {
         let presented = self.frames_presented();
         #[cfg(target_os = "macos")]
         if let Some(link) = &mut self.display_link {
+            let refresh = 1. / self.frame_interval.as_secs_f64();
+            let panel_max = link
+                .max_refresh_hz()
+                .map_or(refresh, |hz| refresh.max(hz as f64));
+            // Scrolling and other input run at the display's full rate: frames
+            // paced to a reduced rate (animations that asked for one) would
+            // otherwise hold what input changed until their next tick, a drag
+            // shown at 12 fps up to 80 ms late. So does a window drawing
+            // every refresh (`WindowContext::frame_mode`).
+            let inputting = self.input_until.is_some_and(|until| now < until) || continuous;
+            let rate = self
+                .frames
+                .demanded_rate(panel_max)
+                .filter(|rate| !scrolling && !inputting && *rate < panel_max - 0.5);
+            // Animating at the display's rate, or scrolling into CAMetalLayer
+            // drawables, the link paces every frame: locked to the display (and
+            // in phase with the layer's drawable pool via `CADisplayLink`),
+            // frames reach the window server one a refresh with low latency and
+            // no timer wander. Slower updates and tile-path scrolls use the
+            // aligned timer instead.
+            let full_rate = wanted && rate.is_none();
+            // Unlimited frames replace one another on the plain layer: the
+            // video layer would queue them, one a refresh.
+            let unlimited = self.context.frame_mode.get() == FrameMode::Unlimited;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_full_rate(full_rate && !unlimited);
+                renderer.set_scrolling(scrolling);
+            }
+            // Drawables are paced by the view's own link (`CADisplayLink`),
+            // tiles by the display's (`CVDisplayLink`, see
+            // `frame_source::display_link`). Check `wants_drawables()` too so
+            // the very first frame of a scroll starts on `CADisplayLink`. A window
+            // drawing every refresh (`FrameMode`) keeps the link through scrolls.
+            let drawables = self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.drawables_showing() || renderer.wants_drawables());
+            let animating = full_rate && (!scrolling || drawables || continuous);
+            self.link_paced = animating;
+            // A GPU view's plane keeps to the window's clock: on the view's
+            // link, skipping a tick when its drawables waited, its frames
+            // waited a refresh as often (M5 Max, window 36: p99 17.6 ms
+            // against 13.1 left alone). Skipping one on the display's link
+            // paced as well, but the window server's GPU rose from 1.9% to
+            // 8.0%, near a composited view's 9.1%.
+            link.set_view_clock(drawables);
             // A scroll's frames start on the display's own refreshes: on a
             // grid half a refresh off, most finish too late for the one they
-            // are for.
+            // are for. (Drawables' frames follow the view's own link.)
             if wanted && scrolling {
                 self.exact_until = Some(now + EXACT_LINGER);
             }
@@ -5751,6 +10046,7 @@ impl Host {
                 self.exact_until.is_some_and(|until| now < until)
                     && presented
                     && !continuous
+                    && !drawables
                     && zgx::switches::SCROLL_TIMER.on()
                     && zgx::switches::EXACT_GRID.on(),
             );
@@ -5761,28 +10057,6 @@ impl Host {
                     self.context.ui.set_refresh_interval(period);
                 }
                 self.vsync_synced = Some(now);
-            }
-            let refresh = 1. / self.frame_interval.as_secs_f64();
-            // Scrolling and other input run at the display's full rate: frames
-            // paced to a reduced rate (animations that asked for one) would
-            // otherwise hold what input changed until their next tick, a drag
-            // shown at 12 fps up to 80 ms late. So does a window drawing
-            // every refresh (`WindowContext::frame_mode`).
-            let inputting = self.input_until.is_some_and(|until| now < until) || continuous;
-            let rate = self
-                .frames
-                .demanded_rate(refresh)
-                .filter(|rate| !scrolling && !inputting && *rate < refresh - 0.5);
-            // Keep sampling consecutive output times through a gesture:
-            // a ProMotion panel can report 60 Hz while delivering 120 Hz.
-            // Only a request for a lower rate hands off to the timer.
-            let animating = wanted && rate.is_none();
-            // Unlimited frames replace one another on the plain layer: the
-            // video layer would queue them, one a refresh.
-            let unlimited = self.context.frame_mode.get() == FrameMode::Unlimited;
-            self.link_paced = animating;
-            if let Some(renderer) = &mut self.renderer {
-                renderer.set_full_rate(wanted && rate.is_none() && !unlimited);
             }
             let synced = !animating && self.vsync_synced.is_some();
             let timed = wanted && synced;
@@ -5812,18 +10086,31 @@ impl Host {
                         // for the one after would cost the scroll two.
                         let missed = self
                             .refresh_served
-                            .filter(|_| scrolling && every == 1 && zgx::switches::CATCH_UP.on())
+                            .filter(|_| {
+                                scrolling
+                                    && every == 1
+                                    // Such frames start late in their refresh by design (`LateSample`).
+                                    && !starts_late(self.frame_interval, scrolling)
+                                    && zgx::switches::CATCH_UP.on()
+                            })
                             .and_then(|served| {
                                 self.frame_timer.missed(served, now, self.frame_interval)
                             });
-                        self.frame_deadline = Some(missed.unwrap_or_else(|| {
+                        let next = missed.unwrap_or_else(|| {
                             self.frame_timer
                                 .next_deadline_every(now, self.frame_interval, every)
-                        }));
+                        });
+                        self.frame_watchdog = false;
+                        self.frame_deadline = Some(match missed {
+                            Some(_) => next,
+                            None if scrolling && every == 1 => {
+                                self.late_sample.deadline(now, next, self.frame_interval)
+                            }
+                            None => next,
+                        });
                     }
                 } else {
-                    let heartbeat = *self.frame_heartbeat.get_or_insert(now);
-                    self.frame_deadline = Some(heartbeat + crate::frame_source::WATCHDOG);
+                    self.arm_watchdog(now);
                 }
             }
             return;
@@ -5855,8 +10142,7 @@ impl Host {
                 link.set_preferred_rate(rate);
                 link.set_running(wanted);
                 if wanted {
-                    let heartbeat = *self.frame_heartbeat.get_or_insert(now);
-                    self.frame_deadline = Some(heartbeat + crate::frame_source::WATCHDOG);
+                    self.arm_watchdog(now);
                 }
                 return;
             }
@@ -5864,7 +10150,14 @@ impl Host {
         if !wanted {
             return;
         }
-        if self.frame_paced {
+        // A frame the compositor granted and that went unused (nothing new
+        // to show, so nothing committed: `present_ready`) leaves no frame
+        // callback pending, and a redraw asked for comes at once: an
+        // animation moving under a device pixel a frame drew nothing, asked
+        // again and spun (a touchpad coast's last second: a frame every
+        // 12 µs, until a step too small for the offset ended it). Its next
+        // frame waits for the refresh on the timer instead.
+        if self.frame_paced && !self.present_ready {
             if !self.frame_redraw_requested
                 && let Some(window) = &self.window
             {
@@ -5874,6 +10167,7 @@ impl Host {
             return;
         }
         if self.frame_deadline.is_none() {
+            self.frame_watchdog = false;
             self.frame_deadline = Some(self.frame_timer.next_deadline(now, self.frame_interval));
         }
     }
@@ -5947,6 +10241,19 @@ fn borderless_resize_never_calls_the_style_mutating_native_zoom_query() {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        // Secure keyboard entry ends with the window that turned it on.
+        #[cfg(target_os = "macos")]
+        if std::mem::take(&mut self.password) {
+            crate::native_ime::secure_input(false);
+        }
+        // A pointer it held goes back to the system: macOS's grab and its
+        // hiding are the whole app's, not the window's.
+        if self.pointer_lock.take().is_some()
+            && let Some(window) = &self.window
+        {
+            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+            show_pointer(window, true);
+        }
         // Closed before its last move settled: saved now.
         if self.frame_save_at.take().is_some() {
             self.save_frame();
@@ -5958,13 +10265,14 @@ impl Drop for Host {
         self.context.dialogs.attach(None);
         // A pending native dialog may retain the native parent until its worker
         // completes. Closing the logical window must still remove it visually.
+        // Popups must be destroyed before their parent window goes (Wayland
+        // raises `not_the_topmost_popup` if a parent unmaps with live children).
         if let Some(window) = &self.window {
+            self.popups.hide_all(window);
             window.set_visible(false);
         }
         self.pending.borrow_mut().clear();
-        if let Some(callback) = self.context.closed.take() {
-            callback();
-        }
+        self.context.closed.run();
         // The renderer's surface first, while its window still is (fields
         // drop in order, and `window` comes before `renderer`); then its
         // Metal layer leaves the view. The layer (raw-window-metal's)
@@ -5973,6 +10281,7 @@ impl Drop for Host {
         // it would leave AppKit's records of the observation behind, a
         // few hundred bytes for every window ever closed.
         self.renderer = None;
+        self.raster = None;
         #[cfg(target_os = "macos")]
         if let Some(window) = &self.window {
             detach_metal_layers(window);
@@ -6022,6 +10331,8 @@ struct WindowManager {
     native_data: Option<crate::wayland_data::NativeData>,
     #[cfg(target_os = "linux")]
     appearance: Option<crate::linux_appearance::Watcher>,
+    #[cfg(windows)]
+    appearance: Option<crate::system_colors::Watcher>,
     _native_events: Option<crate::native_events::NativeApplicationEvents>,
     application_event: Option<ApplicationEventHandler>,
     quit_on_last_window_close: bool,
@@ -6031,6 +10342,10 @@ struct WindowManager {
     /// (`install_menu_bar`).
     #[cfg(target_os = "macos")]
     menu_bar_due: Option<std::time::Instant>,
+    /// Menu updates deferred while AppKit is dispatching an event / key
+    /// equivalent (`app_menu::is_busy`), flushed once it unwinds.
+    #[cfg(target_os = "macos")]
+    menus_dirty: bool,
     hosts: HashMap<u64, Host>,
     /// When the last contained panics were (`contain`): many close together
     /// end the app.
@@ -6046,12 +10361,143 @@ struct WindowManager {
     /// The window last focused: the one another launch raises (Linux).
     #[cfg(target_os = "linux")]
     last_focused: Option<u64>,
+    /// Whether a window's focus moved this turn, and whether any of them had
+    /// it when last read (`app_active`). Forward until the first says not.
+    focus_moved: bool,
+    app_was_active: bool,
+    /// The last pointer move heard and not yet handled (Linux, Windows):
+    /// see `ApplicationHandler::window_event`.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pending_move: HeldMove<WindowId, WindowEvent>,
     factory: WindowFactory,
     active: bool,
+    /// Raw device events are listened for: only while a window holds a
+    /// locked pointer (`about_to_wait_turn`), for its motion.
+    device_events: bool,
     error: Option<String>,
     /// When a layout that would not settle was last reported (`fail` carries on past it).
     layout_feedback_logged: Option<std::time::Instant>,
     timers: zgx::timer::Hosted,
+}
+impl WindowManager {
+    /// A window event, handled now.
+    fn window_event_now(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let token = self.native.get(&id).copied();
+        self.contain(event_loop, token, |this| {
+            this.window_event_turn(event_loop, id, event)
+        });
+        // Focus in a node recording a shortcut takes every key from the
+        // menu bar, as it moves there and away.
+        #[cfg(target_os = "macos")]
+        crate::app_menu::capture_keys(self.hosts.values().any(|host| {
+            let ui = &host.context.ui;
+            ui.input.captures_keys(&ui.scene.borrow())
+        }));
+    }
+    /// The locked pointer's motion heard so far, to its window
+    /// (`Host::flush_motion`).
+    #[inline]
+    fn flush_motion(&mut self, event_loop: &ActiveEventLoop) {
+        // Motion is heard only while a pointer is locked (inlined where
+        // every window event calls it).
+        if self.device_events {
+            self.flush_locked_motion(event_loop);
+        }
+    }
+    #[inline(never)]
+    fn flush_locked_motion(&mut self, event_loop: &ActiveEventLoop) {
+        let mut failed = None;
+        for host in self.hosts.values_mut() {
+            if host.pending_motion != (0., 0.)
+                && let Err(e) = host.flush_motion()
+            {
+                failed = Some(e);
+            }
+        }
+        if let Some(e) = failed {
+            self.fail(event_loop, e);
+        }
+    }
+    /// The pointer move held back (`pending_move`), handled now.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn flush_move(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(held) = self.pending_move.take() {
+            self.held_move_now(event_loop, held);
+        }
+    }
+    /// A window's last move of a turn, after hover has followed the
+    /// pointer through the moves it folded: a cell crossed between two of
+    /// them hears its enter and leave, as it would have heard them apart.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn held_move_now(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        (id, event, passed): Passed<WindowId, WindowEvent>,
+    ) {
+        if !passed.is_empty() {
+            self.pointer_passed(event_loop, id, passed);
+        }
+        self.window_event_now(event_loop, id, event);
+    }
+    /// Hover through the moves a turn folded (`held_move_now`), the
+    /// window's own: a popup window's go where its input goes, folded.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[inline(never)]
+    fn pointer_passed(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        passed: Vec<WindowEvent>,
+    ) {
+        let Some(token) = self.native.get(&id).copied() else {
+            return;
+        };
+        self.contain(event_loop, Some(token), |this| {
+            if let Some(host) = this.hosts.get_mut(&token)
+                && let Err(e) = host.pointer_passed(&passed)
+            {
+                this.fail(event_loop, e);
+            }
+        });
+    }
+}
+/// The pointer moves of one turn of the event loop, as one (Linux,
+/// Windows): the last move heard, for window `W`, not yet handled, and the
+/// window's moves before it in the turn, which it folded (`Passed`).
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+struct HeldMove<W, E>(Option<(W, E)>, Vec<E>);
+impl<W, E> Default for HeldMove<W, E> {
+    fn default() -> Self {
+        Self(None, Vec::new())
+    }
+}
+/// A window's last move of a turn, and the moves it folded: where the
+/// pointer passed on the way, each of which hover still reaches
+/// (`Host::pointer_passed`); none, and nothing allocated, when the turn
+/// heard one move.
+type Passed<W, E> = (W, E, Vec<E>);
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+impl<W: PartialEq, E> HeldMove<W, E> {
+    /// A move for window `id`, held in place of the one before; that one is
+    /// handed back to handle now if it was another window's (each window
+    /// hears its own last move, in order), else kept as passed.
+    fn moved(&mut self, id: W, event: E) -> Option<Passed<W, E>> {
+        let before = self.0.replace((id, event));
+        match before {
+            Some((window, before)) if Some(&window) == self.0.as_ref().map(|(id, _)| id) => {
+                self.1.push(before);
+                None
+            }
+            Some((window, before)) => Some((window, before, std::mem::take(&mut self.1))),
+            None => None,
+        }
+    }
+    /// The move held, to handle now: before another event, or as the turn
+    /// ends.
+    fn take(&mut self) -> Option<Passed<W, E>> {
+        let (window, event) = self.0.take()?;
+        Some((window, event, std::mem::take(&mut self.1)))
+    }
 }
 /// The app's window a drag is over, and the pointer in its coordinates.
 type Over = (u64, f32, f32);
@@ -6073,9 +10519,14 @@ impl WindowManager {
             (left..left + width).contains(&x) && (top..top + height).contains(&y)
         };
         let at = |token: u64, rect: [f64; 4]| {
-            let scale = self.hosts.get(&token).map_or(1., Host::global_scale);
-            let (x, y) = crate::popup_window::points_at((x, y), (rect[0], rect[1]), scale);
-            (token, x as f32, y as f32)
+            let (lx, ly) = self.hosts.get(&token).map_or_else(
+                || {
+                    let (px, py) = crate::popup_window::points_at((x, y), (rect[0], rect[1]), 1.);
+                    (px as f32, py as f32)
+                },
+                |host| host.global_to_logical((x, y), (rect[0], rect[1])),
+            );
+            (token, lx, ly)
         };
         if let Some((token, rect, when)) = self.drag_over.get()
             && inside(rect)
@@ -6294,6 +10745,18 @@ impl WindowManager {
         event: crate::native_drag::NativeDrag,
     ) -> Result<(), Box<dyn Error>> {
         use crate::native_drag::NativeDrag;
+        // Dropped and taken, its target finishing: zgx's drag ends, and the
+        // window's next drag may go to the platform (`Handoff::may_begin`).
+        if let NativeDrag::Performed { .. } = event {
+            zgx_gpu::present_log::log(|| "native drag performed".into());
+            return match self.hosts.get_mut(&token) {
+                Some(host) => {
+                    host.native_drag.performed();
+                    host.native_drag_event(event)
+                }
+                None => Ok(()),
+            };
+        }
         // Where the platform says (Wayland: in which of the app's windows),
         // else at a global point.
         let (x, y, ended, within) = match event {
@@ -6302,6 +10765,7 @@ impl WindowManager {
             NativeDrag::MovedIn { window, x, y } => (x, y, None, Some(window)),
             NativeDrag::DroppedIn { window, x, y } => (x, y, Some(false), Some(window)),
             NativeDrag::Left { x, y } => (x, y, Some(false), None),
+            NativeDrag::Performed { .. } => return Ok(()),
         };
         let Some(drag) = self
             .hosts
@@ -6400,9 +10864,80 @@ impl WindowManager {
                 data.activate(token, window);
             }
         } else {
-            window.set_minimized(false);
-            window.focus_window();
+            if crate::window_chrome::may_show() {
+                window.set_minimized(false);
+                window.focus_window();
+            }
             crate::x11_startup::complete(&window, &token);
+        }
+    }
+    /// Carry out the native menu items chosen so far (`NATIVE_MENU_CHOSEN`),
+    /// in the order they were chosen, each in the key window.
+    #[cfg(target_os = "macos")]
+    fn native_menu_chosen(&mut self) {
+        loop {
+            let next = NATIVE_MENU_CHOSEN
+                .lock()
+                .ok()
+                .and_then(|mut chosen| chosen.pop_front());
+            let Some((action, held)) = next else {
+                return;
+            };
+            self.native_menu_action(action, held);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn native_menu_action(&mut self, action: crate::MenuAction, held: bool) {
+        // The key window: winit reports a window unfocused while a
+        // native view in it (a web page, a terminal) has first
+        // responder, so ask AppKit too.
+        let focused = self
+            .hosts
+            .iter()
+            .find(|(_, host)| host.native_focused && !host.context.window.is_closed())
+            .or_else(|| {
+                self.hosts.iter().find(|(_, host)| {
+                    !host.context.window.is_closed()
+                        && host.window.as_ref().is_some_and(|w| is_key_window(w))
+                })
+            })
+            .map(|(token, _)| *token)
+            // No key window (the app is in the background, a menu
+            // chosen through accessibility): its only window.
+            .or_else(|| {
+                let mut open = self
+                    .hosts
+                    .iter()
+                    .filter(|(_, host)| !host.context.window.is_closed());
+                match (open.next(), open.next()) {
+                    (Some((token, _)), None) => Some(*token),
+                    _ => None,
+                }
+            });
+        if crate::app_menu::trace_keys() {
+            eprintln!(
+                "TRACE menu-action {:?} window={focused:?} of {}",
+                action.0,
+                self.hosts.len()
+            );
+        }
+        if let Some(token) = focused {
+            self.menu_action(token, action, held);
+        }
+    }
+    /// Carry out the menu actions windows' keys chose that nothing in them
+    /// took (`MENU_FALLBACKS`), in order, each in its window.
+    fn menu_fallbacks(&mut self) {
+        while let Some((token, action, held)) =
+            MENU_FALLBACKS.with(|queued| queued.borrow_mut().pop_front())
+        {
+            if crate::app_menu::enabled_action(&self.factory.menus.borrow(), &action)
+                && let Some(host) = self.hosts.get_mut(&token)
+                && !host.context.window.is_closed()
+                && let Some(callback) = &mut host.context.menu_action
+            {
+                callback(action, held);
+            }
         }
     }
     fn menu_action(&mut self, token: u64, action: crate::MenuAction, held: bool) {
@@ -6442,10 +10977,22 @@ impl WindowManager {
             return;
         }
         if !crate::app_menu::enabled_action(&self.factory.menus.borrow(), &action) {
+            #[cfg(target_os = "macos")]
+            if crate::app_menu::trace_keys() {
+                eprintln!("TRACE menu-action {:?}: no enabled item has it", action.0);
+            }
             return;
         }
         if let Some(host) = self.hosts.get_mut(&token) {
             if host.context.window.is_closed() {
+                return;
+            }
+            // A standard edit item does what its shortcut does to what has
+            // focus (an editor's copy, paste, undo); with nothing to take
+            // it, it reaches the app.
+            if let Some(item) = crate::app_menu::StandardItem::of(&action)
+                && host.standard_edit(item)
+            {
                 return;
             }
             let handled = host
@@ -6545,6 +11092,8 @@ impl WindowManager {
             self.native.remove(&window.id());
             #[cfg(all(target_os = "macos", zgx_winit_patched))]
             crate::services::remove(window.id());
+            #[cfg(all(target_os = "macos", zgx_winit_patched))]
+            crate::swipes::remove(window.id());
             #[cfg(all(
                 any(target_os = "macos", windows, target_os = "linux"),
                 zgx_winit_patched
@@ -6572,6 +11121,11 @@ impl Drop for WindowManager {
             request.handle.closed.store(true, Ordering::Release);
         }
         pending.clear();
+        #[cfg(target_os = "macos")]
+        {
+            self.native_menu = None;
+            crate::app_menu::drain_retired();
+        }
     }
 }
 impl WindowManager {
@@ -6580,7 +11134,7 @@ impl WindowManager {
     /// frame shows rather than on the way to it, at once with no window
     /// about to show one, and after `MENU_BAR_LATEST` in any case.
     #[cfg(target_os = "macos")]
-    fn install_menu_bar(&mut self, event_loop: &ActiveEventLoop) {
+    fn install_menu_bar(&mut self) {
         let Some(latest) = self.menu_bar_due else {
             return;
         };
@@ -6594,18 +11148,30 @@ impl WindowManager {
             return;
         }
         self.menu_bar_due = None;
-        match crate::app_menu::NativeMenu::new(&self.factory.menus()) {
-            Ok(menu) => {
-                menu.install();
-                self.native_menu = Some(menu);
+        self.menus_dirty = false;
+        // A bar AppKit can't make is said, never the app's end: then the
+        // application and Window menus alone, every Mac app's.
+        if let Err(error) =
+            crate::app_menu::show_menus(&mut self.native_menu, &self.factory.menus())
+        {
+            eprintln!("zgx: the menu bar: {error}; showing the standard menus alone");
+            if let Err(error) = crate::app_menu::show_menus(&mut self.native_menu, &[]) {
+                eprintln!("zgx: the standard menus: {error}");
             }
-            Err(error) => self.fail(event_loop, error),
         }
     }
     fn resumed_turn(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
         if let Some(events) = &self._native_events {
             events.install();
+        }
+        // AppKit's full-screen notifications: `WindowContext::full_screen_transition`.
+        #[cfg(target_os = "macos")]
+        {
+            let proxy = self.factory.proxy.clone();
+            crate::window_chrome::watch_full_screen(move || {
+                let _ = proxy.send_event(Event::FullScreen);
+            });
         }
         #[cfg(target_os = "macos")]
         if let Some(menu) = &self.native_menu {
@@ -6649,6 +11215,15 @@ impl WindowManager {
                 let _ = proxy.send_event(Event::AppearanceChanged);
             });
         }
+        #[cfg(windows)]
+        if self.appearance.is_none() {
+            let proxy = std::sync::Mutex::new(self.factory.proxy.clone());
+            self.appearance = crate::system_colors::watch(move || {
+                if let Ok(proxy) = proxy.lock() {
+                    let _ = proxy.send_event(Event::AppearanceChanged);
+                }
+            });
+        }
         if self.factory.clipboard.borrow().is_none() {
             match crate::clipboard::Clipboard::new(
                 event_loop.owned_display_handle(),
@@ -6684,6 +11259,30 @@ impl WindowManager {
     fn user_event_turn(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         match event {
             Event::Quit => event_loop.exit(),
+            #[cfg(feature = "audio")]
+            Event::AudioVoicesEnded => crate::audio::voices_ended(),
+            Event::QuitRequested => {
+                let order = ask_order(self.hosts.iter().map(|(token, host)| {
+                    #[cfg(target_os = "macos")]
+                    let key = host.window.as_ref().is_some_and(|w| is_key_window(w));
+                    #[cfg(not(target_os = "macos"))]
+                    let key = {
+                        let _ = host;
+                        false
+                    };
+                    (*token, key)
+                }));
+                let allowed = order.into_iter().all(|token| {
+                    (self.hosts.get_mut(&token))
+                        .and_then(|host| host.context.close_requested.as_mut())
+                        .is_none_or(|callback| callback())
+                });
+                if allowed {
+                    event_loop.exit();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Event::FullScreen => self.apply_full_screen(),
             Event::Application(event, token) => {
                 // The window this brings up takes the launch's token...
                 #[cfg(target_os = "linux")]
@@ -6706,15 +11305,7 @@ impl WindowManager {
                 }
             }
             Event::MenuAction(token, action) => self.menu_action(token, action, false),
-            Event::MenuFallback(token, action, held) => {
-                if crate::app_menu::enabled_action(&self.factory.menus.borrow(), &action)
-                    && let Some(host) = self.hosts.get_mut(&token)
-                    && !host.context.window.is_closed()
-                    && let Some(callback) = &mut host.context.menu_action
-                {
-                    callback(action, held);
-                }
-            }
+            Event::MenuFallback => self.menu_fallbacks(),
             #[cfg(target_os = "linux")]
             Event::NativeFiles(token, event) => {
                 if let Some(host) = self.hosts.get_mut(&token)
@@ -6742,9 +11333,16 @@ impl WindowManager {
                             x,
                             y,
                             text,
+                            html,
                             accepted,
                         } => {
-                            let taken = crate::text_drop::dropped(&host.context.ui, x, y, &text);
+                            let taken = crate::text_drop::dropped(
+                                &host.context.ui,
+                                x,
+                                y,
+                                &text,
+                                html.as_deref(),
+                            );
                             let _ = accepted.send(taken);
                             Ok(())
                         }
@@ -6757,35 +11355,17 @@ impl WindowManager {
                             paths,
                             accepted,
                         } => {
-                            let mut result = Ok(());
-                            let mut handled = false;
-                            for path in paths.iter() {
-                                if host.context.window.is_closed() {
-                                    break;
-                                }
-                                match host.dispatch_prevented(InputEvent::FileDrop {
-                                    x,
-                                    y,
-                                    path: path.clone(),
-                                }) {
-                                    Ok(value) => handled |= value,
-                                    Err(error) => {
-                                        result = Err(error);
-                                        break;
-                                    }
-                                }
-                            }
-                            if result.is_ok() && !host.context.window.is_closed() {
-                                match host.dispatch_prevented(InputEvent::FilesDrop { x, y, paths })
-                                {
-                                    Ok(value) => handled |= value,
-                                    Err(error) => result = Err(error),
-                                }
-                            }
+                            // A `FileDrop` each, then `FilesDrop`, as
+                            // `zgx inspect files drop` drives it.
+                            let result = zgx::outside_drag::drop_files(x, y, paths, |event| {
+                                (!host.context.window.is_closed())
+                                    .then(|| host.dispatch_prevented(event))
+                            });
                             let _ = accepted.send(
-                                result.is_ok() && handled && !host.context.window.is_closed(),
+                                result.as_ref().is_ok_and(|handled| *handled)
+                                    && !host.context.window.is_closed(),
                             );
-                            result
+                            result.map(|_| ())
                         }
                     };
                     if let Err(error) = result {
@@ -6793,7 +11373,7 @@ impl WindowManager {
                     }
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Event::AppearanceChanged => {
                 for host in self.hosts.values_mut() {
                     crate::system_colors::sync(&host.context.ui);
@@ -6810,27 +11390,58 @@ impl WindowManager {
                     }
                 }
             }
+            Event::ImagesDecoded => {
+                for host in self.hosts.values_mut() {
+                    if host
+                        .renderer
+                        .as_mut()
+                        .is_some_and(|renderer| renderer.images_decoded())
+                    {
+                        host.force = true;
+                        if let Some(window) = &host.window {
+                            window.request_redraw();
+                        }
+                    }
+                }
+            }
+            Event::FontsReplaced => {
+                for host in self.hosts.values_mut() {
+                    if let Some(renderer) = &mut host.renderer {
+                        renderer.fonts_replaced();
+                    }
+                    if let Some(raster) = &mut host.raster {
+                        let fonts = host.context.windows.fonts.borrow().clone();
+                        let language = host.context.windows.text_language.borrow().clone();
+                        raster.fonts_replaced(&fonts, language.as_deref());
+                    }
+                    host.context.ui.scene.borrow_mut().fonts_replaced();
+                    host.context.ui.refresh_text_geometry();
+                    if let Some(window) = &host.window {
+                        window.request_redraw();
+                    }
+                }
+            }
             Event::MenusChanged => {
                 let menus = self.factory.menus();
+                let reserved = self.factory.reserved.borrow().clone();
                 // A menu bar still to be made is made from them then.
+                // One AppKit can't make is said and the last good bar kept,
+                // never the app's end; the shortcuts below still follow.
+                // Defer mutating or replacing AppKit's NSMenu while AppKit is
+                // inside `sendEvent:` / `performKeyEquivalent:`, so we never
+                // free a menu item or title before `recordKeyboardShortcutEvent:`.
                 #[cfg(target_os = "macos")]
-                if self.menu_bar_due.is_none()
-                    && !self
-                        .native_menu
-                        .as_mut()
-                        .is_some_and(|menu| menu.update_states(&menus))
-                {
-                    let replacement = match crate::app_menu::NativeMenu::new(&menus) {
-                        Ok(menu) => menu,
-                        Err(error) => {
-                            self.fail(event_loop, error);
-                            return;
+                if self.menu_bar_due.is_none() {
+                    if crate::app_menu::is_busy() {
+                        self.menus_dirty = true;
+                    } else {
+                        self.menus_dirty = false;
+                        if let Err(error) =
+                            crate::app_menu::show_menus(&mut self.native_menu, &menus)
+                        {
+                            eprintln!("zgx: the menu bar: {error}; the last one stays");
                         }
-                    };
-                    // Old menu removes itself from NSApp on drop; install replacement afterwards.
-                    self.native_menu = None;
-                    replacement.install();
-                    self.native_menu = Some(replacement);
+                    }
                 }
                 for host in self.hosts.values_mut() {
                     host.context.menu_model.set(menus.clone());
@@ -6839,41 +11450,11 @@ impl WindowManager {
                         .context
                         .ui
                         .input
-                        .bind_keys(root, menu_keys(&host.options, &menus));
+                        .bind_keys(root, menu_keys(&host.options, &menus, &reserved));
                 }
             }
             #[cfg(target_os = "macos")]
-            Event::NativeMenuAction(action, held) => {
-                // The key window: winit reports a window unfocused while a
-                // native view in it (a web page, a terminal) has first
-                // responder, so ask AppKit too.
-                let focused = self
-                    .hosts
-                    .iter()
-                    .find(|(_, host)| host.native_focused && !host.context.window.is_closed())
-                    .or_else(|| {
-                        self.hosts.iter().find(|(_, host)| {
-                            !host.context.window.is_closed()
-                                && host.window.as_ref().is_some_and(|w| is_key_window(w))
-                        })
-                    })
-                    .map(|(token, _)| *token)
-                    // No key window (the app is in the background, a menu
-                    // chosen through accessibility): its only window.
-                    .or_else(|| {
-                        let mut open = self
-                            .hosts
-                            .iter()
-                            .filter(|(_, host)| !host.context.window.is_closed());
-                        match (open.next(), open.next()) {
-                            (Some((token, _)), None) => Some(*token),
-                            _ => None,
-                        }
-                    });
-                if let Some(token) = focused {
-                    self.menu_action(token, action, held);
-                }
-            }
+            Event::NativeMenuAction => self.native_menu_chosen(),
             Event::WindowCommand(token, command) => {
                 if let Some(host) = self.hosts.get_mut(&token) {
                     if !host.context.window.is_closed() {
@@ -6929,7 +11510,7 @@ impl WindowManager {
                     if let Some(window) = &host.window {
                         host.context
                             .ui
-                            .set_popup_screens(crate::popup_window::popup_screens(window));
+                            .set_popup_screens(host.popup_screens(window));
                     }
                 }
             }
@@ -6941,9 +11522,26 @@ impl WindowManager {
                 }
             }
             Event::Wake(token) => {
+                // A plane's frame owed, its drawable come: drawn now, not at
+                // the window's next display cycle.
+                #[cfg(target_os = "macos")]
+                if let Some(host) = self.hosts.get_mut(&token) {
+                    host.draw_owed_planes();
+                }
+                #[cfg(not(target_os = "macos"))]
                 let _ = self.hosts.get(&token);
             }
             Event::Timers => {}
+            Event::Posted => {
+                // Taken out while they run: a delivery may add one.
+                let mut deliveries = std::mem::take(&mut *self.factory.remote.borrow_mut());
+                for deliver in &mut deliveries {
+                    deliver();
+                }
+                let mut remote = self.factory.remote.borrow_mut();
+                deliveries.append(&mut remote);
+                *remote = deliveries;
+            }
             #[cfg(target_os = "macos")]
             Event::Frame(token, frame) => {
                 if let Some(host) = self.hosts.get_mut(&token)
@@ -6991,6 +11589,14 @@ impl WindowManager {
                     host.force = true;
                 }
             }
+            #[cfg(all(target_os = "linux", zgx_winit_patched))]
+            Event::Ibus(token) => {
+                if let Some(host) = self.hosts.get_mut(&token)
+                    && let Err(e) = host.ibus_signals()
+                {
+                    self.fail(event_loop, e);
+                }
+            }
             Event::Open => {}
             Event::Accessibility(event) => {
                 if let Some(token) = self.native.get(&event.window_id).copied()
@@ -7015,6 +11621,10 @@ impl WindowManager {
         id: WindowId,
         event: WindowEvent,
     ) {
+        // AppKit's full-screen notifications first: a will comes inside the
+        // call that starts the transition, before winit's resizes for it.
+        #[cfg(target_os = "macos")]
+        self.apply_full_screen();
         // A popup window's input goes to its parent's host (X11).
         #[cfg(target_os = "linux")]
         if crate::popup_window::route(id, &event) {
@@ -7032,7 +11642,7 @@ impl WindowManager {
             && matches!(&event, WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed())
         {
             self.menu_bar_due = Some(std::time::Instant::now());
-            self.install_menu_bar(event_loop);
+            self.install_menu_bar();
             if crate::app_menu::offer_current_key() {
                 return;
             }
@@ -7041,6 +11651,20 @@ impl WindowManager {
             self.request_close(token);
             return;
         }
+        // A frame failing again, waiting longer each time: input has it
+        // tried at once.
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::Touch(..)
+        ) && let Some(host) = self.hosts.get_mut(&token)
+            && host.render_fault.is_some()
+        {
+            crate::contain::hurry(&mut host.render_fault);
+            host.render_retry = crate::contain::retry_at(host.render_fault.as_ref());
+        }
         if matches!(event, WindowEvent::Destroyed) {
             self.close(token);
             return;
@@ -7048,6 +11672,11 @@ impl WindowManager {
         #[cfg(target_os = "linux")]
         if matches!(event, WindowEvent::Focused(true)) {
             self.last_focused = Some(token);
+        }
+        // Read as this turn ends: one of its windows giving way to another
+        // isn't the app going to the back (`app_active`).
+        if matches!(event, WindowEvent::Focused(_)) {
+            self.focus_moved = true;
         }
         #[cfg(target_os = "linux")]
         if self.x11_drag_input(event_loop, token, id, &event) {
@@ -7069,7 +11698,7 @@ impl WindowManager {
             self.drop_elsewhere(token);
         }
         if let Some(host) = self.hosts.get_mut(&token)
-            && let Err(e) = host.window_event(event)
+            && let Err(e) = host.own_event(event)
         {
             self.fail(event_loop, e);
         }
@@ -7077,7 +11706,51 @@ impl WindowManager {
             self.carry_drag(token);
         }
     }
+    /// AppKit's full-screen notifications queued since the last turn
+    /// (`window_chrome::watch_full_screen`), each to its window's host, in
+    /// the order they came. Applied as each turn begins, so a will goes
+    /// before the resizes it brings; nothing queued, nothing done.
+    #[cfg(target_os = "macos")]
+    fn apply_full_screen(&mut self) {
+        for (number, phase, duration, seq) in crate::window_chrome::take_full_screen() {
+            let Some(host) = self
+                .hosts
+                .values_mut()
+                .find(|host| host.window_number == Some(number))
+            else {
+                continue;
+            };
+            host.full_screen(phase, duration, seq);
+        }
+    }
+    /// Tell each window's interface whether the app is at the back, as focus
+    /// moved: popups wait for it to come forward (`Ui::set_app_active`).
+    fn app_active(&mut self) {
+        if !std::mem::take(&mut self.focus_moved) {
+            return;
+        }
+        let active = self.hosts.values().any(|host| host.native_focused);
+        if self.app_was_active != active {
+            self.app_was_active = active;
+            // The interface-sound setting, changed in another app meanwhile.
+            #[cfg(feature = "audio")]
+            if active {
+                crate::audio::came_forward();
+            }
+            for host in self.hosts.values() {
+                host.context.ui.set_app_active(active);
+                host.context.window.request_redraw();
+            }
+        }
+    }
     fn about_to_wait_turn(&mut self, event_loop: &ActiveEventLoop) {
+        // A page's composition an input method ended this turn, no commit
+        // after it: ended now.
+        #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+        crate::native_host::webkitgtk::end_compositions();
+        self.app_active();
+        #[cfg(target_os = "macos")]
+        self.apply_full_screen();
         // A close request must terminate even while native surfaces are suspended.
         let closed: Vec<_> = self
             .hosts
@@ -7116,7 +11789,18 @@ impl WindowManager {
             return;
         }
         #[cfg(target_os = "macos")]
-        self.install_menu_bar(event_loop);
+        self.install_menu_bar();
+        #[cfg(target_os = "macos")]
+        if !crate::app_menu::is_busy() {
+            if self.menus_dirty && self.menu_bar_due.is_none() {
+                self.menus_dirty = false;
+                let menus = self.factory.menus();
+                if let Err(error) = crate::app_menu::show_menus(&mut self.native_menu, &menus) {
+                    eprintln!("zgx: the menu bar: {error}; the last one stays");
+                }
+            }
+            crate::app_menu::flush_deferred_retire();
+        }
         // macOS's Reduce motion, Increase contrast or Reduce transparency
         // changed: every window's themes follow at once.
         if crate::system_colors::display_options_changed() {
@@ -7145,12 +11829,47 @@ impl WindowManager {
             event_loop.exit();
             return;
         }
+        // The motion heard while a pointer is locked, then each lock held
+        // or let go. Raw motion is listened for only while one is: asked
+        // for always, X11 sends each move twice and Windows a message for
+        // each move and key.
+        self.flush_motion(event_loop);
+        let mut locked = false;
+        for host in self.hosts.values_mut() {
+            host.sync_pointer_lock();
+            locked |= host.pointer_lock.is_some();
+        }
+        // `Always` rather than `WhenFocused`: X11 applies that at the next
+        // change of focus, and a lock is taken in a focused window (and
+        // ends as it loses focus).
+        if locked != self.device_events {
+            self.device_events = locked;
+            event_loop.listen_device_events(if locked {
+                winit::event_loop::DeviceEvents::Always
+            } else {
+                winit::event_loop::DeviceEvents::Never
+            });
+        }
         let mut ready = false;
         for host in self.hosts.values_mut() {
-            // A renderer lost with its GPU device, due another try.
-            if host
-                .renderer_retry
-                .is_some_and(|at| at <= std::time::Instant::now())
+            // A renderer lost with its GPU device, due another try; or a
+            // plane's frame left for a tick.
+            let now = std::time::Instant::now();
+            // The turn's presses and keys, at this time: what a pointer
+            // lock may come within a second of (`settle_gestures`).
+            host.context.ui.input.settle_gestures(now);
+            #[cfg(target_os = "macos")]
+            let plane_room = host.plane_retry.is_some()
+                && host
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|renderer| renderer.planes_room());
+            #[cfg(not(target_os = "macos"))]
+            let plane_room = false;
+            if (host.renderer_retry.is_some_and(|at| at <= now)
+                || host.render_retry.is_some_and(|at| at <= now)
+                || host.plane_retry.is_some_and(|at| at <= now)
+                || plane_room)
                 && let Some(window) = &host.window
             {
                 window.request_redraw();
@@ -7182,6 +11901,9 @@ impl WindowManager {
                     return;
                 }
             }
+            host.arm_trim_without_frames();
+            #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+            host.sync_page_cursor(event_loop);
         }
         ready |= !self.factory.pending.borrow().is_empty();
         #[cfg(target_os = "macos")]
@@ -7192,7 +11914,7 @@ impl WindowManager {
             crate::main_thread::set_scrolling(
                 self.hosts
                     .values()
-                    .any(|host| host.scroll.active(now) || host.touch.flinging()),
+                    .any(|host| host.scroll_live(now)),
             );
         }
         // A process that never draws (`set_draw_disabled`) never meets a frame's deadlines (a caret's blink, a frame
@@ -7205,16 +11927,28 @@ impl WindowManager {
                 let draws = host.draws();
                 [
                     host.presentation.deadline().filter(|_| draws),
-                    host.context.ui.next_interaction_deadline().filter(|_| draws),
+                    // Due while a refresh is on its way, or while the frame
+                    // for it waits one out (`input_draw_at`), it goes with
+                    // that frame.
+                    host.context
+                        .ui
+                        .next_interaction_deadline()
+                        .filter(|_| draws && !host.is_refresh_paced() && !host.frame_waits()),
                     host.frame_deadline.filter(|_| draws),
                     #[cfg(any(target_os = "macos", windows))]
                     host.input_draw_at.filter(|_| draws),
+                    host.popups.deadline(),
                     host.renderer_retry,
                     #[cfg(windows)]
                     host.shown_check,
+                    host.render_retry,
+                    host.plane_retry,
+                    host.frames_held,
                     host.touch.hold_deadline(),
                     host.trim_at,
                     host.hidden_trim_at,
+                    host.release_images_at,
+                    host.release_rows_at,
                     host.frame_save_at,
                     host.accessibility_pacer.deadline(),
                     host.wheel_tape.borrow().deadline(),
@@ -7253,6 +11987,8 @@ impl ApplicationHandler<Event> for WindowManager {
         self.contain(event_loop, None, |this| this.suspended_turn());
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        self.flush_move(event_loop);
         self.contain(event_loop, None, |this| {
             this.user_event_turn(event_loop, event)
         });
@@ -7269,14 +12005,85 @@ impl ApplicationHandler<Event> for WindowManager {
             self.contain(event_loop, None, |this| this.about_to_wait_turn(event_loop));
         }
     }
+    /// The mouse's raw motion, while a window holds a locked pointer (the
+    /// only time zgx listens for it): summed for that window until its
+    /// next event or the turn's end (`flush_motion`).
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if let winit::event::DeviceEvent::MouseMotion { delta } = event
+            && let Some(host) = self
+                .hosts
+                .values_mut()
+                .find(|host| host.pointer_lock.is_some() && host.native_focused)
+        {
+            host.pending_motion.0 += delta.0;
+            host.pending_motion.1 += delta.1;
+        }
+    }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let token = self.native.get(&id).copied();
-        self.contain(event_loop, token, |this| {
-            this.window_event_turn(event_loop, id, event)
-        });
+        // A menu item chosen before this event (its shortcut, a key AppKit
+        // hands the menu first) acts before it: the event the item's handler
+        // posts can come after input queued behind its key (a key typed just
+        // after ⌘N), which would otherwise reach what had focus before.
+        #[cfg(target_os = "macos")]
+        if NATIVE_MENU_CHOSEN
+            .lock()
+            .is_ok_and(|chosen| !chosen.is_empty())
+        {
+            self.native_menu_chosen();
+        }
+        // So does a menu action an earlier event's keys chose (`MENU_FALLBACKS`).
+        if MENU_FALLBACKS.with(|queued| !queued.borrow().is_empty()) {
+            self.menu_fallbacks();
+        }
+        // Motion before the press or key that came after it.
+        self.flush_motion(event_loop);
+        // Pointer moves come as often as the mouse reports them (Wayland
+        // and X11 pass each on, up to 1000 a second), and each is handled
+        // on laid-out content: a move that changes layout (a pane's edge
+        // dragged) lays the window out again for every one. Windows folds
+        // only the moves not yet read: a move that takes longer to handle
+        // than the mouse takes to report the next finds another waiting,
+        // so a turn handles one after another (11 in one frame, a 1000 Hz
+        // mouse dragging a pane's edge) and paints wait for the pointer to
+        // stop. AppKit hands an app one move per turn; here the moves of
+        // one turn of the loop come as one, the last, handled before any
+        // other event (keeping their order) and before the loop waits.
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            if matches!(event, WindowEvent::CursorMoved { .. }) {
+                if let Some(other) = self.pending_move.moved(id, event) {
+                    self.held_move_now(event_loop, other);
+                }
+                return;
+            }
+            self.flush_move(event_loop);
+        }
+        self.window_event_now(event_loop, id, event);
+        // A shortcut this event's key chose, that nothing in the window took:
+        // carried out now, before the next event (a key typed just after ⌘N
+        // reaches the new chat, not the old).
+        if MENU_FALLBACKS.with(|queued| !queued.borrow().is_empty()) {
+            self.menu_fallbacks();
+        }
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        self.flush_move(event_loop);
         self.contain(event_loop, None, |this| this.about_to_wait_turn(event_loop));
+        // An edit a task, a timer or the app made this turn is told before
+        // the next message: an input method asks then, and can't be told
+        // as it does (`tsf::grant`). A comparison where nothing changed.
+        #[cfg(windows)]
+        self.contain(event_loop, None, |this| {
+            for tsf in this.hosts.values().filter_map(|host| host.tsf.as_ref()) {
+                tsf.after_dispatch();
+            }
+        });
     }
     /// The windows still open (`Application::quit`, a failure) close while
     /// the event loop is still there, not after `run_app` returns. On Linux
@@ -7285,17 +12092,71 @@ impl ApplicationHandler<Event> for WindowManager {
     /// its last window), and what a window holds on it would go after: its
     /// renderer's surface and its popups' (Mesa's WSI destroys their
     /// buffers and queues through the display), and its pointer grab
-    /// (`popup_window::x11::release_grab`), all through freed memory.
-    #[cfg(target_os = "linux")]
+    /// (`popup_window::x11::release_grab`), all through freed memory. On
+    /// macOS a quit AppKit carries out (`terminate:`) exits the process after
+    /// this: `run_app` never returns to close a window still open.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
-        self.contain(event_loop, None, |this| {
-            let open: Vec<u64> = this.hosts.keys().copied().collect();
-            for token in open {
-                this.close(token);
-            }
-        });
+        let open: Vec<u64> = self.hosts.keys().copied().collect();
+        for token in open {
+            // Each on its own: one whose `on_closed` panics keeps none open.
+            self.contain(event_loop, None, |this| this.close(token));
+        }
     }
 }
+thread_local! {
+    /// Where the last panic on this thread was (`file:line`), noted by the
+    /// hook `note_panic_sites` installs: a contained panic's banner names it.
+    static PANIC_SITE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A caught panic's `message`, led by where it was (`src/app.rs:42: …`), as
+/// a script's error says where it failed: the site `note_panic_sites`
+/// noted, taken.
+/// A host callback a script called that the panic unwound through (an
+/// action, a function, the fetcher) is named after, with where it was
+/// registered: the panic may be deep in a library the callback used.
+pub(crate) fn with_panic_site(message: String) -> String {
+    let message = match PANIC_SITE.with(|site| site.take()) {
+        Some(site) => format!("{site}: {message}"),
+        None => message,
+    };
+    match zgx::callback_site::take() {
+        Some((kind, at)) => format!(
+            "{message} (in {kind} registered at {}:{})",
+            at.file(),
+            at.line()
+        ),
+        None => message,
+    }
+}
+
+/// Note where each panic is (`PANIC_SITE`), then report it as before: the
+/// hook in place stays the one that reports (stderr, an app's own), called
+/// after. Once for the process.
+pub(crate) fn note_panic_sites() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // A site an earlier panic left (one caught elsewhere) is not
+            // this one's: what it unwinds through notes its own.
+            zgx::callback_site::clear();
+            if let Some(at) = info.location() {
+                let site = format!("{}:{}", at.file(), at.line());
+                // A panic while the slot is borrowed (none is held across
+                // code that panics) leaves it: never a second panic.
+                let _ = PANIC_SITE.try_with(|slot| {
+                    if let Ok(mut slot) = slot.try_borrow_mut() {
+                        *slot = Some(site);
+                    }
+                });
+            }
+            previous(info);
+        }));
+    });
+}
+
 impl WindowManager {
     /// Run one turn of the event loop. A panic in it (an app's handler or
     /// effect) is contained: the panic hook has logged it, its window (or
@@ -7319,6 +12180,7 @@ impl WindowManager {
             .map(|s| s.to_string())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "a panic".into());
+        let message = with_panic_site(message);
         let now = std::time::Instant::now();
         self.panics
             .retain(|at| now.duration_since(*at) < std::time::Duration::from_secs(1));
@@ -7431,6 +12293,16 @@ fn inspector_shortcut(m: Modifiers) -> bool {
         m.control && m.alt && m.shift && !m.meta
     }
 }
+/// The key `event` is to zgx's key bindings, with `modifiers` held, as the
+/// window's own key presses are: for a key a native view would otherwise
+/// keep (a terminal's), asked whether it is one of the app's shortcuts.
+#[cfg(target_os = "macos")]
+pub(crate) fn shortcut_of(
+    event: &winit::event::KeyEvent,
+    modifiers: zgx::input::Modifiers,
+) -> Option<Key> {
+    map_key(&event.logical_key).map(|key| shortcut_key(key, event.physical_key, modifiers))
+}
 /// A shortcut's key on a layout of other letters (Russian, Greek, Hebrew,
 /// Arabic…): with Ctrl or Cmd held (and not Alt, which with Ctrl is
 /// Windows' AltGr, typing text), a character outside ASCII is the physical
@@ -7498,6 +12370,273 @@ fn shortcut_key(key: Key, physical: PhysicalKey, modifiers: zgx::input::Modifier
     };
     Key::Character(us.into())
 }
+/// The physical key, as the DOM's `KeyboardEvent.code`.
+fn key_code(key: PhysicalKey) -> Option<std::rc::Rc<str>> {
+    match key {
+        PhysicalKey::Code(KeyCode::SuperLeft) => Some("MetaLeft".into()),
+        PhysicalKey::Code(KeyCode::SuperRight) => Some("MetaRight".into()),
+        PhysicalKey::Code(code) => Some(format!("{code:?}").into()),
+        PhysicalKey::Unidentified(_) => None,
+    }
+}
+/// A key held for IBus's answer: given back to zgx untaken, with the
+/// modifiers it went with (`ibus_signals`).
+#[cfg(all(target_os = "linux", zgx_winit_patched))]
+struct HeldKey {
+    id: u64,
+    event: winit::event::KeyEvent,
+    modifiers: Modifiers,
+    taken: Option<bool>,
+}
+
+#[cfg(all(target_os = "linux", zgx_winit_patched))]
+impl Host {
+    /// An editor or a page's editable takes the input method (`new`;
+    /// `editor`, the editor), the last (`old`) gives it up: IBus's context
+    /// resets and loses focus, then has it again, made as the first takes it.
+    fn ibus_target(&mut self, old: bool, new: bool, editor: Option<&zgx::widgets::EditorHandle>) {
+        // A composition shown in IBus's commit mode goes into the field
+        // losing focus, as GTK's IBus module commits it into its widget
+        // (both GtkEntry and GtkTextView, `scripts/linux_ime_survey.py`).
+        // IBus committed it as the context reset, by then into the field
+        // focus went to.
+        let composed = self.ibus_commit_preedit.take();
+        if old && let Some(ibus) = &self.ibus {
+            if let Some(text) = composed
+                && ibus.commits_preedit()
+                && let Some(editor) = self
+                    .ime_target
+                    .and_then(|node| self.context.ui.editor(node))
+            {
+                editor.commit_composition(&text);
+            }
+            ibus.reset();
+            ibus.focus_out();
+        }
+        self.ibus_surrounding = None;
+        if !new {
+            return;
+        }
+        if self.ibus.as_ref().is_none_or(crate::ibus::Context::is_gone) && self.x11 {
+            let (proxy, token) = (self.context.tasks.proxy.clone(), self.context.tasks.token);
+            self.ibus = crate::ibus::chosen_address().and_then(|address| {
+                crate::ibus::Context::new(address, move || {
+                    let _ = proxy.send_event(Event::Ibus(token));
+                })
+            });
+        }
+        let Some(ibus) = &self.ibus else {
+            return;
+        };
+        // Its purpose and hints, as GTK's IBus module sends them: spelling
+        // checked where the editor's is (`View::spellcheck`), as a Wayland
+        // input method hears it (`set_ime_spellcheck`).
+        let (purpose, hints) = editor.map_or((0, 0), |editor| {
+            crate::ibus::content_type(
+                editor.input_mode(),
+                editor.spelling_checked(),
+                editor.is_secure(),
+            )
+        });
+        ibus.content_type(purpose, hints);
+        ibus.focus_in();
+        // The caret's place goes again (`sync_ime_area`).
+        self.ime_geometry = None;
+        self.ibus_cursor = None;
+    }
+
+    /// Whether IBus takes `event` first: an editor has the input method
+    /// and IBus a context for it, or keys before it wait on IBus (they go
+    /// in order). Held, it comes back in `ibus_signals`.
+    fn ibus_holds(&mut self, event: &winit::event::KeyEvent) -> bool {
+        let x11 = winit::platform::x11::key_event();
+        let live = self.ime_target.is_some()
+            && self.native_focused
+            && self.ibus.as_ref().is_some_and(|ibus| !ibus.is_gone());
+        let id = match x11 {
+            Some(key) if live => {
+                self.ibus_tell_surrounding();
+                let released = if event.state.is_pressed() {
+                    0
+                } else {
+                    crate::ibus::RELEASE_MASK
+                };
+                self.ibus
+                    .as_mut()
+                    .and_then(|ibus| ibus.key(key.keysym, key.keycode, key.state | released))
+            }
+            _ => None,
+        };
+        if id.is_none() && self.ibus_keys.is_empty() {
+            return false;
+        }
+        self.ibus_keys.push_back(HeldKey {
+            id: id.unwrap_or(0),
+            event: event.clone(),
+            modifiers: self.modifiers,
+            taken: id.is_none().then_some(false),
+        });
+        true
+    }
+
+    /// What the window's IBus context said: keys it answered go on in
+    /// order, untaken ones to zgx; its preedit and commits to the editor.
+    fn ibus_signals(&mut self) -> Result<(), Box<dyn Error>> {
+        use crate::ibus::Signal;
+        use winit::event::Ime;
+        let Some(ibus) = &mut self.ibus else {
+            return Ok(());
+        };
+        for signal in ibus.signals() {
+            match signal {
+                Signal::Key { id, taken } => {
+                    if let Some(key) = self.ibus_keys.iter_mut().find(|key| key.id == id) {
+                        key.taken = Some(taken);
+                    }
+                    self.ibus_release_keys()?;
+                }
+                Signal::Commit(text) => {
+                    self.ibus_commit_preedit = None;
+                    if crate::native_ime::composition_target(&self.context.ui).is_some() {
+                        self.ibus_ime(Ime::Preedit(String::new(), None), None)?;
+                    }
+                    self.ibus_ime(Ime::Commit(text), None)?;
+                    self.ibus_tell_surrounding();
+                }
+                Signal::Preedit {
+                    text,
+                    cursor,
+                    attributes,
+                    visible,
+                    commit_mode,
+                } => {
+                    if visible && !text.is_empty() {
+                        self.ibus_commit_preedit = commit_mode.then(|| text.clone());
+                        let clauses = crate::ibus::clauses(&text, &attributes);
+                        let at = crate::ibus::byte_at(&text, cursor);
+                        self.ibus_ime(Ime::Preedit(text, Some((at, at))), clauses)?;
+                    } else {
+                        self.ibus_commit_preedit = None;
+                        self.ibus_ime(Ime::Preedit(String::new(), None), None)?;
+                    }
+                }
+                Signal::ShowPreedit => {}
+                Signal::HidePreedit => {
+                    self.ibus_commit_preedit = None;
+                    self.ibus_ime(Ime::Preedit(String::new(), None), None)?;
+                }
+                Signal::Forward {
+                    keysym,
+                    keycode,
+                    state,
+                } => {
+                    if let Some(key) = crate::ibus::forwarded(keysym, keycode, state) {
+                        let held = std::mem::replace(&mut self.modifiers, key.modifiers);
+                        let mapped = map_key(&key.logical)
+                            .map(|mapped| shortcut_key(mapped, key.physical, self.modifiers));
+                        let result =
+                            self.key_to_zgx(mapped, key.physical, key.pressed, false, key.text);
+                        self.modifiers = held;
+                        result?;
+                    }
+                }
+                Signal::DeleteSurrounding { offset, chars } => {
+                    if let Some(editor) =
+                        crate::native_ime::editable_editor(&self.context.ui, self.native_focused)
+                    {
+                        let text = editor.editor.borrow().text().into_owned();
+                        let caret = text[..editor.selection().1.min(text.len())].chars().count();
+                        let start = caret.saturating_add_signed(offset as isize);
+                        let range = crate::ibus::byte_at(&text, start)
+                            ..crate::ibus::byte_at(&text, start + chars as usize);
+                        editor.replace_text(range, "");
+                    }
+                    self.ibus_tell_surrounding();
+                }
+                Signal::RequireSurrounding => {
+                    self.ibus_surrounding.get_or_insert(None);
+                    self.ibus_tell_surrounding();
+                }
+                Signal::Gone => {
+                    self.ibus_commit_preedit = None;
+                    for key in &mut self.ibus_keys {
+                        key.taken.get_or_insert(false);
+                    }
+                    self.ibus_release_keys()?;
+                    self.ime_active = false;
+                }
+            }
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        Ok(())
+    }
+
+    /// The held keys IBus has answered, from the first: those it didn't
+    /// take go to zgx with the modifiers they went with.
+    fn ibus_release_keys(&mut self) -> Result<(), Box<dyn Error>> {
+        while self
+            .ibus_keys
+            .front()
+            .is_some_and(|key| key.taken.is_some())
+        {
+            let key = self.ibus_keys.pop_front().unwrap();
+            if key.taken == Some(false) {
+                let held = std::mem::replace(&mut self.modifiers, key.modifiers);
+                let result = self.key_input(key.event, true);
+                self.modifiers = held;
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ibus_ime(
+        &mut self,
+        event: winit::event::Ime,
+        clauses: Option<Vec<(std::ops::Range<usize>, zgx::text_edit::ClauseStyle)>>,
+    ) -> Result<(), Box<dyn Error>> {
+        // Composing into a page's editable: the page has it.
+        #[cfg(feature = "webkitgtk")]
+        if crate::native_host::webkitgtk::page_ime(&self.context.ui, self.ime_target, &event) {
+            self.ime_active =
+                matches!(&event, winit::event::Ime::Preedit(text, _) if !text.is_empty());
+            return Ok(());
+        }
+        if let Some(composing) = crate::native_ime::dispatch_marked(
+            &mut self.context.ui,
+            self.native_focused,
+            self.ime_target,
+            event,
+            clauses,
+        )? {
+            self.ime_active = composing;
+        }
+        Ok(())
+    }
+
+    /// Tell the engine that reads it the text around the caret, where it
+    /// changed since it was last told.
+    fn ibus_tell_surrounding(&mut self) {
+        let (Some(told), Some(ibus)) = (&mut self.ibus_surrounding, &self.ibus) else {
+            return;
+        };
+        let Some(editor) =
+            crate::native_ime::editable_editor(&self.context.ui, self.native_focused)
+        else {
+            return;
+        };
+        let text = editor.editor.borrow().text().into_owned();
+        let (anchor, caret) = editor.selection();
+        let now = crate::ibus::surrounding(&text, caret.min(text.len()), anchor.min(text.len()));
+        if told.as_ref() != Some(&now) {
+            ibus.surrounding(now.0.clone(), now.1, now.2);
+            *told = Some(now);
+        }
+    }
+}
+
 fn map_key(key: &WKey) -> Option<Key> {
     Some(match key {
         WKey::Character(k) if k.as_str() == " " => Key::Space,
@@ -7565,6 +12704,104 @@ fn map_key(key: &WKey) -> Option<Key> {
 fn zoomed(scale: f64, zoom: f64) -> f64 {
     if zoom == 1. { scale } else { scale * zoom }
 }
+/// Kept pictures' decoded copies may hold sixteen of the largest window's
+/// frames, 64 to 192 MiB (`zgx::image::set_decoded_budget`): what a long
+/// scroll through a few hundred photos draws again without decoding again,
+/// where without a bound every picture ever shown stayed until the window
+/// rested.
+fn decoded_budget_for(size: PhysicalSize<u32>) {
+    static LARGEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let frame = size.width as usize * size.height as usize * 4;
+    let largest = LARGEST
+        .fetch_max(frame, std::sync::atomic::Ordering::Relaxed)
+        .max(frame);
+    zgx::image::set_decoded_budget((16 * largest).clamp(DECODED_LEAST, DECODED_MOST));
+}
+const DECODED_LEAST: usize = 64 << 20;
+const DECODED_MOST: usize = 192 << 20;
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowTargetPlan {
+    viewport_size: PhysicalSize<u32>,
+    viewport_scale: f64,
+    gpu_size: PhysicalSize<u32>,
+    gpu_scale: f64,
+    pointer_scale: (f64, f64),
+}
+
+fn global_pointer_scale_for(
+    global_scale: f64,
+    content_scale: f64,
+    pointer_scale: (f64, f64),
+) -> (f64, f64) {
+    if content_scale.is_finite() && content_scale > 0. {
+        (
+            global_scale * (pointer_scale.0 / content_scale),
+            global_scale * (pointer_scale.1 / content_scale),
+        )
+    } else {
+        (global_scale, global_scale)
+    }
+}
+
+/// Record a nonzero native physical window size and report whether it differs
+/// from the previously observed native size. Duplicate notifications return
+/// `false`; a genuine native resize returns `true` even when the clamped GPU
+/// target remains unchanged (so presentation recovers an outdated swapchain).
+fn native_size_changed(last: &mut Option<PhysicalSize<u32>>, size: PhysicalSize<u32>) -> bool {
+    if size.width == 0 || size.height == 0 {
+        return false;
+    }
+    let changed = *last != Some(size);
+    *last = Some(size);
+    changed
+}
+
+/// Keep the desktop layout viewport, GPU target dimensions, and render pixel
+/// scale synchronized with [`zgx_gpu::plan_native_target`] when a window
+/// exceeds `max_gpu_dim`:
+/// - When `size` fits within `max_gpu_dim` (or no GPU renderer is active), all
+///   values pass through unchanged.
+/// - On presentation paths that stretch the swapchain to the window bounds
+///   (macOS `CAMetalLayer`/`CALayer` and Windows wgpu `DxgiFromHwnd` swap
+///   chains), keep `viewport_size`/`viewport_scale` at the exact native window
+///   size and content scale so layout never shifts from integer GPU target
+///   rounding or any scale floor, while `GpuRenderer` downscales its target
+///   and render scale proportionally and `pointer_scale` aligns native input.
+/// - On presentation paths that display the swapchain 1:1 in physical pixels
+///   (Linux X11/Wayland, Windows DirectComposition visuals/chains, and Windows
+///   Vulkan), clamp both `viewport_size` and `gpu_size` together so layout
+///   never extends beyond the GPU target and 1:1 pointer coordinates match.
+fn plan_window_target(
+    size: PhysicalSize<u32>,
+    content_scale: f64,
+    max_gpu_dim: Option<u32>,
+    stretches_swapchain: bool,
+) -> WindowTargetPlan {
+    let Some(max_dim) = max_gpu_dim else {
+        return WindowTargetPlan {
+            viewport_size: size,
+            viewport_scale: content_scale,
+            gpu_size: size,
+            gpu_scale: content_scale,
+            pointer_scale: (content_scale, content_scale),
+        };
+    };
+    let plan = zgx_gpu::plan_native_target(
+        size.width,
+        size.height,
+        content_scale,
+        max_dim,
+        stretches_swapchain,
+    );
+    WindowTargetPlan {
+        viewport_size: PhysicalSize::new(plan.viewport_size.0, plan.viewport_size.1),
+        viewport_scale: plan.viewport_scale,
+        gpu_size: PhysicalSize::new(plan.gpu_size.0, plan.gpu_size.1),
+        gpu_scale: plan.gpu_scale,
+        pointer_scale: plan.pointer_scale,
+    }
+}
+
 fn apply_viewport(
     options: &mut WindowOptions,
     ui: &Ui,
@@ -7575,6 +12812,7 @@ fn apply_viewport(
     if size.width == 0 || size.height == 0 || !scale.is_finite() || scale <= 0. {
         return false;
     }
+    decoded_budget_for(size);
     let width = size.width as f64 / scale;
     let height = size.height as f64 / scale;
     if !width.is_finite()
@@ -7678,15 +12916,36 @@ impl Trackpad {
     }
 }
 /// A wheel's motion in logical pixels: its lines (Windows' notches) at
-/// `step`'s pixels each across and down (`scrollers::wheel_step`).
+/// `step`'s pixels each across and down (`scrollers::wheel_step`). A
+/// Wayland touchpad's pixels count as GTK 4 counts them
+/// (`touch::TOUCHPAD_FACTOR`).
 fn wheel_delta(delta: MouseScrollDelta, scale: f64, step: (f32, f32)) -> (f32, f32) {
     match delta {
         MouseScrollDelta::LineDelta(x, y) => (-x * step.0, -y * step.1),
         MouseScrollDelta::PixelDelta(p) => {
             let p = p.to_logical::<f32>(scale);
+            #[cfg(target_os = "linux")]
+            let p = winit::dpi::LogicalPosition::new(
+                p.x * crate::touch::TOUCHPAD_FACTOR,
+                p.y * crate::touch::TOUCHPAD_FACTOR,
+            );
             (-p.x, -p.y)
         }
     }
+}
+/// Shift with the wheel scrolls across, as in browsers: Windows and Linux
+/// report a vertical wheel with Shift held as vertical (AppKit turns it
+/// horizontal itself). Only lines swap: a touchpad's pixels carry both axes,
+/// and Control's zoom is not scrolling.
+fn shift_wheel(delta: MouseScrollDelta, (dx, dy): (f32, f32), shift: bool) -> (f32, f32) {
+    if cfg!(target_os = "macos")
+        || !shift
+        || dx != 0.
+        || !matches!(delta, MouseScrollDelta::LineDelta(..))
+    {
+        return (dx, dy);
+    }
+    (dy, 0.)
 }
 /// Whether wheel lines are continuous motion rather than notches. Windows
 /// reports a precision touchpad's (and a free-spinning wheel's) motion as
@@ -7695,6 +12954,77 @@ fn wheel_delta(delta: MouseScrollDelta, scale: f64, step: (f32, f32)) -> (f32, f
 fn continuous_lines(x: f32, y: f32) -> bool {
     let fraction = |lines: f32| (lines * 120.).round() as i32 % 120 != 0;
     cfg!(windows) && (fraction(x) || fraction(y))
+}
+/// Damage a frame-paced window's frame waited with (Wayland: the scene was
+/// flushed before the compositor granted the frame), painted with the next
+/// frame's rather than the whole window: input and state changing each
+/// refresh almost always land in that wait. Kept as the scene keeps its own:
+/// rectangles that meet are joined, and past `HELD_RECTS` one rectangle
+/// holds them all.
+#[derive(Default)]
+struct FrameDamage(Vec<Rect>);
+/// The most rectangles `FrameDamage` keeps apart.
+const HELD_RECTS: usize = 16;
+impl FrameDamage {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn hold(&mut self, damage: &[Rect]) {
+        for &rect in damage {
+            join(&mut self.0, rect);
+        }
+        if self.0.len() > HELD_RECTS
+            && let Some(all) = self.0.iter().copied().reduce(Rect::union)
+        {
+            self.0 = vec![all];
+        }
+    }
+    /// A frame's `damage` with what waited for it, within the window's
+    /// `bounds` (it may have shrunk since; a resize repaints it whole).
+    fn with(&self, damage: &[Rect], bounds: Rect) -> Vec<Rect> {
+        let mut joined = FrameDamage(self.0.clone());
+        joined.hold(damage);
+        joined
+            .0
+            .into_iter()
+            .filter_map(|rect| rect.intersection(bounds))
+            .collect()
+    }
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+/// Whether the hold `held` says the window draws under (`Ui::hold_frames`) is
+/// over at `now`: let go, or run out. Said once.
+fn hold_ended(
+    held: &mut Option<std::time::Instant>,
+    ui: &zgx::widgets::Ui,
+    now: std::time::Instant,
+) -> bool {
+    held.take_if(|_| ui.frames_held(now).is_none()).is_some()
+}
+/// A frame the compositor hasn't granted yet: its `damage`, and every view
+/// its flush scrolled, whole. A scroll's flush damages only what copying
+/// the view's old pixels can't give (`ScrollMove`), and the copy is good
+/// only over the frame drawn from the flush before it; this one is never
+/// drawn, and the next flush reports moves of its own (or none, the scroll
+/// at rest), so those views would keep their old pixels, every row of them
+/// off by however far it moved.
+fn hold_frame(held: &mut FrameDamage, damage: &[Rect], scene: &zgx::scene::Scene) {
+    held.hold(damage);
+    let serial = scene.flush_serial();
+    for scroll in scene.scroll_moves() {
+        if scroll.serial == serial {
+            held.hold(&[scroll.clip]);
+        }
+    }
+}
+/// `rect` into `rects`, joined with every rectangle it meets.
+fn join(rects: &mut Vec<Rect>, mut rect: Rect) {
+    while let Some(at) = rects.iter().position(|other| other.intersects(rect)) {
+        rect = rects.swap_remove(at).union(rect);
+    }
+    rects.push(rect);
 }
 /// Report where a partially repainted frame differs from a full repaint:
 /// the bounding box of stale device pixels, and the frame's damage.
@@ -7709,29 +13039,94 @@ fn check_damage(
     let partial = renderer.readback()?;
     renderer.render_uncounted(scene, full)?;
     let fresh = renderer.readback()?;
-    let mut stale: Option<(usize, usize, usize, usize)> = None;
-    let mut count = 0;
-    for (index, (a, b)) in partial.chunks(4).zip(fresh.chunks(4)).enumerate() {
-        if a != b {
-            let (x, y) = (index % width, index / width);
-            count += 1;
-            stale = Some(stale.map_or((x, y, x, y), |(x0, y0, x1, y1)| {
-                (x0.min(x), y0.min(y), x1.max(x), y1.max(y))
-            }));
+    if let Some(stale) = stale_pixels(&partial, &fresh, width) {
+        let (x0, y0, x1, y1) = stale.bounds;
+        // `ZGX_DAMAGE_DUMP=dir`: both frames, as PPMs, to see what differs.
+        if let Some(dir) = zgx::env::var_os("ZGX_DAMAGE_DUMP") {
+            let dir = std::path::PathBuf::from(dir);
+            let height = partial.len() / 4 / width.max(1);
+            for (name, pixels) in [("partial", &partial), ("fresh", &fresh)] {
+                let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+                ppm.extend(
+                    pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .flat_map(|pixel| &pixel[..3]),
+                );
+                let _ = std::fs::write(dir.join(format!("{frame}-{name}.ppm")), ppm);
+            }
         }
-    }
-    if let Some((x0, y0, x1, y1)) = stale {
         eprintln!(
-            "ZGX_DAMAGE_CHECK frame {frame}: {count} stale device pixels in ({x0},{y0})..({x1},{y1}); damage {damage:?}"
+            "ZGX_DAMAGE_CHECK frame {frame}: {} stale device pixels in ({x0},{y0})..({x1},{y1}), off by up to {}/255; damage {damage:?}",
+            stale.count, stale.most,
         );
     }
     Ok(())
 }
 
+/// Where two frames `width` pixels wide differ.
+struct StalePixels {
+    count: usize,
+    /// Left, top, right and bottom pixels, inclusive.
+    bounds: (usize, usize, usize, usize),
+    /// The most any channel of a pixel differs by.
+    most: u8,
+}
+fn stale_pixels(partial: &[u8], fresh: &[u8], width: usize) -> Option<StalePixels> {
+    let mut stale: Option<StalePixels> = None;
+    for (index, (a, b)) in partial.chunks(4).zip(fresh.chunks(4)).enumerate() {
+        if a != b {
+            let (x, y) = (index % width, index / width);
+            let off = a
+                .iter()
+                .zip(b)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            let seen = stale.get_or_insert(StalePixels {
+                count: 0,
+                bounds: (x, y, x, y),
+                most: 0,
+            });
+            seen.count += 1;
+            seen.most = seen.most.max(off);
+            let (x0, y0, x1, y1) = seen.bounds;
+            seen.bounds = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    stale
+}
+
 /// Return freed heap pages to the system. glibc keeps what it frees mapped,
 /// including a software rasterizer's shader compilation, so an idle window
-/// holds its peak. Elsewhere the allocator already returns them.
+/// holds its peak; macOS's malloc and mimalloc keep freed pages for reuse
+/// too, which an idle window's footprint would count.
 fn release_freed_heap() {
+    // mimalloc (the `mimalloc` feature): what the program freed, in every
+    // thread's heap it can reach, goes back to the system.
+    #[cfg(feature = "mimalloc")]
+    {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        // SAFETY: mimalloc's collection only releases memory it has freed.
+        unsafe {
+            mi_collect(true);
+        }
+    }
+    // macOS's malloc, which the system's libraries use whichever allocator
+    // the program has: freed pages go back (a null zone is every zone).
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: it only releases memory the zones have freed.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {
@@ -7878,10 +13273,6 @@ const MENU_BAR_LATEST: std::time::Duration = std::time::Duration::from_secs(1);
 fn first_mark(once: &std::sync::Once, what: &str) {
     once.call_once(|| zgx::profile::mark(what));
 }
-/// The pixels of a window's frame at `scale` that `rect` (in points) covers:
-/// `(x, y, width, height)`, less any part off its left or top edge (the
-/// frame's reader cuts the right and bottom).
-#[cfg(any(target_os = "macos", test))]
 /// What the window last showed (`Ui::snapshot`): the base plane's frame at
 /// its scale, and the overlay plane's over native views, with the plane's
 /// rect (points) and scale, while it shows.
@@ -7942,16 +13333,32 @@ fn over_plane(
     }
 }
 
-fn snapshot_region(rect: zgx::scene::Rect, scale: f64) -> (u32, u32, u32, u32) {
-    let span = |from: f32, length: f32| {
-        let start = (f64::from(from) * scale).round();
-        let end = (f64::from(from + length) * scale).round();
-        let start = start.max(0.);
-        (start as u32, (end - start).max(0.) as u32)
-    };
-    let (x, width) = span(rect.x, rect.width);
-    let (y, height) = span(rect.y, rect.height);
-    (x, y, width, height)
+/// The process's first present, marked (`zgx::profile::mark`) and, with
+/// `ZGX_SHADER_LOG=1`, written alone to stderr: what a probe times a start
+/// by, or waits on before reading the window's pixels (ZGX_PROFILE's spans
+/// would slow them). The GPU renderer's present and the raster window's
+/// (drawn and shown at once) alike; the line also says which drew it
+/// (`drawn_by`, asked only for that line), so a probe's evidence names the
+/// path a failed run took.
+fn note_first_present(drawn_by: impl FnOnce() -> String) {
+    FIRST_PRESENT.call_once(|| {
+        let mark = first_present_mark();
+        zgx::profile::mark(&mark);
+        if zgx::env::var_os("ZGX_SHADER_LOG").is_some_and(|v| v != "0") {
+            eprintln!("zgx: {mark}, drawn by {}", drawn_by());
+        }
+    });
+}
+/// The first present's mark, with what the shaders kept between launches
+/// did by then (Windows): a start that compiled them says so.
+fn first_present_mark() -> String {
+    match zgx_gpu::shader_cache_counts() {
+        Some(counts) => format!(
+            "first frame presented (shaders: {} read, {} compiled, {} not kept)",
+            counts.read, counts.compiled, counts.unwritten
+        ),
+        None => "first frame presented".into(),
+    }
 }
 
 /// The system's spring-loading delay (Accessibility > Pointer Control), or
@@ -7990,8 +13397,796 @@ fn spring_delay() -> Option<std::time::Duration> {
     }
 }
 
+/// Where winit last put the pointer once a popup's input has moved the
+/// window's cursor (`Host::own_event`): winit's buttons and wheel are the
+/// window's surface's, heard where it last saw the pointer.
+#[derive(Default)]
+struct WindowCursor(Option<(f32, f32)>);
+impl WindowCursor {
+    /// A popup moved the cursor from `cursor` (the first time since winit
+    /// last did: that is winit's).
+    fn popup_moved(&mut self, cursor: (f32, f32)) {
+        self.0.get_or_insert(cursor);
+    }
+    /// Winit reported `event`: for a button or wheel heard since a popup
+    /// moved the cursor, where winit had the pointer. Winit's own motion
+    /// (or a scale change) makes its cursor the window's again.
+    fn heard(&mut self, event: &WindowEvent) -> Option<(f32, f32)> {
+        match event {
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorEntered { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::ScaleFactorChanged { .. } => {
+                self.0 = None;
+                None
+            }
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => self.0.take(),
+            _ => None,
+        }
+    }
+}
+
+/// ⌘C or ⌘X (Ctrl elsewhere), and the Edit menu's Copy and Cut, which come
+/// as them (`clipboard_command`), in a focused editor: through the app's
+/// `View::on_copy` (`Ui::copy_from`), what it gives or the selection's text
+/// put on the clipboard by `write`; a cut then deletes the selection.
+fn copy_or_cut_editor(
+    ui: &zgx::widgets::Ui,
+    editor: &zgx::widgets::EditorHandle,
+    cut: bool,
+    write: impl FnOnce(zgx::widgets::ClipboardContent) -> bool,
+) -> bool {
+    ui.copy_from(editor, cut, write)
+}
+
+/// The native source's watchdog deadline, armed (`Host::arm_watchdog`):
+/// where it was while it stands, else `WATCHDOG` after the last tick.
+#[cfg(any(target_os = "macos", windows))]
+fn watchdog_armed(
+    armed: bool,
+    deadline: Option<std::time::Instant>,
+    heartbeat: std::time::Instant,
+) -> Option<std::time::Instant> {
+    match deadline {
+        Some(deadline) if armed => Some(deadline),
+        _ => Some(heartbeat + crate::frame_source::WATCHDOG),
+    }
+}
+
+/// The watchdog falling due at `now` (`Host::poll_frame_deadline`): where
+/// it moves on to, `WATCHDOG` after the last tick, if a tick came since; else
+/// none (it fires).
+#[cfg(any(target_os = "macos", windows))]
+fn watchdog_moved_on(
+    heartbeat: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    heartbeat
+        .map(|beat| beat + crate::frame_source::WATCHDOG)
+        .filter(|due| *due > now)
+}
+
+/// Whether a display-link tick started at or before the previous drawable
+/// frame finished presenting (meaning the previous frame overran past this
+/// refresh's start and this tick is stale).
+#[cfg(any(target_os = "macos", test))]
+fn stale_drawable_tick(
+    fired_at: Option<std::time::Instant>,
+    presented_at: Option<std::time::Instant>,
+) -> bool {
+    matches!((fired_at, presented_at), (Some(fired), Some(presented)) if fired <= presented)
+}
+
 #[cfg(test)]
 mod tests {
+    use zgx::scene::Rect;
+
+    /// A native source ticking at 120 Hz arms the watchdog each frame; its
+    /// deadline moves only as it falls due (about four times a second, not
+    /// each frame), and a link that stops ticking is backed up exactly
+    /// `WATCHDOG` after its last tick. (macOS and Windows: the native frame
+    /// sources and their watchdog.)
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn the_watchdog_stays_put_while_ticks_come_and_fires_after_the_last() {
+        use std::time::{Duration, Instant};
+        let watchdog = crate::frame_source::WATCHDOG;
+        let start = Instant::now();
+        let frame = Duration::from_micros(8_333);
+        let (mut deadline, mut armed, mut heartbeat) = (None, false, start);
+        let mut moves = 0;
+        let mut last = None;
+        // A second of ticks: each one the heartbeat, then the watchdog armed;
+        // the event loop polls the deadline as it comes.
+        for k in 1..=120u32 {
+            let now = start + frame * k;
+            if deadline.is_some_and(|d| now >= d) {
+                deadline = watchdog_moved_on(Some(heartbeat), now);
+                armed = deadline.is_some();
+            }
+            heartbeat = now;
+            deadline = watchdog_armed(armed, deadline, heartbeat);
+            armed = true;
+            if deadline != last {
+                moves += 1;
+                last = deadline;
+            }
+        }
+        assert!(moves <= 6, "the deadline moved {moves} times in 120 frames");
+        // The link stops: the deadline falls due once more, moves on to
+        // `WATCHDOG` after the last tick, and then fires.
+        let mut now = deadline.unwrap();
+        while let Some(next) = watchdog_moved_on(Some(heartbeat), now) {
+            assert!(next > now);
+            now = next;
+        }
+        assert_eq!(
+            now,
+            heartbeat + watchdog,
+            "it fires WATCHDOG after the last tick"
+        );
+    }
+
+    /// A frame answers input that acted within `INPUT_LIVE` of it, and not
+    /// after; no input, none.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn frames_just_after_acting_input_answer_it() {
+        use super::{INPUT_LIVE, answers_input};
+        let now = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let ms = std::time::Duration::from_millis;
+        assert!(!answers_input(None, now));
+        assert!(answers_input(Some(now), now));
+        assert!(answers_input(Some(now - INPUT_LIVE + ms(1)), now));
+        assert!(!answers_input(Some(now - INPUT_LIVE - ms(1)), now));
+        // A frame made before the input (the clock read first) still does.
+        assert!(answers_input(Some(now + ms(1)), now));
+    }
+
+    /// Input acting after the frame last shown draws the next at once;
+    /// input the shown frame already answered doesn't.
+    #[test]
+    fn input_since_the_frame_shown_draws_at_once() {
+        use super::acted_since;
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let ms = std::time::Duration::from_millis;
+        assert!(!acted_since(None, None));
+        assert!(!acted_since(None, Some(at)));
+        assert!(acted_since(Some(at), None));
+        assert!(acted_since(Some(at), Some(at - ms(1))));
+        assert!(!acted_since(Some(at), Some(at + ms(1))));
+        assert!(!acted_since(Some(at), Some(at)));
+    }
+
+    /// ⌘C and ⌘X, and the Edit menu's Copy and Cut (which come as
+    /// `clipboard_command("c")` and `("x")`), in a focused editor go through
+    /// its `View::on_copy`: what it gives is what the clipboard is written
+    /// (an in-memory one here, never the machine's), and ⌘X deletes the
+    /// selection. A password field writes nothing.
+    #[test]
+    fn copy_and_cut_keys_write_what_on_copy_gives() {
+        use zgx::compose::prelude::*;
+        use zgx::widgets::ClipboardContent;
+        let mut ui = zgx::widgets::Ui::new(300., 100.);
+        let value = ui.signal("Hello world".to_owned());
+        let view = ui.mount(
+            text_input("Name", value.clone())
+                .id("field")
+                .w(200.)
+                .h(30.)
+                .on_copy(|request| {
+                    Some(ClipboardContent::new(
+                        request.text.to_uppercase(),
+                        Some(format!("<i>{}</i>", request.text)),
+                    ))
+                }),
+        );
+        ui.prepare_frame();
+        let editor = ui.editor(view.find("field").unwrap()).unwrap();
+        editor.set_selection(0, 5);
+        let mut written = None;
+        assert!(super::copy_or_cut_editor(
+            &ui,
+            &editor,
+            false,
+            |content: ClipboardContent| {
+                written = Some((content.text, content.html));
+                true
+            }
+        ));
+        assert_eq!(
+            written,
+            Some(("HELLO".to_owned(), Some("<i>Hello</i>".to_owned())))
+        );
+        assert_eq!(value.get(), "Hello world", "\u{2318}C leaves the text");
+        let mut written = None;
+        assert!(super::copy_or_cut_editor(
+            &ui,
+            &editor,
+            true,
+            |content: ClipboardContent| {
+                written = Some((content.text, content.html));
+                true
+            }
+        ));
+        assert_eq!(
+            written,
+            Some(("HELLO".to_owned(), Some("<i>Hello</i>".to_owned())))
+        );
+        assert_eq!(value.get(), " world", "\u{2318}X deletes the selection");
+        editor.set_secure(true);
+        editor.set_selection(0, 6);
+        assert!(!super::copy_or_cut_editor(&ui, &editor, false, |_| {
+            panic!("a password field writes nothing")
+        }));
+    }
+
+    /// A window at rest gives back Metal's queue, then its glyph atlas, each
+    /// at its own delay past the trim, and nothing once both have gone.
+    /// A wake after a long rest with no input gives its queue back at its
+    /// trim; one soon after another, or one someone acted in, keeps it.
+    #[test]
+    fn a_lone_wake_gives_its_queue_back_at_its_trim() {
+        use super::{QUEUE_REST_DELAY, lone_wake, queue_rests_at_trim};
+        let rested = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        // A clock's tick 30 s into a rest: lone.
+        let tick = rested + std::time::Duration::from_secs(30);
+        assert_eq!(lone_wake(Some(rested), tick), Some(rested));
+        assert!(queue_rests_at_trim(lone_wake(Some(rested), tick), None));
+        // Input before the queue rested doesn't count; input since does,
+        // even the click that woke it (it acts before the first frame).
+        assert!(queue_rests_at_trim(Some(rested), Some(rested - ms(5))));
+        assert!(!queue_rests_at_trim(Some(rested), Some(tick - ms(10))));
+        // A wake soon after the queue rested (updates coming every few
+        // seconds) keeps it warm, as before.
+        assert_eq!(lone_wake(Some(rested), rested + ms(3000)), None);
+        assert!(!queue_rests_at_trim(
+            lone_wake(Some(rested), rested + ms(3000)),
+            None
+        ));
+        assert_eq!(
+            lone_wake(Some(rested), rested + QUEUE_REST_DELAY),
+            Some(rested)
+        );
+        // A queue that never rested (a window's first frames): not lone.
+        assert_eq!(lone_wake(None, tick), None);
+    }
+    /// A window laying out with no frame to show it arms its trim, unless
+    /// one is due; what goes later at rest is no trim, and it arms again
+    /// after each trim while frames stay away.
+    #[test]
+    fn a_window_with_no_frames_arms_its_trim_unless_one_is_due() {
+        use super::{TRIM_DELAY, TrimStage, armed_trim};
+        let now = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(
+            armed_trim(None, TrimStage::Trim, now),
+            Some((now + TRIM_DELAY, TrimStage::Trim))
+        );
+        // A trim due (a frame presented a moment ago armed it): kept.
+        assert_eq!(armed_trim(Some(now + ms(200)), TrimStage::Trim, now), None);
+        // Only the atlas or the queue owed: the trim comes first.
+        assert_eq!(
+            armed_trim(Some(now + ms(20_000)), TrimStage::Rest, now),
+            Some((now + TRIM_DELAY, TrimStage::Trim))
+        );
+    }
+    #[test]
+    fn pictures_textures_wait_for_the_window_to_stop_drawing() {
+        use super::{ImagesRelease, TRIM_DELAY, images_release};
+        let now = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        // A scroll, by input or a list's offset animated: nothing yet.
+        assert_eq!(images_release(now, true, None), ImagesRelease::Wait);
+        // An animated page, drawing a frame ago: the decoded copies go,
+        // the textures it draws from stay.
+        assert_eq!(
+            images_release(now + ms(8), false, Some(now)),
+            ImagesRelease::Decoded
+        );
+        // Resting since: textures far from the window go too.
+        assert_eq!(
+            images_release(now + TRIM_DELAY, false, Some(now)),
+            ImagesRelease::All
+        );
+        assert_eq!(images_release(now, false, None), ImagesRelease::All);
+    }
+    #[test]
+    fn idle_trim_defers_while_scrolling_or_repeatedly_animating() {
+        use super::{ANIMATING_TRIM_INTERVAL, TRIM_DELAY, TrimStage, defer_trim_until};
+        let now = std::time::Instant::now();
+        // Live scroll always defers idle trim past the scroll.
+        assert_eq!(
+            defer_trim_until(now, true, false, TrimStage::Trim, None),
+            Some(now + TRIM_DELAY)
+        );
+        assert_eq!(
+            defer_trim_until(now, true, false, TrimStage::Rest, None),
+            Some(now + TRIM_DELAY)
+        );
+        // Truly idle window trims immediately even right after a prior trim.
+        assert_eq!(
+            defer_trim_until(now, false, false, TrimStage::Trim, Some(now)),
+            None
+        );
+        // Continuous frame timer (e.g. FPS counter): first trim runs, then
+        // throttles repeated trims to `ANIMATING_TRIM_INTERVAL`.
+        assert_eq!(
+            defer_trim_until(now, false, true, TrimStage::Trim, None),
+            None
+        );
+        let recent = now;
+        let soon = recent + std::time::Duration::from_secs(2);
+        assert_eq!(
+            defer_trim_until(soon, false, true, TrimStage::Trim, Some(recent)),
+            Some(recent + ANIMATING_TRIM_INTERVAL)
+        );
+        let later = recent + ANIMATING_TRIM_INTERVAL;
+        assert_eq!(
+            defer_trim_until(later, false, true, TrimStage::Trim, Some(recent)),
+            None
+        );
+    }
+    #[test]
+    fn rest_gives_back_the_atlas_then_the_queue() {
+        use super::{ATLAS_TRIM_DELAY, QUEUE_REST_DELAY, Rest};
+        let at = std::time::Instant::now();
+        let both = Rest {
+            at,
+            atlas: true,
+            queue: true,
+        };
+        // The queue goes first: the atlas waits longer.
+        assert!(QUEUE_REST_DELAY < ATLAS_TRIM_DELAY);
+        assert_eq!(both.next(), Some(at + QUEUE_REST_DELAY));
+        let atlas = Rest {
+            queue: false,
+            ..both
+        };
+        assert_eq!(atlas.next(), Some(at + ATLAS_TRIM_DELAY));
+        assert_eq!(
+            Rest {
+                atlas: false,
+                ..atlas
+            }
+            .next(),
+            None
+        );
+        assert_eq!(Rest::none().next(), None);
+    }
+    /// A trim with no frame since the last (kept rows let go of 30 s on, an idle
+    /// request) leaves the atlas and the queue due when they were: it used to start
+    /// their delays again, and the atlas went a minute after the last frame, not 30 s.
+    #[test]
+    fn a_trim_with_no_frame_since_keeps_what_is_owed_and_when() {
+        use super::{ATLAS_TRIM_DELAY, QUEUE_REST_DELAY, Rest};
+        use std::time::Duration;
+        let first = std::time::Instant::now();
+        let owed = Rest::none().after_trim(first, true, true);
+        assert_eq!(owed.next(), Some(first + QUEUE_REST_DELAY));
+        // The queue went at 10 s; at 30 s kept rows go and the trim runs again.
+        let atlas_only = Rest {
+            queue: false,
+            ..owed
+        };
+        let later = first + Duration::from_secs(30);
+        let again = atlas_only.after_trim(later, true, true);
+        assert_eq!(
+            again.next(),
+            Some(first + ATLAS_TRIM_DELAY),
+            "not 30 s past the second trim"
+        );
+        assert!(
+            !again.queue,
+            "the queue rested already, and nothing drew since"
+        );
+        // With nothing owed, a trim owes afresh from now.
+        let done = Rest {
+            atlas: false,
+            ..atlas_only
+        };
+        assert_eq!(
+            done.after_trim(later, true, true).next(),
+            Some(later + QUEUE_REST_DELAY)
+        );
+    }
+
+    /// An idle window's trims wake it once each and then stop: a trim with
+    /// nothing drawn since its queue went back (kept rows let go of 30 s on)
+    /// owes no rest for a queue it no longer holds, so no wake 10 s later.
+    #[test]
+    fn a_trim_after_the_queue_went_owes_no_wake_for_it() {
+        use super::{ATLAS_TRIM_DELAY, QUEUE_REST_DELAY, Rest, queue_held};
+        use std::time::Duration;
+        let first = std::time::Instant::now();
+        let owed = Rest::none().after_trim(first, false, queue_held(true, None));
+        assert_eq!(owed.next(), Some(first + QUEUE_REST_DELAY));
+        // The queue went at 10 s, nothing drawn since: at 30 s kept rows go
+        // and the trim runs again, owing nothing.
+        let rested = first + QUEUE_REST_DELAY;
+        let gone = Rest {
+            queue: false,
+            ..owed
+        };
+        let later = first + Duration::from_secs(30);
+        let again = gone.after_trim(later, false, queue_held(true, Some(rested)));
+        assert_eq!(again.next(), None, "no wake for a queue given back");
+        // An atlas grown still goes when it was due.
+        let atlas = Rest {
+            atlas: true,
+            ..gone
+        }
+        .after_trim(later, true, queue_held(true, Some(rested)));
+        assert_eq!(atlas.next(), Some(first + ATLAS_TRIM_DELAY));
+        assert!(!atlas.queue);
+        // A frame since (`queue_rested` taken as it presents): owed again.
+        assert!(queue_held(true, None));
+        assert!(!queue_held(false, None), "no queue of Metal's to give back");
+    }
+
+    fn area(rects: &[Rect]) -> f32 {
+        rects.iter().map(|r| r.width * r.height).sum()
+    }
+
+    /// A frame-paced window (Wayland) flushes its scene while it waits for
+    /// the compositor's frame: the frame it is granted paints what changed
+    /// meanwhile and since, not the whole window.
+    #[test]
+    fn damage_flushed_while_a_frame_waits_is_painted_with_the_next() {
+        let window = Rect::new(0., 0., 1280., 800.);
+        let mut held = super::FrameDamage::default();
+        // Hover: two 24-point cells, a flush apart, then a third in the
+        // granted frame's own flush.
+        let first = Rect::new(100., 100., 24., 24.);
+        let second = Rect::new(400., 300., 24., 24.);
+        let third = Rect::new(700., 500., 24., 24.);
+        held.hold(&[first]);
+        held.hold(&[second]);
+        let painted = held.with(&[third], window);
+        assert_eq!(painted.len(), 3);
+        for cell in [first, second, third] {
+            assert!(painted.contains(&cell), "{cell:?} in {painted:?}");
+        }
+        assert_eq!(area(&painted), 3. * 24. * 24.);
+        assert!(area(&painted) < area(&[window]) / 100.);
+        // The same area again (a switch toggled back and forth) is held once.
+        held.hold(&[first]);
+        assert_eq!(held.with(&[], window).len(), 2);
+        // Rectangles that meet are one: their union.
+        let mut met = super::FrameDamage::default();
+        met.hold(&[Rect::new(0., 0., 50., 20.)]);
+        let painted = met.with(&[Rect::new(40., 0., 50., 20.)], window);
+        assert_eq!(painted, vec![Rect::new(0., 0., 90., 20.)]);
+        // Painted, nothing waits.
+        held.clear();
+        assert!(held.is_empty());
+        assert_eq!(held.with(&[third], window), vec![third]);
+    }
+
+    /// A frame-paced window (Wayland) that scrolls a fading view (a
+    /// transcript under its title bar and composer) while its frame waits,
+    /// and then draws a flush that moves nothing: the frame it draws matches
+    /// one painted whole. The waiting flush damaged only the view's bands and
+    /// the strip scrolled in, for a copy of the rest; that copy was never
+    /// drawn, so the rest must repaint, at a scale whose moves fall between
+    /// device pixels (no copy at all) and at one where they copy.
+    #[test]
+    fn a_scroll_flushed_while_a_frame_waits_is_painted_whole_with_the_next() {
+        use zgx::compose::prelude::*;
+        use zgx_gpu::GpuRenderer;
+        const W: f32 = 240.;
+        const H: f32 = 180.;
+        for scale in [1.875_f32, 1.] {
+            let (w, h) = ((W * scale) as u32, (H * scale) as u32);
+            let renderer = || {
+                let mut gpu = GpuRenderer::new(w, h).unwrap();
+                gpu.set_scale_factor(scale);
+                gpu.set_background(zgx::scene::Color(0, 0, 0, 255));
+                gpu.debug_enable_single_pass();
+                gpu
+            };
+            let (mut gpu, mut whole) = (renderer(), renderer());
+            gpu.debug_allow_scroll_copies();
+            let mut ui = zgx::widgets::Ui::new(W, H);
+            let offset = ui.signal(0_f32);
+            // Something beside the view that changes as it scrolls (its
+            // rail, a way back to the end showing).
+            let lit = ui.signal(false);
+            let read = lit.clone();
+            let mut page = column().w(W - 20.);
+            for i in 0..60 {
+                let color = if i % 2 == 0 { 0x5a7a9a } else { 0x9a5a7a };
+                page = page.child(div().w(W - 20.).h(16.).bg(rgb(color)));
+            }
+            ui.mount(
+                row()
+                    .w(W)
+                    .h(H)
+                    .bg(rgb(0x000000))
+                    .child(
+                        scroll(offset.clone())
+                            .w(W - 20.)
+                            .h(H)
+                            .bg(rgb(0x101820))
+                            .fade_edges(12., 40.)
+                            .child(page),
+                    )
+                    .child(div().w(20.).h(20.).reactive_style(move || {
+                        Styles::new().bg(rgb(if read.get() { 0xffffff } else { 0x303030 }))
+                    })),
+            );
+            let full = Rect::new(0., 0., W, H);
+            let mut held = super::FrameDamage::default();
+            let mut draw =
+                |ui: &mut zgx::widgets::Ui, held: &mut super::FrameDamage, label: &str| {
+                    ui.prepare_frame();
+                    let damage = ui.scene.borrow_mut().flush().damage;
+                    let damage = held.with(&damage, full);
+                    held.clear();
+                    gpu.render(&ui.scene.borrow(), &damage).unwrap();
+                    let partial = gpu.debug_present_offscreen().unwrap();
+                    whole.render(&ui.scene.borrow(), &[full]).unwrap();
+                    let fresh = whole.debug_present_offscreen().unwrap();
+                    let wrong = partial
+                        .chunks(4)
+                        .zip(fresh.chunks(4))
+                        .position(|(a, b)| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 1));
+                    assert!(
+                        wrong.is_none(),
+                        "at {scale}x, {label}: a stale pixel at {:?}",
+                        wrong.map(|p| (p % w as usize, p / w as usize)),
+                    );
+                };
+            draw(&mut ui, &mut held, "first");
+            draw(&mut ui, &mut held, "settled");
+            for step in 0..6 {
+                // Scrolled while the frame waits: flushed, held, not drawn.
+                offset.update(|o| *o += 8.);
+                ui.prepare_frame();
+                let report = ui.scene.borrow_mut().flush();
+                super::hold_frame(&mut held, &report.damage, &ui.scene.borrow());
+                // The frame granted, its own flush moving nothing.
+                lit.update(|on| *on = !*on);
+                draw(&mut ui, &mut held, &format!("step {step}"));
+            }
+        }
+    }
+
+    /// However many waits pile up, what is kept stays bounded and holds all
+    /// of them; what lies past a window shrunk since is left out.
+    #[test]
+    fn held_damage_stays_bounded_and_within_the_window() {
+        let mut held = super::FrameDamage::default();
+        let cells: Vec<Rect> = (0..40)
+            .map(|i| Rect::new(i as f32 * 30., 0., 10., 10.))
+            .collect();
+        held.hold(&cells);
+        let painted = held.with(&[], Rect::new(0., 0., 2000., 2000.));
+        assert!(painted.len() <= super::HELD_RECTS, "{}", painted.len());
+        for cell in &cells {
+            assert!(painted.iter().any(|r| r.intersection(*cell) == Some(*cell)));
+        }
+        let shrunk = held.with(&[], Rect::new(0., 0., 100., 100.));
+        assert!(shrunk.iter().all(|r| r.x + r.width <= 100.));
+    }
+
+    #[test]
+    fn stale_pixels_say_where_and_by_how_much() {
+        let fresh = vec![10_u8; 3 * 2 * 4];
+        assert!(super::stale_pixels(&fresh, &fresh, 3).is_none());
+        let mut partial = fresh.clone();
+        partial[4 * 4 + 1] = 13; // (1, 1)'s green, 3 off.
+        partial[2 * 4] = 9; // (2, 0)'s red, 1 off.
+        let stale = super::stale_pixels(&partial, &fresh, 3).expect("two differ");
+        assert_eq!(stale.count, 2);
+        assert_eq!(stale.bounds, (1, 0, 2, 1));
+        assert_eq!(stale.most, 3);
+    }
+
+    #[test]
+    fn the_same_smallest_and_largest_size_is_a_fixed_size() {
+        let options = |min, max| super::WindowOptions {
+            min_size: min,
+            max_size: max,
+            ..Default::default()
+        };
+        assert!(!super::fixed_size(&options(None, None)));
+        assert!(!super::fixed_size(&options(Some((400., 300.)), None)));
+        assert!(!super::fixed_size(&options(
+            Some((400., 300.)),
+            Some((800., 600.))
+        )));
+        assert!(super::fixed_size(&options(
+            Some((400., 300.)),
+            Some((400., 300.))
+        )));
+    }
+
+    /// A turn's pointer moves come as one, its last (Linux, where every
+    /// motion a mouse reports arrives, up to 1000 a second): a burst of a
+    /// thousand is handled once, at the last place.
+    #[test]
+    fn a_turns_pointer_moves_come_as_its_last() {
+        let mut held = super::HeldMove::default();
+        for x in 0..1000 {
+            assert_eq!(held.moved(1, x), None);
+        }
+        // The 999 before it passed on the way, for hover.
+        assert_eq!(held.take(), Some((1, 999, (0..999).collect())));
+        assert_eq!(held.take(), None);
+    }
+
+    /// One move a turn (the common case) passes nothing on the way and
+    /// allocates nothing; two (a cell crossed between them) pass the first.
+    #[test]
+    fn a_turns_folded_moves_are_where_the_pointer_passed() {
+        let mut held = super::HeldMove::default();
+        assert_eq!(held.moved(1, "at"), None);
+        let (_, _, passed) = held.take().unwrap();
+        assert!(passed.is_empty() && passed.capacity() == 0);
+        assert_eq!(held.moved(1, "over a cell"), None);
+        assert_eq!(held.moved(1, "past it"), None);
+        assert_eq!(held.take(), Some((1, "past it", vec!["over a cell"])));
+        // The next turn starts with nothing passed.
+        assert_eq!(held.moved(1, "again"), None);
+        assert_eq!(held.take(), Some((1, "again", vec![])));
+    }
+
+    /// Moves for two windows come apart, each window's last, in order: the
+    /// first's is handed back as the second's arrives.
+    #[test]
+    fn a_move_for_another_window_hands_back_the_first_windows() {
+        let mut held = super::HeldMove::default();
+        assert_eq!(held.moved(1, "a1"), None);
+        assert_eq!(held.moved(1, "a2"), None);
+        assert_eq!(held.moved(2, "b1"), Some((1, "a2", vec!["a1"])));
+        assert_eq!(held.moved(2, "b2"), None);
+        assert_eq!(held.take(), Some((2, "b2", vec!["b1"])));
+    }
+
+    /// Every `on_closed` handler runs once, in order: a window's own state
+    /// and its `open` state each had one, and the second dropped the first.
+    #[test]
+    fn closing_runs_every_handler_given_in_order_once() {
+        let (window, ran) = recording(&[1, 2, 3]);
+        window.run();
+        window.run();
+        assert_eq!(*ran.borrow(), [1, 2, 3]);
+    }
+    type Ran = std::rc::Rc<std::cell::RefCell<Vec<i32>>>;
+    /// A window's handlers (found at a session's end, as a window's are),
+    /// each noting its number; a negative one panics.
+    fn recording(numbers: &[i32]) -> (std::rc::Rc<super::ClosedHandlers>, Ran) {
+        let window = super::closed_handlers();
+        let ran = Ran::default();
+        for &n in numbers {
+            let ran = ran.clone();
+            window.0.borrow_mut().push_back(Box::new(move || {
+                assert!(n >= 0, "handler {n}");
+                ran.borrow_mut().push(n);
+            }));
+        }
+        (window, ran)
+    }
+    /// What a quit asks and runs: `may_quit`'s answer, then how often it
+    /// asked and closed.
+    fn quit(reason: Option<&[u8; 4]>, handlers: bool) -> (super::Quit, i32, i32) {
+        let (asked, closed) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let allowed = super::may_quit(
+            reason.copied(),
+            handlers,
+            || closed.set(closed.get() + 1),
+            || asked.set(asked.get() + 1),
+        );
+        (allowed, asked.get(), closed.get())
+    }
+
+    #[test]
+    fn a_logout_a_restart_and_a_shutdown_end_the_session_and_quit_all_does_not() {
+        for reason in [b"rlgo", b"rest", b"shut", b"logo", b"rrst", b"rsdn"] {
+            assert!(super::ends_session(*reason), "{reason:?}");
+        }
+        // kAEQuitAll, a quit's own code, and nothing.
+        for reason in [b"quia", b"quit", b"\0\0\0\0"] {
+            assert!(!super::ends_session(*reason), "{reason:?}");
+        }
+    }
+
+    /// The reason's read from where an event may hold it. (The events are
+    /// made here and sent nowhere.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_quit_events_reason_is_read_as_an_attribute_or_a_parameter() {
+        use objc2_foundation::NSAppleEventDescriptor;
+        let code = |c: &[u8; 4]| u32::from_be_bytes(*c);
+        let event = || {
+            NSAppleEventDescriptor::appleEventWithEventClass_eventID_targetDescriptor_returnID_transactionID(
+                code(b"aevt"), code(b"quit"), None, -1, 0,
+            )
+        };
+        let reason = NSAppleEventDescriptor::descriptorWithTypeCode(code(b"rlgo"));
+        assert_eq!(super::quit_reason(&event()), None);
+        let given = event();
+        given.setParamDescriptor_forKeyword(&reason, code(b"why?"));
+        assert_eq!(super::quit_reason(&given), Some(*b"rlgo"));
+        let given = event();
+        given.setAttributeDescriptor_forKeyword(&reason, code(b"why?"));
+        assert_eq!(super::quit_reason(&given), Some(*b"rlgo"));
+    }
+
+    #[test]
+    fn a_quit_asks_the_key_window_first_then_the_rest_as_they_opened() {
+        let windows = [(7, false), (2, false), (5, true), (3, false)];
+        assert_eq!(super::ask_order(windows.into_iter()), [5, 2, 3, 7]);
+        let none = [(7, false), (2, false)];
+        assert_eq!(super::ask_order(none.into_iter()), [2, 7]);
+    }
+
+    /// ⌘Q asks (once, and waits) if a window has something to ask, and
+    /// otherwise goes on; a session's end asks nothing and runs `on_closed`
+    /// before it answers, whether or not a window would ask.
+    #[test]
+    fn a_quit_asks_and_a_sessions_end_closes() {
+        use super::Quit::{Cancel, EndSession, Now};
+        assert_eq!(quit(None, true), (Cancel, 1, 0));
+        assert_eq!(quit(Some(b"quia"), true), (Cancel, 1, 0));
+        assert_eq!(quit(None, false), (Now, 0, 0));
+        assert_eq!(quit(Some(b"shut"), true), (EndSession, 0, 1));
+        assert_eq!(quit(Some(b"shut"), false), (EndSession, 0, 1));
+    }
+
+    /// A session's end, then the app's exit: each handler ran once, and a
+    /// panic in one stops neither its window's others nor another window's.
+    #[test]
+    fn a_sessions_end_runs_every_windows_handlers_once_past_a_panic() {
+        let (a, ran_a) = recording(&[1, -1, 2]);
+        let (b, ran_b) = recording(&[3]);
+        let answer = super::may_quit(Some(*b"rlgo"), true, super::run_all_closed, || {
+            panic!("a session's end asks nothing")
+        });
+        assert_eq!(answer, super::Quit::EndSession);
+        assert_eq!(
+            (&*ran_a.borrow(), &*ran_b.borrow()),
+            (&vec![1, 2], &vec![3])
+        );
+        // The exit closes them.
+        a.run();
+        b.run();
+        super::run_all_closed();
+        assert_eq!(
+            (&*ran_a.borrow(), &*ran_b.borrow()),
+            (&vec![1, 2], &vec![3])
+        );
+    }
+
+    /// The session ending as a window closes (its handler lets AppKit run):
+    /// the one running isn't run again, and those left run once.
+    #[test]
+    fn a_session_ending_as_a_window_closes_runs_nothing_twice() {
+        let (window, ran) = recording(&[]);
+        let notes = ran.clone();
+        window.0.borrow_mut().push_back(Box::new(move || {
+            notes.borrow_mut().push(1);
+            super::run_all_closed();
+        }));
+        let notes = ran.clone();
+        window
+            .0
+            .borrow_mut()
+            .push_back(Box::new(move || notes.borrow_mut().push(2)));
+        window.run();
+        assert_eq!(*ran.borrow(), [1, 2]);
+    }
+
+    /// A closed window's handlers are let go.
+    #[test]
+    fn a_closed_window_is_not_kept_for_a_sessions_end() {
+        let (window, ran) = recording(&[1]);
+        drop(window);
+        super::run_all_closed();
+        assert!(ran.borrow().is_empty());
+    }
     use super::*;
     /// A turn's panic is caught, its message kept for the banner, and
     /// said to be contained while it runs.
@@ -8019,6 +14214,41 @@ mod tests {
         let payload = catch_turn(|| objc2::exception::throw(exception)).unwrap_err();
         let message = payload.downcast_ref::<String>().expect("a message");
         assert!(message.starts_with("an Objective-C exception"), "{message}");
+    }
+
+    /// `wayland-popups` on a loaded runner: a press on a menu's trigger opens
+    /// it, the compositor cuts it and slides it over the trigger, and the
+    /// popup's enter (zgx's queue) is heard before the release winit read
+    /// with it. That release is winit's, where it had the pointer (a click on
+    /// the trigger, the menu staying open), not where the popup put the
+    /// cursor (428 points down: a drag away, which closed it).
+    #[test]
+    fn the_windows_release_heard_after_a_popups_move_is_where_winit_had_it() {
+        let device_id = winit::event::DeviceId::dummy();
+        let button = |state| WindowEvent::MouseInput {
+            device_id,
+            state,
+            button: MouseButton::Left,
+        };
+        let moved = |x: f64, y: f64| WindowEvent::CursorMoved {
+            device_id,
+            position: (x, y).into(),
+        };
+        let mut cursor = WindowCursor::default();
+        // Winit's own motion and press: nothing kept.
+        assert_eq!(cursor.heard(&moved(76., 410.)), None);
+        assert_eq!(cursor.heard(&button(ElementState::Pressed)), None);
+        // The popup's enter (from winit's point), then winit's release.
+        cursor.popup_moved((76., 410.));
+        cursor.popup_moved((76., 838.));
+        assert_eq!(
+            cursor.heard(&button(ElementState::Released)),
+            Some((76., 410.))
+        );
+        // Once winit moves the pointer itself, its buttons are where that is.
+        cursor.popup_moved((76., 410.));
+        assert_eq!(cursor.heard(&moved(300., 20.)), None);
+        assert_eq!(cursor.heard(&button(ElementState::Pressed)), None);
     }
 
     #[test]
@@ -8062,26 +14292,6 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_reads_only_what_its_node_covers_on_the_window() {
-        let rect = |x, y, width, height| zgx::scene::Rect {
-            x,
-            y,
-            width,
-            height,
-        };
-        assert_eq!(
-            snapshot_region(rect(10., 5., 30., 20.), 2.),
-            (20, 10, 60, 40)
-        );
-        // Partly off the left and top: what is left of it, from the edge.
-        assert_eq!(
-            snapshot_region(rect(-100., -10., 300., 40.), 1.),
-            (0, 0, 200, 30)
-        );
-        // Wholly off: nothing.
-        assert_eq!(snapshot_region(rect(-50., 0., 40., 40.), 2.).2, 0);
-    }
-    #[test]
     fn only_early_frames_at_a_fast_refresh_wait_for_the_others_point() {
         let ms = |value: f64| std::time::Duration::from_secs_f64(value / 1e3);
         let (fast, slow) = (ms(8.333), ms(16.667));
@@ -8102,6 +14312,68 @@ mod tests {
             assert_eq!(align_wait(ms(left), slow), None, "{left} ms at 60 Hz");
         }
     }
+    /// A notch coming just after a refresh's tick shows on the next refresh:
+    /// applied as it comes (nothing waits for a tick) and drawn at once, its
+    /// frame hands over at the coming point. Applied at the next tick, as
+    /// notches were, it showed a refresh later.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_notch_just_after_a_tick_shows_on_the_next_refresh() {
+        use crate::scroll_resample::ScrollResampler;
+        use std::time::{Duration, Instant};
+        let period = Duration::from_nanos(8_333_333);
+        let ms = |v: f64| Duration::from_secs_f64(v / 1e3);
+        let origin = Instant::now();
+        let tick = origin + period * 10 + ms(0.2);
+        let arrived = tick + ms(0.5);
+        let work = ms(1.5);
+        let next_refresh = origin + period * 11;
+        // As it comes.
+        let mut scroll = ScrollResampler::default();
+        scroll.set_wheel_eases(false);
+        scroll.notch_applied(arrived);
+        assert!(!scroll.pending(), "nothing left for a tick");
+        let mut latch = Latch::default();
+        let live = hands_over_live(scroll.active(arrived), scroll.notched());
+        let at = latch.decide(arrived + work, origin, period, live);
+        assert!(
+            at < next_refresh && next_refresh - at <= Latch::LEAD,
+            "on the next refresh"
+        );
+        // At the next tick: a refresh later.
+        let mut held = ScrollResampler::default();
+        held.set_wheel_eases(false);
+        held.push_wheel(arrived, (0., 30.));
+        assert_eq!(held.sample(tick + period, period), Some((0., 30.)));
+        let at = Latch::default().decide(tick + period + work, origin, period, true);
+        assert!(at > next_refresh, "a refresh later");
+    }
+    /// A notch's frame ready just past its refresh's point, before the
+    /// refresh, waits for the next point: the frame handed over at this
+    /// point shows on this refresh and it on the next, one each. Handed over
+    /// at once, as a live scroll's is, both landed on this refresh and the
+    /// next showed nothing new.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_notch_frame_ready_just_before_a_refresh_keeps_to_the_next() {
+        use std::time::{Duration, Instant};
+        let period = Duration::from_nanos(8_333_333);
+        let ms = |v: f64| Duration::from_secs_f64(v / 1e3);
+        let origin = Instant::now();
+        let point = origin + period * 11 - Latch::LEAD;
+        let mut latch = Latch::default();
+        let first = latch.decide(point - ms(3.), origin, period, false);
+        assert_eq!(first, point);
+        let ready = point + ms(1.);
+        assert!(!hands_over_live(true, true));
+        let second = latch.decide(ready, origin, period, hands_over_live(true, true));
+        assert_eq!(second, point + period, "the next refresh's point");
+        // A trackpad's frame keeps handing over at once.
+        assert!(hands_over_live(true, false));
+        let mut latch = Latch::default();
+        latch.decide(point - ms(3.), origin, period, true);
+        assert_eq!(latch.decide(ready, origin, period, true), ready);
+    }
     #[cfg(target_os = "macos")]
     #[test]
     fn steady_frames_present_on_the_point_and_keep_their_cadence() {
@@ -8115,7 +14387,7 @@ mod tests {
         let mut latch = Latch::default();
         // Ready before the point: it presents on this refresh's point.
         let ready = origin + period * 10 + ms(2.);
-        let at = latch.decide(ready, origin, period);
+        let at = latch.decide(ready, origin, period, false);
         assert!((phase(at) - point).abs() < 0.01 && at - ready < period);
         // A 60 Hz stream ready right at the point, some frames just after it
         // and some just before, keeps one cadence: every frame two refreshes
@@ -8123,7 +14395,7 @@ mod tests {
         let mut last = at;
         for (i, offset) in [0.1, -0.1, 0.2, -0.2, 0.05, -0.3].into_iter().enumerate() {
             let ready = origin + period * (12 + 2 * i as u32) + ms(point + offset);
-            let at = latch.decide(ready, origin, period);
+            let at = latch.decide(ready, origin, period, false);
             assert!((phase(at) - point).abs() < 0.01);
             if i > 0 {
                 assert_eq!(
@@ -8134,17 +14406,128 @@ mod tests {
             last = at;
         }
         // Comfortably early again, frame after frame: back to the coming point.
-        let mut at = latch.decide(origin + period * 30 + ms(point - 3.), origin, period);
+        let mut at = latch.decide(origin + period * 30 + ms(point - 3.), origin, period, false);
         for i in 0..Latch::RETURN as u32 {
             let ready = origin + period * (32 + 2 * i) + ms(point - 3.);
-            at = latch.decide(ready, origin, period);
+            at = latch.decide(ready, origin, period, false);
             assert!(at - ready < ms(3.1) || i + 1 < Latch::RETURN as u32);
         }
         assert!((phase(at) - point).abs() < 0.01);
         // Never more than a refresh's wait, never in the past.
         let ready = origin + period * 40 + ms(7.);
-        let at = latch.decide(ready, origin, period);
+        let at = latch.decide(ready, origin, period, false);
         assert!(at >= ready && at - ready < period);
+    }
+    /// A wheel notch's frame answers input: on time for its point, it
+    /// presents there, where a steady frame on a later cadence waits a
+    /// refresh more. Ready past its point, it takes the next, never the one
+    /// the frame before it took (#2068).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_notch_frame_keeps_no_later_cadence_and_takes_one_point_each() {
+        use std::time::{Duration, Instant};
+        let period = Duration::from_nanos(8_333_333);
+        let ms = |v: f64| Duration::from_secs_f64(v / 1e3);
+        let origin = Instant::now();
+        let point = (period - Latch::LEAD).as_secs_f64() * 1e3;
+        assert_eq!(pace_of(false, true, false), Pace::Steady);
+        assert_eq!(pace_of(true, true, false), Pace::Notch);
+        assert_eq!(pace_of(true, false, false), Pace::Live);
+        // An animation's frame is the link's; input it answers comes first.
+        assert_eq!(pace_of(false, false, true), Pace::Paced);
+        assert_eq!(pace_of(true, false, true), Pace::Live);
+        // A frame ready just after its point sets a later cadence.
+        let late = || {
+            let mut latch = Latch::default();
+            latch.decide(
+                origin + period * 10 + ms(point + 0.1),
+                origin,
+                period,
+                false,
+            );
+            latch
+        };
+        let ready = origin + period * 11 + ms(point - 0.1);
+        let its_point = origin + period * 11 + ms(point);
+        // Steady: the cadence keeps it a refresh more.
+        let steady = late().decide_for(ready, origin, period, Pace::Steady);
+        assert!(steady > its_point + period / 2, "kept a refresh more");
+        // A notch's: on its own point.
+        let notch = late().decide_for(ready, origin, period, Pace::Notch);
+        assert!((notch.duration_since(its_point).as_secs_f64() * 1e3).abs() < 0.01);
+        // Ready past the point the last frame took: the next point, not that
+        // one, and not at once.
+        let mut latch = late();
+        let first = latch.decide_for(ready, origin, period, Pace::Notch);
+        let after = first + ms(0.5);
+        let second = latch.decide_for(after, origin, period, Pace::Notch);
+        assert!(
+            second > first && second - first > period / 2,
+            "one point each"
+        );
+        assert!(second > after, "not at once");
+    }
+    /// Above 60 Hz a live scroll's frame and an animation's (the display
+    /// link's) hand over `FAST_LEAD` (5 ms) before their refresh, clear of
+    /// the window server's latch; a live one ready later hands over at once.
+    /// A notch's, another steady frame's and any at 60 Hz keep to `LEAD`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn frames_above_60_hz_hand_over_well_before_their_refresh() {
+        use std::time::{Duration, Instant};
+        let ms = |v: f64| Duration::from_secs_f64(v / 1e3);
+        let origin = Instant::now();
+        let near = |a: Instant, b: Instant| (a.max(b) - a.min(b)) < Duration::from_micros(10);
+        let fast = Duration::from_nanos(8_333_333);
+        let refresh = origin + fast * 11;
+        let ready = origin + fast * 10 + ms(1.5);
+        for pace in [Pace::Live, Pace::Paced] {
+            let at = Latch::default().decide_for(ready, origin, fast, pace);
+            assert!(
+                near(at, refresh - Latch::FAST_LEAD),
+                "{pace:?}: {:?}",
+                refresh - at
+            );
+        }
+        for pace in [Pace::Notch, Pace::Steady] {
+            let at = Latch::default().decide_for(ready, origin, fast, pace);
+            assert!(
+                near(at, refresh - Latch::LEAD),
+                "{pace:?}: {:?}",
+                refresh - at
+            );
+        }
+        // Ready past the live point: at once.
+        let late = origin + fast * 10 + ms(4.);
+        assert_eq!(
+            Latch::default().decide_for(late, origin, fast, Pace::Live),
+            late
+        );
+        // An animation's frame ready past its point keeps to the next.
+        let paced = Latch::default().decide_for(late, origin, fast, Pace::Paced);
+        assert!(near(paced, refresh + fast - Latch::FAST_LEAD));
+        // At 60 Hz every point is `LEAD`'s.
+        let slow = Duration::from_micros(16_667);
+        let ready = origin + slow * 10 + ms(2.);
+        for pace in [Pace::Live, Pace::Paced] {
+            let at = Latch::default().decide_for(ready, origin, slow, pace);
+            assert!(near(at, origin + slow * 11 - Latch::LEAD), "{pace:?}");
+        }
+    }
+    /// An animation's frames (the display link's) keep to the refresh grid
+    /// above 60 Hz and at 60 Hz still hand over when ready; the app's own
+    /// frames keep to it at any rate.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn link_paced_frames_keep_to_the_grid_above_60_hz() {
+        use std::time::Duration;
+        let (fast, slow) = (
+            Duration::from_nanos(8_333_333),
+            Duration::from_micros(16_667),
+        );
+        assert!(takes_grid(true, fast));
+        assert!(!takes_grid(true, slow));
+        assert!(takes_grid(false, fast) && takes_grid(false, slow));
     }
     #[cfg(target_os = "macos")]
     #[test]
@@ -8156,19 +14539,24 @@ mod tests {
         let point = (period - Latch::LEAD).as_secs_f64() * 1e3;
         let mut latch = Latch::default();
         // A 60 Hz stream ready just after its point sets a later cadence.
-        latch.decide(origin + period * 10 + ms(point + 0.1), origin, period);
+        latch.decide(
+            origin + period * 10 + ms(point + 0.1),
+            origin,
+            period,
+            false,
+        );
         // The next, ready just before its point, could show a refresh
         // sooner: the cadence keeps it, and says so (`decide`'s note).
         let ready = origin + period * 12 + ms(point - 0.1);
-        let (_, _, kept) = latch.choose(ready, origin, period);
+        let (_, _, kept) = latch.choose(ready, origin, period, false, Latch::LEAD);
         assert!(kept);
-        latch.decide(ready, origin, period);
+        latch.decide(ready, origin, period, false);
         // Comfortably early, frame after frame, it gives way: none kept.
         let mut kept = true;
         for i in 0..=Latch::RETURN as u32 {
             let ready = origin + period * (14 + 2 * i) + ms(point - 3.);
-            kept = latch.choose(ready, origin, period).2;
-            latch.decide(ready, origin, period);
+            kept = latch.choose(ready, origin, period, false, Latch::LEAD).2;
+            latch.decide(ready, origin, period, false);
         }
         assert!(!kept);
     }
@@ -8187,9 +14575,9 @@ mod tests {
         // later: about 3 ms to spare before its point, less `KEEP`.
         let mut frame = |i: u32, gpu: f64| {
             let could = origin + period * (10 + 2 * i) + ms(1.);
-            let start = latch.hold(could, origin, period);
+            let start = latch.hold(could, origin, period, Pace::Steady);
             latch.rendering(start);
-            let at = latch.decide(start + ms(0.5), origin, period);
+            let at = latch.decide(start + ms(0.5), origin, period, false);
             latch.ran(ms(gpu));
             assert!((phase(at) - point).abs() < 0.01);
             assert!(at - could < period);
@@ -8218,28 +14606,99 @@ mod tests {
         let mut latch = Latch::default();
         // Nothing measured yet: the wait ends at the point itself.
         let ready = origin + period * 10 + ms(2.);
-        let mut at = latch.decide(ready, origin, period);
+        let mut at = latch.decide(ready, origin, period, false);
         assert_eq!(latch.send_from(at), at);
         // The send then ran 3 ms past it; the next wait ends before its
         // point by some of that, settling on all of it as the cost repeats.
         latch.sent(at + ms(3.));
-        at = latch.decide(origin + period * 11 + ms(2.), origin, period);
+        at = latch.decide(origin + period * 11 + ms(2.), origin, period, false);
         let wake = latch.send_from(at);
         assert!(wake < at && at - wake <= ms(3.));
         for i in 2..8 {
-            at = latch.decide(origin + period * (10 + i) + ms(2.), origin, period);
+            at = latch.decide(origin + period * (10 + i) + ms(2.), origin, period, false);
             latch.sent(at + ms(3.));
             assert!(at - latch.send_from(at) <= ms(3.));
         }
         assert!((at - latch.send_from(at)).abs_diff(ms(3.)) < ms(0.5));
         // A single slow send cannot move the wake past `SEND_MAX` early.
         latch.sent(at + ms(30.));
-        let at = latch.decide(origin + period * 30 + ms(2.), origin, period);
+        let at = latch.decide(origin + period * 30 + ms(2.), origin, period, false);
         assert!(at - latch.send_from(at) <= Latch::SEND_MAX);
         // And without a `decide` first there is nothing to measure.
         let mut latch = Latch::default();
         latch.sent(Instant::now() + ms(5.));
         assert_eq!(latch.send_from(at), at);
+    }
+    /// A live scroll's frames at 120 Hz, heavy and uneven (a long transcript
+    /// under glass): each starts at the first refresh after the last was
+    /// handed over, as the timer starts them, and is ready its work later.
+    /// Returns the share of refreshes showing a new frame, and the mean and
+    /// longest time from a frame's start (its input sampled) to its refresh.
+    #[cfg(target_os = "macos")]
+    fn scroll_at_120(live: bool, works: &[f64]) -> (f64, f64, f64) {
+        use std::time::{Duration, Instant};
+        let period = Duration::from_nanos(8_333_333);
+        let ms = |v: f64| Duration::from_secs_f64(v / 1e3);
+        let origin = Instant::now();
+        let refresh = |at: Instant| at.duration_since(origin).as_nanos() / period.as_nanos();
+        let mut latch = Latch::default();
+        let mut handed = origin + period * 10;
+        let mut shown = std::collections::BTreeSet::new();
+        let (mut total, mut longest) = (Duration::ZERO, Duration::ZERO);
+        for &work in works {
+            let start = origin + period * (refresh(handed) as u32 + 1);
+            let ready = start + ms(work);
+            let at = latch.decide(ready, origin, period, live);
+            // Live, it never waits past the point it is ready for.
+            assert!(at >= ready);
+            if live {
+                assert!(at - ready <= period - Latch::LEAD, "{work} ms");
+            }
+            // Shown on the first refresh `LEAD` after it is handed over.
+            let on = refresh(at + Latch::LEAD + period - Duration::from_nanos(1));
+            shown.insert(on);
+            let latency = origin + period * on as u32 - start;
+            total += latency;
+            longest = longest.max(latency);
+            handed = at;
+        }
+        let span = shown.last().unwrap() - shown.first().unwrap() + 1;
+        (
+            shown.len() as f64 / span as f64,
+            total.as_secs_f64() * 1e3 / works.len() as f64,
+            longest.as_secs_f64() * 1e3,
+        )
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_live_scroll_s_frames_never_wait_past_their_point() {
+        // Frames of 3.5 to 7 ms (the point is 6.3 ms into a refresh), after
+        // one of 12 ms, a deterministic spread.
+        let mut seed = 12345u64;
+        let mut works = vec![12.];
+        works.extend((0..600).map(|_| {
+            seed = (seed * 1_103_515_245 + 12_345) % (1 << 31);
+            3.5 + 3.5 * seed as f64 / (1u64 << 31) as f64
+        }));
+        // Held for a later cadence, they kept to every other refresh, a
+        // refresh older on screen.
+        let (rate, mean, _) = scroll_at_120(false, &works);
+        assert!(
+            rate < 0.55 && mean > 16.,
+            "held: {rate:.2} of refreshes, {mean:.1} ms"
+        );
+        // Handed over at once when they miss their point, most refreshes
+        // show a new one, and none is older than a refresh more.
+        let (rate, mean, longest) = scroll_at_120(true, &works);
+        assert!(rate > 0.8, "live: {rate:.2} of refreshes");
+        assert!(
+            mean < 10.5 && longest < 16.7 + 0.1,
+            "live: {mean:.1} ms, at most {longest:.1}"
+        );
+        // Light frames show on every refresh either way.
+        let light: Vec<f64> = works.iter().map(|w| 3. + (w - 3.5) * 1.5 / 3.5).collect();
+        assert!(scroll_at_120(false, &light[1..]).0 > 0.99);
+        assert!(scroll_at_120(true, &light[1..]).0 > 0.99);
     }
     #[test]
     fn window_commands_preserve_recreation_options() {
@@ -8273,6 +14732,26 @@ mod tests {
         state.apply(&mut options, &WindowCommand::Maximized(false));
         assert!(state.visible);
         assert!(!state.minimized && !state.maximized);
+    }
+    #[test]
+    fn a_window_made_again_keeps_its_glass_and_theme() {
+        use zgx::theme::Appearance;
+        let mut options = WindowOptions::default();
+        let mut state = WindowState::default();
+        let glass = crate::Glass::new(crate::GlassMaterial::Popover);
+        state.apply(&mut options, &WindowCommand::Glass(Some(glass)));
+        state.apply(&mut options, &WindowCommand::Theme(Some(Appearance::Light)));
+        assert_eq!(options.glass, Some(glass));
+        assert!(
+            options.is_transparent(),
+            "glass makes the window transparent"
+        );
+        assert_eq!(state.theme, Some(Appearance::Light));
+        state.apply(&mut options, &WindowCommand::Glass(None));
+        state.apply(&mut options, &WindowCommand::Theme(None));
+        assert_eq!(options.glass, None);
+        assert_eq!(state.theme, None, "the system's again");
+        assert_eq!(native_theme(Appearance::Dark), winit::window::Theme::Dark);
     }
     #[test]
     fn requested_window_size_rejects_nonfinite_and_unrepresentable_dimensions() {
@@ -8329,6 +14808,163 @@ mod tests {
         ));
         assert_eq!((options.width, options.height), (1200., 800.));
         assert_eq!(viewport.get(), (1200., 800.));
+    }
+    #[test]
+    fn oversized_window_keeps_viewport_and_gpu_target_in_sync() {
+        // Normal window within the GPU limit passes through unchanged.
+        let normal = plan_window_target(PhysicalSize::new(1920, 1080), 2., Some(8192), false);
+        assert_eq!(normal.viewport_size, PhysicalSize::new(1920, 1080));
+        assert_eq!(normal.gpu_size, PhysicalSize::new(1920, 1080));
+        assert_eq!(normal.gpu_scale, 2.);
+
+        // 1:1 physical-pixel swapchain (Linux X11/Wayland): clamps both
+        // layout viewport and GPU target together so controls never lay out
+        // beyond the rendered target and 1:1 pointer coordinates stay aligned.
+        let linux_plan = plan_window_target(PhysicalSize::new(9000, 2000), 2., Some(8192), false);
+        assert_eq!(linux_plan.viewport_size, PhysicalSize::new(8192, 2000));
+        assert_eq!(linux_plan.gpu_size, PhysicalSize::new(8192, 2000));
+        assert_eq!(linux_plan.gpu_scale, 2.);
+        let mut options = WindowOptions::default();
+        let ui = Ui::new(960., 720.);
+        let viewport = ui.signal((960., 720.));
+        assert!(apply_viewport(
+            &mut options,
+            &ui,
+            &viewport,
+            linux_plan.viewport_size,
+            2.,
+        ));
+        assert_eq!(viewport.get(), (4096., 1000.));
+        assert!(viewport.get().0 as f64 * linux_plan.gpu_scale <= linux_plan.gpu_size.width as f64);
+        assert!(
+            viewport.get().1 as f64 * linux_plan.gpu_scale <= linux_plan.gpu_size.height as f64
+        );
+
+        // Stretched presentation path: keeps logical layout at the exact native
+        // size and content scale (independent of GPU target rounding and any
+        // scale floor), fits the GPU target inside `1..=max_dim` without
+        // clipping, and aligns stretched pointer hit targets with zero drift.
+        let check_stretched = |w: u32, h: u32, scale: f64, max_dim: u32| {
+            let plan = plan_window_target(PhysicalSize::new(w, h), scale, Some(max_dim), true);
+            assert!(plan.gpu_size.width <= max_dim && plan.gpu_size.height <= max_dim);
+            assert_eq!(plan.viewport_size, PhysicalSize::new(w, h));
+            assert_eq!(plan.viewport_scale, scale);
+            let logical_w = plan.viewport_size.width as f64 / plan.viewport_scale;
+            let logical_h = plan.viewport_size.height as f64 / plan.viewport_scale;
+            assert!((logical_w - (w as f64 / scale)).abs() < 1e-9);
+            assert!((logical_h - (h as f64 / scale)).abs() < 1e-9);
+            if plan.gpu_scale > 1e-4 {
+                // Entire native logical viewport fits inside the GPU target
+                // without clipping on either axis.
+                assert!(logical_w * plan.gpu_scale <= plan.gpu_size.width as f64 + 1e-6);
+                assert!(logical_h * plan.gpu_scale <= plan.gpu_size.height as f64 + 1e-6);
+            }
+            // Test near BOTH far edges: rendered -> stretched -> pointer hit
+            // must round-trip to the exact logical coordinate with zero drift.
+            let sample_x = logical_w * 0.98;
+            let sample_y = logical_h * 0.98;
+            let presented_x = (sample_x * plan.gpu_scale) * (w as f64 / plan.gpu_size.width as f64);
+            let presented_y =
+                (sample_y * plan.gpu_scale) * (h as f64 / plan.gpu_size.height as f64);
+            let hit_x = presented_x / plan.pointer_scale.0;
+            let hit_y = presented_y / plan.pointer_scale.1;
+            assert!(
+                (hit_x - sample_x).abs() < 1e-6,
+                "{w}x{h}: horizontal hit target drifted: hit={hit_x}, expected={sample_x}"
+            );
+            assert!(
+                (hit_y - sample_y).abs() < 1e-6,
+                "{w}x{h}: vertical hit target drifted: hit={hit_y}, expected={sample_y}"
+            );
+            plan
+        };
+        let stretched = check_stretched(9000, 2000, 2., 8192);
+        assert_eq!(stretched.gpu_size, PhysicalSize::new(8192, 1821));
+        let shallow = check_stretched(9000, 50, 1., 8192);
+        assert_eq!(shallow.gpu_size, PhysicalSize::new(8192, 46));
+        let ultra_wide = check_stretched(16000, 100, 1., 8192);
+        assert_eq!(ultra_wide.gpu_size, PhysicalSize::new(8192, 52));
+        let ultra_tall = check_stretched(100, 16000, 1., 8192);
+        assert_eq!(ultra_tall.gpu_size, PhysicalSize::new(52, 8192));
+        // Fitted render scale below 0.1 (16384x4096 at 0.25 scale, 4096 limit):
+        // keeps exact 0.0625 GPU scale, 65536x16384 logical viewport, and 0.25
+        // effective pointer scale.
+        let sub_tenth = check_stretched(16384, 4096, 0.25, 4096);
+        assert_eq!(sub_tenth.gpu_size, PhysicalSize::new(4096, 1024));
+        assert!((sub_tenth.gpu_scale - 0.0625).abs() < 1e-9);
+        assert!((sub_tenth.pointer_scale.0 - 0.25).abs() < 1e-9);
+        assert!((sub_tenth.pointer_scale.1 - 0.25).abs() < 1e-9);
+        // Non-divisible stretched window (16384x4097 at 0.25, 4096 limit ->
+        // 4096x1025 GPU target): logical viewport MUST stay 65536x16388 (from
+        // native size and content scale), NOT 65536x16400 from rounded target.
+        let non_divisible = check_stretched(16384, 4097, 0.25, 4096);
+        assert_eq!(non_divisible.gpu_size, PhysicalSize::new(4096, 1025));
+        assert!((non_divisible.gpu_scale - 0.0625).abs() < 1e-9);
+        let mut nd_options = WindowOptions::default();
+        let nd_ui = Ui::new(960., 720.);
+        let nd_viewport = nd_ui.signal((960., 720.));
+        assert!(apply_viewport(
+            &mut nd_options,
+            &nd_ui,
+            &nd_viewport,
+            non_divisible.viewport_size,
+            non_divisible.viewport_scale,
+        ));
+        assert_eq!(nd_viewport.get(), (65536., 16388.));
+        // Cross-window / native drag coordinate mapping on an oversized
+        // stretched target must match native `pointer_to_logical` on both axes
+        // (both when global units are logical points as on macOS and when
+        // global units are physical pixels as on Windows/X11).
+        let origin = (120., 80.);
+        for (display_scale, global_base) in [(2.0_f64, 1.0_f64), (2.0_f64, 2.0_f64)] {
+            let zoom = 0.125; // content_scale = 2.0 * 0.125 = 0.25
+            let content_scale = display_scale * zoom;
+            let global_scale = global_base * zoom;
+            let gps =
+                global_pointer_scale_for(global_scale, content_scale, non_divisible.pointer_scale);
+            let phys = (16000.0_f64, 4050.0_f64);
+            let global = (
+                origin.0 + phys.0 * (global_scale / content_scale),
+                origin.1 + phys.1 * (global_scale / content_scale),
+            );
+            let drag_logical = ((global.0 - origin.0) / gps.0, (global.1 - origin.1) / gps.1);
+            let native_logical = (
+                phys.0 / non_divisible.pointer_scale.0,
+                phys.1 / non_divisible.pointer_scale.1,
+            );
+            assert!((drag_logical.0 - native_logical.0).abs() < 1e-6);
+            assert!((drag_logical.1 - native_logical.1).abs() < 1e-6);
+        }
+        // Even when the fitted GPU render scale hits the 1e-4 safety floor,
+        // the desktop logical viewport stays at the exact native size / scale.
+        let floored = check_stretched(100_000_000, 4096, 0.25, 4096);
+        assert_eq!(floored.gpu_scale, 1e-4);
+        assert_eq!(floored.viewport_size, PhysicalSize::new(100_000_000, 4096));
+        assert_eq!(floored.viewport_scale, 0.25);
+        let extreme = check_stretched(100_000, 2000, 1., 8192);
+        assert!((extreme.gpu_scale - 0.08192).abs() < 1e-9);
+
+        // Native resize tracking triggers presentation when an oversized window
+        // resizes within the same clamped target (e.g. 9500x2000 -> 9000x2000),
+        // while ignoring duplicate size notifications and zero-area sizes.
+        let mut last_native = Some(PhysicalSize::new(9500, 2000));
+        assert!(!native_size_changed(
+            &mut last_native,
+            PhysicalSize::new(9500, 2000)
+        ));
+        assert!(native_size_changed(
+            &mut last_native,
+            PhysicalSize::new(9000, 2000)
+        ));
+        assert!(!native_size_changed(
+            &mut last_native,
+            PhysicalSize::new(9000, 2000)
+        ));
+        assert!(!native_size_changed(
+            &mut last_native,
+            PhysicalSize::new(0, 0)
+        ));
+        assert_eq!(last_native, Some(PhysicalSize::new(9000, 2000)));
     }
     #[test]
     fn shortcuts_on_other_layouts_take_the_keys_us_letters() {
@@ -8486,8 +15122,35 @@ mod tests {
                 2.,
                 (30., 40.)
             ),
-            (-10., 20.)
+            // A Wayland touchpad's pixels count 2.5 times, as in GTK 4.
+            if cfg!(target_os = "linux") {
+                (-25., 50.)
+            } else {
+                (-10., 20.)
+            }
         );
+    }
+    #[test]
+    fn shift_turns_a_vertical_wheel_across() {
+        let lines = MouseScrollDelta::LineDelta(0., -1.);
+        let pixels = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0., -40.));
+        let swapped = if cfg!(target_os = "macos") {
+            (0., 30.)
+        } else {
+            (30., 0.)
+        };
+        assert_eq!(shift_wheel(lines, (0., 30.), true), swapped);
+        assert_eq!(shift_wheel(lines, (0., 30.), false), (0., 30.));
+        // Already across, or both ways: left as they are.
+        assert_eq!(
+            shift_wheel(MouseScrollDelta::LineDelta(1., 0.), (-30., 0.), true),
+            (-30., 0.)
+        );
+        assert_eq!(
+            shift_wheel(MouseScrollDelta::LineDelta(1., -1.), (-30., 30.), true),
+            (-30., 30.)
+        );
+        assert_eq!(shift_wheel(pixels, (0., 20.), true), (0., 20.));
     }
     #[cfg(target_os = "linux")]
     #[test]
@@ -8500,7 +15163,8 @@ mod tests {
             .build()
             .unwrap();
         let factory = WindowFactory {
-            fonts: Rc::new(Vec::new()),
+            fonts: Default::default(),
+            text_language: Default::default(),
             #[cfg(target_os = "linux")]
             file_routes: Default::default(),
             #[cfg(target_os = "linux")]
@@ -8508,6 +15172,8 @@ mod tests {
             #[cfg(target_os = "linux")]
             activation: Rc::default(),
             menus: Rc::new(RefCell::new(Vec::new())),
+            menus_left_out: Rc::default(),
+            reserved: Rc::default(),
             pending: Rc::new(RefCell::new(VecDeque::new())),
             next: Rc::new(Cell::new(1)),
             alive: Rc::new(Cell::new(true)),
@@ -8523,13 +15189,14 @@ mod tests {
             #[cfg(any(target_os = "macos", windows))]
             early_gpu: Rc::default(),
             proxy: event_loop.create_proxy(),
+            remote: Rc::default(),
             runtime: zgx::reactive::Runtime::new(),
         };
         let retained = factory.clone();
         let manager = WindowManager {
             #[cfg(target_os = "linux")]
             native_data: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             appearance: None,
             _native_events: None,
             application_event: None,
@@ -8538,15 +15205,22 @@ mod tests {
             native_menu: None,
             #[cfg(target_os = "macos")]
             menu_bar_due: None,
+            #[cfg(target_os = "macos")]
+            menus_dirty: false,
             hosts: HashMap::new(),
             panics: Vec::new(),
             native: HashMap::new(),
             drag_over: Cell::new(None),
             carrying: None,
+            focus_moved: false,
+            app_was_active: true,
             #[cfg(target_os = "linux")]
             last_focused: None,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            pending_move: HeldMove::default(),
             factory,
             active: false,
+            device_events: false,
             error: None,
             layout_feedback_logged: None,
             timers: zgx::timer::host(|| {}),
@@ -8652,7 +15326,8 @@ mod tests {
             .build()
             .unwrap();
         let factory = WindowFactory {
-            fonts: Rc::new(Vec::new()),
+            fonts: Default::default(),
+            text_language: Default::default(),
             #[cfg(target_os = "linux")]
             file_routes: Default::default(),
             #[cfg(target_os = "linux")]
@@ -8660,6 +15335,8 @@ mod tests {
             #[cfg(target_os = "linux")]
             activation: Rc::default(),
             menus: Rc::new(RefCell::new(Vec::new())),
+            menus_left_out: Rc::default(),
+            reserved: Rc::default(),
             pending: Rc::new(RefCell::new(VecDeque::new())),
             next: Rc::new(Cell::new(1)),
             alive: Rc::new(Cell::new(true)),
@@ -8668,6 +15345,7 @@ mod tests {
             #[cfg(any(target_os = "macos", windows))]
             early_gpu: Rc::default(),
             proxy: event_loop.create_proxy(),
+            remote: Rc::default(),
             runtime: zgx::reactive::Runtime::new(),
         };
         let mut probe = Probe {
@@ -8693,6 +15371,7 @@ mod tests {
             factory: WindowFactory,
             scrolled: Option<f32>,
             step: f32,
+            clicks: u32,
         }
         impl ApplicationHandler<Event> for Probe {
             fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -8703,9 +15382,44 @@ mod tests {
                 let mut host = Host::new(options, self.factory.allocate(), self.factory.clone());
                 host.create_window(event_loop).unwrap();
                 let offset = host.context.ui.signal(0_f32);
-                host.context
-                    .render(scroll(offset.clone()).w(300.).h(200.).child(div().h(5000.)));
+                let clicks = host.context.ui.signal(0_u32);
+                let counted = clicks.clone();
+                let shown = host.context.render(
+                    column()
+                        .child(scroll(offset.clone()).w(300.).h(200.).child(div().h(5000.)))
+                        .child(button().id("pressed").size(80., 30.).on_click(move || {
+                            counted.update(|n| *n += 1);
+                        })),
+                );
                 host.context.ui.prepare_frame();
+                // A pointer tape: pressed and released on the button, a frame
+                // apart, through the same path as a hand's. The probe's
+                // window shows nothing (no window manager maps it here), and
+                // a window that can't draw ends a press: draw it regardless,
+                // as a shown one would.
+                host.draw_hidden = true;
+                let tape = "0 pointer 0 0 down\n8.3 pointer 1 0 moved\n16.6 pointer 1 0 up\n";
+                let button = shown.find("pressed").expect("the button");
+                let b = host.context.ui.scene.borrow().transformed_bounds(button);
+                host.context
+                    .ui
+                    .wheel_tape(zgx::widgets::WheelTape::Play {
+                        tape: tape.into(),
+                        at: (b.x + b.width / 2., b.y + b.height / 2.),
+                    })
+                    .unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while host.wheel_tape.borrow().deadline().is_some() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the pointer tape never finished"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    host.update().unwrap();
+                }
+                host.context.ui.prepare_frame();
+                let pressed = clicks.get();
+                host.draw_hidden = false;
                 // A two-finger motion: pixels (points), then wheel lines.
                 let tape = "# zgx wheel tape 1\n\
                     0 pixel 0 -12.5 moved\n\
@@ -8732,7 +15446,10 @@ mod tests {
                 }
                 host.context.ui.prepare_frame();
                 self.scrolled = Some(offset.get());
-                self.step = crate::scrollers::wheel_step(host.context.viewport.get()).1;
+                self.step = host
+                    .wheel_step_for(winit::event::MouseScrollDelta::LineDelta(0., -1.))
+                    .1;
+                self.clicks = pressed;
                 host.suspend();
                 event_loop.exit();
             }
@@ -8744,11 +15461,14 @@ mod tests {
             .build()
             .unwrap();
         let factory = WindowFactory {
-            fonts: Rc::new(Vec::new()),
+            fonts: Default::default(),
+            text_language: Default::default(),
             file_routes: Default::default(),
             application_id: None,
             activation: Rc::default(),
             menus: Rc::new(RefCell::new(Vec::new())),
+            menus_left_out: Rc::default(),
+            reserved: Rc::default(),
             pending: Rc::new(RefCell::new(VecDeque::new())),
             next: Rc::new(Cell::new(1)),
             alive: Rc::new(Cell::new(true)),
@@ -8757,23 +15477,322 @@ mod tests {
             #[cfg(any(target_os = "macos", windows))]
             early_gpu: Rc::default(),
             proxy: event_loop.create_proxy(),
+            remote: Rc::default(),
             runtime: zgx::reactive::Runtime::new(),
         };
         let mut probe = Probe {
             factory,
             scrolled: None,
             step: 0.,
+            clicks: 0,
         };
         event_loop.run_app(&mut probe).unwrap();
-        // Every event arrived as the platform's would: 40 points of motion
-        // and a wheel line's step (down is positive in zgx).
+        // Every event arrived as the platform's would: 40 points of motion,
+        // counted 2.5 times as GTK's are, and a wheel line's step (down is
+        // positive in zgx).
         let step = probe.step;
         let scrolled = probe.scrolled.unwrap();
-        assert!(
-            (scrolled - (40. + step)).abs() < 0.01,
-            "{scrolled} vs {}",
-            40. + step
-        );
+        let moved = 40. * crate::touch::TOUCHPAD_FACTOR + step;
+        assert!((scrolled - moved).abs() < 0.01, "{scrolled} vs {moved}");
+        assert_eq!(probe.clicks, 1, "the pointer tape pressed the button once");
+    }
+
+    /// A hold let go, or run out, is over once, with nothing new changed.
+    #[test]
+    fn a_hold_let_go_or_run_out_is_over_once() {
+        use std::time::{Duration, Instant};
+        let ui = zgx::widgets::Ui::new(100., 100.);
+        let now = Instant::now;
+        let mut held = None;
+        assert!(!hold_ended(&mut held, &ui, now()), "none held");
+        ui.held_frame_drawn();
+        ui.hold_frames(Duration::from_millis(200));
+        held = ui.frames_held(now());
+        let until = held.expect("held");
+        assert!(!hold_ended(&mut held, &ui, now()), "still held");
+        assert_eq!(held, Some(until), "and waited for");
+        ui.release_frames();
+        assert!(hold_ended(&mut held, &ui, now()), "let go");
+        assert!(!hold_ended(&mut held, &ui, now()), "said once");
+        ui.held_frame_drawn();
+        ui.hold_frames(Duration::from_millis(200));
+        held = ui.frames_held(now());
+        let until = held.expect("held again");
+        assert!(hold_ended(&mut held, &ui, until), "run out");
+        assert!(!hold_ended(&mut held, &ui, until), "said once");
+    }
+
+    /// A held window rests: its loop turns for the hold's end alone, and no
+    /// redraw is asked for. Let go in a later turn, with nothing changed
+    /// since, what it held back draws in that turn.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an owned X11 display and GPU; run alone with --test-threads=1"]
+    fn a_held_window_rests_and_draws_as_it_is_let_go() {
+        use std::time::{Duration, Instant};
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        use zgx::compose::prelude::*;
+        const SETTLE: Duration = Duration::from_millis(700);
+        const HELD: Duration = Duration::from_millis(150);
+        struct Probe {
+            factory: WindowFactory,
+            host: Option<Host>,
+            wide: Option<zgx::reactive::Signal<f32>>,
+            settle: Instant,
+            release: Option<Instant>,
+            drawn: u64,
+            turns: u32,
+            redraws: u32,
+            completed: bool,
+        }
+        impl ApplicationHandler<Event> for Probe {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                let handle = self.factory.allocate();
+                let mut host = Host::new(WindowOptions::default(), handle, self.factory.clone());
+                let ui = &mut host.context.ui;
+                let wide = ui.signal(20.);
+                let width = wide.clone();
+                let _view = ui.mount(
+                    div()
+                        .h(20.)
+                        .reactive_style(move || Styles::new().w(width.get()).bg(rgb(0x808080))),
+                );
+                host.create_window(event_loop).unwrap();
+                self.wide = Some(wide);
+                self.host = Some(host);
+                self.settle = Instant::now() + SETTLE;
+            }
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+                let host = self.host.as_mut().unwrap();
+                if matches!(event, WindowEvent::RedrawRequested) {
+                    if self.release.is_some() {
+                        self.redraws += 1;
+                    }
+                    host.draw().unwrap();
+                }
+            }
+            fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+                let Some(host) = &mut self.host else { return };
+                let now = Instant::now();
+                match self.release {
+                    // The window's own first frames, done with.
+                    None if now < self.settle => {
+                        host.update().unwrap();
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(self.settle));
+                    }
+                    None => {
+                        host.update().unwrap();
+                        assert!(host.frames_tried > 0, "the window drew");
+                        self.drawn = host.frames_tried;
+                        host.context.ui.hold_frames(Duration::from_millis(250));
+                        self.wide.as_ref().unwrap().set(60.);
+                        assert!(!host.update().unwrap(), "no turn is owed at once");
+                        assert_eq!(host.frames_tried, self.drawn, "nothing drawn");
+                        let until = host.frames_held.expect("held");
+                        assert!(until > now + HELD, "and its end waited for");
+                        self.release = Some(now + HELD);
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(now + HELD));
+                    }
+                    Some(release) if now < release => {
+                        self.turns += 1;
+                        assert!(!host.update().unwrap());
+                        assert_eq!(host.frames_tried, self.drawn, "still held");
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(release));
+                    }
+                    Some(_) => {
+                        // A later turn: nothing has changed since.
+                        host.context.ui.release_frames();
+                        host.update().unwrap();
+                        assert_eq!(host.frames_tried, self.drawn + 1, "drawn as it was let go");
+                        assert_eq!(host.frames_held, None);
+                        println!("held: {} turns, {} redraws", self.turns, self.redraws);
+                        assert!(self.turns <= 3, "{} turns while held", self.turns);
+                        assert_eq!(self.redraws, 0, "redraws asked for while held");
+                        // And one it wasn't asked for again: nothing to draw.
+                        host.update().unwrap();
+                        assert_eq!(host.frames_tried, self.drawn + 1, "drawn once");
+                        self.completed = true;
+                        host.suspend();
+                        event_loop.exit();
+                    }
+                }
+            }
+        }
+        let event_loop = EventLoop::<Event>::with_user_event()
+            .with_x11()
+            .with_any_thread(true)
+            .build()
+            .unwrap();
+        let factory = WindowFactory {
+            fonts: Default::default(),
+            text_language: Default::default(),
+            file_routes: Default::default(),
+            application_id: None,
+            activation: Rc::default(),
+            menus: Rc::new(RefCell::new(Vec::new())),
+            menus_left_out: Rc::default(),
+            reserved: Rc::default(),
+            pending: Rc::new(RefCell::new(VecDeque::new())),
+            next: Rc::new(Cell::new(1)),
+            alive: Rc::new(Cell::new(true)),
+            clipboard: Rc::new(RefCell::new(None)),
+            gpu_contexts: Rc::new(RefCell::new(Vec::new())),
+            #[cfg(any(target_os = "macos", windows))]
+            early_gpu: Rc::default(),
+            proxy: event_loop.create_proxy(),
+            remote: Rc::default(),
+            runtime: zgx::reactive::Runtime::new(),
+        };
+        let mut probe = Probe {
+            factory,
+            host: None,
+            wide: None,
+            settle: Instant::now(),
+            release: None,
+            drawn: 0,
+            turns: 0,
+            redraws: 0,
+            completed: false,
+        };
+        event_loop.run_app(&mut probe).unwrap();
+        assert!(probe.completed);
+    }
+
+    /// A geometry change held for pacing falls due in the event loop's turn
+    /// after a handler unmounted part of the window, before the frame that
+    /// shows it: the client is sent the tree without it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an owned X11 display and GPU; run alone with --test-threads=1"]
+    fn a_held_accessibility_update_due_before_the_frame_drops_what_unmounted() {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        use zgx::compose::prelude::*;
+        struct Probe {
+            factory: WindowFactory,
+            completed: bool,
+        }
+        impl ApplicationHandler<Event> for Probe {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                let handle = self.factory.allocate();
+                let mut host = Host::new(WindowOptions::default(), handle, self.factory.clone());
+                let ui = &mut host.context.ui;
+                ui.set_assistive_technology(true);
+                let (open, wide) = (ui.signal(true), ui.signal(20.));
+                let (shown, name, width) = (open.clone(), open.clone(), wide.clone());
+                let _view = ui.mount(
+                    row().w(400.).h(300.).children([
+                        switch_or_none(
+                            move || shown.get(),
+                            move |open, _| {
+                                let width = width.clone();
+                                open.then(|| {
+                                    div()
+                                        .w(200.)
+                                        .h(300.)
+                                        .role(Role::Group)
+                                        .accessible_label("Sidebar")
+                                        .child(div().h(20.).reactive_style(move || {
+                                            Styles::new().w(width.get()).bg(rgb(0x808080))
+                                        }))
+                                })
+                            },
+                        ),
+                        // What says the sidebar went, and enough beside it
+                        // that an update looks at what changed alone.
+                        column().children(
+                            std::iter::once(div().h(20.).role(Role::Group).accessible_label_when(
+                                move || {
+                                    match name.get() {
+                                        true => "Hide",
+                                        false => "Show",
+                                    }
+                                    .into()
+                                },
+                            ))
+                            .chain((0..10).map(|i| {
+                                div()
+                                    .h(20.)
+                                    .role(Role::Group)
+                                    .accessible_label(format!("Row {i}"))
+                            })),
+                        ),
+                    ]),
+                );
+                host.create_window(event_loop).unwrap();
+                host.accessibility_read = Some(Vec::new());
+                // Not mapped yet, as the loop begins: drawn all the same.
+                host.draw_hidden = true;
+                // The first tree, and quiet.
+                for _ in 0..3 {
+                    host.force = true;
+                    host.draw().unwrap();
+                    std::thread::sleep(crate::accessibility::GEOMETRY_EVERY);
+                    host.update().unwrap();
+                }
+                // One move goes out at once, and the next is held.
+                for width in [30., 40.] {
+                    wide.set(width);
+                    host.draw().unwrap();
+                }
+                let due = host.accessibility_pacer.deadline().expect("held");
+                let sent = host.accessibility_read.as_ref().unwrap().len();
+                // A handler closes the sidebar; its frame is yet to come as
+                // the held update falls due.
+                open.set(false);
+                std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+                host.update().unwrap();
+                let read = host.accessibility_read.as_ref().unwrap();
+                // The held update, sent before the turn went on to draw.
+                let held = read.get(sent).expect("the held update went out");
+                let sidebar = read[..sent]
+                    .iter()
+                    .flat_map(|update| &update.nodes)
+                    .find(|(_, node)| node.label() == Some("Sidebar"))
+                    .expect("told of the sidebar")
+                    .0;
+                let root = held.tree.as_ref().unwrap().root;
+                let window = held.nodes.iter().find(|(id, _)| *id == root);
+                assert!(
+                    window.is_some_and(|(_, node)| !node.children().contains(&sidebar)),
+                    "the window is told it no longer holds the sidebar"
+                );
+                self.completed = true;
+                host.suspend();
+                event_loop.exit();
+            }
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        }
+        let event_loop = EventLoop::<Event>::with_user_event()
+            .with_x11()
+            .with_any_thread(true)
+            .build()
+            .unwrap();
+        let factory = WindowFactory {
+            fonts: Default::default(),
+            text_language: Default::default(),
+            file_routes: Default::default(),
+            application_id: None,
+            activation: Rc::default(),
+            menus: Rc::new(RefCell::new(Vec::new())),
+            menus_left_out: Rc::default(),
+            reserved: Rc::default(),
+            pending: Rc::new(RefCell::new(VecDeque::new())),
+            next: Rc::new(Cell::new(1)),
+            alive: Rc::new(Cell::new(true)),
+            clipboard: Rc::new(RefCell::new(None)),
+            gpu_contexts: Rc::new(RefCell::new(Vec::new())),
+            #[cfg(any(target_os = "macos", windows))]
+            early_gpu: Rc::default(),
+            proxy: event_loop.create_proxy(),
+            remote: Rc::default(),
+            runtime: zgx::reactive::Runtime::new(),
+        };
+        let mut probe = Probe {
+            factory,
+            completed: false,
+        };
+        event_loop.run_app(&mut probe).unwrap();
+        assert!(probe.completed);
     }
 
     #[cfg(target_os = "linux")]
@@ -8815,11 +15834,14 @@ mod tests {
             .build()
             .unwrap();
         let factory = WindowFactory {
-            fonts: Rc::new(Vec::new()),
+            fonts: Default::default(),
+            text_language: Default::default(),
             file_routes: Default::default(),
             application_id: None,
             activation: Rc::default(),
             menus: Rc::new(RefCell::new(Vec::new())),
+            menus_left_out: Rc::default(),
+            reserved: Rc::default(),
             pending: Rc::new(RefCell::new(VecDeque::new())),
             next: Rc::new(Cell::new(1)),
             alive: Rc::new(Cell::new(true)),
@@ -8828,6 +15850,7 @@ mod tests {
             #[cfg(any(target_os = "macos", windows))]
             early_gpu: Rc::default(),
             proxy: event_loop.create_proxy(),
+            remote: Rc::default(),
             runtime: zgx::reactive::Runtime::new(),
         };
         let mut probe = Probe {
@@ -8880,11 +15903,14 @@ mod tests {
             .build()
             .unwrap();
         let factory = WindowFactory {
-            fonts: Rc::new(Vec::new()),
+            fonts: Default::default(),
+            text_language: Default::default(),
             file_routes: Default::default(),
             application_id: None,
             activation: Rc::default(),
             menus: Rc::new(RefCell::new(Vec::new())),
+            menus_left_out: Rc::default(),
+            reserved: Rc::default(),
             pending: Rc::new(RefCell::new(VecDeque::new())),
             next: Rc::new(Cell::new(1)),
             alive: Rc::new(Cell::new(true)),
@@ -8893,6 +15919,7 @@ mod tests {
             #[cfg(any(target_os = "macos", windows))]
             early_gpu: Rc::default(),
             proxy: event_loop.create_proxy(),
+            remote: Rc::default(),
             runtime: zgx::reactive::Runtime::new(),
         };
         let manager = WindowManager {
@@ -8906,9 +15933,13 @@ mod tests {
             native: HashMap::new(),
             drag_over: Cell::new(None),
             carrying: None,
+            focus_moved: false,
+            app_was_active: true,
             last_focused: None,
+            pending_move: HeldMove::default(),
             factory,
             active: false,
+            device_events: false,
             error: None,
             layout_feedback_logged: None,
             timers: zgx::timer::host(|| {}),
@@ -8952,6 +15983,127 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    mod late_sample {
+        use super::super::LateSample;
+        use std::time::{Duration, Instant};
+        const SIXTY: Duration = Duration::from_micros(16_667);
+        fn ms(ms: u64) -> Duration {
+            Duration::from_millis(ms)
+        }
+        /// Frames of `work`, each started when `deadline` says, on refreshes of
+        /// `period`: how long each is from starting to showing, the refreshes
+        /// shown on, and each frame handed over before its point (2 ms ahead).
+        fn run(period: Duration, works: &[Duration]) -> (Vec<Duration>, Vec<u32>) {
+            let start = Instant::now();
+            let mut late = LateSample::default();
+            let mut now = start;
+            let (mut ages, mut shown) = (Vec::new(), Vec::new());
+            for &work in works {
+                let refreshes = (now - start).as_secs_f64() / period.as_secs_f64();
+                let next = start + period.mul_f64(refreshes.floor() + 1.);
+                let at = late.deadline(now, next, period);
+                assert!(at > now, "a frame starts after the one before");
+                late.start(at);
+                now = at + work;
+                late.handed_over(now);
+                let by = (now + ms(2) - start).as_secs_f64() / period.as_secs_f64();
+                let on = by.ceil() as u32;
+                shown.push(on);
+                ages.push(start + period * on - at);
+            }
+            (ages, shown)
+        }
+        /// A frame waits for the grid's point after it is ready: what it
+        /// counts as its work is until ready, or the wait would start the
+        /// frames after ever earlier, until as the refresh begins.
+        #[test]
+        fn a_frame_held_for_the_grid_counts_its_work_not_its_wait() {
+            let ages = |count_the_wait: bool| {
+                let start = Instant::now();
+                let mut late = LateSample::default();
+                let mut now = start;
+                let mut age = Duration::ZERO;
+                for _ in 0..600 {
+                    let refreshes = (now - start).as_secs_f64() / SIXTY.as_secs_f64();
+                    let next = start + SIXTY.mul_f64(refreshes.floor() + 1.);
+                    let at = late.deadline(now, next, SIXTY);
+                    late.start(at);
+                    let ready = at + ms(2);
+                    // Handed over at the grid's point, 2 ms before the refresh.
+                    let by = (ready + ms(2) - start).as_secs_f64() / SIXTY.as_secs_f64();
+                    let refresh = start + SIXTY * by.ceil() as u32;
+                    let point = refresh - ms(2);
+                    late.handed_over(if count_the_wait { point } else { ready });
+                    now = point;
+                    age = refresh - at;
+                }
+                age
+            };
+            assert!(ages(false) < ms(9), "late: {:?}", ages(false));
+            assert!(ages(true) > ms(14), "the wait counted: {:?}", ages(true));
+        }
+        #[test]
+        fn only_a_scroll_at_a_slow_refresh_starts_late() {
+            use super::super::starts_late;
+            assert!(starts_late(SIXTY, true), "a scroll at 60 Hz");
+            assert!(!starts_late(SIXTY, false), "no scroll");
+            assert!(
+                !starts_late(Duration::from_micros(8_333), true),
+                "a scroll at 120 Hz"
+            );
+        }
+        #[test]
+        fn a_faster_refresh_starts_as_it_begins() {
+            let late = LateSample::default();
+            assert_eq!(late.wait(Duration::from_micros(8_333)), Duration::ZERO);
+            let (ages, _) = run(Duration::from_micros(8_333), &[ms(2); 30]);
+            assert!(ages[20] >= Duration::from_millis(8), "{:?}", ages[20]);
+        }
+        #[test]
+        fn at_a_slow_refresh_a_frame_is_its_work_and_a_few_ms_old() {
+            let (ages, shown) = run(SIXTY, &[ms(2); 600]);
+            // Once the first frames' estimate has been forgotten.
+            let age = ages[500];
+            assert!(age < ms(9), "{age:?}");
+            let last = &shown[500..];
+            assert!(
+                last.windows(2).all(|w| w[1] == w[0] + 1),
+                "a frame every refresh: {last:?}"
+            );
+        }
+        #[test]
+        fn a_frame_that_runs_long_costs_no_more_than_a_refresh_and_frames_start_earlier() {
+            let mut works = vec![ms(2); 600];
+            works[500] = ms(9);
+            let (ages, shown) = run(SIXTY, &works);
+            let missed = shown[500] - shown[499];
+            assert_eq!(missed, 2, "the refresh after");
+            assert!(
+                ages[500] < SIXTY * 2,
+                "no older than a refresh more: {:?}",
+                ages[500]
+            );
+            // The next may make that refresh too, newer; none goes without one.
+            assert!(
+                shown[500..].windows(2).all(|w| w[1] <= w[0] + 1),
+                "{:?}",
+                &shown[500..510]
+            );
+            assert!(
+                ages[501] > ages[499] + ms(5),
+                "started earlier: {:?}",
+                ages[501]
+            );
+        }
+        #[test]
+        fn work_too_long_for_a_late_start_starts_as_the_refresh_begins() {
+            let (ages, shown) = run(SIXTY, &[ms(13); 100]);
+            assert!(ages[50] >= SIXTY - ms(1), "{:?}", ages[50]);
+            let last = &shown[50..];
+            assert!(last.windows(2).all(|w| w[1] == w[0] + 1), "{last:?}");
+        }
+    }
+    #[cfg(target_os = "macos")]
     #[test]
     fn an_added_bool_method_states_bools_own_encoding() {
         use objc2::{encode::Encode, runtime::Bool};
@@ -8959,6 +16111,131 @@ mod tests {
             super::BOOL_GETTER.to_str().unwrap(),
             format!("{}@:", Bool::ENCODING)
         );
+    }
+
+    /// On Windows a turn's pointer moves come as one too: a burst the window
+    /// manager hears is held as its last, and a press after it hands that
+    /// move on first, as do the app's own events and the loop's wait.
+    /// (Windows folds only moves not yet read; one handled slower than the
+    /// mouse reports finds the next already waiting.)
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_turns_pointer_moves_come_as_its_last_on_windows() {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        struct Probe {
+            manager: WindowManager,
+            held: Option<f64>,
+            held_after_press: bool,
+            held_after_user_event: bool,
+            held_after_wait: bool,
+        }
+        impl ApplicationHandler<Event> for Probe {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                let device_id = winit::event::DeviceId::dummy();
+                let id = WindowId::dummy();
+                for x in 0..1000 {
+                    let moved = WindowEvent::CursorMoved {
+                        device_id,
+                        position: (f64::from(x), 10.).into(),
+                    };
+                    ApplicationHandler::window_event(&mut self.manager, event_loop, id, moved);
+                }
+                self.held = match &self.manager.pending_move.0 {
+                    Some((_, WindowEvent::CursorMoved { position, .. })) => Some(position.x),
+                    _ => None,
+                };
+                let press = WindowEvent::MouseInput {
+                    device_id,
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                };
+                ApplicationHandler::window_event(&mut self.manager, event_loop, id, press);
+                self.held_after_press = self.manager.pending_move.0.is_some();
+                let moved = |x: f64| WindowEvent::CursorMoved {
+                    device_id,
+                    position: (x, 10.).into(),
+                };
+                ApplicationHandler::window_event(&mut self.manager, event_loop, id, moved(1.));
+                ApplicationHandler::user_event(&mut self.manager, event_loop, Event::ImagesDecoded);
+                self.held_after_user_event = self.manager.pending_move.0.is_some();
+                ApplicationHandler::window_event(&mut self.manager, event_loop, id, moved(2.));
+                ApplicationHandler::about_to_wait(&mut self.manager, event_loop);
+                self.held_after_wait = self.manager.pending_move.0.is_some();
+                event_loop.exit();
+            }
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        }
+        let event_loop = EventLoop::<Event>::with_user_event()
+            .with_any_thread(true)
+            .build()
+            .unwrap();
+        let factory = WindowFactory {
+            fonts: Default::default(),
+            text_language: Default::default(),
+            menus: Rc::new(RefCell::new(Vec::new())),
+            menus_left_out: Rc::default(),
+            reserved: Rc::default(),
+            pending: Rc::new(RefCell::new(VecDeque::new())),
+            next: Rc::new(Cell::new(1)),
+            alive: Rc::new(Cell::new(true)),
+            clipboard: Rc::new(RefCell::new(None)),
+            gpu_contexts: Rc::new(RefCell::new(Vec::new())),
+            early_gpu: Rc::default(),
+            proxy: event_loop.create_proxy(),
+            remote: Rc::default(),
+            runtime: zgx::reactive::Runtime::new(),
+        };
+        let manager = WindowManager {
+            #[cfg(windows)]
+            appearance: None,
+            _native_events: None,
+            application_event: None,
+            quit_on_last_window_close: true,
+            hosts: HashMap::new(),
+            panics: Vec::new(),
+            native: HashMap::new(),
+            drag_over: Cell::new(None),
+            carrying: None,
+            focus_moved: false,
+            app_was_active: true,
+            pending_move: HeldMove::default(),
+            factory,
+            active: false,
+            device_events: false,
+            error: None,
+            layout_feedback_logged: None,
+            timers: zgx::timer::host(|| {}),
+        };
+        let mut probe = Probe {
+            manager,
+            held: None,
+            held_after_press: true,
+            held_after_user_event: true,
+            held_after_wait: true,
+        };
+        // Bounded: a loop that never wakes fails the run (winit used to
+        // wait for a message after `resumed` asked it to exit, and on an
+        // idle desktop none came).
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !flag.load(std::sync::atomic::Ordering::Acquire) {
+                if start.elapsed() >= std::time::Duration::from_secs(20) {
+                    eprintln!(
+                        "a_turns_pointer_moves_come_as_its_last_on_windows: the loop didn't return in 20 s"
+                    );
+                    std::process::exit(101);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        event_loop.run_app(&mut probe).unwrap();
+        done.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(probe.held, Some(999.));
+        assert!(!probe.held_after_press, "a press hands the move on first");
+        assert!(!probe.held_after_user_event, "so does the app's own event");
+        assert!(!probe.held_after_wait, "and the loop's wait");
     }
 
     #[test]
@@ -8989,5 +16266,23 @@ mod tests {
             input_draw_hold(Some(t0 + refresh), refresh, t0),
             Some(t0 + refresh * 2)
         );
+    }
+    #[test]
+    fn stale_drawable_tick_drops_only_overrun_refreshes() {
+        let now = std::time::Instant::now();
+        let earlier = now - std::time::Duration::from_millis(1);
+        let later = now + std::time::Duration::from_millis(4);
+        assert!(stale_drawable_tick(Some(earlier), Some(now)));
+        assert!(stale_drawable_tick(Some(now), Some(now)));
+        assert!(!stale_drawable_tick(Some(later), Some(now)));
+        assert!(!stale_drawable_tick(None, Some(now)));
+        assert!(!stale_drawable_tick(Some(earlier), None));
+        // ProMotion case: previous frame finished 0.4 ms after the next
+        // refresh's `link.timestamp`, but 3.0 ms BEFORE `CADisplayLink`
+        // dispatched the callback. Comparing `dispatched_at` (not
+        // `link.timestamp`) keeps the live 120 Hz tick.
+        let presented = now;
+        let dispatched = presented + std::time::Duration::from_millis(3);
+        assert!(!stale_drawable_tick(Some(dispatched), Some(presented)));
     }
 }

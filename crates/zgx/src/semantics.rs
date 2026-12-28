@@ -2,6 +2,7 @@
 use crate::scene::{NodeId, Scene};
 use std::{
     collections::HashMap,
+    rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -159,16 +160,20 @@ pub enum PopupKind {
 }
 /// A node's accessibility information: its role, name, value and state,
 /// which the desktop host projects to the platform's accessibility API.
+///
+/// Every node a window labels has one, and most have nothing to say but their
+/// role and name, so what few say ([`SemanticRare`]) takes no room until set.
+/// Its fields read and assign as this struct's own; they can't be moved out,
+/// named in a pattern or a literal, or two of them borrowed mutably at once.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SemanticNode {
     /// What it is.
     pub role: Role,
     /// Its accessible name.
-    pub label: String,
-    /// Its value as text (a text field's contents).
+    pub label: crate::TextStr,
+    /// Its value as text (a text field's contents, a paragraph's text):
+    /// kept with the node, as every paragraph has one.
     pub value: Option<String>,
-    /// Committed-text UTF-8 byte offsets, preserving anchor/focus direction.
-    pub text_selection: Option<(usize, usize)>,
     /// A checkbox's state: on, off, or `None` for not a checkbox.
     pub checked: Option<bool>,
     /// A checkbox neither on nor off (`View::mixed`): what `checked` says
@@ -182,19 +187,47 @@ pub struct SemanticNode {
     pub modal: bool,
     /// Whether what it opens is open; `None` for nothing to open.
     pub expanded: Option<bool>,
+    /// A toggle button's state (`aria-pressed`): pressed, not pressed, or
+    /// `None` for not a toggle button.
+    pub pressed: Option<bool>,
     /// What it opens, if anything.
     pub has_popup: Option<PopupKind>,
+    /// None preserves the vertical default of legacy scroll views.
+    pub scroll_axis: Option<ScrollAxis>,
+    /// The label was given (`View::accessible_label`), not derived from the
+    /// node's text: it stays when that text changes.
+    pub named: bool,
+    /// Whether an option, tab or item is the chosen one (`aria-selected`).
+    pub selected: Option<bool>,
+    /// Announce changes to the text in this subtree (`aria-live`).
+    pub live: Option<Live>,
+    /// Left out of the accessibility tree with its subtree (`aria-hidden`):
+    /// decoration, or a copy of what is said elsewhere.
+    pub hidden: bool,
+    /// A checkable menu item that is one of a group: a radio item.
+    pub radio: bool,
+    /// What few nodes have: `None` until one is set.
+    rare: RareFields,
+}
+/// A [`SemanticNode`]'s fields that few nodes have.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SemanticRare {
+    /// Committed-text UTF-8 byte offsets, preserving anchor/focus direction.
+    pub text_selection: Option<(usize, usize)>,
     /// Accessible ownership for a portal whose physical parent differs. Native
     /// projection ignores missing, hidden, self-referential or cyclic parents.
     pub logical_parent: Option<NodeId>,
+    /// A control inline in a paragraph's text (a labelled span that acts,
+    /// its `logical_parent` the paragraph): the UTF-8 bytes of that text it
+    /// stands for. A reader hears it there, by its name, in place of them,
+    /// as a browser's inline link; the paragraph's value goes without them.
+    pub inline_range: Option<std::ops::Range<usize>>,
     /// A range's smallest value.
     pub min: Option<f64>,
     /// A range's largest value.
     pub max: Option<f64>,
     /// A range's current value.
     pub numeric_value: Option<f64>,
-    /// None preserves the vertical default of legacy scroll views.
-    pub scroll_axis: Option<ScrollAxis>,
     /// One-based position of a retained item in a potentially virtual set.
     pub position_in_set: Option<usize>,
     /// Total set size, including items not currently mounted.
@@ -205,22 +238,10 @@ pub struct SemanticNode {
     /// focus, each a label under this node and a UTF-8 offset into that
     /// label's value.
     pub document_selection: Option<((NodeId, usize), (NodeId, usize))>,
-    /// The label was given (`View::accessible_label`), not derived from the
-    /// node's text: it stays when that text changes.
-    pub named: bool,
     /// A heading's level, 1 for the top (`h1`).
     pub level: Option<usize>,
-    /// Whether an option, tab or item is the chosen one (`aria-selected`).
-    pub selected: Option<bool>,
-    /// Announce changes to the text in this subtree (`aria-live`).
-    pub live: Option<Live>,
     /// Read after the name, as a hint (`aria-description`).
     pub description: Option<String>,
-    /// Left out of the accessibility tree with its subtree (`aria-hidden`):
-    /// decoration, or a copy of what is said elsewhere.
-    pub hidden: bool,
-    /// A checkable menu item that is one of a group: a radio item.
-    pub radio: bool,
     /// The keys that do what it does, as its menu shows them ("⌘C").
     pub shortcut: Option<String>,
     /// The option a combobox's field has highlighted, while focus stays in
@@ -228,41 +249,98 @@ pub struct SemanticNode {
     pub active_descendant: Option<NodeId>,
     /// Its place in a grid, or a grid's size (boxed: only grids have one).
     pub table: Option<Box<TablePlace>>,
+    /// A text field's atoms (chips): stretches of its value a reader takes
+    /// as one unit, read as their label where they have one.
+    pub text_units: Option<std::sync::Arc<[TextUnit]>>,
+    /// A password field's (`EditorHandle::set_secure`): its value is a
+    /// bullet per character, and platforms read it as a secure field, whose
+    /// typed characters a screen reader doesn't echo.
+    #[doc(hidden)]
+    pub secure: bool,
+}
+/// One of a text field's atoms as assistive technology reads it
+/// (`SemanticRare::text_units`): its UTF-8 bytes of the value, and what is
+/// read for them where that isn't the text itself (a mention's name).
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextUnit {
+    pub range: std::ops::Range<usize>,
+    pub label: Option<String>,
+}
+/// None set, for a node with none to read as.
+static NO_RARE: SemanticRare = SemanticRare {
+    text_selection: None,
+    logical_parent: None,
+    inline_range: None,
+    min: None,
+    max: None,
+    numeric_value: None,
+    position_in_set: None,
+    size_of_set: None,
+    placeholder: None,
+    document_selection: None,
+    level: None,
+    description: None,
+    shortcut: None,
+    active_descendant: None,
+    table: None,
+    text_units: None,
+    secure: false,
+};
+/// A [`SemanticRare`] made as one is first assigned to. A node's copy shares
+/// it until one of them assigns ([`Semantics::update`] copies each node it
+/// updates, and most updates don't touch these). Two compare as what they
+/// hold: made and left empty is equal to never made.
+#[derive(Clone, Debug, Default)]
+struct RareFields(Option<Rc<SemanticRare>>);
+impl PartialEq for RareFields {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            // Neither made: most nodes, compared without reading a field.
+            (None, None) => true,
+            (Some(a), Some(b)) if Rc::ptr_eq(a, b) => true,
+            _ => self.0.as_deref().unwrap_or(&NO_RARE) == other.0.as_deref().unwrap_or(&NO_RARE),
+        }
+    }
+}
+impl std::ops::Deref for SemanticNode {
+    type Target = SemanticRare;
+    fn deref(&self) -> &SemanticRare {
+        self.rare.0.as_deref().unwrap_or(&NO_RARE)
+    }
+}
+impl std::ops::DerefMut for SemanticNode {
+    fn deref_mut(&mut self) -> &mut SemanticRare {
+        Rc::make_mut(self.rare.0.get_or_insert_with(|| Rc::new(NO_RARE.clone())))
+    }
 }
 impl SemanticNode {
     /// A node of `role` named `label`, everything else unset.
     pub fn new(role: Role, label: impl Into<String>) -> Self {
+        Self::of_text(role, Into::<String>::into(label).into())
+    }
+    /// [`SemanticNode::new`] named by text as a node holds it.
+    #[inline]
+    pub(crate) fn of_text(role: Role, label: crate::TextStr) -> Self {
         Self {
             role,
-            label: label.into(),
-            named: false,
+            label,
             value: None,
-            text_selection: None,
+            named: false,
             checked: None,
             mixed: false,
             disabled: false,
             read_only: false,
             modal: false,
             expanded: None,
+            pressed: None,
             has_popup: None,
-            logical_parent: None,
-            min: None,
-            max: None,
-            numeric_value: None,
             scroll_axis: None,
-            position_in_set: None,
-            size_of_set: None,
-            placeholder: None,
-            document_selection: None,
-            level: None,
             selected: None,
             live: None,
-            description: None,
             hidden: false,
             radio: false,
-            shortcut: None,
-            active_descendant: None,
-            table: None,
+            rare: RareFields::default(),
         }
     }
 }
@@ -302,6 +380,23 @@ pub struct Semantics {
     text_nodes: HashMap<NodeId, NodeId>,
     /// Nodes whose label waits for their content (`defer_name`).
     names_due: Vec<NodeId>,
+    /// A field's text shown a line at a time (`set_text_lines`): where each
+    /// shown line starts in it, and the node showing it.
+    text_lines: HashMap<NodeId, Vec<(usize, NodeId)>>,
+    /// What names a node with no name of its own (`set_labelled_by`): an
+    /// unnamed popover's or menu's trigger. Few nodes have one, and their
+    /// portal clears it as it goes (`unlabel_within`).
+    labelled_by: HashMap<NodeId, NodeId>,
+    /// What a node controls (`set_controls`, `aria-controls`): ids of views
+    /// (`View::id`), found in its tree's registry as they're asked for, so
+    /// a view mounted later is found. Few nodes have any.
+    controls: HashMap<NodeId, Controls>,
+}
+/// The views a node controls (`Semantics::set_controls`): their ids, and
+/// the registry of the tree that names them.
+struct Controls {
+    ids: Box<[String]>,
+    registry: std::rc::Rc<std::cell::RefCell<HashMap<String, Vec<NodeId>>>>,
 }
 impl Default for Semantics {
     fn default() -> Self {
@@ -320,6 +415,9 @@ impl Default for Semantics {
             long: HashMap::new(),
             errors: HashMap::new(),
             text_nodes: HashMap::new(),
+            text_lines: HashMap::new(),
+            labelled_by: HashMap::new(),
+            controls: HashMap::new(),
             names_due: Vec::new(),
         }
     }
@@ -340,6 +438,47 @@ impl Drop for SemanticUpdate<'_> {
     }
 }
 impl Semantics {
+    /// Its line of a memory report: each node's entry and its strings, and
+    /// the tables beside them. Worked out only as a report asks.
+    #[cold]
+    pub fn memory(&self, report: &mut crate::memory::Report) {
+        use crate::memory::{map_bytes, vec_bytes};
+        let text = |s: &crate::TextStr| s.heap_bytes();
+        let some = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+        let strings: usize = self
+            .nodes
+            .values()
+            .map(|entry| {
+                let node = &entry.node;
+                text(&node.label)
+                    + some(&node.value)
+                    + some(&node.placeholder)
+                    + some(&node.description)
+                    + some(&node.shortcut)
+                    + node.table.as_ref().map_or(0, |_| size_of::<TablePlace>())
+            })
+            .sum();
+        let bytes = map_bytes(&self.nodes)
+            + strings
+            + vec_bytes(&self.buried)
+            + map_bytes(&self.long)
+            + map_bytes(&self.errors)
+            + self.errors.values().map(String::capacity).sum::<usize>()
+            + map_bytes(&self.text_nodes)
+            + map_bytes(&self.text_lines)
+            + self.text_lines.values().map(vec_bytes).sum::<usize>()
+            + map_bytes(&self.labelled_by)
+            + map_bytes(&self.controls)
+            + (self.controls.values())
+                .map(|c| {
+                    c.ids
+                        .iter()
+                        .map(|id| size_of::<String>() + id.capacity())
+                        .sum::<usize>()
+                })
+                .sum::<usize>();
+        report.add("semantics", "nodes", Some(self.nodes.len()), Some(bytes));
+    }
     /// An empty store.
     pub fn new() -> Self {
         Self::default()
@@ -387,10 +526,23 @@ impl Semantics {
         if !self.errors.is_empty() {
             self.errors.remove(&id);
         }
+        if !self.controls.is_empty() {
+            self.forget_controls(&id);
+        }
         if !self.text_nodes.is_empty() {
             self.text_nodes.remove(&id);
+            if !self.text_lines.is_empty() {
+                self.text_lines.remove(&id);
+            }
         }
         crate::shrink_sparse(&mut self.nodes);
+    }
+    /// A window at rest: the room its tables took for what has gone.
+    pub fn rest(&mut self) {
+        self.nodes.shrink_to_fit();
+        self.text_nodes.shrink_to_fit();
+        self.text_lines.shrink_to_fit();
+        self.labelled_by.shrink_to_fit();
     }
     /// Set `id`'s information; equal information changes nothing.
     pub fn set(&mut self, id: NodeId, node: SemanticNode) {
@@ -426,6 +578,19 @@ impl Semantics {
             instance: self.instance,
             revision: entry.revision,
         })
+    }
+    /// Count `id`'s information as changed though none of it did: what a
+    /// host adds to the node for assistive technology changed (a page's
+    /// own tree, another process's, embedded under it), so it is projected
+    /// again. Nothing for a node with no information.
+    pub fn touch(&mut self, id: NodeId) {
+        if self.buried(id) {
+            return;
+        }
+        if let Some(entry) = self.nodes.get_mut(&id) {
+            self.revision = self.revision.wrapping_add(1);
+            entry.revision = self.revision;
+        }
     }
     /// Change `id`'s information in place, if it has any. It counts as
     /// changed only if `f` changed it.
@@ -474,6 +639,25 @@ impl Semantics {
         }
         node.text_selection = Some(selection);
         node.read_only = read_only;
+        self.revision = self.revision.wrapping_add(1);
+        entry.revision = self.revision;
+    }
+    /// A text field's atoms as a reader takes them (`text_units`), none for
+    /// no atoms. Missing nodes are ignored.
+    #[doc(hidden)]
+    pub fn update_text_units(&mut self, id: NodeId, units: Vec<TextUnit>) {
+        if self.buried(id) {
+            return;
+        }
+        let Some(entry) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        let node = &mut entry.node;
+        let now = (!units.is_empty()).then(|| std::sync::Arc::from(units));
+        if node.text_units == now {
+            return;
+        }
+        node.text_units = now;
         self.revision = self.revision.wrapping_add(1);
         entry.revision = self.revision;
     }
@@ -569,7 +753,43 @@ impl Semantics {
         if entry.node.label == label {
             return;
         }
-        label.clone_into(&mut entry.node.label);
+        entry.node.label = label.into();
+        self.revision = self.revision.wrapping_add(1);
+        entry.revision = self.revision;
+    }
+    /// [`Semantics::set_label`] of text as a node holds it: a text node's
+    /// own, shared with its scene entry.
+    #[doc(hidden)]
+    pub fn set_label_text(&mut self, id: NodeId, label: crate::TextStr) {
+        if self.buried(id) {
+            return;
+        }
+        let Some(entry) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        if entry.node.label == label {
+            return;
+        }
+        entry.node.label = label;
+        self.revision = self.revision.wrapping_add(1);
+        entry.revision = self.revision;
+    }
+    /// Node `id`'s label and value both `text`, as a paragraph says what it
+    /// reads: equal ones change nothing, and nothing is copied to compare
+    /// (`update` copies the node). Missing nodes are ignored.
+    pub fn set_text_content(&mut self, id: NodeId, text: String) {
+        if self.buried(id) {
+            return;
+        }
+        let Some(entry) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        let node = &mut entry.node;
+        if node.label == text && node.value.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        node.label = text.as_str().into();
+        node.value = Some(text);
         self.revision = self.revision.wrapping_add(1);
         entry.revision = self.revision;
     }
@@ -649,16 +869,134 @@ impl Semantics {
         self.revision = self.revision.wrapping_add(1);
         entry.revision = self.revision;
     }
+    /// Mark a text input as a password's (`SemanticRare::secure`).
+    #[doc(hidden)]
+    pub fn set_secure(&mut self, id: NodeId, secure: bool) {
+        if self.buried(id) {
+            return;
+        }
+        let Some(entry) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        if entry.node.secure == secure {
+            return;
+        }
+        entry.node.secure = secure;
+        self.revision = self.revision.wrapping_add(1);
+        entry.revision = self.revision;
+    }
     /// `id`'s text shows in text node `text` (a field's): assistive
     /// technology is given that node's lines' geometry (`Scene::text_lines`)
     /// for `id`'s value, while it shows that value.
     pub fn set_text_node(&mut self, id: NodeId, text: NodeId) {
         self.text_nodes.insert(id, text);
     }
+    /// `id`'s text shows a line at a time (a text area's), `lines` of it in
+    /// view: where each starts in its text, and the node showing it, top to
+    /// bottom. Assistive technology is given their geometry, as a text
+    /// node's (`set_text_node`). None, when it shows in its text node.
+    pub fn set_text_lines(&mut self, id: NodeId, lines: Vec<(usize, NodeId)>) {
+        let held = self.text_lines.get(&id).map_or(&[][..], Vec::as_slice);
+        if held == lines.as_slice() || self.buried(id) {
+            return;
+        }
+        let Some(entry) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        if lines.is_empty() {
+            if !self.text_lines.is_empty() {
+                self.text_lines.remove(&id);
+            }
+        } else {
+            self.text_lines.insert(id, lines);
+        }
+        self.revision = self.revision.wrapping_add(1);
+        entry.revision = self.revision;
+    }
+    /// The lines `id`'s text shows on apart (`set_text_lines`), if it does.
+    pub fn text_lines(&self, id: NodeId) -> Option<&[(usize, NodeId)]> {
+        if self.text_lines.is_empty() {
+            return None;
+        }
+        self.text_lines.get(&id).map(Vec::as_slice)
+    }
     /// The text node showing `id`'s text (`set_text_node`): itself for a
     /// text node, none for a node whose text is not shown in one.
     pub fn text_node(&self, id: NodeId) -> Option<NodeId> {
         self.text_nodes.get(&id).copied()
+    }
+    /// `id`, which has no name of its own, is named by `by` (ARIA's
+    /// `aria-labelledby`): an unnamed popover by its trigger, read as the
+    /// trigger is named whenever assistive technology reads it.
+    pub fn set_labelled_by(&mut self, id: NodeId, by: NodeId) {
+        if self.buried(id) || self.labelled_by.get(&id) == Some(&by) {
+            return;
+        }
+        let Some(entry) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        self.labelled_by.insert(id, by);
+        self.revision = self.revision.wrapping_add(1);
+        entry.revision = self.revision;
+    }
+    /// Forget what names the nodes within `root` (a portal's overlay, as it
+    /// goes): the portal clears its own, so no node's removal looks.
+    pub(crate) fn unlabel_within(&mut self, scene: &Scene, root: NodeId) {
+        if !self.labelled_by.is_empty() {
+            self.labelled_by.retain(|id, _| !scene.is_within(*id, root));
+        }
+    }
+    /// What names `id` (`set_labelled_by`), if anything.
+    #[inline]
+    pub fn labelled_by(&self, id: NodeId) -> Option<NodeId> {
+        if self.labelled_by.is_empty() || self.buried(id) {
+            return None;
+        }
+        self.labelled_by.get(&id).copied()
+    }
+    /// `id` controls the views of `ids` (`View::id`, ARIA's
+    /// `aria-controls`), named in `registry`: a tab its panel.
+    pub(crate) fn set_controls(
+        &mut self,
+        id: NodeId,
+        ids: Box<[String]>,
+        registry: std::rc::Rc<std::cell::RefCell<HashMap<String, Vec<NodeId>>>>,
+    ) {
+        let Some(entry) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        self.controls.insert(id, Controls { ids, registry });
+        self.revision = self.revision.wrapping_add(1);
+        entry.revision = self.revision;
+    }
+    /// `id` controls nothing now. Out of line, the `Controls` it drops
+    /// with it: `remove` runs for every node unmounted, few of which
+    /// control another.
+    #[cold]
+    #[inline(never)]
+    fn forget_controls(&mut self, id: &NodeId) {
+        self.controls.remove(id);
+    }
+    /// The nodes `id` controls (`set_controls`) mounted now, in the order
+    /// their ids were given: none for most nodes, without a lookup.
+    #[inline]
+    pub fn controls(&self, id: NodeId) -> Vec<NodeId> {
+        if self.controls.is_empty() || self.buried(id) {
+            return Vec::new();
+        }
+        self.controlled(id)
+    }
+    #[inline(never)]
+    fn controlled(&self, id: NodeId) -> Vec<NodeId> {
+        let Some(Controls { ids, registry }) = self.controls.get(&id) else {
+            return Vec::new();
+        };
+        let registry = registry.borrow();
+        (ids.iter())
+            .filter_map(|name| registry.get(name))
+            .flatten()
+            .copied()
+            .collect()
     }
     /// Remove `id`'s information.
     pub fn remove(&mut self, id: NodeId) {
@@ -670,11 +1008,17 @@ impl Semantics {
                 self.names_due.retain(|due| *due != id);
             }
             self.long.remove(&id);
+            if !self.controls.is_empty() {
+                self.forget_controls(&id);
+            }
             if !self.errors.is_empty() {
                 self.errors.remove(&id);
             }
             if !self.text_nodes.is_empty() {
                 self.text_nodes.remove(&id);
+                if !self.text_lines.is_empty() {
+                    self.text_lines.remove(&id);
+                }
             }
             self.revision = self.revision.wrapping_add(1);
             crate::shrink_sparse(&mut self.nodes);
@@ -688,10 +1032,33 @@ impl Semantics {
         if !self.errors.is_empty() {
             self.errors.retain(|id, _| scene.contains(*id));
         }
+        if !self.labelled_by.is_empty() {
+            self.labelled_by.retain(|id, _| scene.contains(*id));
+        }
+        if !self.controls.is_empty() {
+            self.controls.retain(|id, _| scene.contains(*id));
+        }
+        if !self.text_lines.is_empty() {
+            self.text_lines.retain(|id, _| scene.contains(*id));
+        }
         if self.nodes.len() != count {
             self.names_due.retain(|id| scene.contains(*id));
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+    /// The controls inline in `paragraph`'s text (`SemanticRare::inline_range`):
+    /// each one's range in its text and its node, in the text's order. It
+    /// looks at every node: for devtools and tests (what `heard` takes),
+    /// not for a frame.
+    #[doc(hidden)]
+    pub fn inline_controls(&self, paragraph: NodeId) -> Vec<(std::ops::Range<usize>, NodeId)> {
+        let mut controls: Vec<_> = self
+            .iter()
+            .filter(|(_, s)| s.logical_parent == Some(paragraph))
+            .filter_map(|(id, s)| Some((s.inline_range.clone()?, id)))
+            .collect();
+        controls.sort_by_key(|(range, _)| range.start);
+        controls
     }
     /// Every node's information, in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (NodeId, &SemanticNode)> {
@@ -700,15 +1067,139 @@ impl Semantics {
             .filter(|(id, _)| !self.buried(**id))
             .map(|(id, entry)| (*id, &entry.node))
     }
+    /// The nodes whose own information changed since the store's `revision`
+    /// was `since`, and it, in no particular order. A look at every node, each
+    /// a comparison.
+    pub fn changed_since(&self, since: u64) -> impl Iterator<Item = (NodeId, &SemanticNode)> {
+        self.nodes
+            .iter()
+            .filter(move |(id, entry)| entry.revision > since && !self.buried(**id))
+            .map(|(id, entry)| (*id, &entry.node))
+    }
     /// Counts changes to the store: unchanged, nothing needs sending.
     pub fn revision(&self) -> u64 {
         self.revision
     }
 }
+
+/// A part of what a reader hears of a paragraph with controls inline in its
+/// text (`heard`): a stretch of its text, or a control, read where it stands
+/// by its own name.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Heard<T> {
+    /// A stretch of the paragraph's own text.
+    Text(String),
+    /// A control inline in it, read by its own name where it stands.
+    Control(T),
+}
+
+/// What a reader hears of `value`, a paragraph's text, with `controls` (each
+/// one's range in it, in order) inline in it: the text between them, and each
+/// control in its place, its own text left out. What the desktop's
+/// accessibility tree says (`heard_value`, its runs and children) and what
+/// `zgx inspect node` prints, from one place so the two can't drift.
+#[doc(hidden)]
+pub fn heard<T: Clone>(value: &str, controls: &[(std::ops::Range<usize>, T)]) -> Vec<Heard<T>> {
+    let mut parts = Vec::with_capacity(controls.len() * 2 + 1);
+    let mut from = 0;
+    for (range, control) in controls {
+        let start = range.start.clamp(from, value.len());
+        if let Some(text) = value.get(from..start).filter(|t| !t.is_empty()) {
+            parts.push(Heard::Text(text.to_owned()));
+        }
+        parts.push(Heard::Control(control.clone()));
+        from = range.end.clamp(start, value.len());
+    }
+    if let Some(text) = value.get(from..).filter(|t| !t.is_empty()) {
+        parts.push(Heard::Text(text.to_owned()));
+    }
+    parts
+}
+
+/// A paragraph's value as a reader hears it with `controls` inline in it:
+/// its text without theirs (`heard`'s text, joined).
+#[doc(hidden)]
+pub fn heard_value<T: Clone>(value: &str, controls: &[(std::ops::Range<usize>, T)]) -> String {
+    heard(value, controls)
+        .into_iter()
+        .filter_map(|part| match part {
+            Heard::Text(text) => Some(text),
+            Heard::Control(_) => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::scene::{Color, NodeKind, Style};
+
+    /// Fields few nodes have read and assign as the node's own, and take no
+    /// room until one is set; made and emptied again compares as never made,
+    /// so a revision doesn't move for nothing.
+    #[test]
+    fn rare_fields_take_no_room_until_set_and_compare_by_what_they_hold() {
+        let mut node = SemanticNode::new(Role::Button, "Save");
+        assert!(node.rare.0.is_none());
+        assert_eq!(node.description, None);
+        assert_eq!(node.numeric_value, None);
+        assert!(node.rare.0.is_none(), "reading makes nothing");
+        let plain = node.clone();
+        node.description = Some("x".into());
+        node.numeric_value = Some(7.);
+        assert!(node.rare.0.is_some());
+        assert_eq!(node.description.as_deref(), Some("x"));
+        assert_eq!(node.numeric_value, Some(7.));
+        assert_ne!(node, plain);
+        assert_eq!(node.clone(), node);
+        node.description = None;
+        node.numeric_value = None;
+        assert_eq!(node, plain, "made and emptied is never made");
+        // A copy shares them until one of the two assigns, and that leaves the
+        // other as it was.
+        node.description = Some("x".into());
+        let mut copy = node.clone();
+        assert!(Rc::ptr_eq(
+            node.rare.0.as_ref().unwrap(),
+            copy.rare.0.as_ref().unwrap()
+        ));
+        copy.description = Some("y".into());
+        assert_eq!(node.description.as_deref(), Some("x"));
+        assert_eq!(copy.description.as_deref(), Some("y"));
+        assert_ne!(node, copy);
+        // What every labelled node pays, in a table of them.
+        assert!(
+            std::mem::size_of::<SemanticEntry>() <= 80,
+            "{} bytes",
+            std::mem::size_of::<SemanticEntry>()
+        );
+    }
+    /// What names a node is kept beside it, setting it again changes
+    /// nothing, and its portal clears it.
+    #[test]
+    fn labelled_by_is_kept_beside_the_node_and_its_portal_clears_it() {
+        let mut scene = Scene::new(100., 100.);
+        let root = scene.root();
+        let panel = scene.append(root, NodeKind::Rect(Color(0, 0, 0, 0)), Style::default());
+        let trigger = scene.append(root, NodeKind::Rect(Color(0, 0, 0, 0)), Style::default());
+        let mut semantics = Semantics::new();
+        // A node with no information has nothing to name.
+        semantics.set_labelled_by(panel, trigger);
+        assert_eq!(semantics.labelled_by(panel), None);
+        semantics.set(panel, SemanticNode::new(Role::Dialog, ""));
+        let before = semantics.node_revision(panel);
+        semantics.set_labelled_by(panel, trigger);
+        assert_eq!(semantics.labelled_by(panel), Some(trigger));
+        let named = semantics.node_revision(panel);
+        assert_ne!(named, before);
+        semantics.set_labelled_by(panel, trigger);
+        assert_eq!(semantics.node_revision(panel), named);
+        semantics.unlabel_within(&scene, root);
+        assert_eq!(semantics.labelled_by(panel), None);
+        assert!(semantics.labelled_by.is_empty());
+    }
     #[test]
     fn node_tokens_isolate_mutations_and_survive_retention() {
         let mut scene = Scene::new(100., 100.);
@@ -800,7 +1291,10 @@ mod tests {
         let mut stored = String::with_capacity(1024);
         stored.push_str("unchanged");
         node.value = Some(stored);
-        semantics.set(id, node.clone());
+        // Assigning makes the copy its own, so the stored node's value is alone.
+        let mut expected = node.clone();
+        expected.text_selection = None;
+        semantics.set(id, node);
         let pointer = semantics.get(id).unwrap().value.as_ref().unwrap().as_ptr();
         let capacity = semantics
             .get(id)
@@ -824,14 +1318,44 @@ mod tests {
         assert_eq!(current.value.as_deref(), Some("new"));
         assert_eq!(current.value.as_ref().unwrap().as_ptr(), pointer);
         assert_eq!(current.value.as_ref().unwrap().capacity(), capacity);
-        node.value = Some("new".into());
-        node.text_selection = Some((0, 3));
-        node.read_only = true;
-        assert_eq!(current, &node, "all unrelated fields remain unchanged");
+        expected.value = Some("new".into());
+        expected.text_selection = Some((0, 3));
+        expected.read_only = true;
+        assert_eq!(current, &expected, "all unrelated fields remain unchanged");
         semantics.remove(id);
         let removed_revision = semantics.revision();
         semantics.update_text_input(id, "missing", (0, 0), false);
         assert_eq!(semantics.revision(), removed_revision);
+        assert!(semantics.get(id).is_none());
+    }
+    /// A paragraph's text sets its label and value together: a change moves
+    /// the revision once, the same text leaves it, and its other fields stay.
+    #[test]
+    fn text_content_sets_label_and_value_and_moves_the_revision_only_for_a_change() {
+        let scene = Scene::new(100., 100.);
+        let id = scene.root();
+        let mut semantics = Semantics::new();
+        let mut node = SemanticNode::new(Role::Label, "");
+        node.description = Some("kept".into());
+        semantics.set(id, node);
+        let revision = semantics.revision();
+        semantics.set_text_content(id, "Some words".into());
+        assert_eq!(semantics.revision(), revision + 1);
+        let entry_revision = semantics.node_revision(id);
+        let set = semantics.get(id).unwrap();
+        assert_eq!(set.label, "Some words");
+        assert_eq!(set.value.as_deref(), Some("Some words"));
+        assert_eq!(set.description.as_deref(), Some("kept"));
+        semantics.set_text_content(id, "Some words".into());
+        assert_eq!(semantics.revision(), revision + 1);
+        assert_eq!(semantics.node_revision(id), entry_revision);
+        semantics.set_text_content(id, "Some more words".into());
+        assert_eq!(semantics.revision(), revision + 2);
+        assert_eq!(semantics.get(id).unwrap().label, "Some more words");
+        semantics.remove(id);
+        let removed = semantics.revision();
+        semantics.set_text_content(id, "gone".into());
+        assert_eq!(semantics.revision(), removed);
         assert!(semantics.get(id).is_none());
     }
     #[test]
@@ -866,5 +1390,32 @@ mod tests {
         s.remove(n);
         a.retain_mounted(&s);
         assert!(a.get(n).is_none());
+    }
+    /// A node touched (what a host adds to it changed) is projected again:
+    /// its token and the store's revision move, its information doesn't;
+    /// a node with none is left alone.
+    #[test]
+    fn a_touched_node_reads_as_changed() {
+        let mut s = Scene::new(100., 100.);
+        let n = s.append(
+            s.root(),
+            NodeKind::Rect(Color(0, 0, 0, 255)),
+            Style::default(),
+        );
+        let bare = s.append(
+            s.root(),
+            NodeKind::Rect(Color(0, 0, 0, 255)),
+            Style::default(),
+        );
+        let mut a = Semantics::new();
+        a.set(n, SemanticNode::new(Role::Group, "Web page"));
+        let (rev, token) = (a.revision(), a.node_revision(n));
+        a.touch(n);
+        assert_eq!(a.revision(), rev + 1);
+        assert_ne!(a.node_revision(n), token);
+        assert_eq!(a.get(n).unwrap().label, "Web page");
+        a.touch(bare);
+        assert_eq!(a.revision(), rev + 1);
+        assert!(a.get(bare).is_none());
     }
 }

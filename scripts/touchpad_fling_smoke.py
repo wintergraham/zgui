@@ -14,6 +14,7 @@ import time
 
 from platform_smoke import stop
 from wayland_pointer import VirtualPointer
+from sway_host import sway_config
 
 OUTPUT = (1280, 800)
 # The scroll example's viewport colour, rgb(0x203040), around its rows.
@@ -41,7 +42,7 @@ def main():
         for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
             env.pop(key, None)
         config = pathlib.Path(private, "sway.conf")
-        config.write_text("output * mode %dx%d\ndefault_border none\n"
+        sway_config(config, "output * mode %dx%d\ndefault_border none\n"
                           "for_window [app_id=\".*\"] floating enable, move position 0 0\n" % OUTPUT)
         try:
             launch("sway", ["sway", "--unsupported-gpu", "-c", str(config)], env)
@@ -79,8 +80,12 @@ def main():
             pointer = VirtualPointer(private, display)
             pointer.move_to(*centre, *OUTPUT)
             time.sleep(.3)
-            # A flick: 6 points a frame at 120 Hz, 720 points a second.
-            pointer.swipe(dy=6, frames=8)
+            # A flick: 2 points a frame at 120 Hz, 240 points a second, which
+            # count 2.5 times as GTK's do. The example's rows scroll 176
+            # pixels: 40 under the fingers, then a coast the end stops about
+            # 0.4 s after the lift (at 6 points a frame it reached the end
+            # 35 ms after the lift).
+            pointer.swipe(dy=2, frames=8)
             lifted = time.monotonic()
 
             def at(seconds, name):

@@ -9,6 +9,9 @@
 //! writer thread, which writes a temporary file and renames it over the old
 //! one, so a crash leaves the old file or the new one, never half of one.
 //! Steady typing is saved every 250 ms rather than never.
+// The writer thread, and what it alone runs, are not built for the
+// browser, which has no disk (`Persist::send`).
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 use crate::value::Value;
 use std::{
     cell::{Cell, RefCell},
@@ -61,6 +64,8 @@ struct Entry {
 enum Job {
     /// Write the JSON to the file.
     Write(PathBuf, String),
+    /// Remove a script's folder, and any write of it not yet made.
+    Remove(PathBuf),
     /// Reply once everything sent before it is on disk.
     Barrier(mpsc::Sender<()>),
 }
@@ -128,9 +133,15 @@ impl Persist {
             path,
         });
         self.entries.borrow_mut().insert(id.clone(), entry.clone());
+        let watch = self.watch(id, &entry);
+        self.watches.borrow_mut().push(watch);
+        entry.signal.clone()
+    }
+    /// What marks entry `id` dirty as its value changes.
+    fn watch(&self, id: String, entry: &Rc<Entry>) -> Effect {
         let me = self.me.clone();
-        let watched = Rc::downgrade(&entry);
-        let watch = self.runtime.untracked(|| {
+        let watched = Rc::downgrade(entry);
+        self.runtime.untracked(|| {
             self.runtime.effect(move || {
                 let Some(entry) = watched.upgrade() else {
                     return;
@@ -141,9 +152,7 @@ impl Persist {
                     persist.mark(&id);
                 }
             })
-        });
-        self.watches.borrow_mut().push(watch);
-        entry.signal.clone()
+        })
     }
 
     /// `script`'s saved state for `key`, if a run asked for it (templates
@@ -167,6 +176,71 @@ impl Persist {
         let id = format!("{script}\n{key}");
         self.entries.borrow().get(&id).map(|e| e.signal.clone())
     }
+
+    /// `script`'s `key` gone, unsaved: a load that made it failed
+    /// (`journal`). Its watch finds it gone and does nothing.
+    pub(crate) fn remove(&self, script: &str, key: &str) {
+        let id = format!("{script}\n{key}");
+        self.entries.borrow_mut().remove(&id);
+        self.dirty.borrow_mut().remove(&id);
+    }
+    /// Forgets all of `script`'s saved state: what is held, what waits to be
+    /// saved and its folder, gone by the time this returns. The next run
+    /// that asks starts from its `initial`.
+    pub fn forget(&self, script: &str) {
+        let prefix = format!("{script}\n");
+        let held = |id: &String| id.starts_with(&prefix);
+        self.entries.borrow_mut().retain(|id, _| !held(id));
+        self.dirty.borrow_mut().retain(|id| !held(id));
+        // Watches say nothing of their entry (one more word for each, on a
+        // path every `ui.persist` runs, moves what the heap places after
+        // it): on this rare one, the others' are made anew.
+        drop(std::mem::take(&mut *self.watches.borrow_mut()));
+        let remaining: Vec<(String, Rc<Entry>)> = self
+            .entries
+            .borrow()
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect();
+        let watches = remaining
+            .into_iter()
+            .map(|(id, entry)| self.watch(id, &entry))
+            .collect();
+        *self.watches.borrow_mut() = watches;
+        let Some(dir) = self
+            .dir
+            .borrow()
+            .as_ref()
+            .map(|d| d.join(file_name(script)))
+        else {
+            return;
+        };
+        if self.writer.borrow().is_none() {
+            remove(&dir);
+            return;
+        }
+        // After what is queued: a write already sent can't bring it back.
+        self.send(Job::Remove(dir));
+        let (tx, rx) = mpsc::channel();
+        self.send(Job::Barrier(tx));
+        let _ = rx.recv();
+    }
+
+    /// `to`'s saved state, from `from`'s folder where `to` has none: what a
+    /// script saved under a name it was kept by before (`plugin:<name>`,
+    /// now `script:<name>`). The folder is moved, once; nothing is read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn adopt(&self, from: &str, to: &str) {
+        let Some(dir) = self.dir.borrow().clone() else {
+            return;
+        };
+        let (old, new) = (dir.join(file_name(from)), dir.join(file_name(to)));
+        if old.is_dir() && !new.exists() {
+            let _ = std::fs::rename(old, new);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn adopt(&self, _from: &str, _to: &str) {}
 
     fn mark(&self, id: &str) {
         if !self.dirty.borrow_mut().insert(id.to_owned()) || self.scheduled.replace(true) {
@@ -226,6 +300,15 @@ impl Persist {
         self.send(Job::Barrier(tx));
         let _ = rx.recv();
     }
+    /// No disk in the browser (wasm32): nothing is written, and a barrier
+    /// answers at once.
+    #[cfg(target_arch = "wasm32")]
+    fn send(&self, job: Job) {
+        if let Job::Barrier(done) = job {
+            let _ = done.send(());
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     fn send(&self, job: Job) {
         let mut writer = self.writer.borrow_mut();
         let (tx, _) = writer.get_or_insert_with(|| {
@@ -288,6 +371,10 @@ fn write_all(jobs: mpsc::Receiver<Job>) {
                     Some(slot) => slot.1 = json,
                     None => latest.push((path, json)),
                 },
+                Job::Remove(dir) => {
+                    latest.retain(|(path, _)| !path.starts_with(&dir));
+                    remove(&dir);
+                }
                 Job::Barrier(reply) => barriers.push(reply),
             }
         }
@@ -301,8 +388,16 @@ fn write_all(jobs: mpsc::Receiver<Job>) {
         }
     }
 }
+/// Removes a script's folder; one that isn't there is what was asked.
+fn remove(dir: &Path) {
+    if let Err(e) = std::fs::remove_dir_all(dir)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("ui.persist: {}: {e}", dir.display());
+    }
+}
 /// Replaces the file at `path` whole: a temporary file renamed over it.
-fn write(path: &Path, json: &str) -> std::io::Result<()> {
+pub(crate) fn write(path: &Path, json: &str) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -318,7 +413,7 @@ fn write(path: &Path, json: &str) -> std::io::Result<()> {
 
 /// `name` as a file name: letters, digits, `-`, `_` and inner `.` as they
 /// are, every other byte as `%XX`.
-fn file_name(name: &str) -> String {
+pub(crate) fn file_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for (i, byte) in name.bytes().enumerate() {
         let plain =

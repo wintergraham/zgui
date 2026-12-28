@@ -13,7 +13,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
 ```
 
-Integration tests of `zgx` and `zgx-script` build as one binary per area (`tests/<area>/main.rs`; linking 140 binaries made a one-line change in the core cost more than its build). **A new test file goes beside the others (`tests/name.rs`) and must be listed in its area's `main.rs` as `#[path = "../name.rs"] mod name;`: a file no area lists never builds and its tests never run** (`every_test_file_is_listed` fails until it is listed). Run an area, a file or a test by filter: `cargo test -p zgx --test layout`, `... --test layout layout_box_model::`. A test that needs a process of its own (a global allocator, environment variables) gets its own `[[test]]` in the crate's `Cargo.toml`.
+Integration tests of `zgx`, `zgx-components`, `zgx-audio`, `zgx-gpu`, `zgx-desktop`, `zgx-script`, `zgx-fx`, `zgx-video` and `zgx-dom` build as one binary per area (`tests/<area>/main.rs`; linking hundreds of separate binaries made a one-line change cost more than its build). **A new test file goes beside the others (`tests/name.rs`) and must be listed in its area's `main.rs` as `#[path = "../name.rs"] mod name;`: a file no area lists never builds and its tests never run** (`every_test_file_is_listed` fails until it is listed). Run an area, a file or a test by filter: `cargo test -p zgx --test layout`, `... --test layout layout_box_model::`. A test that needs a process of its own (a global allocator, environment variables, process-wide font/heap/device-loss checks) gets its own `[[test]]` in the crate's `Cargo.toml`.
 
 Linux native probes (real X11/Wayland windows, input, IME, clipboard, accessibility): `cargo build -p zgx-desktop --examples --locked`, then `python3 scripts/linux_smokes.py --only <name>`. CI runs them all; `docs/validation.md` says what each checks.
 
@@ -21,6 +21,7 @@ Linux native probes (real X11/Wayland windows, input, IME, clipboard, accessibil
 
 - `cargo fmt`, clippy with `-D warnings`, and the tests of every crate you touched.
 - Luau scripts: `cargo run -p zgx-script --bin zgx -- lint <dir>` and `... -- check <dir>` (luau-lsp), then `stylua .` (2.6, from the repository root: CI checks every Luau file).
+- A change apps notice gets a changelog entry as a file of its own, `changelog.d/<pr-or-slug>.md`, with `section:` (changed, added, performance or fixed) in front matter: `scripts/changelog.py` says how. Never edit CHANGELOG.md's Unreleased section: every PR doing so conflicted with the next, and CI fails it.
 - A commit title says what is now true ("Wheel scrolling eases in whole pixels"), the body why.
 
 ## Principles
@@ -50,6 +51,7 @@ The interface is built once; Rust re-runs only what reads state that changed. `z
 | `ui.resource(load)` for data from a server: `data`, `loading`, `error`, `status`, `reload` | a `ui.task` writing loading and error states by hand (a slow answer overwrites a newer one) |
 | `ui.modal { open = o, build = function() return Form { … } end }` | a form built once inside the modal (it keeps the last opening's state) |
 | `ui.form { fields, validate, submit }` and `ui.input { field = form.fields.email }` | a state, a "left" flag and a check per field, and a `ui.task` for the save (no Enter, nothing told to assistive technology) |
+| `ui.state("feed", ui.json.data(text))` or `ui.json.load("./feed.json")` for JSON shown as it is | `ui.json.decode` into state (a table of every list and object, converted again) |
 | `ui.sorted(rows, { by = "price" })` for a list kept in order | a `ui.computed` re-sorting the whole list on each write |
 | percentages, `grow`, insets: layout without the script | `on_resize` writing sizes into state for layout |
 | `ui.every(1000, …)` at the rate a value changes | `ui.every(1, …)` (more calls than frames) |
@@ -63,4 +65,4 @@ The interface is built once; Rust re-runs only what reads state that changed. `z
 - `docs/composition.md`, `docs/styling.md`, `docs/layout.md` (Rust views).
 - `docs/agents/inspect.md`: `zgx-run --inspect` and `zgx inspect`, to see and drive a running Luau app (its tree, states, errors; clicks, typing, keys) by the targets tests use.
 - `docs/validation.md` (what is verified, on which platform), `docs/ROADMAP.md`, `docs/windows.md`, `docs/linux.md`.
-- `.github/workflows/ci.yml`: Linux, macOS and Windows jobs on every PR.
+- `.github/workflows/ci.yml`: Linux, perf, macOS and Windows jobs, each when a PR or push can affect it (`.github/ci/plan.py`); its header explains the runner queue shared with zeron, the `ci:*` labels and the variables.

@@ -51,6 +51,7 @@ SCENES = [
     ('micro-state', 'zgx-desktop', 'micro_bench', {'SCENE': 'state'}),
     ('micro-vscroll-fixed', 'zgx-desktop', 'micro_bench', {'SCENE': 'vscroll-fixed'}),
     ('micro-vscroll-variable', 'zgx-desktop', 'micro_bench', {'SCENE': 'vscroll-variable'}),
+    ('editor-scroll', 'zgx-desktop', 'editor_scroll_bench', {}),
     ('mount', 'zgx-script', 'mount_bench', {}),
     ('script-update', 'zgx-script', 'update_bench', {}),
     ('anime', 'zgx-script', 'anime_bench', {}),
@@ -60,6 +61,12 @@ SCENES = [
     ('layout', 'zgx-gpu', 'layout_bench', {}),
     ('frame', 'zgx-gpu', 'frame_bench', {}),
     ('text', 'zgx-gpu', 'text_bench', {}),
+    ('fx-none', 'zgx-3d', 'fx_bench', {'SCENE': 'none'}),
+    ('fx-layer', 'zgx-3d', 'fx_bench', {'SCENE': 'layer'}),
+    ('fx-reader', 'zgx-3d', 'fx_bench', {'SCENE': 'reader'}),
+    ('fx-passes', 'zgx-3d', 'passes_bench', {}),
+    ('scroll-glass', 'zgx-3d', 'scroll_glass_bench', {}),
+    ('scroll-glass-pointer', 'zgx-3d', 'scroll_glass_bench', {'POINTER': '1'}),
     ('core', 'zgx', 'core_bench', {}, 'slow'),
     ('style', 'zgx', 'style_bench', {}),
     ('widgets', 'zgx', 'widget_bench', {}),
@@ -67,6 +74,7 @@ SCENES = [
     ('app-dashboard', 'zgx-script', 'apps_bench', {'APP': 'dashboard', 'REPS': '5'}),
     ('app-sketch', 'zgx-script', 'apps_bench', {'APP': 'sketch'}),
     ('app-code', 'zgx-script', 'apps_bench', {'APP': 'code'}),
+    ('md-stream-fade', 'zgx-script', 'apps_bench', {'APP': 'stream', 'FADE': 'native'}),
 ]
 
 
