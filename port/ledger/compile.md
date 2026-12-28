@@ -245,8 +245,20 @@ Read from the code: `would_patch` counted any frame repainting over a tenth of t
 - `would_patch` now counts a frame that repaints more than leaves only from `SPLICE_DAMAGE`, as `render_kept` does. Leaves alone count from `KEPT_SHARE`, as before.
 - 53700b4ec and v0.4.1 have the same rule; neither is known to reach it in Ask.
 
+## 2l. A trial switch: the system's momentum
+
+On `port/flick` only, **not compiled or run yet**. Graham finds a flick different from today's Ask. The port has upstream's `coast`: lifting starts zgx's own momentum, and macOS's events for it are dropped. 53700b4ec scrolled those events as they came. `ZGX_SYSTEM_MOMENTUM=1`, read once, does that again and starts no coast; unset, all is as it was. If the old feel is chosen, it becomes a setting.
+
+The switch brings back the momentum alone. Read against 53700b4ec:
+
+- A finger put down during momentum: the same phases in the same order. macOS ends its momentum, then the touch begins.
+- The edges stay upstream's either way (`elastic.rs`): a pull past one stretches a twentieth of it, on a straight line, where ours resisted from 0.55; a bounce starts from the momentum's speed and peaks at about 80 ms. In both, one gesture bounces once.
+- Nested scrolls: in both a gesture and its momentum stay with one view and don't pass to the one around it. The port lets go after 8 points along the other axis, ours at once, and at a press of any button, ours the primary's.
+- Scrolls are dated and resampled as the port does it, and a swipe between pages takes its gesture's momentum with it.
+
 ## 3. Tests changed
 
+- New with 2l, not run yet: zgx-desktop `tests/system_momentum.rs` (macOS), tapes through an offscreen window with the switch off and on: a flick, one with no events after it, momentum after fingers held still, and a finger put down during it.
 - New with 2k, not run yet: zgx-gpu `tests/keep_refused.rs` `a_scroll_copying_its_pixels_is_not_drawn_whole_to_be_kept`.
 - New with 2i, passing: zgx-gpu `upload.rs` `a_frame_let_go_twice_does_not_let_go_of_the_next`, and `every_frame_of_a_loop_is_drawn` in `tests/baked_loops.rs`. With 2j, upstream's: one in zgx-gpu `tests/core_text_glyphs.rs`, two in zgx-desktop `accessibility.rs`.
 - New with 2h, passing: zgx-gpu `upload.rs` `a_full_ring_waits_for_its_oldest_frame_alone` and `an_idle_buffer_too_small_is_replaced_without_a_wait`; zgx-text `prepared.rs` `a_scale_come_back_to_shapes_nothing` and `texts_put_aside_go_with_the_rest`.

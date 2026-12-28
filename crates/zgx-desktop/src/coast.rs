@@ -12,6 +12,9 @@
 //! Measured on an `NSScrollView` with real system scroll events (M5 Max):
 //! fitted `K` 1030-1110 over flicks of 1000 to 6000 points a second, every
 //! step a whole point; the same with its constant set to 2000 fitted 2164.
+//!
+//! `ZGX_SYSTEM_MOMENTUM=1` scrolls the system's momentum events instead, and
+//! makes no coast (`system_momentum`).
 use std::time::{Duration, Instant};
 
 /// The curve's constant, in points a second to the fourth (AppKit's default).
@@ -25,6 +28,16 @@ const LONGEST: f32 = 2.;
 const WEIGHT: f32 = 0.8;
 const SOONEST: f32 = 0.002;
 const LATEST: f32 = 0.2;
+
+/// Whether the system's momentum events scroll, as they come, and lifting
+/// starts no coast here: a flick gets one or the other, never both.
+/// `ZGX_SYSTEM_MOMENTUM=1`, read once; a trial, to compare the two by hand.
+pub(crate) fn system_momentum() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        zgx::env::var_os("ZGX_SYSTEM_MOMENTUM").is_some_and(|v| v == "1")
+    });
+    *ON
+}
 
 /// The fingers' speed along one axis.
 #[derive(Clone, Copy, Debug, Default)]

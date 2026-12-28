@@ -187,6 +187,11 @@ harness = false
 name = "quit"
 harness = false
 
+# `ZGX_SYSTEM_MOMENTUM`, read once: processes of its own, each an app.
+[[test]]
+name = "system_momentum"
+harness = false
+
 # `ZGX_OFFSCREEN`, read once: a process of its own.
 [[test]]
 name = "offscreen"
