@@ -1068,6 +1068,29 @@ impl Default for Application {
 }
 /// A window that has presented nothing for this long releases animation-only
 /// renderer memory.
+/// Optional display-scale override (`ZGX_BENCH_SCALE=2`) for measuring HiDPI
+/// GPU memory on a 1x VM display. Completely inert when unset.
+fn bench_scale() -> Option<f64> {
+    static SCALE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        zgx::env::var_os("ZGX_BENCH_SCALE")
+            .and_then(|v| v.to_str()?.parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s >= 1.0 && *s <= 4.0)
+    })
+}
+
+fn scaled_size(window: &winit::window::Window, size: winit::dpi::PhysicalSize<u32>) -> winit::dpi::PhysicalSize<u32> {
+    if let Some(target) = bench_scale() {
+        let ratio = target / window.scale_factor().max(1.0);
+        winit::dpi::PhysicalSize::new(
+            ((size.width as f64) * ratio).round().max(1.0) as u32,
+            ((size.height as f64) * ratio).round().max(1.0) as u32,
+        )
+    } else {
+        size
+    }
+}
+
 const TRIM_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
 /// A window hidden, minimized, or occluded for this long drops retained layer
 /// caches and kept-frame state (`GpuRenderer::trim_hidden`).
@@ -2457,11 +2480,14 @@ impl Host {
             return Ok(());
         };
         #[cfg(target_os = "macos")]
-        let size = *self
-            .reported_size
-            .get_or_insert_with(|| window.inner_size());
+        let size = scaled_size(
+            &window,
+            *self
+                .reported_size
+                .get_or_insert_with(|| window.inner_size()),
+        );
         #[cfg(not(target_os = "macos"))]
-        let size = window.inner_size();
+        let size = scaled_size(&window, window.inner_size());
         let visible = window.is_visible();
         // X11's minimized query is a synchronous property roundtrip. Focused
         // windows cannot be minimized, and known-hidden windows need no query.
@@ -3465,7 +3491,7 @@ impl Host {
             Some(self.make_renderer(&window)?)
         };
         zgx::profile::mark("renderer made");
-        self.display_scale = window.scale_factor();
+        self.display_scale = bench_scale().unwrap_or_else(|| window.scale_factor());
         // At the zoom it was left at, kept with its frame (before the zoom's
         // host is told of changes: nothing to apply yet).
         if let Some(zoom) = self
@@ -3490,7 +3516,7 @@ impl Host {
         // covers, bounds, a saved frame, the platform's choice), not at the
         // size asked for and again as `Resized` reports it: one layout, and
         // the app never sees a size the window never had.
-        let size = window.inner_size();
+        let size = scaled_size(&window, window.inner_size());
         if apply_viewport(
             &mut self.options,
             &self.context.ui,
@@ -4232,6 +4258,10 @@ impl Host {
                 {
                     self.reported_size = Some(size);
                 }
+                let size = match self.window.as_deref() {
+                    Some(window) => scaled_size(window, size),
+                    None => size,
+                };
                 if size.width > 0 && size.height > 0 {
                     self.presentation.expose();
                 }

@@ -137,6 +137,12 @@ impl Drop for Owner {
     }
 }
 
+/// Whether the process is recording all MSL sources for ahead-of-time shipping
+/// (`scripts/ship-shaders.py`, `ZGX_SHADER_RECORD_ALL=1`). Always false in normal runs.
+pub(crate) fn recording_shaders() -> bool {
+    std::env::var_os("ZGX_SHADER_RECORD_ALL").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// Start compiling the pipelines a window's first frames need: on macOS,
 /// frames are encoded with Metal directly (`metal_frame::warm`), so we warm
 /// only direct Metal pipelines and avoid pinning unused wgpu `RenderPipeline`

@@ -184,11 +184,10 @@ impl GpuRenderer {
             present.plain_until = Some(present.plain_until.map_or(until, |at| at.max(until)));
         }
     }
-    /// An overlay plane's origin, when drawing one.
+    /// An overlay plane's (or active base strip's) origin, when drawing one.
     pub(crate) fn plane_offset(&self) -> Option<(f32, f32)> {
-        self.plane
-            .as_ref()
-            .and_then(|state| state.rect)
+        self.strip_rect
+            .or_else(|| self.plane.as_ref().and_then(|state| state.rect))
             .map(|rect| (rect.x, rect.y))
     }
     /// What scroll moves this flush touch, repainted on an overlay plane.
@@ -201,10 +200,12 @@ impl GpuRenderer {
             .map(|scroll| scroll.clip)
             .collect()
     }
-    /// `damage` (window coordinates) within an overlay plane's box, in its
-    /// space; `None` drawing the base plane.
+    /// `damage` (window coordinates) within an overlay plane's (or active base
+    /// strip's) box, in its space; `None` drawing the full base plane.
     pub(crate) fn plane_damage(&self, damage: &[Rect]) -> Option<Vec<Rect>> {
-        let rect = self.plane.as_ref()?.rect?;
+        let rect = self
+            .strip_rect
+            .or_else(|| self.plane.as_ref().and_then(|state| state.rect))?;
         Some(
             damage
                 .iter()

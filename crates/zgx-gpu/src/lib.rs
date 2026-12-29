@@ -1982,6 +1982,112 @@ type OwnSurface = dxgi_present::Buffer;
 /// Presentation through surfaces of the renderer's own, which keep what they
 /// held: macOS's (`layer_present`) and Windows' swap chain
 /// (`dxgi_present`).
+#[cfg(target_os = "macos")]
+struct BaseStrip {
+    /// Device-pixel rectangle in the full window: `(x, y, width, height)`.
+    px: (u32, u32, u32, u32),
+    /// Logical rectangle in the renderer's coordinate space (`px / scale`).
+    rect: Rect,
+    buffers: Vec<(OwnSurface, Option<u64>)>,
+    shown: Option<usize>,
+    current: Option<usize>,
+    frame: u64,
+    history: std::collections::VecDeque<(u64, Vec<Scissor>)>,
+    changed: Vec<Scissor>,
+    catch_up: Vec<Scissor>,
+    fresh: bool,
+    kept: Option<Box<Kept>>,
+    pending_encoder: Option<wgpu::CommandEncoder>,
+    pending_submission: Option<wgpu::SubmissionIndex>,
+    metal_inflight: Option<metal_frame::CommandBuffer>,
+}
+
+#[cfg(target_os = "macos")]
+impl BaseStrip {
+    fn new(px: (u32, u32, u32, u32), rect: Rect) -> Self {
+        Self {
+            px,
+            rect,
+            buffers: Vec::new(),
+            shown: None,
+            current: None,
+            frame: 0,
+            history: std::collections::VecDeque::new(),
+            changed: Vec::new(),
+            catch_up: Vec::new(),
+            fresh: true,
+            kept: None,
+            pending_encoder: None,
+            pending_submission: None,
+            metal_inflight: None,
+        }
+    }
+    fn presented(&mut self, index: usize) {
+        self.frame += 1;
+        let frame = self.frame;
+        self.buffers[index].1 = Some(frame);
+        self.shown = Some(index);
+        let changed = std::mem::take(&mut self.changed);
+        self.history.push_back((frame, changed));
+        if self.history.len() > LAYER_HISTORY {
+            self.history.pop_front();
+        }
+    }
+}
+
+/// Partition `(0, 0, width, height) \ hole` into up to 4 disjoint device-pixel
+/// strips (Top, Bottom, Left, Right). Snaps `hole` strictly inward to whole
+/// device pixels and returns `None` unless the hole removes at least 50% of the
+/// window's pixels.
+#[cfg(any(target_os = "macos", test))]
+fn compute_base_strips(
+    hole: Rect,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Option<Vec<((u32, u32, u32, u32), Rect)>> {
+    if width == 0 || height == 0 || !scale.is_finite() || scale <= 0. {
+        return None;
+    }
+    let hx0 = ((hole.x * scale).ceil() as i64).clamp(0, width as i64) as u32;
+    let hy0 = ((hole.y * scale).ceil() as i64).clamp(0, height as i64) as u32;
+    let hx1 = (((hole.x + hole.width) * scale).floor() as i64).clamp(hx0 as i64, width as i64) as u32;
+    let hy1 = (((hole.y + hole.height) * scale).floor() as i64).clamp(hy0 as i64, height as i64) as u32;
+    let hw = hx1.saturating_sub(hx0);
+    let hh = hy1.saturating_sub(hy0);
+    let hole_px = hw as u64 * hh as u64;
+    let total_px = width as u64 * height as u64;
+    if hole_px * 2 < total_px {
+        return None;
+    }
+    let to_rect = |(x, y, w, h): (u32, u32, u32, u32)| {
+        Rect::new(
+            x as f32 / scale,
+            y as f32 / scale,
+            w as f32 / scale,
+            h as f32 / scale,
+        )
+    };
+    let mut out = Vec::with_capacity(4);
+    if hy0 > 0 {
+        let px = (0, 0, width, hy0);
+        out.push((px, to_rect(px)));
+    }
+    if hy1 < height {
+        let px = (0, hy1, width, height - hy1);
+        out.push((px, to_rect(px)));
+    }
+    if hx0 > 0 && hy1 > hy0 {
+        let px = (0, hy0, hx0, hy1 - hy0);
+        out.push((px, to_rect(px)));
+    }
+    if hx1 < width && hy1 > hy0 {
+        let px = (hx1, hy0, width - hx1, hy1 - hy0);
+        out.push((px, to_rect(px)));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 #[cfg(own_surfaces)]
 #[derive(Default)]
 struct LayerPresent {
@@ -2008,6 +2114,20 @@ struct LayerPresent {
     /// Regions the current surface takes from the shown one before the
     /// frame draws (`begin_layer_frame`).
     catch_up: Vec<Scissor>,
+    /// Disjoint base-plane strips around an opaque native view (`set_base_hole`).
+    #[cfg(target_os = "macos")]
+    strips: Vec<BaseStrip>,
+    /// Queued strip layout transition, applied at the next `render` so the old
+    /// frame remains visible until the new tiles swap atomically in `present_layer`.
+    #[cfg(target_os = "macos")]
+    pending_strips: Option<Vec<((u32, u32, u32, u32), Rect)>>,
+    /// The currently active opaque hole, if strip mode is active.
+    #[cfg(target_os = "macos")]
+    base_hole: Option<Rect>,
+    /// The host's requested opaque hole (`set_base_hole`), re-applied once any
+    /// temporary blocker (such as a base-plane backdrop blur) ends.
+    #[cfg(target_os = "macos")]
+    desired_hole: Option<Rect>,
     /// Frames come at the display's full rate (`GpuRenderer::set_full_rate`):
     /// a third surface is kept for them, and the layer queues them.
     #[cfg(target_os = "macos")]
@@ -2610,27 +2730,221 @@ fn compile_layer_fill(device: &wgpu::Device, layout: &wgpu::PipelineLayout, user
 /// first (for `prepare_filter`, in `layers`), then the fills, then the
 /// fills for frames encoded with Metal directly (`metal_frame::warm_fill`).
 /// Ends once the context is gone.
+/// Compile and drop a blended layer shader (`zgx_filter_blended`) so
+/// `ZGX_SHADER_RECORD` captures its MSL without pinning a wgpu pipeline.
+#[cfg(target_os = "macos")]
+fn compile_blended_layer_fill(
+    device: &wgpu::Device,
+    texture_layout: &wgpu::BindGroupLayout,
+    viewport_layout: &wgpu::BindGroupLayout,
+    user: &str,
+) {
+    let source = filter_source(user);
+    if !fill_validates(&source) {
+        return;
+    }
+    let backdrop = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("record blend backdrop"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("record blended layers"),
+        bind_group_layouts: &[Some(texture_layout), Some(viewport_layout), Some(&backdrop)],
+        immediate_size: 0,
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("record blended layer shader"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let _ = blend_pipeline(device, &module, &layout, "zgx_filter_blended");
+}
+
+/// Under `ZGX_SHADER_RECORD` (build-time `ship-shaders.py` only), compile and
+/// immediately drop all wgpu built-in shader pipelines so every fallback MSL
+/// library is precompiled into the app bundle with zero runtime memory cost.
+#[cfg(target_os = "macos")]
+fn record_builtin_wgpu_shaders(
+    device: &wgpu::Device,
+    texture_layout: &wgpu::BindGroupLayout,
+    viewport_layout: &wgpu::BindGroupLayout,
+    quad_layout: &wgpu::PipelineLayout,
+    ahead: &warm::Kept,
+) {
+    let (d, tl, vl, ql) = (
+        device.clone(),
+        texture_layout.clone(),
+        viewport_layout.clone(),
+        quad_layout.clone(),
+    );
+    ahead.spawn(warm::Priority::Later, move || {
+        let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("record quads"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("draw.wgsl").into()),
+        });
+        let _ = quad_pipeline(&d, &shader, &ql, true, None, false);
+        let _ = quad_pipeline(&d, &shader, &ql, false, None, false);
+        let _ = quad_pipeline(&d, &shader, &ql, true, None, true);
+        let _ = quad_pipeline(&d, &shader, &ql, false, None, true);
+        let _ = copy_offset_pipeline(&d);
+        let _ = blit_pipeline(&d, FORMAT, false);
+        let _ = blit_pipeline(&d, wgpu::TextureFormat::Bgra8UnormSrgb, false);
+        let poly_mod = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("record polylines"),
+            source: wgpu::ShaderSource::Wgsl(polyline_source().into()),
+        });
+        let points_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("record polyline points"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let poly_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("record polylines"),
+            bind_group_layouts: &[Some(&tl), Some(&vl), Some(&points_layout)],
+            immediate_size: 0,
+        });
+        let _ = polyline_pipeline(&d, &poly_mod, &poly_layout, None, false);
+        let img_mod = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("record image effects"),
+            source: wgpu::ShaderSource::Wgsl(image_effect_source().into()),
+        });
+        let _ = fill_pipeline(&d, &img_mod, &ql, "zgx_image_effect");
+        let backdrop = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("record blend backdrop"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let blend_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("record blend"),
+            bind_group_layouts: &[Some(&tl), Some(&vl), Some(&backdrop)],
+            immediate_size: 0,
+        });
+        let blend_mod = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("record blend"),
+            source: wgpu::ShaderSource::Wgsl(blend_source().into()),
+        });
+        let _ = blend_pipeline(&d, &blend_mod, &blend_layout, "zgx_blended");
+        let ns_mod = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("record native surface"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("native_surface.wgsl").into()),
+        });
+        let _ = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("record native surface"),
+            layout: None,
+            module: &ns_mod,
+            entry_point: Some("convert"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let up_mod = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("record texture upload"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("texture_upload.wgsl").into()),
+        });
+        let _ = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("record texture upload"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &up_mod,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: QUAD_STRIP,
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &up_mod,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        None::<()>
+    });
+    let (d, tl) = (device.clone(), texture_layout.clone());
+    ahead.spawn(warm::Priority::Later, move || {
+        let _ = BlurPipelines::new(&d);
+        let _ = effects::EffectPipelines::new(&d, &tl);
+        None::<()>
+    });
+}
+
 fn compile_made_fills(
     device: wgpu::Device,
     layout: wgpu::PipelineLayout,
     cache: std::sync::Weak<FillCache>,
     layers: std::sync::Weak<FillCache>,
+    #[cfg(target_os = "macos")] texture_layout: wgpu::BindGroupLayout,
+    #[cfg(target_os = "macos")] viewport_layout: wgpu::BindGroupLayout,
     #[cfg(target_os = "macos")] ahead: warm::Kept,
 ) {
     let alive = cache.clone();
     #[cfg(target_os = "macos")]
-    let compile = move |source: Arc<str>, layer: bool| {
-        let _ = (&layout, &cache, &layers);
-        // On macOS, frames are encoded directly with Metal (`MetalFrame`),
-        // which only uses `MTLRenderPipelineState` and drops naga IR right
-        // away. Compiling wgpu `RenderPipeline`s eagerly here pinned ~17 MB
-        // of naga IR inside `wgpu-core`'s `RenderPipeline._shader_modules`
-        // for unused fills/layer shaders; any wgpu fallback compiles lazily
-        // on demand (`prepare_fill` / `prepare_filter`).
-        if layer {
-            return;
+    let compile = {
+        let record = warm::recording_shaders();
+        move |source: Arc<str>, layer: bool| {
+            let _ = (&cache, &layers);
+            // On macOS, frames are encoded directly with Metal (`MetalFrame`),
+            // which only uses `MTLRenderPipelineState` and drops naga IR right
+            // away. Compiling wgpu `RenderPipeline`s eagerly here pinned ~17 MB
+            // of naga IR inside `wgpu-core`'s `RenderPipeline._shader_modules`
+            // for unused fills/layer shaders; any wgpu fallback compiles lazily
+            // on demand (`prepare_fill` / `prepare_filter`).
+            // Under `ZGX_SHADER_RECORD` (build-time `ship-shaders.py` only),
+            // compile and immediately drop every wgpu variant too so all
+            // `.metallib` libraries ship with zero runtime memory cost.
+            if layer {
+                if record {
+                    let (d, l, tl, vl, s) = (
+                        device.clone(),
+                        layout.clone(),
+                        texture_layout.clone(),
+                        viewport_layout.clone(),
+                        source,
+                    );
+                    ahead.spawn(warm::Priority::Layers, move || {
+                        let _ = compile_layer_fill(&d, &l, &s);
+                        compile_blended_layer_fill(&d, &tl, &vl, &s);
+                        None::<()>
+                    });
+                }
+                return;
+            }
+            metal_frame::warm_fill(&device, source.clone(), &ahead);
+            if record {
+                let (d, l) = (device.clone(), layout.clone());
+                ahead.spawn(warm::Priority::Fills, move || {
+                    let _ = compile_fill(&d, &l, &source);
+                    None::<()>
+                });
+            }
         }
-        metal_frame::warm_fill(&device, source, &ahead);
     };
     #[cfg(not(target_os = "macos"))]
     let compile = {
@@ -2991,7 +3305,19 @@ impl GpuContext {
             ..Default::default()
         });
         #[cfg(target_os = "macos")]
-        let ahead = warm::start(&device, &quad_layout);
+        let ahead = {
+            let ahead = warm::start(&device, &quad_layout);
+            if warm::recording_shaders() {
+                record_builtin_wgpu_shaders(
+                    &device,
+                    &texture_layout,
+                    &viewport_layout,
+                    &quad_layout,
+                    &ahead.0,
+                );
+            }
+            ahead
+        };
         // The scripts make their fills meanwhile (the first window's load).
         let fills = Arc::new(FillCache::default());
         let layer_fills = Arc::new(FillCache::default());
@@ -3000,6 +3326,10 @@ impl GpuContext {
             quad_layout.clone(),
             Arc::downgrade(&fills),
             Arc::downgrade(&layer_fills),
+            #[cfg(target_os = "macos")]
+            texture_layout.clone(),
+            #[cfg(target_os = "macos")]
+            viewport_layout.clone(),
             #[cfg(target_os = "macos")]
             ahead.0.clone(),
         );
@@ -3538,6 +3868,13 @@ pub struct GpuRenderer {
     backdrops: FxHashMap<(u32, u32), (wgpu::Texture, wgpu::BindGroup)>,
     /// The presentation plane drawn around native views (planes.rs).
     plane: Option<planes::PlaneState>,
+    /// Active strip sub-rect when rendering base-plane strips (`render_base_strips`).
+    strip_rect: Option<Rect>,
+    /// True while inside `render_base_strips` so per-strip passes skip scene-level
+    /// pruning/cleanup already run once for the frame.
+    in_strip_pass: bool,
+    /// Full window dimensions while `self.width`/`self.height` temporarily hold a strip's.
+    full_size_override: Option<(u32, u32)>,
 }
 impl GpuRenderer {
     /// An offscreen renderer `width` by `height` physical pixels, on a context
@@ -4056,6 +4393,9 @@ impl GpuRenderer {
             image_effect_pipeline: Default::default(),
             fill_shaders: FxHashMap::default(),
             plane: None,
+            strip_rect: None,
+            in_strip_pass: false,
+            full_size_override: None,
         })
     }
     /// Bytes the native device reports as allocated (Metal only), including
@@ -4230,6 +4570,10 @@ impl GpuRenderer {
             #[cfg(target_os = "macos")]
             {
                 present.resized_at = Some(std::time::Instant::now());
+                present.strips.clear();
+                present.pending_strips = None;
+                present.base_hole = None;
+                present.desired_hole = None;
             }
         }
         self.flush_pending();
@@ -4337,6 +4681,58 @@ impl GpuRenderer {
         }
         stats
     }
+    /// Set or clear an opaque interior hole (window logical coordinates) on the
+    /// base plane so macOS backs only the visible chrome strips around an opaque
+    /// native view instead of a full-window IOSurface. Returns `true` when the
+    /// strip layout changed and the caller should include full-window damage so
+    /// the new surfaces draw and swap in the same Core Animation transaction.
+    pub fn set_base_hole(&mut self, #[allow(unused)] hole: Option<Rect>) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(present) = self.layer_present.as_mut() else {
+                return false;
+            };
+            if present.plain_only {
+                return false;
+            }
+            let desired = hole
+                .and_then(|h| compute_base_strips(h, self.width, self.height, self.scale))
+                .unwrap_or_default();
+            let same_px = |a: &[((u32, u32, u32, u32), Rect)], b: &[((u32, u32, u32, u32), Rect)]| {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0 == y.0)
+            };
+            let current_px: Vec<((u32, u32, u32, u32), Rect)> = match &present.pending_strips {
+                Some(pending) => pending.clone(),
+                None => present.strips.iter().map(|s| (s.px, s.rect)).collect(),
+            };
+            present.desired_hole = hole;
+            if same_px(&current_px, &desired) {
+                return false;
+            }
+            present.pending_strips = Some(desired);
+            return true;
+        }
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
+    /// Whether any base-plane backdrop blur or non-normal blend mode touches `hole`.
+    #[cfg(target_os = "macos")]
+    fn base_hole_blocked(&self, scene: &Scene, hole: Rect) -> bool {
+        if scene
+            .visible_blur_bounds()
+            .iter()
+            .any(|(rect, _)| rect.intersects(hole))
+        {
+            return true;
+        }
+        let mut items = scene.layer_items_within(None, Some(&[hole]));
+        self.plane_filter(&mut items);
+        items.iter().any(|item| {
+            item.isolated && scene.blend(item.id) != zgx::scene::BlendMode::Normal
+        })
+    }
+
     /// Draw `scene`'s `damage` (logical rectangles) to the target, and report
     /// what it did.
     pub fn render(&mut self, scene: &Scene, damage: &[Rect]) -> Result<GpuStats, GpuError> {
@@ -4358,9 +4754,85 @@ impl GpuRenderer {
         } else {
             damage
         };
+        #[cfg(target_os = "macos")]
+        let use_strips = {
+            let desired_hole = self
+                .layer_present
+                .as_ref()
+                .filter(|p| !p.plain_only)
+                .and_then(|p| p.desired_hole);
+            let blocked = desired_hole.is_some_and(|hole| self.base_hole_blocked(scene, hole));
+            if let Some(present) = self.layer_present.as_mut()
+                && !present.plain_only
+            {
+                if blocked {
+                    if !present.strips.is_empty() || present.pending_strips.is_some() {
+                        present.pending_strips = Some(Vec::new());
+                    }
+                } else if present.pending_strips.is_none()
+                    && present.strips.is_empty()
+                    && let Some(hole) = desired_hole
+                    && let Some(desired) = compute_base_strips(hole, self.width, self.height, self.scale)
+                {
+                    present.pending_strips = Some(desired);
+                }
+                if let Some(new_layout) = present.pending_strips.take() {
+                    if new_layout.is_empty() {
+                        if !present.strips.is_empty() {
+                            present.strips.clear();
+                            present.base_hole = None;
+                            self.fresh = true;
+                            present_log::log(|| "base-strips off -> full".into());
+                        }
+                    } else {
+                        let mut old = std::mem::take(&mut present.strips);
+                        let mut next = Vec::with_capacity(new_layout.len());
+                        for (px, rect) in new_layout {
+                            if let Some(pos) = old.iter().position(|s| s.px == px) {
+                                let mut kept = old.swap_remove(pos);
+                                kept.rect = rect;
+                                next.push(kept);
+                            } else {
+                                next.push(BaseStrip::new(px, rect));
+                            }
+                        }
+                        present.strips = next;
+                        present.base_hole = desired_hole;
+                        let strip_bytes: u64 = present
+                            .strips
+                            .iter()
+                            .map(|s| s.px.2 as u64 * s.px.3 as u64 * 4)
+                            .sum();
+                        present_log::log(|| {
+                            format!(
+                                "base-strips on count={} bytes={:.2}MiB (full={:.2}MiB)",
+                                present.strips.len(),
+                                strip_bytes as f64 / 1048576.0,
+                                (self.width as u64 * self.height as u64 * 4) as f64 / 1048576.0,
+                            )
+                        });
+                    }
+                }
+                !present.strips.is_empty()
+            } else {
+                false
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let use_strips = false;
         let rendered = {
             let _span = zgx::profile::span(zgx::profile::Phase::Paint);
-            self.render_inner(scene, damage)
+            #[cfg(target_os = "macos")]
+            if use_strips {
+                self.render_base_strips(scene, damage)
+            } else {
+                self.render_inner(scene, damage)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = use_strips;
+                self.render_inner(scene, damage)
+            }
         };
         let mut stats = rendered.map_err(|error| self.failed(error))?;
         if stats.shaped_nodes > 0 {
@@ -4420,13 +4892,16 @@ impl GpuRenderer {
             }
         }
     }
-    fn render_once(&mut self, scene: &Scene, damage: &[Rect]) -> Result<GpuStats, GpuError> {
-        self.layer_budget = layer_budget(self.width, self.height);
-        // A frame deferred but never presented draws into the retained target
-        // before this one prunes images or layers it may reference.
+    /// Render dirty base-plane strips around an opaque native view, reusing the
+    /// single renderer's glyph atlas, `MetalFrame`, vertex ring, and layer cache.
+    #[cfg(target_os = "macos")]
+    fn render_base_strips(&mut self, scene: &Scene, damage: &[Rect]) -> Result<GpuStats, GpuError> {
+        if let Some(reason) = self.context.lost() {
+            return Err(GpuError::device_lost(&reason));
+        }
+        let (full_w, full_h) = (self.width, self.height);
+        self.layer_budget = layer_budget(full_w, full_h);
         self.flush_pending();
-        // Effect jobs a failed frame planned and never drew name layers
-        // this frame may have dropped: their slots draw again when wanted.
         let stale = std::mem::take(&mut self.effect_jobs);
         self.forget_effects(&stale);
         if self.scene_identity != Some(scene.identity()) {
@@ -4439,7 +4914,6 @@ impl GpuRenderer {
             self.pruned_revision = None;
             self.pruned_images = None;
         }
-        // Appending rows cannot leave stale per-node caches.
         if self.pruned_revision != Some(scene.prune_revision()) {
             self.pruned_revision = Some(scene.prune_revision());
             self.prune(scene);
@@ -4455,10 +4929,188 @@ impl GpuRenderer {
             atlas
                 .slots
                 .retain(|id, _| layers.get(id).is_some_and(|cache| !cache.parked));
-            // Unwanted a while, the atlas goes; the next effect makes another.
             if atlas.slots.is_empty() && frame - atlas.used >= LAYER_PARK_FRAMES {
                 self.effects = None;
                 self.images.remove(&effects::EFFECT_ATLAS);
+            }
+        }
+        let full_origin = self.layer_origin;
+        let full_fresh = std::mem::take(&mut self.fresh);
+        let full_kept = self.kept.take();
+        let mut strips = {
+            let present = self.layer_present.as_mut().expect("strip mode");
+            std::mem::take(&mut present.strips)
+        };
+        let saved_full = {
+            let present = self.layer_present.as_mut().expect("strip mode");
+            (
+                std::mem::take(&mut present.buffers),
+                present.shown.take(),
+                present.current.take(),
+                present.frame,
+                std::mem::take(&mut present.history),
+                std::mem::take(&mut present.changed),
+                std::mem::take(&mut present.catch_up),
+            )
+        };
+        let mut total = GpuStats::default();
+        let mut err: Option<GpuError> = None;
+        self.in_strip_pass = true;
+        self.full_size_override = Some((full_w, full_h));
+        for strip in &mut strips {
+            if full_fresh {
+                strip.fresh = true;
+            }
+            let strip_damage: Vec<Rect> = if strip.fresh {
+                vec![strip.rect]
+            } else {
+                damage
+                    .iter()
+                    .filter_map(|d| d.intersection(strip.rect))
+                    .collect()
+            };
+            if strip_damage.is_empty() {
+                continue;
+            }
+            {
+                let present = self.layer_present.as_mut().expect("strip mode");
+                std::mem::swap(&mut present.buffers, &mut strip.buffers);
+                std::mem::swap(&mut present.shown, &mut strip.shown);
+                std::mem::swap(&mut present.current, &mut strip.current);
+                std::mem::swap(&mut present.frame, &mut strip.frame);
+                std::mem::swap(&mut present.history, &mut strip.history);
+                std::mem::swap(&mut present.changed, &mut strip.changed);
+                std::mem::swap(&mut present.catch_up, &mut strip.catch_up);
+            }
+            self.width = strip.px.2;
+            self.height = strip.px.3;
+            self.layer_origin = (strip.rect.x, strip.rect.y);
+            self.strip_rect = Some(strip.rect);
+            self.fresh = strip.fresh;
+            self.kept = strip.kept.take();
+            if let Some(prev) = strip.pending_encoder.take() {
+                *self.pending.get_mut() = Some(prev);
+            }
+            let res = self.render_inner(scene, &strip_damage);
+            strip.fresh = self.fresh;
+            strip.kept = self.kept.take();
+            if let Some(cmd) = self.metal_inflight.borrow_mut().take() {
+                strip.metal_inflight = Some(cmd);
+            }
+            if let Some(enc) = self.pending.get_mut().take() {
+                strip.pending_encoder = Some(enc);
+            }
+            {
+                let present = self.layer_present.as_mut().expect("strip mode");
+                std::mem::swap(&mut present.buffers, &mut strip.buffers);
+                std::mem::swap(&mut present.shown, &mut strip.shown);
+                std::mem::swap(&mut present.current, &mut strip.current);
+                std::mem::swap(&mut present.frame, &mut strip.frame);
+                std::mem::swap(&mut present.history, &mut strip.history);
+                std::mem::swap(&mut present.changed, &mut strip.changed);
+                std::mem::swap(&mut present.catch_up, &mut strip.catch_up);
+            }
+            match res {
+                Ok(stats) => {
+                    total.draw_calls += stats.draw_calls;
+                    total.render_passes += stats.render_passes;
+                    total.blur_passes += stats.blur_passes;
+                    total.blur_slots += stats.blur_slots;
+                    total.blur_texels += stats.blur_texels;
+                    total.blur_output_pixels += stats.blur_output_pixels;
+                    total.instances += stats.instances;
+                    total.damaged_pixels += stats.damaged_pixels;
+                    total.geometry_rebuilds += stats.geometry_rebuilds;
+                    total.glyph_uploads += stats.glyph_uploads;
+                    total.image_uploads += stats.image_uploads;
+                    total.images_dropped += stats.images_dropped;
+                    total.native_surface_imports += stats.native_surface_imports;
+                    total.native_surface_conversions += stats.native_surface_conversions;
+                    total.canvas_rasterizations += stats.canvas_rasterizations;
+                    total.canvas_quads += stats.canvas_quads;
+                    total.svg_rasterizations += stats.svg_rasterizations;
+                    total.shaped_nodes += stats.shaped_nodes;
+                    total.vertex_buffer_allocations += stats.vertex_buffer_allocations;
+                    total.layer_repaints += stats.layer_repaints;
+                    total.layer_cache_hits += stats.layer_cache_hits;
+                    total.layer_texture_allocations += stats.layer_texture_allocations;
+                    total.scroll_copies += stats.scroll_copies;
+                    total.effect_passes += stats.effect_passes;
+                    total.patched_items += stats.patched_items;
+                }
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        self.width = full_w;
+        self.height = full_h;
+        self.layer_origin = full_origin;
+        self.strip_rect = None;
+        self.in_strip_pass = false;
+        self.full_size_override = None;
+        self.fresh = false;
+        self.kept = full_kept;
+        {
+            let present = self.layer_present.as_mut().expect("strip mode");
+            present.buffers = saved_full.0;
+            present.shown = saved_full.1;
+            present.current = saved_full.2;
+            present.frame = saved_full.3;
+            present.history = saved_full.4;
+            present.changed = saved_full.5;
+            present.catch_up = saved_full.6;
+            present.strips = strips;
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(total),
+        }
+    }
+
+    fn render_once(&mut self, scene: &Scene, damage: &[Rect]) -> Result<GpuStats, GpuError> {
+        let (budget_w, budget_h) = self.full_size_override.unwrap_or((self.width, self.height));
+        self.layer_budget = layer_budget(budget_w, budget_h);
+        if !self.in_strip_pass {
+            // A frame deferred but never presented draws into the retained target
+            // before this one prunes images or layers it may reference.
+            self.flush_pending();
+            // Effect jobs a failed frame planned and never drew name layers
+            // this frame may have dropped: their slots draw again when wanted.
+            let stale = std::mem::take(&mut self.effect_jobs);
+            self.forget_effects(&stale);
+            if self.scene_identity != Some(scene.identity()) {
+                self.scene_identity = Some(scene.identity());
+                self.layers.clear();
+                self.shapes.clear();
+                self.node_images.clear();
+                self.shaped_bytes = 0;
+                self.fresh = true;
+                self.pruned_revision = None;
+                self.pruned_images = None;
+            }
+            // Appending rows cannot leave stale per-node caches.
+            if self.pruned_revision != Some(scene.prune_revision()) {
+                self.pruned_revision = Some(scene.prune_revision());
+                self.prune(scene);
+            }
+            let frame = self.layer_frame;
+            self.layers.retain(|id, cache| {
+                cache.parked = scene.contains(*id) && !scene.is_layer(*id);
+                scene.contains(*id)
+                    && (!cache.parked || cache.transformed && frame - cache.used < LAYER_PARK_FRAMES)
+            });
+            if let Some(atlas) = &mut self.effects {
+                let layers = &self.layers;
+                atlas
+                    .slots
+                    .retain(|id, _| layers.get(id).is_some_and(|cache| !cache.parked));
+                // Unwanted a while, the atlas goes; the next effect makes another.
+                if atlas.slots.is_empty() && frame - atlas.used >= LAYER_PARK_FRAMES {
+                    self.effects = None;
+                    self.images.remove(&effects::EFFECT_ATLAS);
+                }
             }
         }
         // Scroll moves this frame can copy; the rest repaint their clip.
@@ -10403,6 +11055,33 @@ impl GpuRenderer {
     /// during `render`.
     #[cfg(target_os = "macos")]
     pub fn submit_layer_frame(&mut self) {
+        if let Some(present) = self.layer_present.as_mut()
+            && !present.strips.is_empty()
+        {
+            let mut encoders = Vec::new();
+            for (i, strip) in present.strips.iter_mut().enumerate() {
+                if strip.current.is_some()
+                    && strip.metal_inflight.is_none()
+                    && strip.pending_submission.is_none()
+                    && let Some(enc) = strip.pending_encoder.take()
+                {
+                    encoders.push((i, enc));
+                }
+            }
+            if !encoders.is_empty() {
+                for (i, enc) in encoders {
+                    let submission = self.queue.submit([enc.finish()]);
+                    self.layer_present.as_mut().unwrap().strips[i].pending_submission =
+                        Some(submission);
+                }
+                self.belt.get_mut().recall();
+                self.submitted();
+                if let Some(mapped) = self.mapped.as_mut() {
+                    mapped.get_mut().submitted();
+                }
+            }
+            return;
+        }
         if self
             .layer_present
             .as_ref()
@@ -10442,6 +11121,77 @@ impl GpuRenderer {
             let hal = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
                 .ok_or_else(|| GpuError("not a Metal surface".into()))?;
             present.layer = Some(layer_present::Layer::attach(&hal.render_layer().lock()));
+        }
+        if !present.strips.is_empty() {
+            let any_drawn = present.strips.iter().any(|s| s.current.is_some());
+            if !any_drawn && present.buffers.is_empty() {
+                self.layer_present = Some(present);
+                return Ok(PresentationStatus::Presented);
+            }
+            let mut submissions: Vec<Option<wgpu::SubmissionIndex>> =
+                vec![None; present.strips.len()];
+            let mut submitted_any = false;
+            for (i, strip) in present.strips.iter_mut().enumerate() {
+                if strip.current.is_none() {
+                    continue;
+                }
+                if strip.metal_inflight.is_some() {
+                    continue;
+                }
+                if let Some(sub) = strip.pending_submission.take() {
+                    submissions[i] = Some(sub);
+                } else if let Some(enc) = strip.pending_encoder.take() {
+                    submissions[i] = Some(self.queue.submit([enc.finish()]));
+                    submitted_any = true;
+                }
+            }
+            if submitted_any {
+                self.belt.get_mut().recall();
+                self.submitted();
+                if let Some(mapped) = self.mapped.as_mut() {
+                    mapped.get_mut().submitted();
+                }
+            }
+            before_present();
+            for (i, strip) in present.strips.iter_mut().enumerate() {
+                let Some(index) = strip.current.take() else {
+                    continue;
+                };
+                if let Some(cmd) = strip.metal_inflight.take() {
+                    *self.metal_inflight.borrow_mut() = Some(cmd);
+                }
+                let scheduled_cmd = self.wait_submission(submissions[i].take(), strip.frame);
+                if let Some(cmd) = scheduled_cmd {
+                    *strip.buffers[index].0.inflight.borrow_mut() = Some(cmd);
+                }
+                strip.presented(index);
+            }
+            // Release any prior full-window buffers now that all strip tiles are ready to swap in.
+            if !present.buffers.is_empty() {
+                present.buffers.clear();
+                present.shown = None;
+                present.current = None;
+                present.history.clear();
+                self.target = texture(&self.device, 1, 1, 1, "retained output placeholder");
+                self.view = self.target.create_view(&Default::default());
+                self.target_copy_bind = None;
+            }
+            let opaque = self.background.3 == 255;
+            let layer = present.layer.as_mut().expect("attached above");
+            let shown_tiles: Vec<((u32, u32, u32, u32), &layer_present::Buffer)> = present
+                .strips
+                .iter()
+                .filter_map(|s| s.shown.map(|idx| (s.px, &s.buffers[idx].0)))
+                .collect();
+            layer.show_strips(self.width, self.height, &shown_tiles, opaque);
+            let keep_ids: Vec<u32> = present
+                .strips
+                .iter()
+                .flat_map(|s| s.buffers.iter().map(|(b, _)| b.surface.id()))
+                .collect();
+            layer.keep(keep_ids.into_iter());
+            self.layer_present = Some(present);
+            return Ok(PresentationStatus::Presented);
         }
         let Some(index) = present.current.take() else {
             // Nothing drawn since: the shown frame stands.
@@ -10819,6 +11569,28 @@ impl GpuRenderer {
     #[cfg(target_os = "macos")]
     pub fn shown_frame(&self) -> Option<ShownFrame> {
         let present = self.layer_present.as_ref()?;
+        if !present.strips.is_empty() {
+            let tiles = present
+                .strips
+                .iter()
+                .filter_map(|strip| {
+                    let (buffer, _) = strip.buffers.get(strip.shown?)?;
+                    let inflight = if buffer.gpu_busy() {
+                        buffer.inflight.borrow().clone()
+                    } else {
+                        None
+                    };
+                    Some((strip.px.0, strip.px.1, buffer.surface.clone(), inflight))
+                })
+                .collect();
+            return Some(ShownFrame {
+                kind: ShownKind::Strips {
+                    width: self.width,
+                    height: self.height,
+                    tiles,
+                },
+            });
+        }
         let (buffer, _) = present.buffers.get(present.shown?)?;
         let inflight = if buffer.gpu_busy() {
             buffer.inflight.borrow().clone()
@@ -10826,8 +11598,10 @@ impl GpuRenderer {
             None
         };
         Some(ShownFrame {
-            surface: buffer.surface.clone(),
-            inflight,
+            kind: ShownKind::Single {
+                surface: buffer.surface.clone(),
+                inflight,
+            },
         })
     }
     /// How long the GPU took to run the frame last presented, when it was
@@ -11063,16 +11837,37 @@ impl GpuRenderer {
         ));
         // Idle: only the shown surface is needed; the next frame makes another.
         #[cfg(target_os = "macos")]
-        if let Some(present) = &mut self.layer_present
-            && present.current.is_none()
-            && let Some(shown) = present.shown
-        {
-            let kept = present.buffers.swap_remove(shown);
-            present.buffers = vec![kept];
-            present.shown = Some(0);
-            if let Some(layer) = &mut present.layer {
-                layer.rest(&present.buffers[0].0);
-                layer.keep(std::iter::once(present.buffers[0].0.surface.id()));
+        if let Some(present) = &mut self.layer_present {
+            if !present.strips.is_empty() {
+                let mut keep_ids = Vec::with_capacity(present.strips.len());
+                for strip in &mut present.strips {
+                    if strip.current.is_none()
+                        && let Some(shown) = strip.shown
+                    {
+                        let kept = strip.buffers.swap_remove(shown);
+                        strip.buffers = vec![kept];
+                        strip.shown = Some(0);
+                    }
+                    for (buf, _) in &strip.buffers {
+                        keep_ids.push(buf.surface.id());
+                    }
+                }
+                if let Some(layer) = &mut present.layer {
+                    layer.keep(keep_ids.into_iter());
+                }
+                self.target = texture(&self.device, 1, 1, 1, "retained output placeholder");
+                self.view = self.target.create_view(&Default::default());
+                self.target_copy_bind = None;
+            } else if present.current.is_none()
+                && let Some(shown) = present.shown
+            {
+                let kept = present.buffers.swap_remove(shown);
+                present.buffers = vec![kept];
+                present.shown = Some(0);
+                if let Some(layer) = &mut present.layer {
+                    layer.rest(&present.buffers[0].0);
+                    layer.keep(std::iter::once(present.buffers[0].0.surface.id()));
+                }
             }
         }
         // Poll before `mapped.trim()` so completed GPU callbacks mark the last
@@ -11504,10 +12299,26 @@ fn fit_texture(
 /// readable while it is held.
 #[cfg(target_os = "macos")]
 pub struct ShownFrame {
-    surface: objc2_core_foundation::CFRetained<objc2_io_surface::IOSurfaceRef>,
-    /// Direct Metal command buffer that wrote this surface, if still in flight
-    /// when `shown_frame()` was taken: waited on before CPU readback.
-    inflight: Option<metal_frame::CommandBuffer>,
+    kind: ShownKind,
+}
+#[cfg(target_os = "macos")]
+enum ShownKind {
+    Single {
+        surface: objc2_core_foundation::CFRetained<objc2_io_surface::IOSurfaceRef>,
+        /// Direct Metal command buffer that wrote this surface, if still in flight
+        /// when `shown_frame()` was taken: waited on before CPU readback.
+        inflight: Option<metal_frame::CommandBuffer>,
+    },
+    Strips {
+        width: u32,
+        height: u32,
+        tiles: Vec<(
+            u32,
+            u32,
+            objc2_core_foundation::CFRetained<objc2_io_surface::IOSurfaceRef>,
+            Option<metal_frame::CommandBuffer>,
+        )>,
+    },
 }
 #[cfg(target_os = "macos")]
 impl ShownFrame {
@@ -11515,30 +12326,77 @@ impl ShownFrame {
     /// to it) as premultiplied BGRA rows, with its size; `None` for a region
     /// outside it.
     pub fn read(&self, x: u32, y: u32, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
-        if let Some(cmd) = &self.inflight {
-            use objc2_metal::MTLCommandBuffer;
-            cmd.waitUntilCompleted();
-        }
-        let surface = objc2_core_foundation::CFRetained::as_ptr(&self.surface)
-            .as_ptr()
-            .cast::<std::ffi::c_void>()
-            .cast_const();
-        // SAFETY: a live surface (held), BGRA. It was shown, so the GPU
-        // finished drawing it.
-        unsafe {
-            iosurface::with_pixels(surface, |bytes, full_w, full_h, stride| {
-                let (x, y) = (x as usize, y as usize);
-                let w = (width as usize).min(full_w.saturating_sub(x));
-                let h = (height as usize).min(full_h.saturating_sub(y));
-                (w > 0 && h > 0).then(|| {
-                    let mut pixels = Vec::with_capacity(w * h * 4);
-                    for row in y..y + h {
-                        pixels.extend_from_slice(&bytes[row * stride + x * 4..][..w * 4]);
+        use objc2_metal::MTLCommandBuffer;
+        match &self.kind {
+            ShownKind::Single { surface, inflight } => {
+                if let Some(cmd) = inflight {
+                    cmd.waitUntilCompleted();
+                }
+                let surface = objc2_core_foundation::CFRetained::as_ptr(surface)
+                    .as_ptr()
+                    .cast::<std::ffi::c_void>()
+                    .cast_const();
+                // SAFETY: a live surface (held), BGRA. It was shown, so the GPU
+                // finished drawing it.
+                unsafe {
+                    iosurface::with_pixels(surface, |bytes, full_w, full_h, stride| {
+                        let (x, y) = (x as usize, y as usize);
+                        let w = (width as usize).min(full_w.saturating_sub(x));
+                        let h = (height as usize).min(full_h.saturating_sub(y));
+                        (w > 0 && h > 0).then(|| {
+                            let mut pixels = Vec::with_capacity(w * h * 4);
+                            for row in y..y + h {
+                                pixels.extend_from_slice(&bytes[row * stride + x * 4..][..w * 4]);
+                            }
+                            (w as u32, h as u32, pixels)
+                        })
+                    })
+                    .flatten()
+                }
+            }
+            ShownKind::Strips {
+                width: full_w,
+                height: full_h,
+                tiles,
+            } => {
+                let (rx, ry) = (x as usize, y as usize);
+                let rw = (width as usize).min((*full_w as usize).saturating_sub(rx));
+                let rh = (height as usize).min((*full_h as usize).saturating_sub(ry));
+                if rw == 0 || rh == 0 {
+                    return None;
+                }
+                let mut pixels = vec![0u8; rw * rh * 4];
+                for (tx, ty, surface, inflight) in tiles {
+                    if let Some(cmd) = inflight {
+                        cmd.waitUntilCompleted();
                     }
-                    (w as u32, h as u32, pixels)
-                })
-            })
-            .flatten()
+                    let (tx, ty) = (*tx as usize, *ty as usize);
+                    let surface = objc2_core_foundation::CFRetained::as_ptr(surface)
+                        .as_ptr()
+                        .cast::<std::ffi::c_void>()
+                        .cast_const();
+                    // SAFETY: live BGRA IOSurface held by `self`, waited for above.
+                    unsafe {
+                        let _ = iosurface::with_pixels(surface, |bytes, tw, th, stride| {
+                            let ix0 = rx.max(tx);
+                            let iy0 = ry.max(ty);
+                            let ix1 = (rx + rw).min(tx + tw);
+                            let iy1 = (ry + rh).min(ty + th);
+                            if ix0 >= ix1 || iy0 >= iy1 {
+                                return;
+                            }
+                            let copy_bytes = (ix1 - ix0) * 4;
+                            for row in iy0..iy1 {
+                                let src_off = (row - ty) * stride + (ix0 - tx) * 4;
+                                let dst_off = ((row - ry) * rw + (ix0 - rx)) * 4;
+                                pixels[dst_off..dst_off + copy_bytes]
+                                    .copy_from_slice(&bytes[src_off..src_off + copy_bytes]);
+                            }
+                        });
+                    }
+                }
+                Some((rw as u32, rh as u32, pixels))
+            }
         }
     }
 }
@@ -14298,5 +15156,31 @@ mod copy_blocker_tests {
                 before = after;
             }
         }
+    }
+
+    #[test]
+    fn base_strips_partition_around_hole() {
+        // 1320x880 @ 2x = 2640x1760, typical page hole inset past rounded corners.
+        let hole = Rect::new(7.2, 98.3, 1305.6, 759.4);
+        let strips = compute_base_strips(hole, 2640, 1760, 2.0).expect("large hole activates strips");
+        assert_eq!(strips.len(), 4);
+        let strip_px: u64 = strips.iter().map(|((_, _, w, h), _)| *w as u64 * *h as u64).sum();
+        // Snapped inward: hx0=ceil(14.4)=15, hy0=ceil(196.6)=197, hx1=floor(2625.6)=2625, hy1=floor(1715.4)=1715.
+        let hole_px = (2625 - 15) as u64 * (1715 - 197) as u64;
+        assert_eq!(strip_px + hole_px, 2640 * 1760);
+        // Strips are pairwise disjoint and never overlap the snapped hole.
+        for i in 0..strips.len() {
+            let (ax, ay, aw, ah) = strips[i].0;
+            assert!(aw > 0 && ah > 0);
+            let overlaps_hole = ax < 2625 && ax + aw > 15 && ay < 1715 && ay + ah > 197;
+            assert!(!overlaps_hole, "strip {i} overlaps hole");
+            for j in i + 1..strips.len() {
+                let (bx, by, bw, bh) = strips[j].0;
+                let overlaps = ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+                assert!(!overlaps, "strips {i} and {j} overlap");
+            }
+        }
+        // Small hole (<50% of window) stays full-window.
+        assert!(compute_base_strips(Rect::new(100., 100., 400., 400.), 2640, 1760, 2.0).is_none());
     }
 }

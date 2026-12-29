@@ -31,7 +31,7 @@ pub(crate) struct EffectPipelines {
     mask_layout: wgpu::BindGroupLayout,
 }
 impl EffectPipelines {
-    fn new(device: &wgpu::Device, texture_layout: &wgpu::BindGroupLayout) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, texture_layout: &wgpu::BindGroupLayout) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("layer effects"),
             source: wgpu::ShaderSource::Wgsl(include_str!("effects.wgsl").into()),
