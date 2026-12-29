@@ -845,3 +845,87 @@ fn paint_the_pointer_passes_through_is_not_cut_out_of_a_page() {
     assert_eq!(split.passes_pointer(&scene, &ui.input, fog), Some(true));
     assert_eq!(split.passes_pointer(&scene, &ui.input, bar), Some(false));
 }
+
+#[test]
+fn round_rect_contains_checks_corners_precisely() {
+    use zgx::native_view::round_rect_contains;
+    use zgx::scene::RoundRect;
+    let rr = |x, y, w, h, radii| RoundRect {
+        rect: Rect::new(x, y, w, h),
+        radii,
+        feather: Default::default(),
+    };
+    // Page card (4, 42, 1312, 834) with [10, 10, 12, 12] contains webview (5, 81, 1310, 794) [0, 0, 11, 11].
+    let card = rr(4., 42., 1312., 834., [10., 10., 12., 12.]);
+    let webview = rr(5., 81., 1310., 794., [0., 0., 11., 11.]);
+    assert!(round_rect_contains(card, webview));
+    // Concentric inner border (5, 43, 1310, 832) [9, 9, 11, 11] also contains webview.
+    let inner_border = rr(5., 43., 1310., 832., [9., 9., 11., 11.]);
+    assert!(round_rect_contains(inner_border, webview));
+    // A sharp-cornered webview [0, 0, 0, 0] pokes out of the bottom rounded corners.
+    let sharp = rr(5., 81., 1310., 794., [0., 0., 0., 0.]);
+    assert!(!round_rect_contains(card, sharp));
+    // A smaller radius [0, 0, 5, 5] also pokes out of radius 12 at 1pt inset.
+    let tight = rr(5., 81., 1310., 794., [0., 0., 5., 5.]);
+    assert!(!round_rect_contains(card, tight));
+    // A larger radius [0, 0, 16, 16] sits strictly inside radius 12.
+    let loose = rr(5., 81., 1310., 794., [0., 0., 16., 16.]);
+    assert!(round_rect_contains(card, loose));
+}
+
+#[test]
+fn hollow_border_ring_around_inset_page_stays_on_base_plane() {
+    use zgx::decoration::Corners;
+    use zgx::native_view::NativeContent;
+    // Mirrors Ask's `pageRing()` around `S.page()`: a border-only overlay box painted after the
+    // page card whose 1pt border rings the inset rounded web view without overlapping its pixels.
+    let mut ui = Ui::new(1320., 880.);
+    let natives = supported();
+    let view = ui.mount(provide(
+        natives.clone(),
+        overlay()
+            .w(1320.)
+            .h(880.)
+            .child(
+                zgx::web_view::native_view(NativeContent::Platform(Rc::new(())))
+                    .id("page")
+                    .absolute()
+                    .left(5.)
+                    .top(81.)
+                    .w(1310.)
+                    .h(794.)
+                    .rounded_corners(Corners {
+                        top_left: 0.,
+                        top_right: 0.,
+                        bottom_right: 11.,
+                        bottom_left: 11.,
+                    }),
+            )
+            .child(
+                div()
+                    .id("ring")
+                    .absolute()
+                    .left(4.)
+                    .top(42.)
+                    .w(1312.)
+                    .h(834.)
+                    .rounded_corners(Corners {
+                        top_left: 10.,
+                        top_right: 10.,
+                        bottom_right: 12.,
+                        bottom_left: 12.,
+                    })
+                    .border(1.)
+                    .border_color(rgb(0x303030))
+                    .pointer_events(false),
+            ),
+    ));
+    ui.prepare_frame();
+    let ring = view.find("ring").unwrap();
+    let (split, _) = split(&ui, &natives, &PlaneSplit::default());
+    assert!(
+        !split.in_overlay(ring),
+        "hollow border around an inset rounded page must stay on the base plane"
+    );
+    assert!(!split.has_overlay());
+}
