@@ -1,7 +1,7 @@
 //! Local futures are polled only when woken. Wakers may be used across threads.
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     future::Future,
     pin::Pin,
     rc::{Rc, Weak},
@@ -12,19 +12,16 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-#[derive(Default)]
-struct Ready {
-    queue: VecDeque<u64>,
-    queued: HashSet<u64>,
-}
 struct Scheduler {
-    ready: Mutex<Ready>,
+    has_ready: AtomicBool,
+    ready: Mutex<VecDeque<Arc<TaskWake>>>,
     wake_event_loop: Box<dyn Fn() + Send + Sync>,
 }
 struct TaskWake {
     id: u64,
     active: AtomicBool,
     cancelled: AtomicBool,
+    queued: AtomicBool,
     scheduler: Arc<Scheduler>,
 }
 impl Wake for TaskWake {
@@ -35,16 +32,18 @@ impl Wake for TaskWake {
         if !self.active.load(Ordering::Acquire) {
             return;
         }
+        if self.queued.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let notify = {
-            let mut ready = self.scheduler.ready.lock().unwrap();
+            let mut queue = self.scheduler.ready.lock().unwrap();
             if !self.active.load(Ordering::Acquire) {
+                self.queued.store(false, Ordering::Release);
                 return;
             }
-            if !ready.queued.insert(self.id) {
-                return;
-            }
-            let notify = ready.queue.is_empty();
-            ready.queue.push_back(self.id);
+            let notify = queue.is_empty();
+            queue.push_back(Arc::clone(self));
+            self.scheduler.has_ready.store(true, Ordering::Release);
             notify
         };
         if notify {
@@ -55,13 +54,17 @@ impl Wake for TaskWake {
 struct Task {
     future: Pin<Box<dyn Future<Output = ()>>>,
     wake: Arc<TaskWake>,
+    waker: Waker,
 }
 impl Drop for Task {
     fn drop(&mut self) {
-        let mut ready = self.wake.scheduler.ready.lock().unwrap();
+        let mut queue = self.wake.scheduler.ready.lock().unwrap();
         self.wake.active.store(false, Ordering::Release);
-        if ready.queued.remove(&self.wake.id) {
-            ready.queue.retain(|id| *id != self.wake.id);
+        if self.wake.queued.swap(false, Ordering::AcqRel) {
+            queue.retain(|w| w.id != self.wake.id);
+            if queue.is_empty() {
+                self.wake.scheduler.has_ready.store(false, Ordering::Release);
+            }
         }
     }
 }
@@ -95,6 +98,7 @@ pub struct LocalExecutor {
     tasks: HashMap<u64, Task>,
     next: Rc<Cell<u64>>,
     pending: Rc<RefCell<Vec<Task>>>,
+    ready_scratch: Vec<Arc<TaskWake>>,
     scheduler: Arc<Scheduler>,
 }
 impl Default for LocalExecutor {
@@ -113,8 +117,10 @@ impl LocalExecutor {
             tasks: HashMap::new(),
             next: Rc::new(Cell::new(0)),
             pending: Rc::new(RefCell::new(Vec::new())),
+            ready_scratch: Vec::new(),
             scheduler: Arc::new(Scheduler {
-                ready: Mutex::new(Ready::default()),
+                has_ready: AtomicBool::new(false),
+                ready: Mutex::new(VecDeque::new()),
                 wake_event_loop: Box::new(wake_event_loop),
             }),
         }
@@ -138,13 +144,16 @@ impl LocalExecutor {
             id,
             active: AtomicBool::new(true),
             cancelled: AtomicBool::new(false),
+            queued: AtomicBool::new(false),
             scheduler: self.scheduler.clone(),
         });
+        let waker = Waker::from(wake.clone());
         self.tasks.insert(
             id,
             Task {
                 future: Box::pin(future),
                 wake: wake.clone(),
+                waker,
             },
         );
         wake.wake_by_ref();
@@ -154,44 +163,52 @@ impl LocalExecutor {
     /// task waits until the next tick, allowing input and rendering between ticks.
     /// Returns the number of futures polled.
     pub fn tick(&mut self) -> usize {
-        let pending = std::mem::take(&mut *self.pending.borrow_mut());
-        for task in pending {
-            self.tasks.insert(task.wake.id, task);
+        if !self.pending.borrow().is_empty() {
+            let pending = std::mem::take(&mut *self.pending.borrow_mut());
+            for task in pending {
+                self.tasks.insert(task.wake.id, task);
+            }
         }
-        let ready: Vec<_> = {
-            let mut ready = self.scheduler.ready.lock().unwrap();
-            let tasks = ready.queue.drain(..).collect();
-            ready.queued.clear();
-            tasks
-        };
+        if !self.scheduler.has_ready.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.ready_scratch.clear();
+        {
+            let mut queue = self.scheduler.ready.lock().unwrap();
+            self.scheduler.has_ready.store(false, Ordering::Release);
+            for wake in queue.drain(..) {
+                wake.queued.store(false, Ordering::Release);
+                self.ready_scratch.push(wake);
+            }
+        }
         let mut polled = 0;
-        for id in ready {
-            if self
-                .tasks
-                .get(&id)
-                .is_some_and(|task| task.wake.cancelled.load(Ordering::Acquire))
-            {
+        let ready = std::mem::take(&mut self.ready_scratch);
+        for wake in &ready {
+            let id = wake.id;
+            if wake.cancelled.load(Ordering::Acquire) {
                 self.tasks.remove(&id);
                 continue;
             }
             if let Some(task) = self.tasks.get_mut(&id) {
                 polled += 1;
-                let waker = Waker::from(task.wake.clone());
                 if task
                     .future
                     .as_mut()
-                    .poll(&mut Context::from_waker(&waker))
+                    .poll(&mut Context::from_waker(&task.waker))
                     .is_ready()
                 {
                     self.tasks.remove(&id);
                 }
             }
         }
+        let mut ready = ready;
+        ready.clear();
+        self.ready_scratch = ready;
         polled
     }
     /// Whether a task is waiting to be polled.
     pub fn has_ready(&self) -> bool {
-        !self.scheduler.ready.lock().unwrap().queue.is_empty()
+        self.scheduler.has_ready.load(Ordering::Acquire)
     }
     /// Whether it holds no tasks.
     pub fn is_empty(&self) -> bool {
@@ -227,11 +244,14 @@ impl LocalSpawner {
             id,
             active: AtomicBool::new(true),
             cancelled: AtomicBool::new(false),
+            queued: AtomicBool::new(false),
             scheduler: self.scheduler.clone(),
         });
+        let waker = Waker::from(wake.clone());
         pending.borrow_mut().push(Task {
             future: Box::pin(future),
             wake: wake.clone(),
+            waker,
         });
         wake.wake_by_ref();
         Some(TaskHandle { wake })
@@ -556,5 +576,61 @@ mod spawner_tests {
         drop(executor);
         assert!(pending.is_finished());
         assert!(spawn.spawn_scoped(async {}).is_none());
+    }
+    #[test]
+    fn duplicate_wakes_coalesce_and_rewake_during_poll_schedules_next_tick() {
+        let waker_slot: Rc<RefCell<Option<Waker>>> = Rc::new(RefCell::new(None));
+        let polls = Rc::new(Cell::new(0));
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut executor = LocalExecutor::with_wake({
+            let wakes = wakes.clone();
+            move || {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        struct TestFut {
+            polls: Rc<Cell<usize>>,
+            slot: Rc<RefCell<Option<Waker>>>,
+        }
+        impl Future for TestFut {
+            type Output = ();
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                let n = self.polls.get() + 1;
+                self.polls.set(n);
+                *self.slot.borrow_mut() = Some(cx.waker().clone());
+                if n == 2 {
+                    // Re-wake while polling: must queue for the next tick.
+                    cx.waker().wake_by_ref();
+                    cx.waker().wake_by_ref();
+                }
+                if n >= 3 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+        executor.spawn(TestFut {
+            polls: polls.clone(),
+            slot: waker_slot.clone(),
+        });
+        assert!(executor.has_ready());
+        assert_eq!(executor.tick(), 1);
+        assert!(!executor.has_ready());
+        assert_eq!(polls.get(), 1);
+        let before = wakes.load(Ordering::SeqCst);
+        let waker = waker_slot.borrow().clone().unwrap();
+        waker.wake_by_ref();
+        waker.wake_by_ref();
+        waker.wake_by_ref();
+        assert_eq!(wakes.load(Ordering::SeqCst), before + 1);
+        assert!(executor.has_ready());
+        assert_eq!(executor.tick(), 1);
+        assert_eq!(polls.get(), 2);
+        assert!(executor.has_ready());
+        assert_eq!(executor.tick(), 1);
+        assert_eq!(polls.get(), 3);
+        assert!(!executor.has_ready());
+        assert!(executor.is_empty());
     }
 }

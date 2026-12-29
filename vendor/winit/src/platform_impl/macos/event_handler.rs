@@ -8,6 +8,9 @@ use crate::event_loop::ActiveEventLoop as RootActiveEventLoop;
 struct EventHandlerData {
     #[allow(clippy::type_complexity)]
     handler: Box<dyn FnMut(Event<HandlePendingUserEvents>, &RootActiveEventLoop) + 'static>,
+    // zgx patch: keep one RootActiveEventLoop while the handler is installed so
+    // each event doesn't retain/release ApplicationDelegate.
+    event_loop: RootActiveEventLoop,
 }
 
 impl fmt::Debug for EventHandlerData {
@@ -38,6 +41,7 @@ impl EventHandler {
     pub(crate) fn set<'handler, R>(
         &self,
         handler: impl FnMut(Event<HandlePendingUserEvents>, &RootActiveEventLoop) + 'handler,
+        event_loop: RootActiveEventLoop,
         closure: impl FnOnce() -> R,
     ) -> R {
         // SAFETY: We extend the lifetime of the handler here so that we can
@@ -58,7 +62,7 @@ impl EventHandler {
                 unreachable!("tried to set handler while another was already set");
             },
             Ok(data @ None) => {
-                *data = Some(EventHandlerData { handler });
+                *data = Some(EventHandlerData { handler, event_loop });
             },
             Err(_) => {
                 unreachable!("tried to set handler that is currently in use");
@@ -109,13 +113,9 @@ impl EventHandler {
         matches!(self.inner.try_borrow().as_deref(), Ok(Some(_)))
     }
 
-    pub(crate) fn handle_event(
-        &self,
-        event: Event<HandlePendingUserEvents>,
-        event_loop: &RootActiveEventLoop,
-    ) {
+    pub(crate) fn handle_event(&self, event: Event<HandlePendingUserEvents>) {
         match self.inner.try_borrow_mut().as_deref_mut() {
-            Ok(Some(EventHandlerData { handler })) => {
+            Ok(Some(EventHandlerData { handler, event_loop })) => {
                 // It is important that we keep the reference borrowed here,
                 // so that `in_use` can properly detect that the handler is
                 // still in use.

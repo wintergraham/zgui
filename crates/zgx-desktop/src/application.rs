@@ -1041,6 +1041,10 @@ impl Application {
             native_menu: None,
             #[cfg(target_os = "macos")]
             menu_bar_due: Some(std::time::Instant::now() + MENU_BAR_LATEST),
+            #[cfg(target_os = "macos")]
+            last_frame_due: None,
+            #[cfg(target_os = "macos")]
+            last_scrolling: false,
             hosts: HashMap::from([(token, root)]),
             panics: Vec::new(),
             native: HashMap::new(),
@@ -1054,6 +1058,7 @@ impl Application {
             layout_feedback_logged: None,
             timers,
         };
+        event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
         event_loop.run_app(&mut host)?;
         if let Some(e) = host.error.take() {
             return Err(e.into());
@@ -1750,6 +1755,9 @@ struct Host {
     #[cfg(target_os = "macos")]
     cursor_rects_off: bool,
     cursor_query: Option<((f32, f32), u64, Option<zgx::cursor::Cursor>)>,
+    /// Key of the last `sync_cursor` decision so idle/scroll turns skip
+    /// scene/semantics borrows and cursor recomputation when nothing changed.
+    cursor_sync_key: Option<(u32, u32, bool, u64, u64, Option<NodeId>, Option<NodeId>, bool)>,
     /// The pointer is over this window. Outside it, the cursor shape does not
     /// matter, so animating geometry need not be hit-tested every frame.
     pointer_inside: bool,
@@ -2117,6 +2125,7 @@ impl Host {
             #[cfg(target_os = "macos")]
             cursor_rects_off: false,
             cursor_query: None,
+            cursor_sync_key: None,
             pointer_inside: false,
             ime_geometry: None,
             ime_target: None,
@@ -2273,6 +2282,9 @@ impl Host {
         }
     }
     fn sync_ime_cancellation(&mut self) {
+        if self.ime_target.is_none() && self.context.ui.input.focused().is_none() {
+            return;
+        }
         // Update native permission before event delivery and before hidden-window
         // drawing gates. Read-only editors retain logical focus but no IME context.
         let target = crate::native_ime::editable_editor(&self.context.ui, self.native_focused)
@@ -2831,7 +2843,7 @@ impl Host {
         if self.native.wants_frame() {
             window.request_redraw();
         }
-        self.sync_cursor(&window);
+        self.sync_cursor();
         let ui = &self.context.ui;
         let editor = crate::native_ime::editable_editor(ui, self.native_focused);
         // The clause an input method converts, else the caret: where its
@@ -2870,15 +2882,46 @@ impl Host {
     }
     /// Update the native window cursor from the hovered/captured node, reusing
     /// `InputDispatcher`'s cached hit test for `(cursor, interaction_revision)`.
-    fn sync_cursor(&mut self, window: &Window) {
+    fn sync_cursor(&mut self) {
+        if self.window.is_none() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if !self.cursor_rects_off {
+            if let Some(window) = &self.window {
+                crate::native_host::disable_cursor_rects(window);
+            }
+            self.cursor_rects_off = true;
+        }
         let ui = &self.context.ui;
+        let hovered = ui.input.hovered();
+        let captured = ui.input.captured();
+        let over_native = self.native.pointer_over_native()
+            || hovered.is_some_and(|node| self.native.is_native(node));
+        #[cfg(target_os = "linux")]
+        let over_native = over_native || self.resize_edge.is_some();
         let scene = ui.scene.borrow();
+        let revision = scene.interaction_revision();
+        let sem_revision = ui.semantics.borrow().revision();
+        let sync_key = (
+            self.cursor.0.to_bits(),
+            self.cursor.1.to_bits(),
+            self.pointer_inside,
+            revision,
+            sem_revision,
+            hovered,
+            captured,
+            over_native,
+        );
+        if (over_native || self.native_cursor.is_some()) && self.cursor_sync_key == Some(sync_key) {
+            return;
+        }
+        self.cursor_sync_key = Some(sync_key);
         let pointer = ui
             .input
             .cursor_role_node(&scene)
             .filter(|id| ui.input.is_enabled(&scene, *id));
         let role = pointer.and_then(|id| ui.semantics.borrow().get(id).map(|node| node.role));
-        let revision = scene.interaction_revision();
         if self.pointer_inside
             && self
                 .cursor_query
@@ -2892,7 +2935,7 @@ impl Host {
                     .hover_cursor_at(&scene, self.cursor.0, self.cursor.1),
             ));
         }
-        let explicit = if ui.input.captured().is_some_and(|id| scene.contains(id)) {
+        let explicit = if captured.is_some_and(|id| scene.contains(id)) {
             ui.input.cursor_at(&scene, self.cursor.0, self.cursor.1)
         } else {
             self.cursor_query.and_then(|(_, _, cursor)| cursor)
@@ -2901,24 +2944,15 @@ impl Host {
         let cursor = explicit
             .map(native_cursor)
             .unwrap_or_else(|| cursor_for_role(role));
-        let over_native = self.native.pointer_over_native()
-            || ui
-                .input
-                .hovered()
-                .is_some_and(|node| self.native.is_native(node));
-        #[cfg(target_os = "linux")]
-        let over_native = over_native || self.resize_edge.is_some();
-        #[cfg(target_os = "macos")]
-        if !std::mem::replace(&mut self.cursor_rects_off, true) {
-            crate::native_host::disable_cursor_rects(window);
-        }
         if over_native {
             self.native_cursor = None;
         } else if Some(cursor) != self.native_cursor {
-            #[cfg(target_os = "macos")]
-            crate::native_host::set_cursor(window, cursor);
-            #[cfg(not(target_os = "macos"))]
-            window.set_cursor(cursor);
+            if let Some(window) = &self.window {
+                #[cfg(target_os = "macos")]
+                crate::native_host::set_cursor(window, cursor);
+                #[cfg(not(target_os = "macos"))]
+                window.set_cursor(cursor);
+            }
             self.native_cursor = Some(cursor);
         }
     }
@@ -5246,7 +5280,7 @@ impl Host {
             }
         }
     }
-    fn update(&mut self) -> Result<bool, Box<dyn Error>> {
+    fn update_at(&mut self, now: std::time::Instant) -> Result<bool, Box<dyn Error>> {
         // Native views' reports (navigation, script replies), and keyboard
         // focus they took or gave back, at this safe point.
         zgx::native_view::deliver_posted();
@@ -5256,14 +5290,16 @@ impl Host {
             self.pointer_inside = true;
         }
         self.native.sync_focus(&self.context.ui);
-        self.poll_frame_deadline(std::time::Instant::now());
+        if self.frame_deadline.is_some() {
+            self.poll_frame_deadline(now);
+        }
         // A paced accessibility update falling due between frames goes out
         // now (frames send theirs as they draw): its deadline past, the
         // loop would otherwise wake for it at once, again and again.
         if self
             .accessibility_pacer
             .deadline()
-            .is_some_and(|at| at <= std::time::Instant::now())
+            .is_some_and(|at| at <= now)
         {
             self.sync_accessibility();
         }
@@ -5277,23 +5313,25 @@ impl Host {
             .context
             .ui
             .next_interaction_deadline()
-            .is_some_and(|at| at <= std::time::Instant::now());
+            .is_some_and(|at| at <= now);
         // A tape playing back: its events due, as the platform's.
-        loop {
-            let due = {
-                let mut tape = self.wheel_tape.borrow_mut();
-                let due = tape.due(std::time::Instant::now(), self.scale_factor);
-                due.map(|due| (due, tape.at))
-            };
-            let Some(((delta, phase), at)) = due else {
-                break;
-            };
-            self.cursor = at;
-            self.window_event(WindowEvent::MouseWheel {
-                device_id: winit::event::DeviceId::dummy(),
-                delta,
-                phase,
-            })?;
+        if self.wheel_tape.borrow().deadline().is_some() {
+            loop {
+                let due = {
+                    let mut tape = self.wheel_tape.borrow_mut();
+                    let due = tape.due(now, self.scale_factor);
+                    due.map(|due| (due, tape.at))
+                };
+                let Some(((delta, phase), at)) = due else {
+                    break;
+                };
+                self.cursor = at;
+                self.window_event(WindowEvent::MouseWheel {
+                    device_id: winit::event::DeviceId::dummy(),
+                    delta,
+                    phase,
+                })?;
+            }
         }
         #[cfg(windows)]
         self.touchpad_input()?;
@@ -5308,7 +5346,6 @@ impl Host {
                 });
                 self.scroll.flush()
             } else if self.frame_arrived {
-                let now = std::time::Instant::now();
                 let due = self.refresh_due.take();
                 let due = due.filter(|_| zgx::switches::SCROLL_DUE.on());
                 let delta = self.scroll.sample(due.unwrap_or(now));
@@ -5331,7 +5368,7 @@ impl Host {
             }
         }
         // A finger held on selectable text selects the word there.
-        if let Some((x, y)) = self.touch.hold(std::time::Instant::now())
+        if let Some((x, y)) = self.touch.hold(now)
             && self.context.ui.select_word_at(x, y)
         {
             self.touch.selecting();
@@ -5343,7 +5380,7 @@ impl Host {
         // it scrolls.
         if self.touch.flinging()
             && (self.frame_arrived || !self.frames_presented())
-            && let Some((x, y, delta_x, delta_y)) = self.touch.coast(std::time::Instant::now())
+            && let Some((x, y, delta_x, delta_y)) = self.touch.coast(now)
             && !self.dispatch_prevented(InputEvent::Scroll {
                 x,
                 y,
@@ -5354,22 +5391,16 @@ impl Host {
             self.touch.stop();
         }
         if let StartupTrim::At(at) = self.startup_trim
-            && std::time::Instant::now() >= at
+            && now >= at
         {
             self.startup_trim = StartupTrim::Done;
             release_freed_heap();
         }
-        if self
-            .frame_save_at
-            .is_some_and(|at| std::time::Instant::now() >= at)
-        {
+        if self.frame_save_at.is_some_and(|at| now >= at) {
             self.frame_save_at = None;
             self.save_frame();
         }
-        if self
-            .trim_at
-            .is_some_and(|at| std::time::Instant::now() >= at)
-        {
+        if self.trim_at.is_some_and(|at| now >= at) {
             self.trim_at = None;
             if let Some(renderer) = &mut self.renderer {
                 renderer.trim();
@@ -5377,10 +5408,7 @@ impl Host {
             self.native.trim();
             release_freed_heap();
         }
-        if self
-            .hidden_trim_at
-            .is_some_and(|at| std::time::Instant::now() >= at)
-        {
+        if self.hidden_trim_at.is_some_and(|at| now >= at) {
             self.hidden_trim_at = None;
             if !self.frames_presented() {
                 if let Some(renderer) = &mut self.renderer {
@@ -5391,15 +5419,19 @@ impl Host {
                 release_freed_heap();
             }
         }
-        loop {
-            let task = self.pending.borrow_mut().pop_front();
-            let Some(task) = task else {
-                break;
-            };
-            self.tasks.spawn(task);
+        if !self.pending.borrow().is_empty() {
+            loop {
+                let task = self.pending.borrow_mut().pop_front();
+                let Some(task) = task else {
+                    break;
+                };
+                self.tasks.spawn(task);
+            }
         }
+        let mut now = now;
         if self.tasks.has_ready() {
             self.tasks.tick();
+            now = std::time::Instant::now();
         }
         #[cfg(any(windows, target_os = "linux"))]
         if let Some(caption) = &mut self.caption {
@@ -5436,7 +5468,6 @@ impl Host {
         // once a refresh via `input_draw_hold` so 250-1000 Hz mouse moves
         // coalesce into one frame per display refresh, and skip `draw()`
         // completely when nothing is dirty, pending, or forced.
-        let now = std::time::Instant::now();
         let a11y_dirty = self.context.ui.assistive_technology()
             && (self.accessibility_geometry_dirty
                 || self.last_accessibility
@@ -5496,7 +5527,7 @@ impl Host {
         };
         // A timed interaction (a caret's blink) waits out the refresh too.
         #[cfg(target_os = "macos")]
-        let due = due && self.input_draw_at.is_none_or(|at| at <= std::time::Instant::now());
+        let due = due && self.input_draw_at.is_none_or(|at| at <= now);
         // Cap unpaced and input-triggered redraws on Windows to at most once
         // per display refresh (matching macOS), preventing high-rate pointer
         // events or shell wakes from flooding Mailbox/Present1(0) and blowing
@@ -5538,7 +5569,6 @@ impl Host {
         // may say when it can be seen again (a display waking, a session
         // unlocking, a window uncloaked): ask its swap chain, and draw once it
         // can. Asked of nothing (a surface that can't be), a frame finds out.
-        let now = std::time::Instant::now();
         if self.presentation.probe_due(now) && !self.native_occluded {
             let occluded = self
                 .renderer
@@ -5588,12 +5618,10 @@ impl Host {
                 self.input_draw_at = None;
             }
         } else if !needs_draw {
-            if let Some(window) = self.window.clone() {
-                self.sync_cursor(&window);
-            }
+            self.sync_cursor();
             self.sync_ime_cancellation();
         }
-        self.sync_frames();
+        self.sync_frames(now);
         Ok(self.tasks.has_ready() || !self.pending.borrow().is_empty())
     }
     /// Whether popup state changed since the last `self.popups.update()`
@@ -5830,8 +5858,7 @@ impl Host {
         Some(last + self.frame_interval.mul_f64(refreshes))
     }
     /// Start, stop or schedule this window's frame source to match demand.
-    fn sync_frames(&mut self) {
-        let now = std::time::Instant::now();
+    fn sync_frames(&mut self, now: std::time::Instant) {
         let scrolling = self.scroll.active(now) || self.touch.flinging() || self.touchpad_active();
         let continuous = self.continuous();
         let wanted =
@@ -6154,6 +6181,10 @@ struct WindowManager {
     /// (`install_menu_bar`).
     #[cfg(target_os = "macos")]
     menu_bar_due: Option<std::time::Instant>,
+    #[cfg(target_os = "macos")]
+    last_frame_due: Option<std::time::Instant>,
+    #[cfg(target_os = "macos")]
+    last_scrolling: bool,
     hosts: HashMap<u64, Host>,
     /// When the last contained panics were (`contain`): many close together
     /// end the app.
@@ -7202,13 +7233,15 @@ impl WindowManager {
     }
     fn about_to_wait_turn(&mut self, event_loop: &ActiveEventLoop) {
         // A close request must terminate even while native surfaces are suspended.
-        let closed: Vec<_> = self
-            .hosts
-            .iter()
-            .filter_map(|(token, host)| host.context.window.is_closed().then_some(*token))
-            .collect();
-        for token in closed {
-            self.close(token);
+        if self.hosts.values().any(|host| host.context.window.is_closed()) {
+            let closed: Vec<_> = self
+                .hosts
+                .iter()
+                .filter_map(|(token, host)| host.context.window.is_closed().then_some(*token))
+                .collect();
+            for token in closed {
+                self.close(token);
+            }
         }
         if self.quit_on_last_window_close
             && self.hosts.is_empty()
@@ -7226,7 +7259,8 @@ impl WindowManager {
         #[cfg(target_os = "linux")]
         crate::popup_window::dispatch_wayland();
         // Wake tasks whose sleeps are due before the hosts poll them.
-        self.timers.fire();
+        let now = std::time::Instant::now();
+        self.timers.fire_at(now);
         if !self.active {
             event_loop.set_control_flow(match self.timers.deadline() {
                 Some(deadline) => ControlFlow::WaitUntil(deadline),
@@ -7253,13 +7287,15 @@ impl WindowManager {
                 crate::scrollers::sync(&host.context.ui);
             }
         }
-        let closed: Vec<_> = self
-            .hosts
-            .iter()
-            .filter_map(|(token, host)| host.context.window.is_closed().then_some(*token))
-            .collect();
-        for token in closed {
-            self.close(token);
+        if self.hosts.values().any(|host| host.context.window.is_closed()) {
+            let closed: Vec<_> = self
+                .hosts
+                .iter()
+                .filter_map(|(token, host)| host.context.window.is_closed().then_some(*token))
+                .collect();
+            for token in closed {
+                self.close(token);
+            }
         }
         if self.quit_on_last_window_close
             && self.hosts.is_empty()
@@ -7271,9 +7307,7 @@ impl WindowManager {
         let mut ready = false;
         for host in self.hosts.values_mut() {
             // A renderer lost with its GPU device, due another try.
-            if host
-                .renderer_retry
-                .is_some_and(|at| at <= std::time::Instant::now())
+            if host.renderer_retry.is_some_and(|at| at <= now)
                 && let Some(window) = &host.window
             {
                 window.request_redraw();
@@ -7298,7 +7332,7 @@ impl WindowManager {
                 return;
             }
 
-            match host.update() {
+            match host.update_at(now) {
                 Ok(pending) => ready |= pending,
                 Err(e) => {
                     self.fail(event_loop, e);
@@ -7309,14 +7343,19 @@ impl WindowManager {
         ready |= !self.factory.pending.borrow().is_empty();
         #[cfg(target_os = "macos")]
         {
-            let now = std::time::Instant::now();
-            let due = self.hosts.values().filter_map(|host| host.frame_due(now));
-            crate::main_thread::set_frame_due(due.min());
-            crate::main_thread::set_scrolling(
-                self.hosts
-                    .values()
-                    .any(|host| host.scroll.active(now) || host.touch.flinging()),
-            );
+            let due = self.hosts.values().filter_map(|host| host.frame_due(now)).min();
+            if due.is_some() || self.last_frame_due.is_some() {
+                self.last_frame_due = due;
+                crate::main_thread::set_frame_due(due);
+            }
+            let scrolling = self
+                .hosts
+                .values()
+                .any(|host| host.scroll.active(now) || host.touch.flinging());
+            if scrolling != self.last_scrolling {
+                self.last_scrolling = scrolling;
+                crate::main_thread::set_scrolling(scrolling);
+            }
         }
         // A process that never draws (`set_draw_disabled`) never meets a frame's deadlines (a caret's blink, a frame
         // due, a held input's draw): only a drawn frame moves them on, so past, each woke the loop again at once,
@@ -7369,6 +7408,10 @@ impl WindowManager {
 
 /// The event loop's turns, each contained (`WindowManager::contain`).
 impl ApplicationHandler<Event> for WindowManager {
+    #[cfg(zgx_winit_patched)]
+    fn wants_new_events(&self) -> bool {
+        false
+    }
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.contain(event_loop, None, |this| this.resumed_turn(event_loop));
     }
@@ -8855,7 +8898,7 @@ mod tests {
                         "the tape never finished"
                     );
                     std::thread::sleep(std::time::Duration::from_millis(1));
-                    host.update().unwrap();
+                    host.update_at(std::time::Instant::now()).unwrap();
                 }
                 host.context.ui.prepare_frame();
                 self.scrolled = Some(offset.get());

@@ -16,35 +16,35 @@ use core_foundation::runloop::{
     kCFRunLoopAfterWaiting, kCFRunLoopBeforeWaiting, kCFRunLoopCommonModes, kCFRunLoopDefaultMode,
     kCFRunLoopExit, CFRunLoopActivity, CFRunLoopAddObserver, CFRunLoopAddTimer, CFRunLoopGetMain,
     CFRunLoopObserverCallBack, CFRunLoopObserverContext, CFRunLoopObserverCreate,
-    CFRunLoopObserverRef, CFRunLoopRef, CFRunLoopTimerCreate, CFRunLoopTimerInvalidate,
-    CFRunLoopTimerRef, CFRunLoopTimerSetNextFireDate, CFRunLoopWakeUp,
+    CFRunLoopObserverRef, CFRunLoopRef, CFRunLoopRemoveObserver, CFRunLoopTimerCreate,
+    CFRunLoopTimerInvalidate, CFRunLoopTimerRef, CFRunLoopTimerSetNextFireDate, CFRunLoopWakeUp,
 };
 use objc2_foundation::MainThreadMarker;
 use tracing::error;
 
 use super::app_state::ApplicationDelegate;
-use super::event_loop::{stop_app_on_panic, PanicInfo};
+use super::event_loop::{stop_app_immediately, PanicInfo};
 use super::ffi;
+use objc2_app_kit::NSApplication;
 
 unsafe fn control_flow_handler<F>(panic_info: *mut c_void, f: F)
 where
-    F: FnOnce(Weak<PanicInfo>) + UnwindSafe,
+    F: FnOnce(&PanicInfo) + UnwindSafe,
 {
     let info_from_raw = unsafe { Weak::from_raw(panic_info as *mut PanicInfo) };
-    // Asserting unwind safety on this type should be fine because `PanicInfo` is
-    // `RefUnwindSafe` and `Rc<T>` is `UnwindSafe` if `T` is `RefUnwindSafe`.
-    let panic_info = AssertUnwindSafe(Weak::clone(&info_from_raw));
-    // `from_raw` takes ownership of the data behind the pointer.
-    // But if this scope takes ownership of the weak pointer, then
-    // the weak pointer will get free'd at the end of the scope.
-    // However we want to keep that weak reference around after the function.
+    let strong = info_from_raw.upgrade();
     std::mem::forget(info_from_raw);
+    let Some(strong) = strong else {
+        return;
+    };
 
     let mtm = MainThreadMarker::new().unwrap();
-    stop_app_on_panic(mtm, Weak::clone(&panic_info), move || {
-        let _ = &panic_info;
-        f(panic_info.0)
-    });
+    let strong_ref = AssertUnwindSafe(&*strong);
+    if let Err(e) = std::panic::catch_unwind(move || f(strong_ref.0)) {
+        strong.set_panic(e);
+        let app = NSApplication::sharedApplication(mtm);
+        stop_app_immediately(&app);
+    }
 }
 
 // begin is queued with the highest priority to ensure it is processed before other observers
@@ -53,18 +53,22 @@ extern "C" fn control_flow_begin_handler(
     activity: CFRunLoopActivity,
     panic_info: *mut c_void,
 ) {
-    unsafe {
-        control_flow_handler(panic_info, |panic_info| {
-            #[allow(non_upper_case_globals)]
-            match activity {
-                kCFRunLoopAfterWaiting => {
-                    // trace!("Triggered `CFRunLoopAfterWaiting`");
-                    ApplicationDelegate::get(MainThreadMarker::new().unwrap()).wakeup(panic_info);
-                    // trace!("Completed `CFRunLoopAfterWaiting`");
-                },
-                _ => unreachable!(),
+    #[allow(non_upper_case_globals)]
+    match activity {
+        kCFRunLoopAfterWaiting => {
+            // zgx patch: skip observer work entirely when neither `NewEvents`
+            // nor `pump_events`'s `stop_after_wait` needs the wakeup hook.
+            let mtm = MainThreadMarker::new().unwrap();
+            if ApplicationDelegate::try_current_needs_wakeup(mtm) == Some(false) {
+                return;
             }
-        });
+            unsafe {
+                control_flow_handler(panic_info, |panic_info| {
+                    ApplicationDelegate::with_current(mtm, |delegate| delegate.wakeup(panic_info));
+                });
+            }
+        },
+        _ => unreachable!(),
     }
 }
 
@@ -81,7 +85,8 @@ extern "C" fn control_flow_end_handler(
             match activity {
                 kCFRunLoopBeforeWaiting => {
                     // trace!("Triggered `CFRunLoopBeforeWaiting`");
-                    ApplicationDelegate::get(MainThreadMarker::new().unwrap()).cleared(panic_info);
+                    let mtm = MainThreadMarker::new().unwrap();
+                    ApplicationDelegate::with_current(mtm, |delegate| delegate.cleared(panic_info));
                     // trace!("Completed `CFRunLoopBeforeWaiting`");
                 },
                 kCFRunLoopExit => (), // unimplemented!(), // not expected to ever happen
@@ -118,7 +123,7 @@ impl RunLoop {
         priority: CFIndex,
         handler: CFRunLoopObserverCallBack,
         context: *mut CFRunLoopObserverContext,
-    ) {
+    ) -> CFRunLoopObserverRef {
         let observer = unsafe {
             CFRunLoopObserverCreate(
                 ptr::null_mut(),
@@ -130,6 +135,19 @@ impl RunLoop {
             )
         };
         unsafe { CFRunLoopAddObserver(self.0, observer, kCFRunLoopCommonModes) };
+        observer
+    }
+
+    pub(crate) unsafe fn set_observer_installed(
+        &self,
+        observer: CFRunLoopObserverRef,
+        installed: bool,
+    ) {
+        if installed {
+            unsafe { CFRunLoopAddObserver(self.0, observer, kCFRunLoopCommonModes) };
+        } else {
+            unsafe { CFRunLoopRemoveObserver(self.0, observer, kCFRunLoopCommonModes) };
+        }
     }
 
     /// Submit a closure to run on the main thread as the next step in the run loop, before other
@@ -202,7 +220,10 @@ impl RunLoop {
     }
 }
 
-pub fn setup_control_flow_observers(mtm: MainThreadMarker, panic_info: Weak<PanicInfo>) {
+pub fn setup_control_flow_observers(
+    mtm: MainThreadMarker,
+    panic_info: Weak<PanicInfo>,
+) -> CFRunLoopObserverRef {
     let run_loop = RunLoop::main(mtm);
     unsafe {
         let mut context = CFRunLoopObserverContext {
@@ -212,7 +233,7 @@ pub fn setup_control_flow_observers(mtm: MainThreadMarker, panic_info: Weak<Pani
             release: None,
             copyDescription: None,
         };
-        run_loop.add_observer(
+        let begin_observer = run_loop.add_observer(
             kCFRunLoopAfterWaiting,
             CFIndex::MIN,
             control_flow_begin_handler,
@@ -224,6 +245,7 @@ pub fn setup_control_flow_observers(mtm: MainThreadMarker, panic_info: Weak<Pani
             control_flow_end_handler,
             &mut context as *mut _,
         );
+        begin_observer
     }
 }
 
@@ -286,8 +308,7 @@ impl EventLoopWaker {
         }
     }
 
-    pub fn start_at(&mut self, instant: Option<Instant>) {
-        let now = Instant::now();
+    pub fn start_at_now(&mut self, instant: Option<Instant>, now: Instant) {
         match instant {
             Some(instant) if now >= instant => {
                 self.start();

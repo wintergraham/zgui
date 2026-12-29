@@ -241,3 +241,30 @@ into zgx's field went to the page.
     is given (`keyboard_window`, `window.rs`). Its keys and its focus are the
     window's (`event_processor.rs`): `Focused(false)` when the focus goes to
     an embedded window, as on Windows.
+
+## macOS: skip per-turn delegate lookups and no-op observer/event dispatch
+
+Every `CFRunLoop` wake and sleep called `ApplicationDelegate::get`
+(`+[NSApplication sharedApplication]`, `-[NSApplication delegate]`,
+`isKindOfClass:`, retain/release) and dispatched `Event::NewEvents` (ignored by
+`zgx-desktop`) and `Event::UserEvent(HandlePendingUserEvents)` (even when the
+user-event channel was empty); `sendEvent:` also queried `modifierFlags` and
+fetched the delegate on every `ScrollWheel` event even though wheel events emit
+no `DeviceEvent`, and `EventLoopProxy::clone` leaked a new `CFRunLoopSource`
+without invalidating it on drop.
+
+19. Cache the active `EventLoop`'s `ApplicationDelegate` pointer in a main-thread
+    `AtomicPtr` (`ApplicationDelegate::with_current`, cleared on drop, avoiding
+    both ObjC lookup and Mach-O TLS `_tlv_get_addr`) and hold one
+    `RootActiveEventLoop` in `EventHandler` while running so turns do not
+    retain/release the delegate (`app_state.rs`, `event_handler.rs`,
+    `observer.rs`, `event_loop.rs`).
+20. Add `ApplicationHandler::wants_new_events(&self) -> bool` (default `true`;
+    `false` removes the `kCFRunLoopAfterWaiting` observer while `pump_events`
+    does not need `stop_after_wait`), honor `listen_device_events(DeviceEvents::Never)`
+    on macOS, gate `HandlePendingUserEvents` on an `AtomicBool` set by
+    `EventLoopProxy::send_event`, share one invalidated `CFRunLoopSource`
+    across proxy clones, avoid redundant `Instant::now()` calls in `cleared()`
+    and `EventLoopWaker::start_at_now`, and only query `modifierFlags` on
+    `KeyUp` and delegate device events on mouse move/drag/button events in
+    `app.rs::send_event`.

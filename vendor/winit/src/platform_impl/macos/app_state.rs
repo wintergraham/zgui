@@ -1,7 +1,11 @@
 use std::cell::{Cell, RefCell};
 use std::mem;
-use std::rc::Weak;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
+
+use core_foundation::runloop::CFRunLoopObserverRef;
 
 use objc2::rc::Retained;
 use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
@@ -40,9 +44,21 @@ pub(super) struct AppState {
     start_time: Cell<Option<Instant>>,
     wait_timeout: Cell<Option<Instant>>,
     pending_redraw: RefCell<Vec<WindowId>>,
+    // zgx patch: skip no-op NewEvents/UserEvent/DeviceEvent work on hot turns.
+    dispatch_new_events: Cell<bool>,
+    device_events: Cell<bool>,
+    has_user_events: Arc<AtomicBool>,
+    begin_observer: Cell<CFRunLoopObserverRef>,
+    begin_observer_installed: Cell<bool>,
     // NOTE: This is strongly referenced by our `NSWindowDelegate` and our `NSView` subclass, and
     // as such should be careful to not add fields that, in turn, strongly reference those.
 }
+
+/// zgx patch: main-thread pointer to the active `EventLoop`'s installed
+/// `ApplicationDelegate`, avoiding `+[NSApplication sharedApplication]`,
+/// `-[NSApplication delegate]`, `isKindOfClass:`, retain/release, and Mach-O
+/// TLS (`_tlv_get_addr`) on every run-loop observer and `sendEvent:`.
+static CURRENT_DELEGATE: AtomicPtr<ApplicationDelegate> = AtomicPtr::new(ptr::null_mut());
 
 declare_class!(
     #[derive(Debug)]
@@ -79,6 +95,7 @@ impl ApplicationDelegate {
         activation_policy: Option<NSApplicationActivationPolicy>,
         default_menu: bool,
         activate_ignoring_other_apps: bool,
+        has_user_events: Arc<AtomicBool>,
     ) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(AppState {
             activation_policy,
@@ -98,8 +115,94 @@ impl ApplicationDelegate {
             start_time: Cell::new(None),
             wait_timeout: Cell::new(None),
             pending_redraw: RefCell::new(vec![]),
+            dispatch_new_events: Cell::new(true),
+            device_events: Cell::new(true),
+            has_user_events,
+            begin_observer: Cell::new(ptr::null_mut()),
+            begin_observer_installed: Cell::new(false),
         });
         unsafe { msg_send_id![super(this), init] }
+    }
+
+    pub(super) fn set_current(&self) {
+        CURRENT_DELEGATE.store(self as *const Self as *mut Self, Ordering::Relaxed);
+    }
+
+    pub(super) fn clear_current(&self) {
+        let this = self as *const Self as *mut Self;
+        let _ = CURRENT_DELEGATE.compare_exchange(
+            this,
+            ptr::null_mut(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(super) fn set_begin_observer(&self, observer: CFRunLoopObserverRef) {
+        self.ivars().begin_observer.set(observer);
+        self.ivars().begin_observer_installed.set(!observer.is_null());
+        self.sync_begin_observer();
+    }
+
+    fn sync_begin_observer(&self) {
+        let observer = self.ivars().begin_observer.get();
+        if observer.is_null() {
+            return;
+        }
+        let want = self.needs_wakeup();
+        if want != self.ivars().begin_observer_installed.get() {
+            self.ivars().begin_observer_installed.set(want);
+            unsafe { self.ivars().run_loop.set_observer_installed(observer, want) };
+        }
+    }
+
+    /// zgx patch: fast non-panicking check for `control_flow_begin_handler`.
+    /// Returns `Some(needs_wakeup)` when an `EventLoop` is installed, or `None`
+    /// to let the caller fall back through `control_flow_handler`.
+    #[inline]
+    pub(super) fn try_current_needs_wakeup(_mtm: MainThreadMarker) -> Option<bool> {
+        let ptr = CURRENT_DELEGATE.load(Ordering::Relaxed);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: set by `EventLoop::new` and cleared in `EventLoop::drop`
+        // on the main thread (`_mtm`), while `EventLoop` retains the delegate.
+        Some(unsafe { &*ptr }.needs_wakeup())
+    }
+
+    /// zgx patch: borrow the installed `ApplicationDelegate` on the main thread
+    /// without ObjC lookup or retain/release, falling back to `Self::get`.
+    #[inline]
+    pub(super) fn with_current<R>(mtm: MainThreadMarker, f: impl FnOnce(&Self) -> R) -> R {
+        let ptr = CURRENT_DELEGATE.load(Ordering::Relaxed);
+        if !ptr.is_null() {
+            // SAFETY: set by `EventLoop::new` and cleared in `EventLoop::drop`
+            // on the main thread (`mtm`), while `EventLoop` retains the delegate.
+            return f(unsafe { &*ptr });
+        }
+        let delegate = Self::get(mtm);
+        f(&delegate)
+    }
+
+    #[inline]
+    pub(super) fn set_dispatch_new_events(&self, enabled: bool) {
+        self.ivars().dispatch_new_events.set(enabled);
+        self.sync_begin_observer();
+    }
+
+    #[inline]
+    pub(super) fn needs_wakeup(&self) -> bool {
+        self.ivars().dispatch_new_events.get() || self.ivars().stop_after_wait.get()
+    }
+
+    #[inline]
+    pub(super) fn set_device_events(&self, enabled: bool) {
+        self.ivars().device_events.set(enabled);
+    }
+
+    #[inline]
+    pub(super) fn device_events_enabled(&self) -> bool {
+        self.ivars().device_events.get()
     }
 
     // NOTE: This will, globally, only be run once, no matter how many
@@ -190,7 +293,7 @@ impl ApplicationDelegate {
         handler: impl FnMut(Event<HandlePendingUserEvents>, &RootActiveEventLoop),
         closure: impl FnOnce() -> R,
     ) -> R {
-        self.ivars().event_handler.set(handler, closure)
+        self.ivars().event_handler.set(handler, ActiveEventLoop::new_root(self.retain()), closure)
     }
 
     /// If `pump_events` is called to progress the event loop then we
@@ -205,7 +308,8 @@ impl ApplicationDelegate {
     }
 
     pub fn set_stop_after_wait(&self, value: bool) {
-        self.ivars().stop_after_wait.set(value)
+        self.ivars().stop_after_wait.set(value);
+        self.sync_begin_observer();
     }
 
     pub fn set_stop_on_redraw(&self, value: bool) {
@@ -277,6 +381,9 @@ impl ApplicationDelegate {
     }
 
     pub fn maybe_queue_device_event(&self, event: DeviceEvent) {
+        if !self.ivars().device_events.get() {
+            return;
+        }
         self.maybe_queue_event(Event::DeviceEvent { device_id: DEVICE_ID, event });
     }
 
@@ -327,7 +434,7 @@ impl ApplicationDelegate {
 
     #[track_caller]
     fn handle_event(&self, event: Event<HandlePendingUserEvents>) {
-        self.ivars().event_handler.handle_event(event, &ActiveEventLoop::new_root(self.retain()))
+        self.ivars().event_handler.handle_event(event)
     }
 
     /// dispatch `NewEvents(Init)` + `Resumed`
@@ -339,11 +446,8 @@ impl ApplicationDelegate {
     }
 
     // Called by RunLoopObserver after finishing waiting for new events
-    pub fn wakeup(&self, panic_info: Weak<PanicInfo>) {
+    pub fn wakeup(&self, panic_info: &PanicInfo) {
         let mtm = MainThreadMarker::from(self);
-        let panic_info = panic_info
-            .upgrade()
-            .expect("The panic info must exist here. This failure indicates a developer error.");
 
         // Return when in event handler due to https://github.com/rust-windowing/winit/issues/1779
         if panic_info.is_panicking() || !self.ivars().event_handler.ready() || !self.is_running() {
@@ -353,6 +457,10 @@ impl ApplicationDelegate {
         if self.ivars().stop_after_wait.get() {
             let app = NSApplication::sharedApplication(mtm);
             stop_app_immediately(&app);
+        }
+
+        if !self.ivars().dispatch_new_events.get() {
+            return;
         }
 
         let start = self.ivars().start_time.get().unwrap();
@@ -372,11 +480,8 @@ impl ApplicationDelegate {
     }
 
     // Called by RunLoopObserver before waiting for new events
-    pub fn cleared(&self, panic_info: Weak<PanicInfo>) {
+    pub fn cleared(&self, panic_info: &PanicInfo) {
         let mtm = MainThreadMarker::from(self);
-        let panic_info = panic_info
-            .upgrade()
-            .expect("The panic info must exist here. This failure indicates a developer error.");
 
         // Return when in event handler due to https://github.com/rust-windowing/winit/issues/1779
         // XXX: how does it make sense that `event_handler.ready()` can ever return `false` here if
@@ -385,14 +490,20 @@ impl ApplicationDelegate {
             return;
         }
 
-        self.handle_event(Event::UserEvent(HandlePendingUserEvents));
+        if self.ivars().has_user_events.load(Ordering::Acquire)
+            && self.ivars().has_user_events.swap(false, Ordering::AcqRel)
+        {
+            self.handle_event(Event::UserEvent(HandlePendingUserEvents));
+        }
 
-        let redraw = mem::take(&mut *self.ivars().pending_redraw.borrow_mut());
-        for window_id in redraw {
-            self.handle_event(Event::WindowEvent {
-                window_id: RootWindowId(window_id),
-                event: WindowEvent::RedrawRequested,
-            });
+        if !self.ivars().pending_redraw.borrow().is_empty() {
+            let redraw = mem::take(&mut *self.ivars().pending_redraw.borrow_mut());
+            for window_id in redraw {
+                self.handle_event(Event::WindowEvent {
+                    window_id: RootWindowId(window_id),
+                    event: WindowEvent::RedrawRequested,
+                });
+            }
         }
 
         self.handle_event(Event::AboutToWait);
@@ -407,14 +518,26 @@ impl ApplicationDelegate {
             let app = NSApplication::sharedApplication(mtm);
             stop_app_immediately(&app);
         }
-        self.ivars().start_time.set(Some(Instant::now()));
+        let need_start = self.ivars().dispatch_new_events.get();
         let wait_timeout = self.ivars().wait_timeout.get(); // configured by pump_events
-        let app_timeout = match self.control_flow() {
-            ControlFlow::Wait => None,
-            ControlFlow::Poll => Some(Instant::now()),
-            ControlFlow::WaitUntil(instant) => Some(instant),
+        let flow = self.control_flow();
+        let now = if need_start || wait_timeout.is_some() || matches!(flow, ControlFlow::WaitUntil(_)) {
+            Some(Instant::now())
+        } else {
+            None
         };
-        self.ivars().waker.borrow_mut().start_at(min_timeout(wait_timeout, app_timeout));
+        if need_start {
+            self.ivars().start_time.set(now);
+        }
+        let mut waker = self.ivars().waker.borrow_mut();
+        match (wait_timeout, flow) {
+            (_, ControlFlow::Poll) => waker.start(),
+            (None, ControlFlow::Wait) => waker.stop(),
+            (wt, ControlFlow::Wait) => waker.start_at_now(wt, now.unwrap()),
+            (wt, ControlFlow::WaitUntil(instant)) => {
+                waker.start_at_now(min_timeout(wt, Some(instant)), now.unwrap())
+            },
+        }
     }
 }
 

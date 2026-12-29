@@ -6,13 +6,15 @@ use std::os::raw::c_void;
 use std::panic::{catch_unwind, resume_unwind, RefUnwindSafe, UnwindSafe};
 use std::ptr;
 use std::rc::{Rc, Weak};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use core_foundation::base::{CFIndex, CFRelease};
 use core_foundation::runloop::{
     kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetMain, CFRunLoopSourceContext,
-    CFRunLoopSourceCreate, CFRunLoopSourceRef, CFRunLoopSourceSignal, CFRunLoopWakeUp,
+    CFRunLoopSourceCreate, CFRunLoopSourceInvalidate, CFRunLoopSourceRef, CFRunLoopSourceSignal,
+    CFRunLoopWakeUp,
 };
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
@@ -98,7 +100,9 @@ impl ActiveEventLoop {
     }
 
     #[inline]
-    pub fn listen_device_events(&self, _allowed: DeviceEvents) {}
+    pub fn listen_device_events(&self, allowed: DeviceEvents) {
+        self.delegate.set_device_events(allowed != DeviceEvents::Never);
+    }
 
     #[cfg(feature = "rwh_05")]
     #[inline]
@@ -195,9 +199,17 @@ pub struct EventLoop<T: 'static> {
     // Event sender and receiver, used for EventLoopProxy.
     sender: mpsc::Sender<T>,
     receiver: Rc<mpsc::Receiver<T>>,
+    has_user_events: Arc<AtomicBool>,
+    proxy_source: Arc<ProxySource>,
 
     window_target: RootWindowTarget,
     panic_info: Rc<PanicInfo>,
+}
+
+impl<T: 'static> Drop for EventLoop<T> {
+    fn drop(&mut self) {
+        self.delegate.clear_current();
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -229,35 +241,46 @@ impl<T> EventLoop<T> {
             Some(ActivationPolicy::Accessory) => Some(NSApplicationActivationPolicy::Accessory),
             Some(ActivationPolicy::Prohibited) => Some(NSApplicationActivationPolicy::Prohibited),
         };
+        let has_user_events = Arc::new(AtomicBool::new(false));
         let delegate = ApplicationDelegate::new(
             mtm,
             activation_policy,
             attributes.default_menu,
             attributes.activate_ignoring_other_apps,
+            has_user_events.clone(),
         );
 
         autoreleasepool(|_| {
             app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         });
+        delegate.set_current();
 
         // Override `sendEvent:` on the application to forward to our application state.
         override_send_event(&app);
 
         let panic_info: Rc<PanicInfo> = Default::default();
-        setup_control_flow_observers(mtm, Rc::downgrade(&panic_info));
+        let begin_observer = setup_control_flow_observers(mtm, Rc::downgrade(&panic_info));
+        delegate.set_begin_observer(begin_observer);
 
         let (sender, receiver) = mpsc::channel();
+        let proxy_source = Arc::new(ProxySource::new());
         Ok(EventLoop {
             app,
             delegate: delegate.clone(),
             sender,
             receiver: Rc::new(receiver),
+            has_user_events,
+            proxy_source,
             window_target: RootWindowTarget {
                 p: ActiveEventLoop { delegate, mtm },
                 _marker: PhantomData,
             },
             panic_info,
         })
+    }
+
+    pub(crate) fn set_dispatch_new_events(&self, enabled: bool) {
+        self.delegate.set_dispatch_new_events(enabled);
     }
 
     pub fn window_target(&self) -> &RootWindowTarget {
@@ -385,7 +408,11 @@ impl<T> EventLoop<T> {
     }
 
     pub fn create_proxy(&self) -> EventLoopProxy<T> {
-        EventLoopProxy::new(self.sender.clone())
+        EventLoopProxy {
+            sender: self.sender.clone(),
+            source: self.proxy_source.clone(),
+            has_user_events: self.has_user_events.clone(),
+        }
     }
 }
 
@@ -435,6 +462,7 @@ pub(super) fn notify_windows_of_exit(app: &NSApplication) {
 
 /// Catches panics that happen inside `f` and when a panic
 /// happens, stops the `sharedApplication`
+#[allow(dead_code)]
 #[inline]
 pub fn stop_app_on_panic<F: FnOnce() -> R + UnwindSafe, R>(
     mtm: MainThreadMarker,
@@ -459,30 +487,22 @@ pub fn stop_app_on_panic<F: FnOnce() -> R + UnwindSafe, R>(
     }
 }
 
-pub struct EventLoopProxy<T> {
-    sender: mpsc::Sender<T>,
-    source: CFRunLoopSourceRef,
-}
+struct ProxySource(CFRunLoopSourceRef);
 
-unsafe impl<T: Send> Send for EventLoopProxy<T> {}
-unsafe impl<T: Send> Sync for EventLoopProxy<T> {}
+unsafe impl Send for ProxySource {}
+unsafe impl Sync for ProxySource {}
 
-impl<T> Drop for EventLoopProxy<T> {
+impl Drop for ProxySource {
     fn drop(&mut self) {
         unsafe {
-            CFRelease(self.source as _);
+            CFRunLoopSourceInvalidate(self.0);
+            CFRelease(self.0 as _);
         }
     }
 }
 
-impl<T> Clone for EventLoopProxy<T> {
-    fn clone(&self) -> Self {
-        EventLoopProxy::new(self.sender.clone())
-    }
-}
-
-impl<T> EventLoopProxy<T> {
-    fn new(sender: mpsc::Sender<T>) -> Self {
+impl ProxySource {
+    fn new() -> Self {
         unsafe {
             // just wake up the eventloop
             extern "C" fn event_loop_proxy_handler(_: *const c_void) {}
@@ -504,17 +524,37 @@ impl<T> EventLoopProxy<T> {
             };
             let source = CFRunLoopSourceCreate(ptr::null_mut(), CFIndex::MAX - 1, &mut context);
             CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
-            CFRunLoopWakeUp(rl);
-
-            EventLoopProxy { sender, source }
+            ProxySource(source)
         }
     }
+}
 
+pub struct EventLoopProxy<T> {
+    sender: mpsc::Sender<T>,
+    source: Arc<ProxySource>,
+    has_user_events: Arc<AtomicBool>,
+}
+
+unsafe impl<T: Send> Send for EventLoopProxy<T> {}
+unsafe impl<T: Send> Sync for EventLoopProxy<T> {}
+
+impl<T> Clone for EventLoopProxy<T> {
+    fn clone(&self) -> Self {
+        EventLoopProxy {
+            sender: self.sender.clone(),
+            source: self.source.clone(),
+            has_user_events: self.has_user_events.clone(),
+        }
+    }
+}
+
+impl<T> EventLoopProxy<T> {
     pub fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
         self.sender.send(event).map_err(|mpsc::SendError(x)| EventLoopClosed(x))?;
+        self.has_user_events.store(true, Ordering::Release);
         unsafe {
             // let the main thread know there's a new event
-            CFRunLoopSourceSignal(self.source);
+            CFRunLoopSourceSignal(self.source.0);
             let rl = CFRunLoopGetMain();
             CFRunLoopWakeUp(rl);
         }

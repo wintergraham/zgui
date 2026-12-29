@@ -16,6 +16,13 @@ pub trait ApplicationHandler<T: 'static = ()> {
         let _ = (event_loop, cause);
     }
 
+    /// zgx patch: whether this handler inspects [`Self::new_events`] after each
+    /// run-loop wait. Returning `false` lets macOS skip the `CFRunLoopAfterWaiting`
+    /// dispatch when nothing else (`pump_events`) needs it.
+    fn wants_new_events(&self) -> bool {
+        true
+    }
+
     /// Emitted when the application has been resumed.
     ///
     /// For consistency, all platforms emit a `Resumed` event even if they don't themselves have a
@@ -231,6 +238,11 @@ impl<A: ?Sized + ApplicationHandler<T>, T: 'static> ApplicationHandler<T> for &m
     }
 
     #[inline]
+    fn wants_new_events(&self) -> bool {
+        (**self).wants_new_events()
+    }
+
+    #[inline]
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         (**self).resumed(event_loop);
     }
@@ -285,6 +297,11 @@ impl<A: ?Sized + ApplicationHandler<T>, T: 'static> ApplicationHandler<T> for Bo
     #[inline]
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         (**self).new_events(event_loop, cause);
+    }
+
+    #[inline]
+    fn wants_new_events(&self) -> bool {
+        (**self).wants_new_events()
     }
 
     #[inline]

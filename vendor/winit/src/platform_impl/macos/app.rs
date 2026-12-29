@@ -30,20 +30,40 @@ extern "C" fn send_event(app: &NSApplication, sel: Sel, event: &NSEvent) {
     // (https://github.com/servo/cocoa-rs/issues/155)
     // but that doesn't really matter here.
     let event_type = unsafe { event.r#type() };
-    let modifier_flags = unsafe { event.modifierFlags() };
-    if event_type == NSEventType::KeyUp
-        && modifier_flags.contains(NSEventModifierFlags::NSEventModifierFlagCommand)
-    {
-        if let Some(key_window) = app.keyWindow() {
-            key_window.sendEvent(event);
+    if event_type == NSEventType::KeyUp {
+        let modifier_flags = unsafe { event.modifierFlags() };
+        if modifier_flags.contains(NSEventModifierFlags::NSEventModifierFlagCommand) {
+            if let Some(key_window) = app.keyWindow() {
+                key_window.sendEvent(event);
+            }
+            return;
         }
-        return;
     }
 
     // Events are generally scoped to the window level, so the best way
     // to get device events is to listen for them on NSApplication.
-    let delegate = ApplicationDelegate::get(mtm);
-    maybe_dispatch_device_event(&delegate, event);
+    // zgx patch: only consult the delegate for mouse motion/button types that
+    // actually emit device events (skipping ScrollWheel and all other events).
+    #[allow(non_upper_case_globals)]
+    if matches!(
+        event_type,
+        NSEventType::MouseMoved
+            | NSEventType::LeftMouseDragged
+            | NSEventType::OtherMouseDragged
+            | NSEventType::RightMouseDragged
+            | NSEventType::LeftMouseDown
+            | NSEventType::RightMouseDown
+            | NSEventType::OtherMouseDown
+            | NSEventType::LeftMouseUp
+            | NSEventType::RightMouseUp
+            | NSEventType::OtherMouseUp
+    ) {
+        ApplicationDelegate::with_current(mtm, |delegate| {
+            if delegate.device_events_enabled() {
+                maybe_dispatch_device_event(delegate, event_type, event);
+            }
+        });
+    }
 
     let _ = mtm;
     let original = unsafe { ORIGINAL.get().expect("no existing sendEvent: handler set") };
@@ -100,8 +120,11 @@ pub(crate) fn override_send_event(global_app: &NSApplication) {
     unsafe { ORIGINAL.set(Some(original)) };
 }
 
-fn maybe_dispatch_device_event(delegate: &ApplicationDelegate, event: &NSEvent) {
-    let event_type = unsafe { event.r#type() };
+fn maybe_dispatch_device_event(
+    delegate: &ApplicationDelegate,
+    event_type: NSEventType,
+    event: &NSEvent,
+) {
     #[allow(non_upper_case_globals)]
     match event_type {
         NSEventType::MouseMoved

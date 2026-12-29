@@ -16,6 +16,10 @@ use std::{
 };
 type Wake = Arc<dyn Fn() + Send + Sync>;
 struct Driver {
+    epoch: Instant,
+    /// Earliest pending deadline as nanoseconds after `epoch` + 1 (`0` = none,
+    /// `u64::MAX` = overflow beyond `u64` nanos so callers fall back to locking).
+    earliest_ns: AtomicU64,
     waiters: Mutex<BTreeMap<(Instant, u64), Waker>>,
     changed: Condvar,
     next: AtomicU64,
@@ -32,6 +36,8 @@ fn driver() -> &'static Arc<Driver> {
     static DRIVER: OnceLock<Arc<Driver>> = OnceLock::new();
     DRIVER.get_or_init(|| {
         Arc::new(Driver {
+            epoch: Instant::now(),
+            earliest_ns: AtomicU64::new(0),
             waiters: Mutex::new(BTreeMap::new()),
             changed: Condvar::new(),
             next: AtomicU64::new(1),
@@ -40,6 +46,32 @@ fn driver() -> &'static Arc<Driver> {
     })
 }
 impl Driver {
+    fn sync_earliest(&self, waiters: &BTreeMap<(Instant, u64), Waker>) {
+        let encoded = match waiters.first_key_value() {
+            None => 0,
+            Some((&(deadline, _), _)) => {
+                let ns = deadline.saturating_duration_since(self.epoch).as_nanos();
+                if ns >= (u64::MAX - 1) as u128 {
+                    u64::MAX
+                } else {
+                    (ns as u64) + 1
+                }
+            }
+        };
+        self.earliest_ns.store(encoded, Ordering::Release);
+    }
+    fn earliest(&self) -> Option<Instant> {
+        match self.earliest_ns.load(Ordering::Acquire) {
+            0 => None,
+            u64::MAX => self
+                .waiters
+                .lock()
+                .unwrap()
+                .first_key_value()
+                .map(|(&(deadline, _), _)| deadline),
+            encoded => Some(self.epoch + Duration::from_nanos(encoded - 1)),
+        }
+    }
     /// The earliest deadline changed: wake whoever fires timers.
     fn notify(self: &Arc<Self>) {
         let (wake, spawn) = {
@@ -97,6 +129,7 @@ impl Driver {
                     continue;
                 }
                 let ready = due(&mut waiters, now);
+                self.sync_earliest(&waiters);
                 drop(waiters);
                 for waker in ready {
                     waker.wake();
@@ -133,17 +166,26 @@ pub struct Hosted {
 impl Hosted {
     /// Wake every sleep whose deadline has passed.
     pub fn fire(&self) {
-        let ready = due(&mut self.driver.waiters.lock().unwrap(), Instant::now());
+        self.fire_at(Instant::now());
+    }
+    /// Wake every sleep whose deadline is at or before `now`.
+    pub fn fire_at(&self, now: Instant) {
+        if self.driver.earliest().is_none_or(|deadline| deadline > now) {
+            return;
+        }
+        let ready = {
+            let mut waiters = self.driver.waiters.lock().unwrap();
+            let ready = due(&mut waiters, now);
+            self.driver.sync_earliest(&waiters);
+            ready
+        };
         for waker in ready {
             waker.wake();
         }
     }
     /// The earliest pending deadline.
     pub fn deadline(&self) -> Option<Instant> {
-        let waiters = self.driver.waiters.lock().unwrap();
-        waiters
-            .first_key_value()
-            .map(|(&(deadline, _), _)| deadline)
+        self.driver.earliest()
     }
 }
 impl Drop for Hosted {
@@ -184,7 +226,12 @@ impl Future for Sleep {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         if Instant::now() >= self.deadline {
             if let Some((d, id)) = self.registration.take() {
-                let removed = d.waiters.lock().unwrap().remove(&(self.deadline, id));
+                let removed = {
+                    let mut waiters = d.waiters.lock().unwrap();
+                    let removed = waiters.remove(&(self.deadline, id));
+                    d.sync_earliest(&waiters);
+                    removed
+                };
                 drop(removed);
             }
             return Poll::Ready(());
@@ -206,6 +253,7 @@ impl Future for Sleep {
                 Some(_) => (waiters.insert(key, next), false),
                 None => {
                     waiters.insert(key, next);
+                    d.sync_earliest(&waiters);
                     (
                         None,
                         waiters.first_key_value().is_some_and(|(k, _)| *k == key),
@@ -224,7 +272,12 @@ impl Future for Sleep {
 impl Drop for Sleep {
     fn drop(&mut self) {
         if let Some((d, id)) = self.registration.take() {
-            let removed = d.waiters.lock().unwrap().remove(&(self.deadline, id));
+            let removed = {
+                let mut waiters = d.waiters.lock().unwrap();
+                let removed = waiters.remove(&(self.deadline, id));
+                d.sync_earliest(&waiters);
+                removed
+            };
             drop(removed);
         }
     }
@@ -277,6 +330,8 @@ mod hosted_tests {
     #[test]
     fn hosted_timers_fire_from_the_loop_and_return_to_the_thread() {
         let driver = Arc::new(Driver {
+            epoch: Instant::now(),
+            earliest_ns: AtomicU64::new(0),
             waiters: Mutex::new(BTreeMap::new()),
             changed: Condvar::new(),
             next: AtomicU64::new(1),
@@ -328,6 +383,48 @@ mod hosted_tests {
         assert_eq!(count.0.load(Ordering::SeqCst), 2);
         assert!(Pin::new(&mut later).poll(&mut cx).is_ready());
     }
+    #[test]
+    fn earliest_cache_tracks_insert_drop_and_fire_at() {
+        let driver = Arc::new(Driver {
+            epoch: Instant::now(),
+            earliest_ns: AtomicU64::new(0),
+            waiters: Mutex::new(BTreeMap::new()),
+            changed: Condvar::new(),
+            next: AtomicU64::new(1),
+            host: Mutex::default(),
+        });
+        let hosted = driver.host(Arc::new(|| {}));
+        assert_eq!(hosted.deadline(), None);
+        let base = Instant::now();
+        let d_late = base + Duration::from_secs(10);
+        let d_early = base + Duration::from_secs(5);
+        let c1 = Arc::new(Count(AtomicUsize::new(0)));
+        let w1 = Waker::from(c1.clone());
+        let mut cx1 = Context::from_waker(&w1);
+        let mut late = Sleep {
+            deadline: d_late,
+            registration: Some((driver.clone(), 1)),
+        };
+        assert!(Pin::new(&mut late).poll(&mut cx1).is_pending());
+        assert_eq!(hosted.deadline(), Some(d_late));
+        let c2 = Arc::new(Count(AtomicUsize::new(0)));
+        let w2 = Waker::from(c2.clone());
+        let mut cx2 = Context::from_waker(&w2);
+        let mut early = Sleep {
+            deadline: d_early,
+            registration: Some((driver.clone(), 2)),
+        };
+        assert!(Pin::new(&mut early).poll(&mut cx2).is_pending());
+        assert_eq!(hosted.deadline(), Some(d_early));
+        // Dropping the earliest advances the atomic cache to the next deadline.
+        drop(early);
+        assert_eq!(hosted.deadline(), Some(d_late));
+        hosted.fire_at(d_early);
+        assert_eq!(c1.0.load(Ordering::SeqCst), 0);
+        hosted.fire_at(d_late);
+        assert_eq!(c1.0.load(Ordering::SeqCst), 1);
+        assert_eq!(hosted.deadline(), None);
+    }
 }
 
 #[cfg(test)]
@@ -362,6 +459,8 @@ mod waker_cleanup_tests {
     fn replacement_and_cancellation_drop_user_wakers_outside_timer_lock() {
         for mode in ["cancel", "replace", "ready"] {
             let driver = Arc::new(Driver {
+                epoch: Instant::now(),
+                earliest_ns: AtomicU64::new(0),
                 waiters: Mutex::new(BTreeMap::new()),
                 changed: Condvar::new(),
                 next: AtomicU64::new(2),

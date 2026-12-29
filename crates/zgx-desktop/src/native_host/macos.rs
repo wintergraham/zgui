@@ -464,14 +464,15 @@ impl Router {
         self.natives.split().native_at(&scene, x, y)
     }
     fn route(&self, x: f32, y: f32) -> PointerRoute {
-        let split = self.natives.split();
         let Some(scene) = self.scene.upgrade() else {
             return PointerRoute::Ui;
         };
         match scene.try_borrow() {
             Ok(scene) => self.natives.route(&scene, &self.input, x, y),
             // Mid-frame: the front-most page whose visible box holds the point.
-            Err(_) => split
+            Err(_) => self
+                .natives
+                .split()
                 .natives()
                 .iter()
                 .rev()
@@ -644,12 +645,15 @@ define_class!(
         }
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, point: NSPoint) -> *mut NSView {
+            if !crate::native_drag::handed_off() {
+                return std::ptr::null_mut();
+            }
             let frame = self.frame();
             let inside = point.x >= frame.origin.x
                 && point.y >= frame.origin.y
                 && point.x < frame.origin.x + frame.size.width
                 && point.y < frame.origin.y + frame.size.height;
-            if crate::native_drag::handed_off() && inside {
+            if inside {
                 self as *const Self as *mut NSView
             } else {
                 std::ptr::null_mut()
@@ -2126,19 +2130,31 @@ impl Surfaces {
     /// Agree zgx's focus with AppKit's first responder (see `NativeHost::sync_focus`).
     pub fn sync_focus(&mut self, ui: &Ui, natives: &NativeViews) {
         self.follow_zgx_focus(ui, natives);
-        let responder = self
-            .parent
-            .window()
-            .and_then(|window| window.firstResponder())
-            .and_then(|responder| responder.downcast::<NSView>().ok());
-        let focused = responder.and_then(|responder| {
-            self.clips.iter().find_map(|(node, clip)| {
-                clip.content
-                    .as_ref()
-                    .filter(|content| responder.isDescendantOf(content))
-                    .map(|_| *node)
+        // Fast path: when there are no native views, or first responder is absent,
+        // the window itself, or zgx's content view, no native view holds AppKit
+        // focus — avoid `downcast::<NSView>()` and `isDescendantOf:` walks on
+        // every run-loop turn.
+        let focused = if self.clips.is_empty() {
+            None
+        } else {
+            self.parent.window().and_then(|window| {
+                let responder = window.firstResponder()?;
+                let ptr = Retained::as_ptr(&responder) as *const c_void;
+                if ptr == Retained::as_ptr(&self.parent) as *const c_void
+                    || ptr == Retained::as_ptr(&window) as *const c_void
+                {
+                    return None;
+                }
+                responder.downcast::<NSView>().ok().and_then(|responder| {
+                    self.clips.iter().find_map(|(node, clip)| {
+                        clip.content
+                            .as_ref()
+                            .filter(|content| responder.isDescendantOf(content))
+                            .map(|_| *node)
+                    })
+                })
             })
-        });
+        };
         if focused == self.focus {
             return;
         }

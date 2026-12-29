@@ -262,6 +262,8 @@ impl<T> EventLoop<T> {
     #[inline]
     #[cfg(not(all(web_platform, target_feature = "exception-handling")))]
     pub fn run_app<A: ApplicationHandler<T>>(self, app: &mut A) -> Result<(), EventLoopError> {
+        #[cfg(target_os = "macos")]
+        self.event_loop.set_dispatch_new_events(A::wants_new_events(app));
         self.event_loop.run(|event, event_loop| dispatch_event_for_app(app, event_loop, event))
     }
 
