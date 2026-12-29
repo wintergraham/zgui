@@ -858,6 +858,16 @@ impl<'a> FontFallbackIter<'a> {
             }
         }
 
+        // zgx: on Windows the platform's choice goes before the other
+        // fixed-width faces installed too: Japanese in code drew in MS
+        // Gothic, whose bitmaps DirectWrite takes at text sizes, where Chrome
+        // draws it as in prose.
+        let platform_over_mono = cfg!(windows)
+            && self.has_platform()
+            && !self.platform_waits()
+            && self.default_families[self.default_i..].contains(&&Family::Monospace)
+            && self.platform_has_faces();
+
         let font_match_keys_iter = |is_mono| {
             self.font_match_keys.iter().filter(move |m_key| {
                 m_key.font_weight_diff == 0 || m_key.variable_weight_match || is_mono
@@ -944,6 +954,9 @@ impl<'a> FontFallbackIter<'a> {
             };
 
             for m_key in font_match_keys_iter(is_mono) {
+                if platform_over_mono {
+                    break;
+                }
                 if Some(m_key.id) != default_font_match_key.as_ref().map(|m_key| m_key.id) {
                     let is_mono_id = if mono_ids_for_scripts.is_empty() {
                         self.font_system.is_monospace(m_key.id)

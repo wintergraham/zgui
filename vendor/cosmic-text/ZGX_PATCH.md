@@ -864,6 +864,12 @@ first: SF Arabic, SF Hebrew, Kohinoor Devanagari, Bangla MN and Thonburi on
 macOS; Segoe UI for Arabic, Hebrew, Greek and Cyrillic, Yu Gothic UI and
 Microsoft JhengHei UI (Hong Kong's too, before MingLiU_HKSCS) on Windows.
 
+## Code's fallback on Windows
+
+A character the monospace family lacks, of a script of its own, goes to the
+platform's fallback (`set_platform_fallback`) before the other fixed-width
+faces installed, which upstream looks through first (`platform_over_mono`).
+
 ## Light hinting on Windows
 
 An unhinted outline font without instructions of its own (Geist) drew its

@@ -380,6 +380,27 @@ mod tests {
         assert_eq!(family_of('→', 400), None);
     }
 
+    /// Code in a script its fixed-width face lacks draws in prose's face, not
+    /// the first fixed-width one installed with the script: MS Gothic, whose
+    /// bitmaps DirectWrite takes at text sizes.
+    #[test]
+    fn code_falls_back_as_prose_does() {
+        use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping};
+        let mut fonts = crate::font_cache::system_fonts();
+        let mut drawn = |text: &str, family| {
+            let mut buffer = Buffer::new_empty(Metrics::new(13., 20.));
+            buffer.set_text(text, &Attrs::new().family(family), Shaping::Advanced, None);
+            buffer.shape_until_scroll(&mut fonts, false);
+            let run = buffer.layout_runs().next().expect("a line");
+            let face = fonts.db().face(run.glyphs[0].font_id).expect("its face");
+            face.post_script_name.clone()
+        };
+        for text in ["どこで", "学而时习", "모든"] {
+            let prose = drawn(text, Family::Name("A family not installed"));
+            assert_eq!(drawn(text, Family::Monospace), prose, "{text}");
+        }
+    }
+
     #[test]
     fn chromes_standard_font_is_times_new_roman_and_zgxs_none_for_latin() {
         assert_eq!(chrome_standard_families("en-US"), &["Times New Roman"]);
