@@ -4348,11 +4348,14 @@ impl Host {
             self.force = true;
             self.hidden_background(&window, color);
         }
-        // Content the raster doesn't draw (a GPU view, a layer shader): the
-        // window goes to the GPU, this frame drawn whole there.
+        // Content the raster doesn't draw (a GPU view, a layer shader), or a
+        // native view, which is put in the window by the planes its renderer
+        // draws under and over it (`NativeHost::plan`): the window goes to
+        // the GPU, this frame drawn whole there.
         if self.raster.is_some()
             && !self.gpu_refused
-            && crate::raster_window::needs_gpu(&self.context.ui.scene.borrow())
+            && (self.native.active()
+                || crate::raster_window::needs_gpu(&self.context.ui.scene.borrow()))
         {
             self.raster_to_gpu();
         }
