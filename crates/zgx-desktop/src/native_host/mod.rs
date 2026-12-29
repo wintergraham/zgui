@@ -512,7 +512,11 @@ impl NativeHost {
             && !live
             && let Some(overlay) = &mut self.overlay
         {
-            // Hidden while nothing paints on it: one surface is enough.
+            // Hidden while nothing paints on it: release its IOSurface buffers
+            // until something paints over a native view again.
+            #[cfg(target_os = "macos")]
+            overlay.drop_surfaces();
+            #[cfg(not(target_os = "macos"))]
             overlay.trim();
         }
         self.overlay_live = live;
@@ -555,9 +559,12 @@ impl NativeHost {
     }
     /// Release what an idle window does not need.
     pub fn trim(&mut self) {
-        if !self.split.has_overlay()
-            && let Some(overlay) = &mut self.overlay
-        {
+        if let Some(overlay) = &mut self.overlay {
+            #[cfg(target_os = "macos")]
+            if !self.overlay_live {
+                overlay.drop_surfaces();
+                return;
+            }
             overlay.trim();
         }
     }
@@ -565,6 +572,10 @@ impl NativeHost {
     pub fn trim_hidden(&mut self) {
         if let Some(overlay) = &mut self.overlay {
             overlay.trim_hidden();
+            #[cfg(target_os = "macos")]
+            if !self.overlay_live {
+                overlay.drop_surfaces();
+            }
         }
     }
 }
@@ -684,7 +695,11 @@ impl NativeHost {
             && !live
             && let Some(overlay) = &mut self.overlay
         {
-            // Hidden while nothing paints on it: one surface is enough.
+            // Hidden while nothing paints on it: release its IOSurface buffers
+            // until something paints over a native view again.
+            #[cfg(target_os = "macos")]
+            overlay.drop_surfaces();
+            #[cfg(not(target_os = "macos"))]
             overlay.trim();
         }
         self.overlay_live = live;
@@ -743,9 +758,12 @@ impl NativeHost {
     }
     /// Release what an idle window does not need.
     pub fn trim(&mut self) {
-        if !self.split.has_overlay()
-            && let Some(overlay) = &mut self.overlay
-        {
+        if let Some(overlay) = &mut self.overlay {
+            #[cfg(target_os = "macos")]
+            if !self.overlay_live {
+                overlay.drop_surfaces();
+                return;
+            }
             overlay.trim();
         }
     }
@@ -753,6 +771,10 @@ impl NativeHost {
     pub fn trim_hidden(&mut self) {
         if let Some(overlay) = &mut self.overlay {
             overlay.trim_hidden();
+            #[cfg(target_os = "macos")]
+            if !self.overlay_live {
+                overlay.drop_surfaces();
+            }
         }
     }
 }

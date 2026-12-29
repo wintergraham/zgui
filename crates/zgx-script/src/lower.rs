@@ -117,6 +117,15 @@ impl Assets {
             .map(|(path, _)| path.clone())
             .collect()
     }
+    /// Drops decoded non-host images that no mounted node currently holds
+    /// (`Arc::strong_count == 1`), so warmed or closed-screen images do not
+    /// stay pinned in RAM at idle.
+    pub(crate) fn trim_unused(&self) {
+        if let Ok(mut images) = self.images.try_borrow_mut() {
+            images.retain(|src, img| src.starts_with("host:") || Arc::strong_count(img) > 1);
+            images.shrink_to_fit();
+        }
+    }
     /// Forgets the files edited since they were read, so the next build
     /// reads them again; whether there were any. Only stats files.
     pub fn changed(&self) -> bool {

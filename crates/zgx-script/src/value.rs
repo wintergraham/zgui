@@ -1862,36 +1862,55 @@ fn sweep(lua: &Lua) -> mlua::Result<()> {
     let Some(cache) = lua.app_data_ref::<Converted>() else {
         return Ok(());
     };
-    let tables = cache.tables.clone();
     if cache.weight.get() >= (cache.swept.get() * 2).max(SWEPT_FROM) {
-        let mut gone: Vec<usize> = Vec::new();
-        {
-            let mut held = cache.held.borrow_mut();
-            // Until none is left: letting go of a value lets go of its
-            // parts.
-            loop {
-                let before = gone.len();
-                gone.extend(
-                    held.parts
-                        .iter()
-                        .filter(|(_, part)| only_cached(&part.value))
-                        .map(|(id, _)| *id),
-                );
-                if gone.len() == before {
-                    break;
-                }
-                for id in &gone[before..] {
-                    if let Some(w) = held.release(*id) {
-                        cache.weight.set(cache.weight.get() - w);
-                    }
+        drop(cache);
+        return sweep_now(lua, false);
+    }
+    Ok(())
+}
+/// Unconditionally release unreferenced cached tables and transient recent/base
+/// entries so a subsequent Luau GC cycle can reclaim them at idle.
+pub(crate) fn force_sweep(lua: &Lua) -> mlua::Result<()> {
+    sweep_now(lua, true)
+}
+fn sweep_now(lua: &Lua, clear_transient: bool) -> mlua::Result<()> {
+    let Some(cache) = lua.app_data_ref::<Converted>() else {
+        return Ok(());
+    };
+    if clear_transient {
+        cache.recent.borrow_mut().clear();
+        cache.next_recent.set(0);
+        cache.bases.borrow_mut().clear();
+    }
+    let tables = cache.tables.clone();
+    let mut gone: Vec<usize> = Vec::new();
+    {
+        let mut held = cache.held.borrow_mut();
+        // Until none is left: letting go of a value lets go of its
+        // parts.
+        loop {
+            let before = gone.len();
+            gone.extend(
+                held.parts
+                    .iter()
+                    .filter(|(_, part)| only_cached(&part.value))
+                    .map(|(id, _)| *id),
+            );
+            if gone.len() == before {
+                break;
+            }
+            for id in &gone[before..] {
+                if let Some(w) = held.release(*id) {
+                    cache.weight.set(cache.weight.get() - w);
                 }
             }
-            cache.swept.set(cache.weight.get());
         }
-        for id in gone {
-            // Its address may be reused now: nothing may find it by it.
-            tables.raw_set(id_key(id), mlua::Value::Nil)?;
-        }
+        cache.swept.set(cache.weight.get());
+    }
+    drop(cache);
+    for id in gone {
+        // Its address may be reused now: nothing may find it by it.
+        tables.raw_set(id_key(id), mlua::Value::Nil)?;
     }
     Ok(())
 }

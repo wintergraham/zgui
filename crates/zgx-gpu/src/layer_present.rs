@@ -817,6 +817,9 @@ impl Layer {
             self.tiles.retain(|(id, tile)| {
                 let kept = surfaces.clone().any(|kept| kept == *id);
                 if !kept {
+                    // Clear contents before detaching so CoreAnimation drops
+                    // its IOSurface retain immediately.
+                    unsafe { tile.setContents(None) };
                     tile.removeFromSuperlayer();
                 }
                 kept
@@ -938,6 +941,10 @@ impl Drop for Layer {
         }
         self.generation.set(self.generation.get() + 1);
         transaction(|| {
+            for (_, tile) in &self.tiles {
+                unsafe { tile.setContents(None) };
+                tile.removeFromSuperlayer();
+            }
             if let Some(video) = &self.video {
                 video.layer.removeFromSuperlayer();
             }

@@ -21,6 +21,7 @@ use std::{
 const THREADS: usize = 3;
 
 /// Which jobs go first.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Priority {
     /// What every frame draws with: the quads' and copies' pipelines.
@@ -125,32 +126,13 @@ impl Drop for Owner {
     }
 }
 
-/// Start compiling the pipelines a window's first frames need: wgpu's quad
-/// and blur pipelines, and the ones frames encoded with Metal directly use
-/// (`metal_frame::warm`).
-pub(crate) fn start(device: &wgpu::Device, quad_layout: &wgpu::PipelineLayout) -> Owner {
+/// Start compiling the pipelines a window's first frames need: on macOS,
+/// frames are encoded with Metal directly (`metal_frame::warm`), so we warm
+/// only direct Metal pipelines and avoid pinning unused wgpu `RenderPipeline`
+/// + `ShaderModule` (naga IR) duplicates in memory.
+pub(crate) fn start(device: &wgpu::Device, _quad_layout: &wgpu::PipelineLayout) -> Owner {
     let kept = Kept::default();
     crate::metal_frame::warm(device, &kept);
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("quads"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("draw.wgsl").into()),
-    });
-    // As `QuadPipelines` makes them: basic and full, blended and not; the
-    // blended ones first (most frames draw only with them).
-    for (blend, basic, priority) in [
-        (true, true, Priority::Frame),
-        (true, false, Priority::Frame),
-        (false, true, Priority::Later),
-        (false, false, Priority::Later),
-    ] {
-        let (device, module, layout) = (device.clone(), module.clone(), quad_layout.clone());
-        kept.spawn(priority, move || Some(crate::quad_pipeline(&device, &module, &layout, blend, None, basic)));
-    }
-    // A window's second frame copies from its first.
-    let copies = device.clone();
-    kept.spawn(Priority::Frame, move || Some(crate::copy_offset_pipeline(&copies)));
-    let blur = device.clone();
-    kept.spawn(Priority::Later, move || Some(crate::BlurPipelines::new(&blur)));
     Owner(kept)
 }
 

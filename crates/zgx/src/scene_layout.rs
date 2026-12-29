@@ -28,8 +28,8 @@ struct Mapped {
     stacked: bool,
 }
 impl AdvancedLayoutCache {
-    fn new() -> Self {
-        let mut tree = t::TaffyTree::new();
+    fn new(capacity: usize) -> Self {
+        let mut tree = t::TaffyTree::with_capacity(capacity.max(2));
         tree.disable_rounding();
         let root = tree
             .new_leaf(t::Style::default())
@@ -564,11 +564,12 @@ impl Scene {
         if root_options.display == Some(ViewDisplay::None) {
             return self.measure_hidden(id, constraints);
         }
+        let child_capacity = self.node(id).children.len() + 1;
         let mut cache = self
             .node_mut(id)
             .advanced_layout
             .take()
-            .unwrap_or_else(|| Box::new(AdvancedLayoutCache::new()));
+            .unwrap_or_else(|| Box::new(AdvancedLayoutCache::new(child_capacity)));
         let mut ids = self.node(id).children.clone();
         // Those whose containing block is further up are placed by it.
         if self.relative_count > 0 {

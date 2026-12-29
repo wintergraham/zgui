@@ -79,7 +79,7 @@ mod value;
 mod variants;
 mod windows;
 
-pub use ahead::precompile;
+pub use ahead::{clear_precompiled, precompile};
 pub use bundle::{Bundle, BundleFile, build};
 pub use calls::{Body, Request, Response};
 pub use command::Command;
@@ -1238,6 +1238,31 @@ fn diagnostics_requested() -> bool {
 
 type ImageObserver = Rc<dyn Fn(&str, Option<&std::sync::Arc<zgx::image::ImageData>>)>;
 
+thread_local! {
+    static LIVE_HOSTS: RefCell<Vec<std::rc::Weak<Inner>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Drops unconsumed precompiled script buffers, unused decoded images, and
+/// runs full Luau GC cycles on every live [`ScriptHost`] on this thread.
+pub fn trim_all() {
+    ahead::clear_precompiled();
+    let live: Vec<ScriptHost> = LIVE_HOSTS.with(|hosts| {
+        let mut hosts = hosts.borrow_mut();
+        let mut out = Vec::new();
+        hosts.retain(|weak| match weak.upgrade() {
+            Some(inner) => {
+                out.push(ScriptHost(inner));
+                true
+            }
+            None => false,
+        });
+        out
+    });
+    for host in live {
+        host.trim();
+    }
+}
+
 /// Loads an application script and its plugins and mounts what they describe.
 #[derive(Clone)]
 pub struct ScriptHost(Rc<Inner>);
@@ -1353,6 +1378,11 @@ impl ScriptHost {
         host.0
             .assets
             .connect(host.0.timers.clone(), host.0.fetcher.clone());
+        LIVE_HOSTS.with(|hosts| {
+            let mut hosts = hosts.borrow_mut();
+            hosts.retain(|h| h.strong_count() > 0);
+            hosts.push(Rc::downgrade(&host.0));
+        });
         host
     }
     /// The scripts compiled into the app (`include_bundle!`), starting at
@@ -1809,6 +1839,19 @@ impl ScriptHost {
     /// no script (a resize the layout engine handles alone).
     pub fn script_calls(&self) -> u64 {
         self.0.warnings.calls.get()
+    }
+    /// Drops unused decoded images and runs full Luau GC cycles on every VM
+    /// in this host so idle memory returns to the allocator.
+    pub fn trim(&self) {
+        self.0.assets.trim_unused();
+        let loaded = self.0.current.borrow().clone();
+        if let Some(loaded) = loaded {
+            for vm in &loaded._vms {
+                let _ = value::force_sweep(&vm.lua);
+                let _ = vm.lua.gc_collect();
+                let _ = vm.lua.gc_collect();
+            }
+        }
     }
     /// Bytes the loaded scripts' VMs hold after a full collection (each is
     /// capped at `Limits::memory` or `Limits::plugin_memory`): what a test reads over many updates to
@@ -2753,6 +2796,11 @@ impl ScriptHost {
         // a full pass over everything the script just built; a clone does
         // not, and the VM frees all it holds when the last one goes.
         let lua = Lua::new().clone();
+        // Tighten Luau's GC goal from its default 200% so dead startup/render
+        // tables are collected before doubling the VM heap.
+        lua.gc_set_mode(mlua::state::GcMode::Incremental(
+            mlua::state::GcIncParams::default().goal(120),
+        ));
         let limits = self.0.limits.get();
         let memory = if plugin {
             limits.plugin_memory

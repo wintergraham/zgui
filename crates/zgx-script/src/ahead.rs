@@ -81,17 +81,41 @@ pub(crate) fn take(source: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// Drops all unconsumed precompiled sources and bytecode held by [`precompile`].
+/// Call once startup has loaded its initial scripts so unused files do not stay
+/// pinned in memory for the life of the process.
+pub fn clear_precompiled() {
+    let mut compiled = COMPILED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = compiled.as_mut() {
+        map.clear();
+        map.shrink_to_fit();
+    }
+    *compiled = None;
+}
+
 /// The `.luau` files under `dir`, with their sizes.
 fn collect(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
+        let name = path.file_name().map(|n| n.to_string_lossy());
         if meta.is_dir() {
-            if !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')) {
-                collect(&path, out);
+            if let Some(ref name) = name
+                && (name.starts_with('.')
+                    || matches!(name.as_ref(), "scratch" | "perf" | "tools"))
+            {
+                continue;
             }
+            collect(&path, out);
         } else if path.extension().is_some_and(|ext| ext == "luau") {
+            if let Some(ref name) = name
+                && (matches!(name.as_ref(), "l10n_en.luau" | "gallery.luau")
+                    || name.starts_with("perf_")
+                    || name.ends_with("_test.luau"))
+            {
+                continue;
+            }
             out.push((path, meta.len()));
         }
     }

@@ -2620,28 +2620,17 @@ fn compile_made_fills(
     let alive = cache.clone();
     #[cfg(target_os = "macos")]
     let compile = move |source: Arc<str>, layer: bool| {
-        let (device, layout, cache) = (device.clone(), layout.clone(), cache.clone());
+        let _ = (&layout, &cache, &layers);
+        // On macOS, frames are encoded directly with Metal (`MetalFrame`),
+        // which only uses `MTLRenderPipelineState` and drops naga IR right
+        // away. Compiling wgpu `RenderPipeline`s eagerly here pinned ~17 MB
+        // of naga IR inside `wgpu-core`'s `RenderPipeline._shader_modules`
+        // for unused fills/layer shaders; any wgpu fallback compiles lazily
+        // on demand (`prepare_fill` / `prepare_filter`).
         if layer {
-            let layers = layers.clone();
-            ahead.spawn(warm::Priority::Layers, move || {
-                let layers = layers.upgrade()?;
-                if layers.get(&source).is_none() {
-                    let pipeline = compile_layer_fill(&device, &layout, &source);
-                    layers.insert(source, pipeline);
-                }
-                None::<()>
-            });
             return;
         }
-        let ahead_too = ahead.clone();
-        ahead.spawn(warm::Priority::Fills, move || {
-            let cache = cache.upgrade()?;
-            if cache.get(&source).is_none() {
-                cache.insert(source.clone(), compile_fill(&device, &layout, &source));
-                metal_frame::warm_fill(&device, source, &ahead_too);
-            }
-            None::<()>
-        });
+        metal_frame::warm_fill(&device, source, &ahead);
     };
     #[cfg(not(target_os = "macos"))]
     let compile = {
@@ -5042,6 +5031,31 @@ impl GpuRenderer {
     }
     /// Compile `shader`'s pipeline if new; whether it can draw.
     fn prepare_fill(&mut self, shader: &Arc<zgx::decoration::FillShader>) -> bool {
+        if let Some(compiled) = self.fill_pipelines.get(&shader.id()) {
+            return compiled.is_some();
+        }
+        // On macOS, direct Metal frames (`render_direct`) compile fills via
+        // `MetalFrame` (using shipped `.metallib` binaries when available) and
+        // never touch wgpu's `fill_pipelines`. Avoid eagerly compiling a wgpu
+        // `RenderPipeline` here, because wgpu pins the full naga IR module for
+        // the pipeline's lifetime; compile lazily only if a frame falls back
+        // to the wgpu path below.
+        #[cfg(target_os = "macos")]
+        if self.layer_present.is_some()
+            && self
+                .metal_frame
+                .get_or_init(|| metal_frame::MetalFrame::new(&self.device, &self.queue).ok())
+                .as_ref()
+                .is_some_and(|frame| frame.fills(shader))
+        {
+            self.fill_shaders.insert(shader.id(), shader.clone());
+            return true;
+        }
+        self.compile_wgpu_fill(shader)
+    }
+    /// Compile `shader`'s wgpu pipeline (used on non-macOS and on macOS wgpu
+    /// fallback frames).
+    fn compile_wgpu_fill(&mut self, shader: &Arc<zgx::decoration::FillShader>) -> bool {
         if let Some(compiled) = self.fill_pipelines.get(&shader.id()) {
             return compiled.is_some();
         }
@@ -7707,6 +7721,15 @@ impl GpuRenderer {
             }
             format!("drawn through wgpu, not straight to Metal: {}", why.join(", "))
         });
+        #[cfg(target_os = "macos")]
+        for draw in &draws {
+            if let Shading::Fill(id) = draw.shading
+                && !self.fill_pipelines.contains_key(&id)
+                && let Some(shader) = self.fill_shaders.get(&id).cloned()
+            {
+                self.compile_wgpu_fill(&shader);
+            }
+        }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         // Glyphs rasterized while building this frame land before any pass
         // samples them. Counted as glyph uploads, not scene render passes.
@@ -11064,11 +11087,38 @@ impl GpuRenderer {
         // Word shapes kept for the next frame, and the table they peaked in
         // (streaming fills it): the next frame shapes what it needs again.
         self.fonts.borrow_mut().shape_run_cache = Default::default();
+        // CPU glyph rasters are already uploaded to the GPU atlas; drop the
+        // swash cache at idle (re-rasterized only if evicted from the atlas).
+        self.swash = SwashCache::new();
         #[cfg(target_os = "macos")]
         {
+            wgpu::hal::metal::purge_shared_libraries();
+            metal_frame::purge_translate_cache();
             self.narrow_drawables();
             self.release_drawables();
             self.idle = true;
+        }
+    }
+    /// Release all IOSurface backing buffers when an overlay plane is hidden:
+    /// nothing displays the layer until it becomes live again (`repaint_all`).
+    #[cfg(target_os = "macos")]
+    pub fn drop_surfaces(&mut self) {
+        self.trim();
+        if let Some(present) = &mut self.layer_present
+            && present.current.is_none()
+        {
+            if let Some(layer) = &mut present.layer {
+                layer.keep(std::iter::empty());
+            }
+            present.buffers.clear();
+            present.shown = None;
+            present.history.clear();
+            present.catch_up.clear();
+            self.target = texture(&self.device, 1, 1, 1, "retained output placeholder");
+            self.view = self.target.create_view(&Default::default());
+            self.target_copy_bind = None;
+            self.fresh = true;
+            let _ = self.device.poll(wgpu::PollType::Poll);
         }
     }
     /// Release additional GPU memory when a window has been hidden, minimized,
@@ -13630,6 +13680,35 @@ fn create_quad_pipelines(
         immediate_size: 0,
     });
     (group_layout, viewport_layout, layout)
+}
+
+impl Drop for GpuRenderer {
+    fn drop(&mut self) {
+        // Release GPU textures, IOSurface layers and staging buffers before
+        // polling the device so closed windows free VRAM/IOSurfaces at once
+        // instead of waiting for another window's next idle trim.
+        #[cfg(target_os = "macos")]
+        {
+            self.finish_all_direct();
+            self.layer_present = None;
+            self.native_surfaces = None;
+        }
+        self.pending.borrow_mut().take();
+        self.blur_scratch = None;
+        self.effects = None;
+        self.spare = None;
+        self.kept = None;
+        self.kept_upload = None;
+        self.layers.clear();
+        self.backdrops.clear();
+        self.images.clear();
+        self.image_used.clear();
+        self.viewports.clear();
+        if let Some(mapped) = &mut self.mapped {
+            mapped.get_mut().trim();
+        }
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
 }
 
 impl surface::SurfaceSource for GpuRenderer {

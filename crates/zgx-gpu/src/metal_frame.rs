@@ -1119,13 +1119,19 @@ const ENTRY_POINTS: &str = "// zgx entry points:";
 const DRAW_MSL: &str = include_str!("draw.metal");
 const COPY_MSL: &str = include_str!("copy_offset.metal");
 
+static TRANSLATED_CACHE: std::sync::Mutex<std::collections::BTreeMap<(u8, u64, usize), Translated>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Drops cached MSL translations once pipelines have been built into `SHARED`.
+pub(crate) fn purge_translate_cache() {
+    TRANSLATED_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// A WGSL module in MSL with zgx's fixed slots (`Kind`) and any sampler
 /// inline, and its entry points' names there.
 /// Translated once in the process, whichever device or thread asks: parsing,
 /// validating and writing one takes milliseconds.
 fn translate(source: &str, kind: Kind) -> Result<Translated, GpuError> {
-    static DONE: std::sync::Mutex<std::collections::BTreeMap<(u8, u64, usize), Translated>> =
-        std::sync::Mutex::new(std::collections::BTreeMap::new());
     /// More than an app's shaders come to; scripts that write new source as
     /// they run start over.
     const MOST: usize = 256;
@@ -1135,7 +1141,7 @@ fn translate(source: &str, kind: Kind) -> Result<Translated, GpuError> {
         source.hash(&mut hasher);
         (kind as u8, hasher.finish(), source.len())
     };
-    let done = || DONE.lock().unwrap_or_else(|e| e.into_inner());
+    let done = || TRANSLATED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(found) = done().get(&key) {
         return Ok(found.clone());
     }

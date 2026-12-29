@@ -134,32 +134,36 @@ const fn convert_vertex_format_to_naga(format: wgt::VertexFormat) -> naga::back:
     }
 }
 
+struct SharedLibrary(Result<Retained<ProtocolObject<dyn MTLLibrary>>, alloc::string::String>);
+// SAFETY: Metal libraries are thread-safe; this one is only read.
+unsafe impl Send for SharedLibrary {}
+unsafe impl Sync for SharedLibrary {}
+type SharedLibraryEntry = Arc<std::sync::OnceLock<SharedLibrary>>;
+static SHARED_LIBRARIES: std::sync::Mutex<
+    Option<std::collections::HashMap<(usize, u64, usize), SharedLibraryEntry>>,
+> = std::sync::Mutex::new(None);
+
 /// A library compiled from MSL `source`, shared by every pipeline made from
 /// the same source in this process (zgx): a source another thread is
 /// compiling at the same moment is waited for, not compiled again beside it.
 /// Metal's compiler service runs only a few compiles at once, so a duplicate
 /// costs as much as a new one; and a source compiled before is found here
-/// without asking Metal at all. The libraries stay for the process (one per
-/// shader source an app makes: a few dozen).
+/// without asking Metal at all. Call [`purge_shared_libraries`] at idle to
+/// release compiled `MTLLibrary` objects once their pipelines are built.
 pub fn shared_library(
     device: &ProtocolObject<dyn MTLDevice>,
     source: &str,
     options: &MTLCompileOptions,
 ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, alloc::string::String> {
-    use alloc::string::{String, ToString as _};
-    use std::sync::{Mutex, OnceLock};
-    struct Shared(Result<Retained<ProtocolObject<dyn MTLLibrary>>, String>);
-    // SAFETY: Metal libraries are thread-safe; this one is only read.
-    unsafe impl Send for Shared {}
-    unsafe impl Sync for Shared {}
-    type Entry = Arc<OnceLock<Shared>>;
-    static LIBRARIES: Mutex<Option<std::collections::HashMap<(usize, String), Entry>>> = Mutex::new(None);
-    // A library belongs to its device; the language version decides it too.
+    use alloc::string::ToString as _;
+    let shipped = shipped::Key::new(source, options);
+    // A library belongs to its device; the language version and source hash decide it.
     let key = (
         core::ptr::from_ref(device).cast::<()>() as usize ^ options.languageVersion().0,
-        source.to_string(),
+        shipped.hash,
+        source.len(),
     );
-    let entry = LIBRARIES
+    let entry = SHARED_LIBRARIES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Default::default)
@@ -167,18 +171,27 @@ pub fn shared_library(
         .or_default()
         .clone();
     let compiled = entry.get_or_init(|| {
-        let shipped = shipped::Key::new(source, options);
         shipped.record(source);
         if let Some(library) = shipped.load(device) {
-            return Shared(Ok(library));
+            return SharedLibrary(Ok(library));
         }
-        Shared(
+        SharedLibrary(
             device
                 .newLibraryWithSource_options_error(&NSString::from_str(source), Some(options))
                 .map_err(|err| err.to_string()),
         )
     });
     compiled.0.clone()
+}
+
+/// Releases cached `MTLLibrary` objects held by [`shared_library`] (zgx).
+/// Pipelines already created from those libraries keep their own GPU state.
+pub fn purge_shared_libraries() {
+    let mut libraries = SHARED_LIBRARIES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = libraries.as_mut() {
+        map.clear();
+        map.shrink_to_fit();
+    }
 }
 
 /// Libraries compiled when the app was built (zgx): `<key>.metallib` files in
@@ -198,6 +211,7 @@ mod shipped {
     use std::{path::PathBuf, sync::OnceLock};
 
     pub(super) struct Key {
+        pub(super) hash: u64,
         name: String,
         version: usize,
         invariance: bool,
@@ -215,6 +229,7 @@ mod shipped {
                 hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
             }
             Self {
+                hash,
                 name: format!("{hash:016x}-{:x}", source.len()),
                 version,
                 invariance,
