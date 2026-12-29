@@ -2728,7 +2728,14 @@ impl ScriptHost {
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .into_owned();
-            let value = match eval_chunk(lua, files, cache.as_deref(), format!("@{chunk}"), code) {
+            // A module is cached for the lifetime of this script, even when
+            // first required inside a transient component. Its top-level
+            // effects and timers must outlive that component too. Restore
+            // the caller's scope on both success and a caught load error.
+            let caller_scope = node::env(lua)?.scope.take();
+            let result = eval_chunk(lua, files, cache.as_deref(), format!("@{chunk}"), code);
+            node::env(lua)?.scope.replace(caller_scope);
+            let value = match result {
                 Ok(mlua::Value::Nil) => mlua::Value::Boolean(true),
                 Ok(value) => value,
                 Err(e) => {

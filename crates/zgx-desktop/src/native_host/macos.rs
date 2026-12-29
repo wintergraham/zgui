@@ -134,7 +134,8 @@ fn two_radius_corner_masks(radii: [f32; 4], top_down: bool) -> Option<((f32, usi
 }
 
 fn rect_close(a: Rect, b: Rect) -> bool {
-    const EPS: f32 = 0.75;
+    // A partial point can cover a whole pixel on a Retina display.
+    const EPS: f32 = 0.01;
     (a.x - b.x).abs() <= EPS
         && (a.y - b.y).abs() <= EPS
         && (a.width - b.width).abs() <= EPS
@@ -1125,6 +1126,7 @@ struct Backdrop {
 }
 
 pub(crate) struct Surfaces {
+    last_scale: Option<CGFloat>,
     mtm: MainThreadMarker,
     parent: Retained<NSView>,
     router: Rc<Router>,
@@ -1326,6 +1328,7 @@ impl Surfaces {
             shield,
             overlay_root,
             overlay_host,
+            last_scale: None,
             overlay_shown: None,
             focus: None,
             zgx_focus: None,
@@ -1393,6 +1396,15 @@ impl Surfaces {
     /// Move native views and backdrops to `split`'s placements.
     pub fn apply(&mut self, natives: &NativeViews, split: &PlaneSplit) {
         let bounds = self.parent.bounds();
+        // Even with unchanged point geometry, realign fractional native
+        // frames when the window moves to a display with a different scale.
+        let scale = self.parent.window().map(|window| window.backingScaleFactor());
+        if self.last_scale != scale {
+            self.last_scale = scale;
+            for (_, clip) in &mut self.clips {
+                clip.placed = None;
+            }
+        }
         // The overlay stays the window's size.
         if self.overlay_view.frame() != bounds {
             self.overlay_view.setFrame(bounds);
@@ -1632,9 +1644,15 @@ impl Surfaces {
         if clip.cuts.len() == wanted {
             return;
         }
-        let refocus = clip.content.as_ref().filter(|c| has_focus(c)).cloned();
+        // The page container isn't necessarily the responder. Keep the
+        // actual focused descendant across a clip-depth change.
+        let refocus = clip.content.as_ref().and_then(|content| {
+            content.window()?.firstResponder()?.downcast::<NSView>().ok()
+                .filter(|responder| responder.isDescendantOf(content))
+        });
         if let Some(content) = &clip.content {
             content.removeFromSuperview();
+            clip.content_clip = None;
         }
         while clip.cuts.len() > wanted {
             let extra = clip.cuts.pop().unwrap();
@@ -1809,7 +1827,7 @@ impl Surfaces {
                     match (active.first().copied(), content_layer) {
                         (None, Some(_)) => NativePlan::Single(0., CA_ALL_CORNERS, false),
                         (Some(Shape::Rect(rect)), Some(_)) if rect_close(rect, placement.frame) => {
-                            NativePlan::Single(0., CA_ALL_CORNERS, false)
+                            NativePlan::Single(0., CA_ALL_CORNERS, true)
                         }
                         (Some(Shape::Round(round)), Some(layer))
                             if rect_close(round.rect, placement.frame) =>
@@ -1856,6 +1874,13 @@ impl Surfaces {
                         if clip.cuts[1].view.frame() != aligned {
                             clip.cuts[1].view.setFrame(aligned);
                         }
+                        // A cut's layer can be flipped relative to the
+                        // embedded NSView. Each mask uses its own layer space.
+                        let m1 = match (clip.cuts[1].view.layer(), clip.content.as_ref().and_then(|v| v.layer())) {
+                            (Some(inner), Some(content)) if top_down(&inner) != top_down(&content) =>
+                                ((m1 & 3) << 2) | ((m1 & 12) >> 2),
+                            _ => m1,
+                        };
                         let inner_key = (r1.to_bits(), m1);
                         if clip.inner_bounds_clip != Some(inner_key)
                             && let Some(layer) = clip.cuts[1].view.layer()

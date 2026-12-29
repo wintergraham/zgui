@@ -386,7 +386,8 @@ impl NativeHost {
             self.zoom = zoom;
             surfaces.set_zoom(zoom);
         }
-        let moved = surfaces.differs(&split, &self.split) || rezoomed;
+        let moved = surfaces.differs(&split, &self.split) || rezoomed
+            || self.planned.is_some_and(|old| old.scale != scale);
         if moved {
             self.pending = true;
             #[cfg(target_os = "macos")]

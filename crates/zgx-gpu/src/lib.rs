@@ -11104,6 +11104,11 @@ impl GpuRenderer {
     /// nothing displays the layer until it becomes live again (`repaint_all`).
     #[cfg(target_os = "macos")]
     pub fn drop_surfaces(&mut self) {
+        // Already dropped on the live -> hidden transition. Subsequent
+        // idle trims need neither a new placeholder texture nor a GPU poll.
+        if self.layer_present.as_ref().is_none_or(|p| p.buffers.is_empty()) {
+            return;
+        }
         self.trim();
         if let Some(present) = &mut self.layer_present
             && present.current.is_none()
@@ -12052,14 +12057,16 @@ fn spawn_shader_check_worker() -> Option<std::sync::mpsc::Sender<(String, fn(&st
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         let mut slot = BACKGROUND_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
-                        // Drain any job queued just before we took the lock before exiting.
-                        while let Ok((user, module)) = jobs.try_recv() {
-                            if let Err(error) = check_module_now(&user, module) {
-                                eprintln!("zgx: a shader does not compile: {error}");
-                            }
+                        // Recheck under the sender lock, but never run a shader
+                        // check while the UI is blocked from queueing more.
+                        let Ok((user, module)) = jobs.try_recv() else {
+                            *slot = None;
+                            break;
+                        };
+                        drop(slot);
+                        if let Err(error) = check_module_now(&user, module) {
+                            eprintln!("zgx: a shader does not compile: {error}");
                         }
-                        *slot = None;
-                        break;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
