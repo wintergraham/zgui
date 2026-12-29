@@ -3939,6 +3939,7 @@ impl Host {
                     }
                 }
             }
+            tsf.forget_removed(&self.context.ui.scene);
             tsf.after_dispatch();
             return;
         }

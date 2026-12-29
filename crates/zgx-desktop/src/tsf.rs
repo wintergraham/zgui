@@ -169,6 +169,18 @@ impl Document {
             .editor()
             .map(|editor| editor.node)
     }
+    /// Hold its editor no longer: an input method may keep the document
+    /// after this drops it.
+    fn let_go(&self) {
+        // Dropped outside the borrow: its handlers' captures may reenter.
+        let _held = {
+            let mut shared = self.shared.borrow_mut();
+            let held = shared.store.editor().cloned();
+            shared.store.focus(None);
+            shared.told_len = 0;
+            held
+        };
+    }
     /// End the input method's composition, if the store has one open.
     fn terminate(&self) {
         if self.shared.borrow().store.is_composing() {
@@ -395,6 +407,29 @@ impl Tsf {
                 )
             };
             self.focused = on;
+        }
+    }
+    /// Let go of the editors `scene` no longer has: the last one's document
+    /// is kept for an input method's late edits, which have nowhere to land
+    /// once it is removed, and its handle holds what its handlers do (a
+    /// script's whole state, which would run on beside the one replacing it).
+    pub(crate) fn forget_removed(&mut self, scene: &RefCell<zgx::scene::Scene>) {
+        let gone = |doc: &Document| {
+            doc.editor()
+                .is_some_and(|node| !scene.borrow().contains(node))
+                && doc.shared.borrow().lock == 0
+        };
+        if self.retired.as_ref().is_some_and(gone)
+            && let Some(doc) = self.retired.take()
+        {
+            doc.let_go();
+        }
+        if !self.focused && gone(&self.doc) {
+            self.doc.let_go();
+            // The next editor's document is its own.
+            if let Some(next) = Document::new(&self.thread, self.client, self.hwnd, self.scale()) {
+                self.doc = next;
+            }
         }
     }
     fn scale(&self) -> f64 {
@@ -2515,6 +2550,79 @@ mod tests {
         tsf.focus(ui.focused_editor());
         assert_eq!(Some(tsf.doc.context.clone()), entry);
         drop((service, tsf));
+        // SAFETY: the window made above.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// An editor removed is let go of, both as focus goes to what replaced it
+    /// (a script reloading) and as it goes nowhere: held, everything its
+    /// handlers capture stayed until focus had moved twice more.
+    #[test]
+    fn a_removed_editor_is_let_go_of() {
+        use windows::Win32::{
+            System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+            },
+        };
+        if !interactive() {
+            return;
+        }
+        // SAFETY: COM on this test's thread, as winit initializes it.
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // SAFETY: a plain window of a system class, never shown.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                200,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let mut ui = Ui::new(400., 200.);
+        let mut tsf = Tsf::new(hwnd, 1.).expect("the framework");
+        for replaced in [true, false] {
+            let first = ui.signal("Hello".to_owned());
+            let view = ui.mount(text_input("First", first).id("first"));
+            ui.prepare_frame();
+            ui.input.focus(&ui.scene, view.find("first"));
+            let editor = Rc::downgrade(&ui.focused_editor().unwrap().editor);
+            tsf.focus(ui.focused_editor());
+            tsf.after_dispatch();
+            tsf.forget_removed(&ui.scene);
+            assert_eq!(tsf.doc.editor(), ui.focused_editor().map(|e| e.node));
+            ui.remove(view.node());
+            let second = ui.signal("Hello again".to_owned());
+            let next = ui.mount(text_input("Second", second.clone()).id("second"));
+            ui.prepare_frame();
+            let next = replaced.then(|| next.find("second")).flatten();
+            ui.input.focus(&ui.scene, next);
+            tsf.focus(ui.focused_editor());
+            tsf.forget_removed(&ui.scene);
+            tsf.after_dispatch();
+            assert!(editor.upgrade().is_none(), "replaced: {replaced}");
+            assert_eq!(tsf.doc.editor(), next);
+            if replaced {
+                // The next is an input method's as ever.
+                ui.focused_editor().unwrap().set_selection(5, 5);
+                tsf.after_dispatch();
+                let service = Service::new(&tsf);
+                service.compose("!");
+                service.end("!");
+                tsf.after_dispatch();
+                assert_eq!(second.get(), "Hello! again");
+            }
+        }
+        drop(tsf);
         // SAFETY: the window made above.
         let _ = unsafe { DestroyWindow(hwnd) };
     }
