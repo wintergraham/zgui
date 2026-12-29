@@ -179,6 +179,11 @@ pub enum WindowEvent {
     /// separately.
     DroppedFile(PathBuf),
 
+    /// zgx patch: a file dropped into the window that its app has yet to
+    /// write (macOS), then the same one written or failed: never also a
+    /// `DroppedFile`.
+    PromisedFile(crate::platform::promised_files::PromisedFile),
+
     /// A file is being hovered over the window.
     ///
     /// When the user hovers multiple files at once, this event will be emitted for each file

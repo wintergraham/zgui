@@ -4450,6 +4450,35 @@ impl Host {
                     path,
                 })?;
             }
+            WindowEvent::PromisedFile(file) => {
+                use winit::platform::promised_files::PromisedFileState as Told;
+                use zgx::input::PromisedFileState;
+                let (x, y) = self.cursor;
+                let state = match file.state {
+                    Told::Coming => PromisedFileState::Coming,
+                    Told::Written(path) => PromisedFileState::Written(path),
+                    Told::Failed => PromisedFileState::Failed,
+                };
+                let written = match &state {
+                    PromisedFileState::Written(path) => Some(path.clone()),
+                    _ => None,
+                };
+                let taken = self.dispatch_prevented(InputEvent::PromisedFile {
+                    x,
+                    y,
+                    file: zgx::input::PromisedFile {
+                        id: file.id,
+                        drop: file.drop,
+                        name: file.name,
+                        state,
+                    },
+                })?;
+                // Nobody followed it here: a file dropped like any other.
+                if let Some(path) = written.filter(|_| !taken) {
+                    self.pending_file_drops.push(path.clone());
+                    self.dispatch(InputEvent::FileDrop { x, y, path })?;
+                }
+            }
             WindowEvent::HoveredFileCancelled => self.dispatch(InputEvent::FileHoverCancelled)?,
             WindowEvent::MouseInput { state, button, .. } => {
                 #[cfg(windows)]

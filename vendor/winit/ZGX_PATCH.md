@@ -214,9 +214,11 @@ dropped, where the drop says. Windows refused those drags.
 
 15. Windows register for `NSFilePromiseReceiver`'s types. Another app's
     promises hover as a file does, and a drop has them written to a folder of
-    its own in the temporary folder, each file a `WindowEvent::DroppedFile` as
-    it arrives. One that couldn't be written still comes, naming no file, for
-    the app to say so.
+    its own in the temporary folder, each file a `WindowEvent::PromisedFile`
+    (`platform::promised_files`) as it is asked for, with its name when the
+    app gives one, then again as it is written or fails, minutes later if its
+    app takes them. One that couldn't be written has no path, whatever URL
+    comes with the error.
 
 ## macOS: a panel that doesn't activate its app
 

@@ -72,3 +72,20 @@ return ui.column {
     let error = h.error().expect("the image's error is reported");
     assert!(error.contains("picture.png"), "{error}");
 }
+
+#[test]
+fn a_users_file_that_is_gone_draws_empty_without_a_script_error() {
+    let gone = std::env::temp_dir().join("zgx-no-such-folder").join("photo.jpeg");
+    let gone = gone.to_string_lossy().replace('\\', "/");
+    let mut h = Harness::inline(&format!(
+        r#"
+return ui.column {{
+	ui.image {{ src = "{gone}", id = "picture", w = 40, h = 40 }},
+	ui.div {{ bg_image = "{gone}", id = "chip", w = 40, h = 40 }},
+}}
+"#
+    ));
+    h.frame();
+    assert!(h.find("picture").is_some() && h.find("chip").is_some());
+    assert_eq!(h.error(), None);
+}
