@@ -1475,6 +1475,76 @@ fn menu_keys(options: &WindowOptions, menus: &[crate::AppMenu]) -> zgx::actions:
     }
     crate::app_menu::keymap(menus)
 }
+/// `ZGX_GPU_DIAG=1` / `ASK_GPU_DIAG=1`: periodic present/render counters and
+/// full macOS `NSWindow` layer-tree dump to stderr (zero cost when disabled).
+#[cfg(target_os = "macos")]
+struct GpuDiag {
+    started: std::time::Instant,
+    last_log: std::time::Instant,
+    last_tree_key: Option<(usize, bool, usize, u64)>,
+    dumped_settled: bool,
+    draws: u64,
+    base_renders: u64,
+    base_presents: u64,
+}
+#[cfg(target_os = "macos")]
+impl GpuDiag {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            started: now,
+            last_log: now,
+            last_tree_key: None,
+            dumped_settled: false,
+            draws: 0,
+            base_renders: 0,
+            base_presents: 0,
+        }
+    }
+    fn maybe_report(&mut self, native: &crate::native_host::NativeHost, force: bool) {
+        let now = std::time::Instant::now();
+        let (ov_nodes, ov_live, ov_bounds, backdrops, cuts, ov_renders, ov_presents, applies) =
+            native.diag_summary();
+        let elapsed = now.duration_since(self.started).as_secs_f64();
+        let key = (ov_nodes, ov_live, backdrops, cuts);
+        let settled = elapsed >= 2.5 && !self.dumped_settled;
+        let tree_changed = self.last_tree_key != Some(key) && elapsed >= 1.0;
+        if force
+            || settled
+            || tree_changed
+            || now.duration_since(self.last_log) >= std::time::Duration::from_secs(1)
+        {
+            self.last_log = now;
+            eprintln!(
+                "[gpu-diag] t={elapsed:.2}s draws={} base_renders={} base_presents={} ov_renders={} ov_presents={} applies={} cuts={} ov_nodes={} ov_live={} ov_bounds={:?} backdrops={}",
+                self.draws,
+                self.base_renders,
+                self.base_presents,
+                ov_renders,
+                ov_presents,
+                applies,
+                cuts,
+                ov_nodes,
+                ov_live,
+                ov_bounds,
+                backdrops,
+            );
+        }
+        if settled || tree_changed || force {
+            if settled {
+                self.dumped_settled = true;
+            }
+            self.last_tree_key = Some(key);
+            let tree = native.diagnostics.full_window_layer_tree();
+            if !tree.is_empty() {
+                eprintln!(
+                    "[gpu-diag] === LAYER TREE t={elapsed:.2}s ===\n{tree}[gpu-diag] === END LAYER TREE ==="
+                );
+            }
+        }
+    }
+}
+
 struct Host {
     #[cfg(target_os = "linux")]
     file_surface: Option<u32>,
@@ -1686,6 +1756,8 @@ struct Host {
     ime_geometry: Option<Rect>,
     ime_target: Option<NodeId>,
     gpu_stats: Option<crate::gpu_stats::GpuStatsLog>,
+    #[cfg(target_os = "macos")]
+    gpu_diag: Option<GpuDiag>,
     /// `ZGX_DAMAGE_CHECK=1`: compare every damaged frame with a full
     /// repaint and report stale pixels (slow; for debugging damage).
     damage_check: Option<u64>,
@@ -1989,6 +2061,8 @@ impl Host {
             input_draw_at: None,
             present_ready: false,
             gpu_stats: crate::gpu_stats::GpuStatsLog::from_env(),
+            #[cfg(target_os = "macos")]
+            gpu_diag: crate::native_host::gpu_diag_enabled().then(GpuDiag::new),
             damage_check: zgx::env::var_os("ZGX_DAMAGE_CHECK").map(|_| 0),
             frames,
             #[cfg(any(target_os = "macos", windows))]
@@ -2421,6 +2495,10 @@ impl Host {
             return Ok(());
         }
         zgx_gpu::diagnostics::set_held(None);
+        #[cfg(target_os = "macos")]
+        if let Some(diag) = &mut self.gpu_diag {
+            diag.draws += 1;
+        }
         self.context
             .ui
             .advance_interactions(std::time::Instant::now())?;
@@ -2522,6 +2600,10 @@ impl Host {
                         .sum();
                     self.last_frame_heavy |= forced || damage_area > TINY_DAMAGE_AREA;
                     let stats = renderer.render(&scene, damage)?;
+                    #[cfg(target_os = "macos")]
+                    if let Some(diag) = &mut self.gpu_diag {
+                        diag.base_renders += 1;
+                    }
                     first_mark(&FIRST_RENDER, "first frame rendered");
                     self.native.render(&scene, damage)?;
                     if let Some(frame) = &mut self.damage_check {
@@ -2686,6 +2768,10 @@ impl Host {
                     }
                 }
                 if status == zgx_gpu::PresentationStatus::Presented {
+                    #[cfg(target_os = "macos")]
+                    if let Some(diag) = &mut self.gpu_diag {
+                        diag.base_presents += 1;
+                    }
                     self.present_ready = false;
                     let now = std::time::Instant::now();
                     self.context.presents.presented(now);
@@ -2776,6 +2862,10 @@ impl Host {
             self.ime_geometry = caret;
         }
         self.sync_accessibility();
+        #[cfg(target_os = "macos")]
+        if let Some(diag) = &mut self.gpu_diag {
+            diag.maybe_report(&self.native, false);
+        }
         Ok(())
     }
     /// Update the native window cursor from the hovered/captured node, reusing
@@ -5365,6 +5455,10 @@ impl Host {
             || self.popups_dirty()
             || self.renderer_retry.is_some_and(|at| at <= now)
             || a11y_dirty;
+        #[cfg(target_os = "macos")]
+        if let Some(diag) = &mut self.gpu_diag {
+            diag.maybe_report(&self.native, false);
+        }
         #[cfg(target_os = "macos")]
         let paced = {
             let unlimited = self.context.frame_mode.get() == FrameMode::Unlimited;
