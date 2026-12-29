@@ -39,6 +39,7 @@ use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, P
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
 use crate::event::{InnerSizeWriter, WindowEvent};
 use crate::platform::macos::{OptionAsAlt, WindowExtMacOS};
+use crate::platform::promised_files::Promises;
 use crate::window::{
     Cursor, CursorGrabMode, Icon, ImePurpose, ResizeDirection, Theme, UserAttentionType,
     WindowAttributes, WindowButtons, WindowLevel,
@@ -854,6 +855,7 @@ const DRAG_COPY: usize = 1;
 struct Receiving {
     serial: usize,
     window: Weak<WindowDelegate>,
+    files: Promises,
     _receivers: Retained<NSArray<NSObject>>,
     _queue: Retained<NSObject>,
 }
@@ -864,14 +866,16 @@ thread_local! {
     static RECEIVED: Cell<usize> = const { Cell::new(0) };
 }
 
-/// zgx patch: a promised file is written (or couldn't be: its path then names nothing), told to its window on the main
-/// thread.
-fn received(serial: usize, path: PathBuf) {
-    let window = RECEIVING.with(|all| {
-        all.borrow().iter().find(|drop| drop.serial == serial).and_then(|drop| drop.window.load())
+/// zgx patch: receiver `receiver` of drop `serial` called back: its file `name` is at `path`, or couldn't be written. On
+/// the main thread, its window is told.
+fn received(serial: usize, receiver: usize, name: Option<String>, path: Option<PathBuf>) {
+    let told = RECEIVING.with(|all| {
+        let mut all = all.borrow_mut();
+        let drop = all.iter_mut().find(|drop| drop.serial == serial)?;
+        Some((drop.window.load()?, drop.files.heard(receiver, name, path)?))
     });
-    if let Some(window) = window {
-        window.queue_event(WindowEvent::DroppedFile(path));
+    if let Some((window, file)) = told {
+        window.queue_event(WindowEvent::PromisedFile(file));
     }
 }
 
@@ -893,7 +897,8 @@ impl WindowDelegate {
     }
 
     /// zgx patch: have the dragging app write its promised files into a folder of this drop's own. Each is a
-    /// `DroppedFile` as it arrives, which can take a while (Mail downloads an attachment it hasn't yet).
+    /// `PromisedFile` now, and again as it arrives or fails, which can take a while (Mail downloads an attachment it
+    /// hasn't yet; iPhone Mirroring gave up on a photo after five minutes).
     fn receive(&self, receivers: Retained<NSArray<NSObject>>) -> bool {
         let serial = RECEIVED.with(|n| n.replace(n.get() + 1));
         let folder = std::env::temp_dir().join(format!("dropped-files/{}-{serial}", std::process::id()));
@@ -909,35 +914,48 @@ impl WindowDelegate {
                 msg_send_id![class!(NSOperationQueue), new],
             )
         };
-        RECEIVING.with(|all| {
+        let given_up = RECEIVING.with(|all| {
             let mut all = all.borrow_mut();
-            if all.len() >= RECEIVING_MAX {
-                all.pop_front();
-            }
+            let oldest = if all.len() >= RECEIVING_MAX { all.pop_front() } else { None };
             all.push_back(Receiving {
                 serial,
                 window: Weak::new(self),
+                files: Promises::new(serial as u64),
                 _receivers: receivers.clone(),
                 _queue: queue.clone(),
             });
+            oldest
         });
-        for receiver in receivers.iter() {
-            let folder = folder.clone();
-            // Runs on `queue`, once for each file.
+        if let Some(mut drop) = given_up {
+            if let Some(window) = drop.window.load() {
+                for file in drop.files.given_up() {
+                    window.queue_event(WindowEvent::PromisedFile(file));
+                }
+            }
+        }
+        for (index, receiver) in receivers.iter().enumerate() {
+            // Runs on `queue`, once for each file. With an error the file is to be ignored, whatever its URL says: that
+            // only names it. Without one the file is still looked for, as for some apps AppKit guesses when it's done.
             let reader = block2::RcBlock::new(move |file: *mut NSObject, error: *mut NSObject| {
                 let path: Option<Retained<NSString>> =
                     if file.is_null() { None } else { unsafe { msg_send_id![file, path] } };
-                if !error.is_null() {
+                let path = path.map(|path| PathBuf::from(path.to_string()));
+                let name = path
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .map(|name| name.to_string_lossy().into_owned());
+                let path = path.filter(|path| error.is_null() && path.exists());
+                if path.is_none() {
                     warn!("a dropped file couldn't be written");
                 }
-                let path = path.map_or_else(|| folder.join("file"), |path| PathBuf::from(path.to_string()));
-                let tell = block2::RcBlock::new(move || received(serial, path.clone()));
+                let tell = block2::RcBlock::new(move || received(serial, index, name.clone(), path.clone()));
                 unsafe {
                     let main: Retained<NSObject> = msg_send_id![class!(NSOperationQueue), mainQueue];
                     let _: () = msg_send![&*main, addOperationWithBlock: &*tell];
                 }
             });
-            unsafe {
+            // The receiver knows its files' names once it has been asked for them.
+            let names: Retained<NSArray<NSString>> = unsafe {
                 let _: () = msg_send![
                     receiver,
                     receivePromisedFilesAtDestination: &*url,
@@ -945,6 +963,16 @@ impl WindowDelegate {
                     operationQueue: &*queue,
                     reader: &*reader
                 ];
+                msg_send_id![receiver, fileNames]
+            };
+            let names = names.iter().map(|name| name.to_string()).collect();
+            let coming = RECEIVING.with(|all| {
+                let mut all = all.borrow_mut();
+                let drop = all.iter_mut().find(|drop| drop.serial == serial);
+                drop.map_or_else(Vec::new, |drop| drop.files.asked(index, names))
+            });
+            for file in coming {
+                self.queue_event(WindowEvent::PromisedFile(file));
             }
         }
         true

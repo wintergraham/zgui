@@ -155,6 +155,29 @@ pub enum FileDropError {
     /// The transfer didn't finish in time.
     TimedOut,
 }
+/// A file dropped from an app that writes it only then (macOS: an attachment
+/// out of Mail, a photo out of iPhone Mirroring).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromisedFile {
+    /// The same in everything told of this file, and no other's.
+    pub id: u64,
+    /// The drop it is of: files let go of together share it.
+    pub drop: u64,
+    /// Its name, when its app gave one.
+    pub name: Option<String>,
+    /// How far it has come.
+    pub state: PromisedFileState,
+}
+/// How far a [`PromisedFile`] has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromisedFileState {
+    /// Asked for; `Written` or `Failed` follows, which can take minutes.
+    Coming,
+    /// Written, here.
+    Written(std::path::PathBuf),
+    /// It won't come: its app failed or gave up.
+    Failed,
+}
 /// A trackpad scroll gesture's phase (`InputEvent::ScrollGesture`): the
 /// fingers touching and lifting, then the momentum that may follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,6 +298,17 @@ pub enum InputEvent {
         y: f32,
         /// Why they were rejected.
         reason: FileDropError,
+    },
+    /// A dropped file its app has yet to write, then the same one written or
+    /// failed. A written one is dropped as any other file after (`FileDrop`,
+    /// `FilesDrop`), unless a handler prevents the default.
+    PromisedFile {
+        /// Across the window.
+        x: f32,
+        /// Down the window.
+        y: f32,
+        /// The file.
+        file: PromisedFile,
     },
     /// Paths delivered together by one native event-loop dispatch batch.
     FilesDrop {
@@ -4003,7 +4037,8 @@ impl InputDispatcher {
             | InputEvent::FileHover { x, y, .. }
             | InputEvent::FileDrop { x, y, .. }
             | InputEvent::FilesDrop { x, y, .. }
-            | InputEvent::FilesDropRejected { x, y, .. } => {
+            | InputEvent::FilesDropRejected { x, y, .. }
+            | InputEvent::PromisedFile { x, y, .. } => {
                 self.pointer_targets(&scene.borrow(), *x, *y, secondary)
             }
             _ => (None, None),
@@ -4042,7 +4077,8 @@ impl InputDispatcher {
             | InputEvent::FileHover { .. }
             | InputEvent::FileDrop { .. }
             | InputEvent::FilesDrop { .. }
-            | InputEvent::FilesDropRejected { .. } => hit,
+            | InputEvent::FilesDropRejected { .. }
+            | InputEvent::PromisedFile { .. } => hit,
             InputEvent::FileHoverCancelled => {
                 self.state.borrow_mut().file_point = None;
                 let hovered = std::mem::take(&mut self.state.borrow_mut().file_hovered);
