@@ -92,7 +92,18 @@ impl Kept {
             }
             let Some((level, job)) = (0..LEVELS).find_map(|level| state.queued[level].pop_front().map(|job| (level, job)))
             else {
-                state = self.0.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                // Exit idle workers after 2 s so their per-thread allocator heaps
+                // (used during naga/Metal shader compilation) are reclaimed; `spawn`
+                // respawns workers on demand if later shaders arrive.
+                let (next, timed) = self
+                    .0
+                    .more
+                    .wait_timeout(state, std::time::Duration::from_secs(2))
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+                if timed.timed_out() && state.queued.iter().all(VecDeque::is_empty) {
+                    break;
+                }
                 continue;
             };
             drop(state);

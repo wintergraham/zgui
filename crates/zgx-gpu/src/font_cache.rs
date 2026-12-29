@@ -21,6 +21,39 @@ use std::{
 /// Bump when fontdb or cosmic-text change what they read from a font file.
 const FORMAT: &[u8] = b"zgx system fonts 2\n";
 
+/// Result of preparing system fonts off-thread: when the on-disk cache exists,
+/// only its raw bytes are read on the background thread so decoding the ~3,700
+/// small `fontdb` allocations happens on the main thread's allocator heap
+/// instead of pinning abandoned pages when the setup thread exits.
+pub(crate) enum PreparedFonts {
+    Ready(FontSystem),
+    Cached(PathBuf, Vec<u8>),
+}
+
+pub(crate) fn prepare_system_fonts() -> PreparedFonts {
+    if let Some(cache) = cache_file()
+        && let Ok(bytes) = std::fs::read(&cache)
+        && bytes.starts_with(FORMAT)
+    {
+        return PreparedFonts::Cached(cache, bytes);
+    }
+    PreparedFonts::Ready(system_fonts())
+}
+
+pub(crate) fn finish_system_fonts(prepared: PreparedFonts) -> FontSystem {
+    match prepared {
+        PreparedFonts::Ready(fonts) => fonts,
+        PreparedFonts::Cached(cache, bytes) => {
+            if let Some((mut fonts, files)) = decode(&bytes) {
+                check_later(cache, files);
+                platform_families(&mut fonts);
+                return fonts;
+            }
+            system_fonts()
+        }
+    }
+}
+
 pub(crate) fn system_fonts() -> FontSystem {
     let mut fonts = cached_system_fonts();
     platform_families(&mut fonts);

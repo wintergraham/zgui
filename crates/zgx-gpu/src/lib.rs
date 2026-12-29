@@ -2457,7 +2457,7 @@ struct Prepared {
     device: wgpu::Device,
     queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
-    fonts: FontSystem,
+    fonts: font_cache::PreparedFonts,
     texture_layout: wgpu::BindGroupLayout,
     viewport_layout: wgpu::BindGroupLayout,
     quad_layout: wgpu::PipelineLayout,
@@ -3004,7 +3004,7 @@ impl GpuContext {
             ahead.0.clone(),
         );
         zgx::profile::mark("GPU device and pipelines");
-        let fonts = font_cache::system_fonts();
+        let fonts = font_cache::prepare_system_fonts();
         zgx::profile::mark("system fonts");
         // Waited for last: a first submission took 100 to 400 ms to complete
         // in a VM, the shaders compiling ahead meanwhile (`warm::start`).
@@ -3053,6 +3053,7 @@ impl GpuContext {
             #[cfg(target_os = "macos")]
             ahead,
         } = prepared;
+        let fonts = font_cache::finish_system_fonts(fonts);
         let quads = QuadPipelines {
             device: device.clone(),
             shader: Default::default(),
@@ -12026,32 +12027,64 @@ pub fn check_fill_shader(user: &str) -> Result<(), String> {
 /// `check_layer_shader` return at once, and one that doesn't compile is
 /// reported on stderr instead. Parsing and validating takes a millisecond or
 /// more each, on the thread an app's scripts load on.
+/// The worker exits after 2 s idle so its naga validation heap is reclaimed,
+/// and respawns on demand if another shader arrives later.
 pub fn check_shaders_in_background() {
-    BACKGROUND_CHECKS.get_or_init(|| {
-        let (queue, jobs) = std::sync::mpsc::channel::<(String, fn(&str) -> String)>();
-        let _ = std::thread::Builder::new()
-            .name("zgx shader checks".into())
-            .spawn(move || {
-                for (user, module) in jobs {
-                    if let Err(error) = check_module_now(&user, module) {
-                        eprintln!("zgx: a shader does not compile: {error}");
-                    }
-                }
-            });
-        std::sync::Mutex::new(queue)
-    });
+    BACKGROUND_CHECKS_ON.store(true, std::sync::atomic::Ordering::Release);
 }
-static BACKGROUND_CHECKS: std::sync::OnceLock<
-    std::sync::Mutex<std::sync::mpsc::Sender<(String, fn(&str) -> String)>>,
-> = std::sync::OnceLock::new();
+static BACKGROUND_CHECKS_ON: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static BACKGROUND_CHECKS: std::sync::Mutex<
+    Option<std::sync::mpsc::Sender<(String, fn(&str) -> String)>>,
+> = std::sync::Mutex::new(None);
+
+fn spawn_shader_check_worker() -> Option<std::sync::mpsc::Sender<(String, fn(&str) -> String)>> {
+    let (queue, jobs) = std::sync::mpsc::channel::<(String, fn(&str) -> String)>();
+    std::thread::Builder::new()
+        .name("zgx shader checks".into())
+        .spawn(move || {
+            loop {
+                match jobs.recv_timeout(std::time::Duration::from_secs(2)) {
+                    Ok((user, module)) => {
+                        if let Err(error) = check_module_now(&user, module) {
+                            eprintln!("zgx: a shader does not compile: {error}");
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let mut slot = BACKGROUND_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+                        // Drain any job queued just before we took the lock before exiting.
+                        while let Ok((user, module)) = jobs.try_recv() {
+                            if let Err(error) = check_module_now(&user, module) {
+                                eprintln!("zgx: a shader does not compile: {error}");
+                            }
+                        }
+                        *slot = None;
+                        break;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .ok()
+        .map(|_| queue)
+}
 
 /// Checks `user` in the module `module` builds around it, now or on the
 /// thread `check_shaders_in_background` started.
 fn check_module(user: &str, module: fn(&str) -> String) -> Result<(), String> {
-    if let Some(queue) = BACKGROUND_CHECKS.get() {
-        let queue = queue.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.send((user.to_owned(), module)).is_ok() {
+    if BACKGROUND_CHECKS_ON.load(std::sync::atomic::Ordering::Acquire) {
+        let mut slot = BACKGROUND_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(queue) = slot.as_ref()
+            && queue.send((user.to_owned(), module)).is_ok()
+        {
             return Ok(());
+        }
+        if let Some(queue) = spawn_shader_check_worker() {
+            let sent = queue.send((user.to_owned(), module)).is_ok();
+            *slot = Some(queue);
+            if sent {
+                return Ok(());
+            }
         }
     }
     check_module_now(user, module)
