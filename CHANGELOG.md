@@ -4,8 +4,14 @@ zgx is on crates.io from 0.1.0 (`zgx = "0.1"`); this lists what changed for apps
 
 ## Unreleased (Ask fork)
 
+### Changed
+
+- A picture at an absolute path that can't be read or decoded (a user's file, deleted or moved) is logged and draws empty, rather than showing as a script error. One of the script's own still shows it.
+
 ### Added
 
+- `InputEvent::PromisedFile`: a file dropped from an app that writes it only then (macOS: Mail, Photos, iPhone Mirroring) is told of as it is asked for, and again as it is written or fails, so an app can show it on its way and say when it didn't come. One nothing prevents the default of still arrives through `on_files_drop`; a failed one no longer does, as a path naming no file.
+  - *Migrate:* a `match` naming every `InputEvent` adds `PromisedFile`.
 - A precision touchpad on Windows scrolls as a trackpad does on macOS: its motion comes in pixels with the gesture's phases (`InputEvent::ScrollGesture`, `Ui::trackpad`, Luau `ui.trackpad()`), so scroll views stretch at their edges and a view can tell the fingers from the momentum after them, and a pinch is `InputEvent::Pinch` (Luau `on_pinch`; one nothing takes zooms the window, as before). It goes through DirectManipulation, as in Edge and Chrome. `ZGX_TOUCHPAD=0` goes back to wheel messages.
 - `WindowOptions::panel`: a floating panel that takes the keyboard without making its app the active one (macOS), for a bar summoned over another app. Command keys go to it rather than the menu bar.
 - Menu bar: a menu labelled `AppMenu::APPLICATION` ("Application") puts its items at the head of macOS's application menu (About, Check for Updates…, Settings…), above Services, Hide and Quit; elsewhere it is an ordinary menu. An app's own "Window" menu keeps Minimize and Zoom above its items and Bring All to Front below, and an app's "Help" menu is AppKit's help menu, which holds its menu search. `StandardItem::ToggleFullScreen` is AppKit's Enter Full Screen item (⌃⌘F, retitled Exit Full Screen while the window is).

@@ -2971,6 +2971,17 @@ fn resolve_path(vm: &Vm, path: &str) -> Result<std::path::PathBuf, String> {
         )),
     }
 }
+/// A picture that couldn't be read. One of the script's own (by a path from
+/// its directory) is the script's mistake to report. One at an absolute path
+/// is the user's file: gone, moved or damaged it is no fault of the script,
+/// so it is logged and draws empty, as a remote one that doesn't come does.
+fn unreadable(vm: &Vm, src: &str, error: String) {
+    if std::path::Path::new(src).is_absolute() && resolve_path(vm, src).is_ok() {
+        eprintln!("zgx: {error}");
+    } else {
+        vm.report(mlua::Error::runtime(error));
+    }
+}
 fn is_remote(src: &str) -> bool {
     src.starts_with("https://") || src.starts_with("http://")
 }
@@ -3149,7 +3160,7 @@ fn load_image(vm: &Rc<Vm>, low: &Lowering, src: &str) -> Option<Arc<ImageData>> 
             Some(image)
         }
         Err(e) => {
-            vm.report(mlua::Error::runtime(e));
+            unreadable(vm, src, e);
             None
         }
     }
@@ -3188,7 +3199,7 @@ fn load_svg(vm: &Rc<Vm>, low: &Lowering, src: &str) -> Arc<SvgData> {
             svg
         }
         Err(e) => {
-            vm.report(mlua::Error::runtime(e));
+            unreadable(vm, src, e);
             Arc::new(
                 SvgData::new(&b"<svg xmlns='http://www.w3.org/2000/svg'/>"[..]).expect("empty svg"),
             )

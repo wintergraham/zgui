@@ -22,6 +22,7 @@ pub mod windows;
 pub mod x11;
 
 #[cfg(any(windows_platform, macos_platform, x11_platform, docsrs))]
+pub mod promised_files;
 pub mod text_drop;
 
 #[cfg(any(
