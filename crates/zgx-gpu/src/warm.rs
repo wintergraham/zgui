@@ -140,7 +140,8 @@ impl Drop for Owner {
 /// Whether the process is recording all MSL sources for ahead-of-time shipping
 /// (`scripts/ship-shaders.py`, `ZGX_SHADER_RECORD_ALL=1`). Always false in normal runs.
 pub(crate) fn recording_shaders() -> bool {
-    std::env::var_os("ZGX_SHADER_RECORD_ALL").is_some_and(|v| !v.is_empty() && v != "0")
+    std::env::var_os("ZGX_SHADER_RECORD_ALL").is_some_and(|v| v == "1")
+        && std::env::var_os("ZGX_SHADER_RECORD").is_some_and(|dir| !dir.is_empty())
 }
 
 /// Start compiling the pipelines a window's first frames need: on macOS,

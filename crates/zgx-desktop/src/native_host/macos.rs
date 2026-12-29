@@ -1349,37 +1349,6 @@ impl Surfaces {
     pub fn differs(&self, split: &PlaneSplit, previous: &PlaneSplit) -> bool {
         split.natives() != previous.natives() || split.backdrops() != previous.backdrops()
     }
-    /// Whether `node`'s mounted native view currently holds a visible, opaque
-    /// full-bounds subview (e.g. CEF's live web page) covering its bounds, so
-    /// the base plane behind its interior can be omitted (`ZGX_STRIP_BASE`).
-    /// Empty views (before attach), hidden views, and split views (multiple
-    /// partial subviews with a divider gap) all return `false`.
-    pub fn is_opaque_covered(&self, node: NodeId) -> bool {
-        let Some((_, clip)) = self.clips.iter().find(|(id, _)| *id == node) else {
-            return false;
-        };
-        let Some(content) = &clip.content else {
-            return false;
-        };
-        if content.isHidden() || content.alphaValue() < 1.0 - 1e-3 {
-            return false;
-        }
-        let bounds = content.bounds();
-        if bounds.size.width < 1.0 || bounds.size.height < 1.0 {
-            return false;
-        }
-        const EPS: f64 = 1.5;
-        content.subviews().iter().any(|sub| {
-            if sub.isHidden() || sub.alphaValue() < 1.0 - 1e-3 {
-                return false;
-            }
-            let f = sub.frame();
-            f.origin.x <= bounds.origin.x + EPS
-                && f.origin.y <= bounds.origin.y + EPS
-                && f.origin.x + f.size.width >= bounds.origin.x + bounds.size.width - EPS
-                && f.origin.y + f.size.height >= bounds.origin.y + bounds.size.height - EPS
-        })
-    }
     /// Show the overlay layer at `rect`, or hide it.
     pub fn show_overlay(&mut self, rect: Option<Rect>) {
         let rect = if no_overlay_plane() { None } else { rect };

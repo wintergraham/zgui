@@ -1066,14 +1066,13 @@ impl Default for Application {
         Self::new()
     }
 }
-/// A window that has presented nothing for this long releases animation-only
-/// renderer memory.
+
 /// Optional display-scale override (`ZGX_BENCH_SCALE=2`) for measuring HiDPI
 /// GPU memory on a 1x VM display. Completely inert when unset.
 fn bench_scale() -> Option<f64> {
     static SCALE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     *SCALE.get_or_init(|| {
-        zgx::env::var_os("ZGX_BENCH_SCALE")
+        std::env::var_os("ZGX_BENCH_SCALE")
             .and_then(|v| v.to_str()?.parse::<f64>().ok())
             .filter(|s| s.is_finite() && *s >= 1.0 && *s <= 4.0)
     })
@@ -1091,6 +1090,8 @@ fn scaled_size(window: &winit::window::Window, size: winit::dpi::PhysicalSize<u3
     }
 }
 
+/// A window that has presented nothing for this long releases animation-only
+/// renderer memory.
 const TRIM_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
 /// A window hidden, minimized, or occluded for this long drops retained layer
 /// caches and kept-frame state (`GpuRenderer::trim_hidden`).

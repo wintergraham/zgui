@@ -21,7 +21,7 @@
 use crate::{FORMAT, GpuError};
 use objc2::{Encoding, Message, RefEncode, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_core_foundation::{
-    CFDictionary, CFNull, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize, kCFNull,
+    CFDictionary, CFNull, CFNumber, CFRetained, CFString, CFType, kCFNull,
 };
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_io_surface::{
@@ -638,17 +638,6 @@ fn fill(layer: &CALayer, host: &CALayer, opaque: bool) {
         let _: () = msg_send![layer, setActions: actions];
     }
 }
-/// Whether `layer`'s own sublayer coordinate space runs top-down.
-fn top_down(layer: &CALayer) -> bool {
-    let mut flips = 0;
-    let mut current = Some(layer.retain());
-    while let Some(layer) = current {
-        flips += usize::from(layer.isGeometryFlipped());
-        current = layer.superlayer();
-    }
-    flips % 2 == 1
-}
-
 /// Shows `plain`'s tile of the surface `shown` (none: hides them all),
 /// changing only the tiles whose state differs.
 fn hide_tiles(plain: &CALayer, shown: Option<&CALayer>) {
@@ -925,76 +914,6 @@ impl Layer {
         });
         transaction(|| {
             self.show_tile(buffer);
-            if let Some(video) = &video {
-                video.layer.removeFromSuperlayer();
-            }
-        });
-        self.plain_shows.set(true);
-    }
-    /// Show disjoint strip `Buffer`s positioned at their device-pixel rects
-    /// within `(full_w, full_h)` on the plain layer, hiding any other tiles
-    /// (including a prior full-window tile) in one Core Animation transaction.
-    pub fn show_strips(
-        &mut self,
-        full_w: u32,
-        full_h: u32,
-        strips: &[((u32, u32, u32, u32), &Buffer)],
-        opaque: bool,
-    ) {
-        self.set_opaque(opaque);
-        let video = self.video.take();
-        if video.is_some() {
-            crate::present_log::log(|| "video-drop (strips take over)".into());
-            self.generation.set(self.generation.get() + 1);
-        }
-        transaction(|| {
-            let host = self.host.bounds();
-            if self.plain.frame() != host {
-                self.plain.setFrame(host);
-            }
-            let bounds = self.plain.bounds();
-            let bw = bounds.size.width;
-            let bh = bounds.size.height;
-            let sx = bw / (full_w.max(1) as f64);
-            let sy = bh / (full_h.max(1) as f64);
-            let down = top_down(&self.plain);
-            let mut shown_ids = Vec::with_capacity(strips.len());
-            for &((px, py, pw, ph), buffer) in strips {
-                let id = buffer.surface.id();
-                shown_ids.push(id);
-                let frame = CGRect::new(
-                    CGPoint::new(px as f64 * sx, if down { py as f64 * sy } else { bh - (py as f64 + ph as f64) * sy }),
-                    CGSize::new(pw as f64 * sx, ph as f64 * sy),
-                );
-                let tile = match self.tiles.iter().position(|(tile, _)| *tile == id) {
-                    Some(at) => &self.tiles[at].1,
-                    None => {
-                        let tile = CALayer::new();
-                        fill(&tile, &self.plain, self.opaque.get());
-                        tile.setAutoresizingMask(CAAutoresizingMask::empty());
-                        tile.setHidden(true);
-                        let surface = &*buffer.surface as *const IOSurfaceRef as *const AnyObject;
-                        // SAFETY: `surface` points to the buffer's live IOSurface, an
-                        // object (bridged to `IOSurface`) and a layer's valid contents,
-                        // which the layer retains.
-                        unsafe { tile.setContents(Some(&*surface)) };
-                        self.plain.addSublayer(&tile);
-                        self.tiles.push((id, tile));
-                        &self.tiles[self.tiles.len() - 1].1
-                    }
-                };
-                if tile.frame() != frame {
-                    tile.setFrame(frame);
-                }
-                if tile.isHidden() {
-                    tile.setHidden(false);
-                }
-            }
-            for (id, tile) in &self.tiles {
-                if !shown_ids.contains(id) && !tile.isHidden() {
-                    tile.setHidden(true);
-                }
-            }
             if let Some(video) = &video {
                 video.layer.removeFromSuperlayer();
             }

@@ -378,7 +378,7 @@ impl NativeHost {
                 }
             }
         }
-        let (key, split, mut damage) = self.split_for(scene, scale, zoom);
+        let (key, split, damage) = self.split_for(scene, scale, zoom);
         let surfaces = self.surfaces.as_mut().expect("made above");
         // A new zoom moves every view without the split changing.
         let rezoomed = self.zoom != zoom;
@@ -393,29 +393,14 @@ impl NativeHost {
             #[cfg(target_os = "macos")]
             renderer.present_plain_for(SYNCED);
         }
-        let viewport = scene.bounds(scene.root());
         if split.is_empty() {
             renderer.clear_plane();
-            #[cfg(target_os = "macos")]
-            if renderer.set_base_hole(None) {
-                damage.push(viewport);
-            }
         } else {
             renderer.set_plane(split.clone(), zgx::native_view::Plane::Base);
             #[cfg(target_os = "macos")]
-            {
-                let hole = if strip_base_enabled() {
-                    compute_opaque_hole(&split, viewport, |node| surfaces.is_opaque_covered(node))
-                } else {
-                    None
-                };
-                if renderer.set_base_hole(hole) {
-                    damage.push(viewport);
-                }
-                if split.has_overlay() {
-                    // Base and overlay frames show together, in the transaction.
-                    renderer.present_plain_for(SYNCED);
-                }
+            if split.has_overlay() {
+                // Base and overlay frames show together, in the transaction.
+                renderer.present_plain_for(SYNCED);
             }
         }
         // The overlay plane: made for the first paint over a native view,
@@ -1062,71 +1047,6 @@ pub(crate) fn hide_idle_overlay_views() -> bool {
 pub(crate) fn page_opaque() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| zgx::env::var_os("ASK_GPU_PAGE_OPAQUE").is_some_and(|v| v != "0"))
-}
-
-/// `ZGX_STRIP_BASE=0`: disable hollow strip base surfaces around an opaque
-/// native view (legacy full-window base IOSurface for A/B comparison).
-#[cfg(target_os = "macos")]
-pub(crate) fn strip_base_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| zgx::env::var_os("ZGX_STRIP_BASE").map_or(true, |v| v != "0"))
-}
-
-/// Compute an interior window-space hole strictly inside a single opaque,
-/// unscaled native view whose embedded platform view covers its bounds, inset
-/// past every rounded corner radius and feather plus a 2 pt safety margin so
-/// rounded corners, page rings, and glass edges stay on the chrome strips.
-#[cfg(any(target_os = "macos", test))]
-fn compute_opaque_hole(
-    split: &PlaneSplit,
-    viewport: Rect,
-    is_covered: impl Fn(zgx::scene::NodeId) -> bool,
-) -> Option<Rect> {
-    const MARGIN: f32 = 2.0;
-    let mut best: Option<(f32, Rect)> = None;
-    for p in split.natives() {
-        if p.opacity < 1.0 - 1e-3 {
-            continue;
-        }
-        if p.size.0 <= 0.
-            || p.size.1 <= 0.
-            || (p.frame.width - p.size.0).abs() > 1.0
-            || (p.frame.height - p.size.1).abs() > 1.0
-        {
-            continue;
-        }
-        if !is_covered(p.node) {
-            continue;
-        }
-        let Some(visible) = p.visible().and_then(|v| v.intersection(viewport)) else {
-            continue;
-        };
-        let mut x0 = visible.x + MARGIN;
-        let mut y0 = visible.y + MARGIN;
-        let mut x1 = visible.x + visible.width - MARGIN;
-        let mut y1 = visible.y + visible.height - MARGIN;
-        // Top and bottom strips span full window width, so vertically clearing
-        // top/bottom corner radii keeps all 4 rounded corner arcs inside the
-        // top/bottom strips, while left/right edges stay strictly inside the
-        // straight vertical portion of every rounded clip.
-        for rr in &p.rounded {
-            let [tl, tr, br, bl] = rr.radii;
-            let f = rr.feather.points().max(0.);
-            x0 = x0.max(rr.rect.x + f + MARGIN);
-            x1 = x1.min(rr.rect.x + rr.rect.width - f - MARGIN);
-            y0 = y0.max(rr.rect.y + tl.max(tr) + f + MARGIN);
-            y1 = y1.min(rr.rect.y + rr.rect.height - bl.max(br) - f - MARGIN);
-        }
-        if x1 <= x0 || y1 <= y0 {
-            continue;
-        }
-        let hole = Rect::new(x0, y0, x1 - x0, y1 - y0);
-        let area = hole.width * hole.height;
-        if best.is_none_or(|(best_area, _)| area > best_area) {
-            best = Some((area, hole));
-        }
-    }
-    best.map(|(_, hole)| hole)
 }
 
 /// `ZGX_GPU_DIAG=1` / `ASK_GPU_DIAG=1`: dump the full window layer tree and per-second
