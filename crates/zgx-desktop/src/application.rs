@@ -3025,9 +3025,14 @@ struct Host {
     #[cfg(windows)]
     touchpad_momentum: Option<bool>,
     /// A trackpad scroll's momentum, made here as AppKit's scroll views make
-    /// it: the system's momentum events go unused (`coast`).
+    /// it, the system's momentum events unused: only where `system_momentum`
+    /// is off (`coast`).
     #[cfg(target_os = "macos")]
     coast: crate::coast::Coast,
+    /// The system's momentum scrolls instead, and `coast` makes none
+    /// (`coast::system_momentum`).
+    #[cfg(target_os = "macos")]
+    system_momentum: bool,
     /// Devtools' wheel recordings, and what they play back (`Ui::wheel_tape`).
     wheel_tape: std::rc::Rc<std::cell::RefCell<crate::wheel_tape::Tape>>,
     /// Native views (web pages) over and under this window's zgx content.
@@ -3361,6 +3366,8 @@ impl Host {
             touchpad_momentum: None,
             #[cfg(target_os = "macos")]
             coast: Default::default(),
+            #[cfg(target_os = "macos")]
+            system_momentum: crate::coast::system_momentum(),
             wheel_tape,
             pending_file_drops: Default::default(),
             hovered_files: Vec::new(),
@@ -7758,18 +7765,21 @@ impl Host {
                 } else {
                     None
                 };
-                // The system's momentum goes unused on macOS: the fingers'
-                // speed as they lifted made one already (`coast`), as an
+                // The system's momentum scrolls on macOS like the fingers'
+                // motion did, and no coast is made. With
+                // `ZGX_SYSTEM_MOMENTUM=0` it goes unused: the fingers' speed
+                // as they lifted made one already (`coast`), as an
                 // `NSScrollView` ignores the system's.
                 #[cfg(target_os = "macos")]
-                if matches!(delta, MouseScrollDelta::PixelDelta(_))
+                if !self.system_momentum
+                    && matches!(delta, MouseScrollDelta::PixelDelta(_))
                     && (self.trackpad == Trackpad::Momentum
                         || gesture == Some(zgx::input::ScrollGesture::MomentumEnded))
                 {
                     return Ok(());
                 }
                 #[cfg(target_os = "macos")]
-                if gesture == Some(zgx::input::ScrollGesture::Began) {
+                if gesture == Some(zgx::input::ScrollGesture::Began) && !self.system_momentum {
                     self.stop_coast()?;
                     self.coast.touched(std::time::Instant::now());
                     crate::coast::fingers_down(true);
@@ -7810,7 +7820,7 @@ impl Host {
                 #[cfg(not(target_os = "macos"))]
                 let event_at = self.replaying_tape.unwrap_or_else(std::time::Instant::now);
                 #[cfg(target_os = "macos")]
-                if self.trackpad == Trackpad::Fingers {
+                if self.trackpad == Trackpad::Fingers && !self.system_momentum {
                     self.coast.scrolled((dx, dy), event_at);
                 }
                 // Receipt, application and presentation share the log's host
@@ -7990,6 +8000,7 @@ impl Host {
                     // Lifted: the coast starts from the fingers' speed.
                     #[cfg(target_os = "macos")]
                     if gesture == zgx::input::ScrollGesture::Ended
+                        && !self.system_momentum
                         && self.coast.lifted(std::time::Instant::now())
                     {
                         self.dispatch(InputEvent::ScrollGesture(
