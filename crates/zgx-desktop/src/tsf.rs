@@ -1131,8 +1131,9 @@ impl ITfContextOwnerCompositionSink_Impl for Store_Impl {
     fn OnEndComposition(&self, _view: Ref<ITfCompositionView>) -> Result<()> {
         guard(|| {
             let mut shared = self.0.borrow_mut();
-            shared.store.end_composition();
-            shared.told_len = shared.store.len();
+            if shared.store.end_composition() {
+                shared.told_len = shared.store.len();
+            }
             Ok(())
         })
     }
