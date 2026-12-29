@@ -16228,6 +16228,8 @@ impl GpuRenderer {
             belt.finish();
             vertices
         } else {
+            // With the records, which follow the quads in the buffer.
+            let needed = bytes.len() + records.len();
             if needed > self.vertex_capacity {
                 self.vertex_capacity = needed.next_power_of_two();
                 self.vertices = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -29716,6 +29718,55 @@ mod single_use_module_tests {
 mod texel_upload_tests {
     use super::*;
     use zgx::scene::{Color, Layout, Style};
+
+    /// A rounded clip's regions ride after the quads in the frame's buffer:
+    /// where that isn't mapped (Linux, and Direct3D 12 but for NVIDIA's) it
+    /// has room for them too. Without, the frame panicked.
+    #[test]
+    fn a_rounded_clip_draws_through_either_upload_path() {
+        let mut drawn = Vec::new();
+        for ring in [true, false] {
+            let mut gpu = GpuRenderer::new(64, 64).unwrap();
+            if !ring {
+                gpu.mapped = None;
+            }
+            let mut scene = Scene::new(64., 64.);
+            scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+            let card = scene.append(
+                scene.root(),
+                NodeKind::Panel {
+                    layout: Layout::Overlay,
+                    quad: zgx::scene::QuadStyle {
+                        radius: 20.,
+                        ..Default::default()
+                    },
+                },
+                Style {
+                    width: Some(64.),
+                    height: Some(64.),
+                    clip: true,
+                    ..Default::default()
+                },
+            );
+            scene.append(
+                card,
+                NodeKind::Rect(Color(255, 0, 0, 255)),
+                Style {
+                    width: Some(64.),
+                    height: Some(64.),
+                    ..Default::default()
+                },
+            );
+            let report = scene.flush();
+            gpu.render(&scene, &report.damage).unwrap();
+            let pixels = gpu.readback().unwrap();
+            assert_eq!(&pixels[..4], &[0; 4], "corner cut, ring={ring}");
+            let middle = (32 * 64 + 32) * 4;
+            assert_eq!(&pixels[middle..middle + 4], &[255, 0, 0, 255], "ring={ring}");
+            drawn.push(pixels);
+        }
+        assert!(drawn[0] == drawn[1], "the same picture either way");
+    }
 
     /// Images keep their channels whichever way texels reach the GPU: the
     /// adapter's own (an upload pass where CPU and GPU share memory) and the
