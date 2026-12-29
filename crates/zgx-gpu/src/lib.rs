@@ -12426,8 +12426,10 @@ impl GpuRenderer {
             let backend = self.info.backend;
             let shaders = self.context.inner.shaders.clone();
             let user: Arc<str> = shader.source().into();
-            // As `start_fill`'s.
-            let here = self.waits_for_shaders() || shaders.has("zgx_filter", &user);
+            // As `start_fill`'s. zgx's own, which the frame waits for, never
+            // queues: behind the fills a launch declares, the window froze
+            // until every one of them had compiled.
+            let here = !apps || self.waits_for_shaders() || shaders.has("zgx_filter", &user);
             let slot = compile::start(here, move || {
                 shaders.built(&device, backend, &layout, &user, true)
             });
@@ -12497,7 +12499,8 @@ impl GpuRenderer {
             let layout = self.blend_layouts().1.clone();
             let device = self.device.clone();
             let backend = self.info.backend;
-            let slot = compile::start(self.waits_for_shaders(), move || {
+            // One the frame waits for is made here, not queued behind others.
+            let slot = compile::start(!apps || self.waits_for_shaders(), move || {
                 Self::app_built(
                     &device,
                     backend,
@@ -31654,6 +31657,25 @@ mod shader_compile_tests {
                 .is_some_and(|c| c.get().is_some()),
             "compiled when start_fill returned"
         );
+    }
+
+    /// The pipelines a window's frame does wait for (zgx's colour filter and
+    /// its plain blend) aren't queued behind the shaders it doesn't wait for:
+    /// a first launch froze until all of those had compiled.
+    #[test]
+    fn a_frame_waits_only_for_its_own_filter() {
+        let (mut gpu, _) = renderer();
+        let _held = compile::held::hold();
+        let start = std::time::Instant::now();
+        gpu.start_fill(&FillShader::new(
+            "fn fill(input: FillInput) -> vec4<f32> { return vec4(0.0, 1.0, 0.0, 1.0) * 0.5; }",
+            None,
+        ));
+        assert!(gpu.prepare_filter(&zgx::decoration::color_filter_shader()));
+        assert!(gpu.prepare_blend(None));
+        // A held compile goes on by itself after 10 seconds.
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(8), "{took:?}");
     }
 
     /// Offscreen, nothing wakes a host: a frame waits for the compile.
