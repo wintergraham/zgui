@@ -8315,8 +8315,9 @@ impl Host {
     fn wheel_step_for(&self, delta: MouseScrollDelta) -> (f32, f32) {
         let viewport = self.context.viewport.with_untracked(|viewport| *viewport);
         let step = crate::scrollers::wheel_step(viewport);
-        // On Windows a notch is a share of the page of the view under the
-        // pointer, as WinUI's ScrollViewer's, in whole device pixels.
+        // On Windows a notch is the user's lines (or the page of the view
+        // under the pointer, for "one screen at a time"), in whole device
+        // pixels.
         #[cfg(windows)]
         let step = match delta {
             MouseScrollDelta::LineDelta(x, y) if continuous_lines(x, y) => {
