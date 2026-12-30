@@ -2,7 +2,7 @@
 //! node exactly where a from-scratch layout of the same tree would.
 use std::sync::Arc;
 use zgx::layout::{Display, LayoutOptions};
-use zgx::scene::{Align, Color, Insets, Justify, Layout, NodeId, NodeKind, Scene, Style};
+use zgx::scene::{Align, Color, Effects, Insets, Justify, Layout, NodeId, NodeKind, Scene, Style};
 
 struct Rng(u64);
 impl Rng {
@@ -320,4 +320,50 @@ fn incremental_layout_matches_a_fresh_layout_after_every_mutation() {
             );
         }
     }
+}
+
+/// Under a hidden node, what a change marks stays marked, frame after frame,
+/// until it is shown. One of them faded, then changed inside, ends the walk
+/// from that change, what holds it marked frames ago: shown, all of it is
+/// where a fresh layout puts it.
+#[test]
+fn a_change_in_a_node_mounted_while_hidden_and_then_faded_shows_as_laid_out_afresh() {
+    let column = || NodeKind::Container(Layout::Column);
+    let mount = |scene: &mut Scene, parent, word| {
+        let page = scene.append(parent, column(), Style::default());
+        let card = scene.append(page, column(), Style::default());
+        (card, scene.append(card, text(word), Style::default()))
+    };
+    let mut scene = Scene::new(300., 200.);
+    let root = scene.root();
+    let tab = scene.append(root, column(), Style::default());
+    scene.flush();
+    let shown = scene.style(tab);
+    let hidden = Style {
+        layout_options: Some(Arc::new(LayoutOptions {
+            display: Some(Display::None),
+            ..LayoutOptions::default()
+        })),
+        ..shown.clone()
+    };
+    scene.set_style(tab, hidden);
+    scene.flush();
+    let (card, label) = mount(&mut scene, tab, "a");
+    scene.flush();
+    let faded = Effects {
+        opacity: 0.5,
+        ..scene.effects(card)
+    };
+    scene.set_effects(card, faded);
+    scene.set_text(label, "dddd eeeee");
+    scene.flush();
+    scene.set_style(tab, shown);
+    scene.flush();
+    let mut fresh = Scene::new(300., 200.);
+    let root = fresh.root();
+    let tab = fresh.append(root, column(), Style::default());
+    let (fresh_card, fresh_label) = mount(&mut fresh, tab, "dddd eeeee");
+    fresh.flush();
+    assert_eq!(scene.bounds(label), fresh.bounds(fresh_label));
+    assert_eq!(scene.bounds(card), fresh.bounds(fresh_card));
 }
