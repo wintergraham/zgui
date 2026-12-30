@@ -58,7 +58,7 @@ pub(crate) fn engine() -> Result<(Rc<Engine>, ClipOwner), String> {
         }
     }));
     if let (Some(tasks), Some(frames)) = (shown.tasks, shown.frames) {
-        tasks.spawn(engine.clone().run(frames));
+        engine.start(tasks, frames);
     }
     let app = Rc::new(AppHost {
         report: Box::new(|error| eprintln!("zgx: {error}")),

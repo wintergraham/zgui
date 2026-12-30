@@ -1764,8 +1764,35 @@ impl Engine {
         };
         slept.as_secs_f64() * 1000.
     }
+    /// One clock for the lifetime of this view. A restyle can panic while
+    /// the frame's reactive batch flushes. The executor discards a panicked
+    /// future, so give the same view a fresh driver before propagating the
+    /// fault to desktop containment. Ordinary cancellation stays cancelled.
+    pub fn start(self: &Rc<Self>, tasks: zgx::compose::Tasks, frames: FrameClock) {
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+        let engine = self.clone();
+        tasks.clone().spawn(async move {
+            let mut driver = std::pin::pin!(engine.run(&frames));
+            poll_fn(
+                |cx| match catch_unwind(AssertUnwindSafe(|| driver.as_mut().poll(cx))) {
+                    Ok(status) => status,
+                    Err(fault) => {
+                        eprintln!("zgx: animation clock interrupted, restarting on the next turn");
+                        engine.start(tasks.clone(), frames.clone());
+                        resume_unwind(fault)
+                    }
+                },
+            )
+            .await
+        });
+    }
+
     /// Ticks once per display frame while anything plays.
-    pub async fn run(self: Rc<Self>, frames: FrameClock) {
+    async fn run(&self, frames: &FrameClock) {
+        // A failed batch may have queued completions even for the last
+        // playing clip. Deliver them before deciding the engine is idle.
+        self.drain();
         loop {
             while !self.is_active() {
                 self.wake.wait().await;
