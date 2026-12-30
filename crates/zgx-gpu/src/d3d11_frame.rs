@@ -2726,13 +2726,7 @@ fn fxc(
         target,
         flags: STRICTNESS | if debug { DEBUG_SKIP_OPTIMIZATION } else { 0 },
     };
-    if crate::fxc_child::available() {
-        std::hint::black_box(crate::fxc_child::keep());
-        if let Some(compiled) = crate::fxc_child::compile(&job) {
-            return compiled;
-        }
-    }
-    crate::fxc_child::compile_here(&job)
+    crate::fxc_child::compile(&job)
 }
 
 /// FXC's DXBC for `entry` (an HLSL name) of `hlsl`, as wgpu's Direct3D 12

@@ -6051,6 +6051,11 @@ struct GpuContextInner {
 #[derive(Default)]
 struct SharedShaders(
     std::sync::Mutex<FxHashMap<(&'static str, Arc<str>), compile::Slot<SharedPipeline>>>,
+    /// The quad shader for the vertex stage of every app shader whose
+    /// fragment stage came as bytecode (`app_fragment`): each holds the same
+    /// one, and wgpu keeps a pipeline's modules, about 250 KB, with it.
+    #[cfg(windows)]
+    std::sync::OnceLock<wgpu::ShaderModule>,
 );
 type SharedPipeline = Option<wgpu::RenderPipeline>;
 impl SharedShaders {
@@ -6094,6 +6099,7 @@ impl SharedShaders {
                 (fill_source(user), apps)
             };
             GpuRenderer::app_built(
+                self,
                 device,
                 backend,
                 apps,
@@ -12176,7 +12182,9 @@ impl GpuRenderer {
     /// no gate has compiled: on Direct3D 12 with FXC its fragment stage
     /// compiles in a process of its own (`app_fragment`), so one FXC can't
     /// survive fails alone, drawing nothing.
+    #[allow(clippy::too_many_arguments)]
     fn app_built(
+        shaders: &SharedShaders,
         device: &wgpu::Device,
         backend: wgpu::Backend,
         apps: bool,
@@ -12198,18 +12206,31 @@ impl GpuRenderer {
             };
         #[cfg(not(windows))]
         let fragment: Option<wgpu::ShaderModule> = {
-            let _ = (backend, apps, entry, layout);
+            let _ = (shaders, backend, apps, entry, layout);
             None
         };
+        #[cfg(windows)]
+        if let Some(fragment) = &fragment {
+            drop(module);
+            return shader_pipeline(device, || {
+                let vertex = shaders.1.get_or_init(|| {
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("shader vertices"),
+                        source: wgpu::ShaderSource::Wgsl(DRAW_SHARED.into()),
+                    })
+                });
+                build(vertex, fragment)
+            });
+        }
         shader_pipeline(device, || {
             let module = single_use_module(device, "shader", source, module);
             build(&module, fragment.as_ref().unwrap_or(&module))
         })
     }
-    /// An app's fragment stage compiled by FXC in a process of its own and
-    /// handed to wgpu as bytecode (`dx12_fill`, `fxc_child`), where wgpu's
-    /// Direct3D 12 would compile it with FXC here; `None` builds it as wgpu
-    /// does (another backend or compiler, no passthrough, no child).
+    /// An app's fragment stage compiled by FXC in a process of its own (where
+    /// one can be started, `fxc_child`) and handed to wgpu as bytecode
+    /// (`dx12_fill`); `None` builds it as wgpu does (another backend or
+    /// compiler, no passthrough).
     #[cfg(windows)]
     fn app_fragment(
         device: &wgpu::Device,
@@ -12226,11 +12247,9 @@ impl GpuRenderer {
                 .features()
                 .contains(wgpu::Features::PASSTHROUGH_SHADERS)
             || APP_SHADERS_IN_PROCESS.load(std::sync::atomic::Ordering::Relaxed)
-            || !fxc_child::available()
         {
             return Ok(None);
         }
-        std::hint::black_box(fxc_child::keep());
         let layout = match layout {
             AppLayout::Quads => dx12_fill::Layout::Quads,
             AppLayout::Blend => dx12_fill::Layout::Blend,
@@ -12251,11 +12270,7 @@ impl GpuRenderer {
             target: "ps_5_1",
             flags,
         };
-        let code = match fxc_child::compile(&job) {
-            None => return Ok(None),
-            Some(Err(error)) => return Err(error),
-            Some(Ok(code)) => code,
-        };
+        let code = fxc_child::compile(&job)?;
         // SAFETY: DXBC FXC compiled from the HLSL `dx12_fill` writes for
         // this layout's root signature (checked by `app_shaders_d3d12`).
         Ok(Some(unsafe {
@@ -12506,8 +12521,10 @@ impl GpuRenderer {
             let device = self.device.clone();
             let backend = self.info.backend;
             // One the frame waits for is made here, not queued behind others.
+            let shaders = self.context.inner.shaders.clone();
             let slot = compile::start(!apps || self.waits_for_shaders(), move || {
                 Self::app_built(
+                    &shaders,
                     &device,
                     backend,
                     apps,

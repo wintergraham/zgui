@@ -14,8 +14,9 @@
 //! module (`dx12_fill`), so no wgpu patch is needed.
 //!
 //! Where the executable can't be started again (a sandbox refusing it), or
-//! isn't zgx's (zgx built into a DLL another program loads), the compile
-//! happens in the process as before.
+//! isn't zgx's (zgx built into a DLL another program loads), FXC runs in the
+//! process, as wgpu's Direct3D 12 would run it; its output is kept and handed
+//! on the same way.
 //!
 //! The initializer is the executable's own: a C runtime initializer runs for
 //! the module it is linked into, and only checks `CHILD`, which nothing sets
@@ -49,30 +50,29 @@ pub(crate) struct Job<'a> {
 
 /// Whether an app's shaders may compile in a child here: not opted out, and
 /// this code the executable's own (`in_the_executable`).
-pub(crate) fn available() -> bool {
+fn available() -> bool {
     !std::env::var_os(OPT_OUT).is_some_and(|v| v == "0") && in_the_executable()
 }
 
-/// `job`'s bytecode: from the cache, else compiled in a child (kept in the
-/// cache); FXC's error, or the child's end, as an error. `None`: no child
-/// could be started, so the caller compiles in the process.
-pub(crate) fn compile(job: &Job<'_>) -> Option<Result<Vec<u8>, String>> {
+/// `job`'s bytecode: from the cache, else compiled (and kept there) in a
+/// child, or in this process where there can be none; FXC's error, or the
+/// child's end, as an error.
+pub(crate) fn compile(job: &Job<'_>) -> Result<Vec<u8>, String> {
+    std::hint::black_box(keep());
     let key = cache::key(job);
     if let Some(code) = cache::read(&key) {
-        return Some(Ok(code));
+        return Ok(code);
     }
-    let compiled = compile_in_child(job)?;
-    if let Ok(code) = &compiled {
-        cache::write(&key, code);
-    }
-    Some(compiled)
+    let in_child = available().then(|| compile_in_child(job)).flatten();
+    let code = in_child.unwrap_or_else(|| compile_here(job))?;
+    cache::write(&key, &code);
+    Ok(code)
 }
 
-/// `job` compiled in this process, where no child can be started (as
-/// wgpu's Direct3D 12 compiles an app's shader then).
-#[cfg(d3d11)]
-pub(crate) fn compile_here(job: &Job<'_>) -> Result<Vec<u8>, String> {
-    child_compile(fxc()?, &encode(job))
+/// `job` compiled in this process.
+fn compile_here(job: &Job<'_>) -> Result<Vec<u8>, String> {
+    static FXC: std::sync::OnceLock<Result<D3DCompile, String>> = std::sync::OnceLock::new();
+    child_compile(FXC.get_or_init(fxc).clone()?, &encode(job))
 }
 
 /// The job, as the child reads it: flags, target and entry point on lines of
@@ -266,7 +266,7 @@ fn compile_in_child(job: &Job<'_>) -> Option<Result<Vec<u8>, String>> {
     Some(result.map(|(code, _)| code).map_err(|(message, _)| message))
 }
 
-/// FXC's `D3DCompile`, loaded by name in the child alone.
+/// FXC's `D3DCompile`, loaded by name.
 type D3DCompile = unsafe extern "system" fn(
     source: *const core::ffi::c_void,
     size: usize,
@@ -327,7 +327,7 @@ extern "C" fn child_main() {
     }
 }
 
-/// FXC's `D3DCompile`, loaded once in the child.
+/// FXC's `D3DCompile`, for its caller to keep.
 fn fxc() -> Result<D3DCompile, String> {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::core::{PCSTR, w};
@@ -403,7 +403,7 @@ pub(crate) fn compiled() -> usize {
 }
 
 /// Keeps `CHILD_MAIN` in any binary that compiles an app's shader.
-pub(crate) fn keep() -> *const () {
+fn keep() -> *const () {
     &CHILD_MAIN as *const _ as *const ()
 }
 
