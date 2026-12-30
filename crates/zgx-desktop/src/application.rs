@@ -9477,6 +9477,15 @@ impl Host {
                     if self.rest.queue && now >= self.rest.at + QUEUE_REST_DELAY {
                         self.rest.queue = false;
                         if let Some(renderer) = &mut self.renderer {
+                            // Tiny frames don't reset a pending rest timer. The last
+                            // one may have rebuilt the back buffer after trim. Drop
+                            // it once drawing has stopped, without another GC or wake.
+                            #[cfg(target_os = "macos")]
+                            if self.drawn_at.is_some_and(|drawn| {
+                                drawn > self.rest.at && now.saturating_duration_since(drawn) >= TRIM_DELAY
+                            }) {
+                                renderer.rest_layer_buffers();
+                            }
                             renderer.rest_queue();
                         }
                         self.queue_rested = Some(now);
