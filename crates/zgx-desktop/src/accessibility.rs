@@ -258,6 +258,9 @@ struct FlushChanges {
     moved: Vec<NodeId>,
     /// Nodes painted differently, which may be shown or hidden now.
     painted: Vec<NodeId>,
+    /// Those of them that are text, whose look (its colour, a span's
+    /// underline) is told as its box is: with the next whole update.
+    restyled: Vec<NodeId>,
     /// Scroll content that scrolled (a holder's, `Walk::contents`), still
     /// showing: its holder's transform changes, not the tree.
     scrolled: Vec<NodeId>,
@@ -367,13 +370,27 @@ impl AccessibilityTree {
             }
             if flags & repaint::PAINT != 0 {
                 changes.painted.push(*id);
+                if scene.contains(*id)
+                    && matches!(
+                        scene.kind(*id),
+                        zgx::scene::NodeKind::Text { .. } | zgx::scene::NodeKind::RichText { .. }
+                    )
+                {
+                    changes.restyled.push(*id);
+                }
             }
         }
-        if changes.moved.len() + changes.painted.len() + changes.scrolled.len() > CHANGES_KEPT {
+        if changes.moved.len()
+            + changes.painted.len()
+            + changes.restyled.len()
+            + changes.scrolled.len()
+            > CHANGES_KEPT
+        {
             changes.structure = true;
             changes.geometry = true;
             changes.moved = Vec::new();
             changes.painted = Vec::new();
+            changes.restyled = Vec::new();
             changes.scrolled = Vec::new();
         }
     }
@@ -427,9 +444,10 @@ impl AccessibilityTree {
             }
         }
         if geometry {
-            for id in &changes.moved {
+            for id in changes.moved.iter().chain(&changes.restyled) {
                 // A node without its own is its nearest around it, which may
-                // read where it is (the text showing its name).
+                // read where it is and how it looks (the text showing its
+                // name).
                 let shown = std::iter::once(*id)
                     .chain(scene.ancestors(*id))
                     .find(|node| walk.nodes.contains_key(node));
@@ -1658,6 +1676,7 @@ impl AccessibilityTree {
         if geometry {
             self.changes.geometry = false;
             self.changes.moved.clear();
+            self.changes.restyled.clear();
             self.changes.scrolled.clear();
         }
         let mut tree = Tree::new(root);
@@ -5466,6 +5485,83 @@ mod vocabulary_tests {
         tree.update(&ui.scene.borrow(), &ui.semantics.borrow(), None, "Test", 2.);
         // Nothing changed: nothing to look at or say but the window.
         frame(&mut ui, &mut tree, None);
+    }
+    /// Text recoloured or underlined where it stands (a link the pointer is
+    /// over) moves nothing and changes no node's own information, but its
+    /// look is told: an update of what changed says it too.
+    #[test]
+    fn text_restyled_where_it_stands_is_told() {
+        use zgx::scene::Color;
+        let (red, blue) = (Color(200, 0, 0, 255), Color(0, 0, 200, 255));
+        let mut ui = Ui::new(400., 600.);
+        ui.set_assistive_technology(true);
+        let plain = ui.signal(red);
+        let span = ui.signal(red);
+        let over = ui.signal(false);
+        let words = ui.signal(String::from("Words"));
+        let (read_plain, read_span, read_over, read_words) =
+            (plain.clone(), span.clone(), over.clone(), words.clone());
+        ui.mount(
+            column()
+                .child(
+                    text("Plain")
+                        .reactive_style(move || Styles::new().text_color(read_plain.get())),
+                )
+                .child(rich_text_signal(move || {
+                    let link = text_span("a link").text_color(read_span.get());
+                    vec![
+                        text_span("Read "),
+                        match read_over.get() {
+                            true => link.underline(Decoration::new(1.)),
+                            false => link,
+                        },
+                        text_span(" first"),
+                    ]
+                }))
+                .child(text_signal(move || read_words.get()))
+                .children((0..12).map(|i| button().child(text(format!("Go {i}"))))),
+        );
+        let mut tree = AccessibilityTree::new();
+        frame(&mut ui, &mut tree, None);
+        frame(&mut ui, &mut tree, None);
+        // The colour and underline of what says `value`, as a client has it.
+        let look = |tree: &AccessibilityTree, value: &str| {
+            let node = (tree.cache.values())
+                .find(|n| n.role() == accesskit::Role::TextRun && n.value() == Some(value))
+                .or_else(|| tree.cache.values().find(|n| n.value() == Some(value)))
+                .expect("its text");
+            (
+                node.foreground_color().map(|c| (c.red, c.blue)),
+                node.underline().is_some(),
+            )
+        };
+        assert_eq!(look(&tree, "a link"), (Some((200, 0)), false));
+        let looked = |tree: &AccessibilityTree| {
+            #[cfg(debug_assertions)]
+            assert!(tree.looked_at_changes, "a look alone needs no walk");
+            let _ = tree;
+        };
+        over.set(true);
+        frame(&mut ui, &mut tree, None);
+        looked(&tree);
+        assert_eq!(look(&tree, "a link"), (Some((200, 0)), true));
+        span.set(blue);
+        frame(&mut ui, &mut tree, None);
+        looked(&tree);
+        assert_eq!(look(&tree, "a link"), (Some((0, 200)), true));
+        plain.set(blue);
+        frame(&mut ui, &mut tree, None);
+        looked(&tree);
+        let label = (tree.cache.values())
+            .find(|n| n.role() == accesskit::Role::Label && n.value() == Some("Plain"))
+            .expect("its label");
+        assert_eq!(label.foreground_color().map(|c| c.blue), Some(200));
+        // Names alone leave the look due, and the next whole update tells it.
+        over.set(false);
+        words.set("Again".into());
+        frame_names(&mut ui, &mut tree, None);
+        frame(&mut ui, &mut tree, None);
+        assert_eq!(look(&tree, "a link"), (Some((0, 200)), false));
     }
     /// Without flushes heard (a caller that hears none), every update walks.
     #[test]
