@@ -23793,8 +23793,34 @@ impl GpuRenderer {
             cache.rest();
         }
         self.retain_views();
+        // Idle: only the shown surface is needed; the next frame makes another.
         #[cfg(target_os = "macos")]
-        self.rest_layer_buffers();
+        {
+            self.finish_all_direct();
+            if let Some(present) = &mut self.layer_present
+                && present.current.is_none()
+                && let Some(shown) = present.shown
+            {
+                present.scroll_until = None;
+                let kept = present.buffers.swap_remove(shown);
+                present.buffers = vec![kept];
+                present.shown = Some(0);
+                if let Some(layer) = &mut present.layer {
+                    // At rest, hand any shown drawable surface back to a plain
+                    // tile and drop the drawable pool so idle windows hold one
+                    // surface.
+                    if present.buffers[0].0.drawable {
+                        present.buffers[0].0.tag_srgb();
+                        layer.show_plain(&present.buffers[0].0, self.background.3 == 255);
+                        present.buffers[0].0.drawable = false;
+                    } else {
+                        layer.rest(&present.buffers[0].0);
+                    }
+                    layer.keep(std::iter::once(present.buffers[0].0.surface.id()));
+                    layer.release_drawables();
+                }
+            }
+        }
         // Vertex memory, from the largest frame drawn (a long list scrolled,
         // a big page): back to a small frame's. The ring drops the buffers
         // the GPU is done with (their mapping callbacks run first); the
@@ -23855,36 +23881,6 @@ impl GpuRenderer {
         {
             wgpu::hal::metal::purge_shared_libraries();
             metal_frame::purge_translate_cache();
-        }
-    }
-    /// Keep the displayed surface, releasing the spare buffers. Called by
-    /// `trim` and again at queue rest if a small repaint needed another
-    /// buffer after the trim. Never change a frame in progress.
-    #[cfg(target_os = "macos")]
-    pub fn rest_layer_buffers(&mut self) {
-        self.finish_all_direct();
-        if let Some(present) = &mut self.layer_present
-            && present.current.is_none()
-            && let Some(shown) = present.shown
-        {
-            present.scroll_until = None;
-            let kept = present.buffers.swap_remove(shown);
-            present.buffers = vec![kept];
-            present.shown = Some(0);
-            if let Some(layer) = &mut present.layer {
-                // At rest, hand any shown drawable surface back to a plain
-                // tile and drop the drawable pool so idle windows hold one
-                // surface.
-                if present.buffers[0].0.drawable {
-                    present.buffers[0].0.tag_srgb();
-                    layer.show_plain(&present.buffers[0].0, self.background.3 == 255);
-                    present.buffers[0].0.drawable = false;
-                } else {
-                    layer.rest(&present.buffers[0].0);
-                }
-                layer.keep(std::iter::once(present.buffers[0].0.surface.id()));
-                layer.release_drawables();
-            }
         }
     }
     /// Release all IOSurface backing buffers when an overlay plane is hidden:
