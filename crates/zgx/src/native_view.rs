@@ -591,6 +591,8 @@ struct Walk<'a> {
     previous: &'a PlaneSplit,
     /// Visible rectangles of native views painted so far.
     native_rects: Vec<Rect>,
+    /// Visible rounded clips of native views painted so far (for hollow-border checks).
+    native_shapes: Vec<(Rect, Vec<RoundRect>)>,
     /// Where overlay paint lands so far.
     region: Vec<Rect>,
     split: PlaneSplit,
@@ -731,12 +733,178 @@ fn body_bounds(item: &PaintItem<'_>) -> Rect {
         _ => paint_bounds(item),
     }
 }
+/// Whether a rounded rectangle `inner` lies completely inside rounded rectangle `outer`.
+///
+/// Used both to prune redundant ancestor rounded clips around native views and to keep
+/// hollow border-only rings (like a card outline around an inset web view) on the base plane.
+pub fn round_rect_contains(outer: RoundRect, inner: RoundRect) -> bool {
+    const EPS: f32 = 0.05;
+    let o = outer.rect;
+    let i = inner.rect;
+    if i.width <= 0. || i.height <= 0. {
+        return true;
+    }
+    if o.width <= 0. || o.height <= 0. {
+        return false;
+    }
+    if i.x < o.x - EPS
+        || i.y < o.y - EPS
+        || i.x + i.width > o.x + o.width + EPS
+        || i.y + i.height > o.y + o.height + EPS
+    {
+        return false;
+    }
+    let o_most = o.width.min(o.height) * 0.5;
+    let i_most = i.width.min(i.height) * 0.5;
+    let o_r = outer.radii.map(|r| r.clamp(0., o_most));
+    let i_r = inner.radii.map(|r| r.clamp(0., i_most));
+    let margins = [
+        (i.x - o.x, i.y - o.y),                                   // top-left
+        ((o.x + o.width) - (i.x + i.width), i.y - o.y),           // top-right
+        ((o.x + o.width) - (i.x + i.width), (o.y + o.height) - (i.y + i.height)), // bottom-right
+        (i.x - o.x, (o.y + o.height) - (i.y + i.height)),         // bottom-left
+    ];
+    for c in 0..4 {
+        let big = o_r[c];
+        if big <= EPS {
+            continue;
+        }
+        let (dx, dy) = (margins[c].0.max(0.), margins[c].1.max(0.));
+        if dx >= big - EPS || dy >= big - EPS {
+            continue;
+        }
+        let small = i_r[c];
+        let a = big - dx - small;
+        let b = big - dy - small;
+        let limit = big + EPS;
+        let d0 = (big - dx).max(0.).hypot(b.max(0.));
+        let d1 = a.max(0.).hypot((big - dy).max(0.));
+        if d0 > limit || d1 > limit {
+            return false;
+        }
+        if a > 0. && b > 0. && a.hypot(b) + small > limit {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether hollow border-only quads whose interior contains a native view stay on the base plane
+/// (`ZGX_HOLLOW_BORDER_BASE=0` restores legacy bounding-box overlap for A/B comparison).
+fn hollow_border_base_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::env::var_os("ZGX_HOLLOW_BORDER_BASE").map_or(true, |v| v != "0"))
+}
+
+/// If `item` only paints a border around a transparent interior (no fill, shadow, background,
+/// outline, or blur), returns its inner hollow rounded rect and its 4 outer border strips.
+fn hollow_border_geometry(
+    item: &PaintItem<'_>,
+    context: &Context,
+) -> Option<(RoundRect, [Rect; 4])> {
+    if item.effects.blur_radius > 0. {
+        return None;
+    }
+    let (NodeKind::Quad(quad) | NodeKind::Panel { quad, .. }) = item.kind else {
+        return None;
+    };
+    if quad.fill.3 > 0
+        || !quad.has_border()
+        || !quad.shadows().is_empty()
+        || quad.outline.is_some_and(|o| o.visible())
+        || quad
+            .decoration
+            .as_ref()
+            .is_some_and(|detail| detail.background.is_some())
+    {
+        return None;
+    }
+    let (sx, sy) = axis_scales(context.matrix)?;
+    let scale = sx.min(sy);
+    let bounds = map_rect(context.matrix, item.bounds);
+    let sides = quad.border_sides();
+    let side = |w: f32, s: f32| if w.is_finite() && w > 0. { w * s } else { 0. };
+    let (top, right, bottom, left) = (
+        side(sides.top, sy),
+        side(sides.right, sx),
+        side(sides.bottom, sy),
+        side(sides.left, sx),
+    );
+    let inner_w = bounds.width - left - right;
+    let inner_h = bounds.height - top - bottom;
+    if inner_w <= 0. || inner_h <= 0. {
+        return None;
+    }
+    let radii = corner_radii(item.kind, item.bounds).map(|r| r * scale);
+    let inner_radii = [
+        (radii[0] - left.max(top)).max(0.),
+        (radii[1] - right.max(top)).max(0.),
+        (radii[2] - right.max(bottom)).max(0.),
+        (radii[3] - left.max(bottom)).max(0.),
+    ];
+    let inner = RoundRect {
+        rect: Rect::new(bounds.x + left, bounds.y + top, inner_w, inner_h),
+        radii: inner_radii,
+        feather: Default::default(),
+    };
+    let strips = [
+        Rect::new(bounds.x, bounds.y, bounds.width, top.max(radii[0].max(radii[1]))),
+        Rect::new(
+            bounds.x,
+            bounds.y + bounds.height - bottom.max(radii[2].max(radii[3])),
+            bounds.width,
+            bottom.max(radii[2].max(radii[3])),
+        ),
+        Rect::new(bounds.x, bounds.y, left.max(radii[0].max(radii[3])), bounds.height),
+        Rect::new(
+            bounds.x + bounds.width - right.max(radii[1].max(radii[2])),
+            bounds.y,
+            right.max(radii[1].max(radii[2])),
+            bounds.height,
+        ),
+    ];
+    Some((inner, strips))
+}
+
 impl Walk<'_> {
     fn overlaps(&self, rect: Rect) -> bool {
         self.native_rects
             .iter()
             .any(|native| native.intersects(rect))
             || self.region.iter().any(|painted| painted.intersects(rect))
+    }
+    fn hollow_overlaps(
+        &self,
+        painted: Rect,
+        inner: RoundRect,
+        strips: &[Rect; 4],
+    ) -> bool {
+        let native_hit = self.native_shapes.iter().any(|(visible, rounded)| {
+            if !visible.intersects(painted) {
+                return false;
+            }
+            // If the native view's sharp visible rect or any of its rounded clips is
+            // contained inside the border's hollow interior, the border draws around it.
+            let sharp = RoundRect {
+                rect: *visible,
+                radii: [0.; 4],
+                feather: Default::default(),
+            };
+            if round_rect_contains(inner, sharp) {
+                return false;
+            }
+            !rounded.iter().any(|round| round_rect_contains(inner, *round))
+        });
+        if native_hit {
+            return true;
+        }
+        self.region.iter().any(|overlay| {
+            strips.iter().any(|strip| {
+                strip
+                    .intersection(painted)
+                    .is_some_and(|s| s.intersects(*overlay))
+            })
+        })
     }
     fn add_region(&mut self, rect: Rect) {
         let holds = |held: &Rect| {
@@ -860,6 +1028,7 @@ impl Walk<'_> {
                 };
                 if let Some(visible) = placement.visible().filter(|_| placement.seen()) {
                     self.native_rects.push(visible);
+                    self.native_shapes.push((visible, placement.rounded.clone()));
                 }
                 self.split.native_nodes.insert(item.id);
                 self.split.natives.push(placement);
@@ -883,15 +1052,21 @@ impl Walk<'_> {
             }) else {
                 continue;
             };
-            // (Its body worked out only where there is a native view to lie over.)
-            let on_overlay = !self.native_rects.is_empty() && {
-                let body = map_rect(context.matrix, body_bounds(item));
-                match clip {
-                    Some(clip) => body.intersection(clip),
-                    None => Some(body),
-                }
-                .is_some_and(|body| self.overlaps(body))
-            };
+            let on_overlay = !self.native_rects.is_empty()
+                && match hollow_border_base_enabled()
+                    .then(|| hollow_border_geometry(item, context))
+                    .flatten()
+                {
+                    Some((inner, strips)) => self.hollow_overlaps(painted, inner, &strips),
+                    None => {
+                        let body = map_rect(context.matrix, body_bounds(item));
+                        match clip {
+                            Some(clip) => body.intersection(clip),
+                            None => Some(body),
+                        }
+                        .is_some_and(|body| self.overlaps(body))
+                    }
+                };
             let was = self.previous.overlay.get(&item.id).copied();
             if on_overlay {
                 if item.effects.blur_radius > 0. {
@@ -993,6 +1168,7 @@ impl PlaneSplit {
                 natives: &natives,
                 previous,
                 native_rects: Vec::new(),
+                native_shapes: Vec::new(),
                 region: Vec::new(),
                 split: Self::default(),
                 damage: Vec::new(),
@@ -1120,6 +1296,10 @@ impl PlaneSplit {
     /// Whether anything paints on the overlay plane.
     pub fn has_overlay(&self) -> bool {
         !self.overlay.is_empty()
+    }
+    /// Number of nodes currently assigned to the overlay plane (diagnostics).
+    pub fn overlay_count(&self) -> usize {
+        self.overlay.len()
     }
     /// This frame's native views' placements, in paint order.
     pub fn natives(&self) -> &[NativePlacement] {

@@ -23,7 +23,7 @@ mod buffer_writes;
 mod command;
 mod conv;
 mod device;
-pub use device::shared_library;
+pub use device::{purge_shared_libraries, shared_library};
 mod library_from_metallib;
 mod surface;
 mod time;

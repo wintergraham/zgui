@@ -23877,6 +23877,38 @@ impl GpuRenderer {
             self.release_drawables();
             self.idle = true;
         }
+        #[cfg(target_os = "macos")]
+        {
+            wgpu::hal::metal::purge_shared_libraries();
+            metal_frame::purge_translate_cache();
+        }
+    }
+    /// Release all IOSurface backing buffers when an overlay plane is hidden:
+    /// nothing displays the layer until it becomes live again (`repaint_all`).
+    #[cfg(target_os = "macos")]
+    pub fn drop_surfaces(&mut self) {
+        // Already dropped on the live -> hidden transition. Subsequent
+        // idle trims need neither a new placeholder texture nor a GPU poll.
+        if self.layer_present.as_ref().is_none_or(|p| p.buffers.is_empty()) {
+            return;
+        }
+        self.trim();
+        if let Some(present) = &mut self.layer_present
+            && present.current.is_none()
+        {
+            if let Some(layer) = &mut present.layer {
+                layer.keep(std::iter::empty());
+            }
+            present.buffers.clear();
+            present.shown = None;
+            present.history.clear();
+            present.catch_up.clear();
+            self.target = texture(&self.device, 1, 1, "retained output placeholder");
+            self.view = self.target.create_view(&Default::default());
+            self.target_copy_bind = None;
+            self.fresh = true;
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
     }
     /// Release additional GPU memory when a window has been hidden, minimized,
     /// or occluded for a grace period: trims transient buffers plus drops the

@@ -112,6 +112,13 @@ pub(crate) struct NativeHost {
     /// The overlay layer shows its plane (it had paint at the last present).
     #[cfg(any(target_os = "macos", windows))]
     overlay_live: bool,
+    /// Overlay renders and presents counted for `ZGX_GPU_DIAG=1`.
+    #[cfg(target_os = "macos")]
+    diag_overlay_renders: u64,
+    #[cfg(target_os = "macos")]
+    diag_overlay_presents: u64,
+    #[cfg(target_os = "macos")]
+    diag_applies: u64,
     /// Native geometry changed and has not been applied yet.
     #[cfg_attr(
         not(any(target_os = "macos", all(windows, feature = "webview2"))),
@@ -185,6 +192,12 @@ impl NativeHost {
             overlay_scale: 0.,
             #[cfg(any(target_os = "macos", windows))]
             overlay_live: false,
+            #[cfg(target_os = "macos")]
+            diag_overlay_renders: 0,
+            #[cfg(target_os = "macos")]
+            diag_overlay_presents: 0,
+            #[cfg(target_os = "macos")]
+            diag_applies: 0,
             pending: false,
             #[cfg(all(windows, not(feature = "webview2")))]
             retire_since: None,
@@ -431,7 +444,8 @@ impl NativeHost {
             || self
                 .planned
                 .is_none_or(|planned| planned.registrations != key.registrations);
-        let moved = surfaces.differs(&split, &self.split) || rezoomed || remounted;
+        let moved = surfaces.differs(&split, &self.split) || rezoomed || remounted
+            || self.planned.is_some_and(|old| old.scale != scale);
         if moved {
             self.pending = true;
             #[cfg(target_os = "macos")]
@@ -503,6 +517,10 @@ impl NativeHost {
         {
             overlay.render(scene, damage)?;
             self.overlay_drawn = true;
+            #[cfg(target_os = "macos")]
+            {
+                self.diag_overlay_renders += 1;
+            }
         }
         Ok(())
     }
@@ -554,6 +572,10 @@ impl NativeHost {
             && self.overlay_drawn
         {
             overlay.present()?;
+            #[cfg(target_os = "macos")]
+            {
+                self.diag_overlay_presents += 1;
+            }
         }
         if let Some(overlay) = &self.overlay {
             let rect = live.then(|| overlay.plane_rect()).flatten();
@@ -570,7 +592,11 @@ impl NativeHost {
             && !live
             && let Some(overlay) = &mut self.overlay
         {
-            // Hidden while nothing paints on it: one surface is enough.
+            // Hidden while nothing paints on it: release its IOSurface buffers
+            // until something paints over a native view again.
+            #[cfg(target_os = "macos")]
+            overlay.drop_surfaces();
+            #[cfg(not(target_os = "macos"))]
             overlay.trim();
         }
         self.overlay_live = live;
@@ -589,6 +615,10 @@ impl NativeHost {
     pub fn apply(&mut self) {
         if let Some(surfaces) = &mut self.surfaces {
             surfaces.apply(&self.natives, &self.placed);
+            #[cfg(target_os = "macos")]
+            {
+                self.diag_applies += 1;
+            }
         }
         self.pending = false;
     }
@@ -611,11 +641,28 @@ impl NativeHost {
             surfaces.sync_focus(ui, &self.natives);
         }
     }
+    /// Diagnostic summary of the current `PlaneSplit` and overlay counters.
+    #[cfg(target_os = "macos")]
+    pub fn diag_summary(&self) -> (usize, bool, Option<Rect>, usize, u64, u64, u64, u64) {
+        (
+            self.split.overlay_count(),
+            self.overlay_live,
+            self.split.overlay_bounds(),
+            self.split.backdrops().len(),
+            macos::cut_mutations(),
+            self.diag_overlay_renders,
+            self.diag_overlay_presents,
+            self.diag_applies,
+        )
+    }
     /// Release what an idle window does not need.
     pub fn trim(&mut self) {
-        if !self.split.has_overlay()
-            && let Some(overlay) = &mut self.overlay
-        {
+        if let Some(overlay) = &mut self.overlay {
+            #[cfg(target_os = "macos")]
+            if !self.overlay_live {
+                overlay.drop_surfaces();
+                return;
+            }
             overlay.trim();
         }
     }
@@ -623,6 +670,10 @@ impl NativeHost {
     pub fn trim_hidden(&mut self) {
         if let Some(overlay) = &mut self.overlay {
             overlay.trim_hidden();
+            #[cfg(target_os = "macos")]
+            if !self.overlay_live {
+                overlay.drop_surfaces();
+            }
         }
     }
 }
@@ -713,6 +764,10 @@ impl NativeHost {
         {
             overlay.render(scene, damage)?;
             self.overlay_drawn = true;
+            #[cfg(target_os = "macos")]
+            {
+                self.diag_overlay_renders += 1;
+            }
         }
         Ok(())
     }
@@ -731,6 +786,10 @@ impl NativeHost {
             && self.overlay_drawn
         {
             overlay.present()?;
+            #[cfg(target_os = "macos")]
+            {
+                self.diag_overlay_presents += 1;
+            }
         }
         let rect = self
             .overlay
@@ -742,7 +801,11 @@ impl NativeHost {
             && !live
             && let Some(overlay) = &mut self.overlay
         {
-            // Hidden while nothing paints on it: one surface is enough.
+            // Hidden while nothing paints on it: release its IOSurface buffers
+            // until something paints over a native view again.
+            #[cfg(target_os = "macos")]
+            overlay.drop_surfaces();
+            #[cfg(not(target_os = "macos"))]
             overlay.trim();
         }
         self.overlay_live = live;
@@ -801,9 +864,12 @@ impl NativeHost {
     }
     /// Release what an idle window does not need.
     pub fn trim(&mut self) {
-        if !self.split.has_overlay()
-            && let Some(overlay) = &mut self.overlay
-        {
+        if let Some(overlay) = &mut self.overlay {
+            #[cfg(target_os = "macos")]
+            if !self.overlay_live {
+                overlay.drop_surfaces();
+                return;
+            }
             overlay.trim();
         }
     }
@@ -811,6 +877,10 @@ impl NativeHost {
     pub fn trim_hidden(&mut self) {
         if let Some(overlay) = &mut self.overlay {
             overlay.trim_hidden();
+            #[cfg(target_os = "macos")]
+            if !self.overlay_live {
+                overlay.drop_surfaces();
+            }
         }
     }
 }
@@ -969,6 +1039,85 @@ fn contains(outer: Rect, inner: Rect) -> bool {
         && outer.y + outer.height >= inner.y + inner.height - 0.01
 }
 
+/// How native views are clipped on macOS (`ZGX_BENCH_NATIVE_CUT`, with aliases
+/// `ZGX_NATIVE_CLIP_MODE` / `ASK_GPU_CLIP_MODE`):
+/// - `native` (default): fewest nested cut views (1), prune redundant ancestor clips,
+///   no mask object on plain rectangles, and uniform/subset rounded corners via native
+///   `CALayer.cornerRadius` + `maskedCorners` + `masksToBounds` (no `CALayer.mask` /
+///   `CAShapeLayer`).
+/// - `legacy`: pre-optimization 4 nested cut views + `CALayer.mask` / `CAShapeLayer`.
+/// - `rect`: diagnostic — one rectangular `CALayer.mask` on Cut 0, no content rounding
+///   (matches Astra's `ZGX_BENCH_NATIVE_CUT=rect`).
+/// - `rect_bounds`: diagnostic — no mask object, native `masksToBounds = true` with
+///   `cornerRadius = 0` on the content layer.
+/// - `none`: diagnostic — no mask object and no `masksToBounds` / `cornerRadius` at all
+///   (matches Astra's `ZGX_BENCH_NATIVE_CUT=none`).
+#[cfg(any(target_os = "macos", all(windows, feature = "webview2")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClipMode {
+    Legacy,
+    Native,
+    RectMask,
+    RectBounds,
+    None,
+}
+
+#[cfg(any(target_os = "macos", all(windows, feature = "webview2")))]
+pub(crate) fn clip_mode() -> ClipMode {
+    static MODE: std::sync::OnceLock<ClipMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = zgx::env::var_os("ZGX_BENCH_NATIVE_CUT")
+            .or_else(|| zgx::env::var_os("ZGX_NATIVE_CLIP_MODE"))
+            .or_else(|| zgx::env::var_os("ASK_GPU_CLIP_MODE"));
+        match raw.as_deref().and_then(|v| v.to_str()) {
+            Some("legacy") => ClipMode::Legacy,
+            Some("rect") => ClipMode::RectMask,
+            Some("rect_bounds") => ClipMode::RectBounds,
+            Some("none") => ClipMode::None,
+            _ => ClipMode::Native,
+        }
+    })
+}
+
+/// `ZGX_BENCH_HIDE_OVERLAY=1` (aliases `ZGX_NO_OVERLAY_PLANE=1` / `ASK_GPU_NO_OVERLAY=1`):
+/// keep the native overlay plane hidden while drawing stays unchanged.
+#[cfg(target_os = "macos")]
+pub(crate) fn no_overlay_plane() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        zgx::env::var_os("ZGX_BENCH_HIDE_OVERLAY").is_some_and(|v| v != "0")
+            || zgx::env::var_os("ZGX_NO_OVERLAY_PLANE").is_some_and(|v| v != "0")
+            || zgx::env::var_os("ASK_GPU_NO_OVERLAY").is_some_and(|v| v != "0")
+    })
+}
+
+/// `ZGX_HIDE_IDLE_OVERLAY_VIEWS=0`: keep `ZgxOverlayPlaneView` and `ZgxDragShieldView`
+/// unhidden even when unused (legacy behavior for A/B). Default: hide them when idle.
+#[cfg(target_os = "macos")]
+pub(crate) fn hide_idle_overlay_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        zgx::env::var_os("ZGX_HIDE_IDLE_OVERLAY_VIEWS").map_or(true, |v| v != "0")
+    })
+}
+
+/// `ASK_GPU_PAGE_OPAQUE=1`: mark the native page view's backing `CALayer` opaque.
+#[cfg(target_os = "macos")]
+pub(crate) fn page_opaque() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| zgx::env::var_os("ASK_GPU_PAGE_OPAQUE").is_some_and(|v| v != "0"))
+}
+
+/// `ZGX_GPU_DIAG=1` / `ASK_GPU_DIAG=1`: dump the full window layer tree and per-second
+/// draw/render/present/layer-update counters to stderr.
+pub(crate) fn gpu_diag_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        zgx::env::var_os("ZGX_GPU_DIAG").is_some_and(|v| v != "0")
+            || zgx::env::var_os("ASK_GPU_DIAG").is_some_and(|v| v != "0")
+    })
+}
+
 /// One shape a native view's cut masks it to, in window coordinates.
 #[cfg(any(target_os = "macos", all(windows, feature = "webview2")))]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -978,18 +1127,38 @@ enum Shape {
 }
 /// The shapes cutting a box: `clip`, unless every rounded shape lies inside
 /// it, then each rounded rectangle; `None` where a level cuts nothing.
+///
+/// Outside `ClipMode::Legacy`, any ancestor rounded rect that strictly contains
+/// an inner rounded rect (or `clip` itself) is pruned so it never adds a
+/// redundant `CAShapeLayer` mask pass.
 #[cfg(any(target_os = "macos", all(windows, feature = "webview2")))]
 fn shapes(clip: Rect, rounded: &[zgx::scene::RoundRect], levels: usize) -> Vec<Option<Shape>> {
-    let rounded: Vec<zgx::scene::RoundRect> = rounded
-        .iter()
-        .copied()
-        .filter(|round| round.radii.iter().any(|r| *r > 0.))
-        .collect();
+    let prune = clip_mode() != ClipMode::Legacy;
+    let sharp_clip = zgx::scene::RoundRect {
+        rect: clip,
+        radii: [0.; 4],
+        feather: Default::default(),
+    };
+    let mut kept: Vec<zgx::scene::RoundRect> = Vec::with_capacity(rounded.len());
+    for &round in rounded {
+        if !round.radii.iter().any(|r| *r > 0.) {
+            continue;
+        }
+        if prune
+            && (zgx::native_view::round_rect_contains(round, sharp_clip)
+                || kept
+                    .iter()
+                    .any(|inner| zgx::native_view::round_rect_contains(round, *inner)))
+        {
+            continue;
+        }
+        kept.push(round);
+    }
     let mut shapes = Vec::with_capacity(levels);
-    if rounded.is_empty() || !rounded.iter().all(|round| contains(clip, round.rect)) {
+    if kept.is_empty() || !kept.iter().all(|round| contains(clip, round.rect)) {
         shapes.push(Some(Shape::Rect(clip)));
     }
-    shapes.extend(rounded.iter().map(|round| Some(Shape::Round(*round))));
+    shapes.extend(kept.iter().map(|round| Some(Shape::Round(*round))));
     // Deeper nesting than the levels: the outermost go (zgx's own paint
     // keeps two rounded clips too).
     shapes.truncate(levels);
