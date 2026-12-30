@@ -5310,7 +5310,7 @@ impl ScriptHost {
                 // Bindings driving sound step on the same frames.
                 #[cfg(feature = "audio")]
                 host.0.audio.set_frames((*frames).clone());
-                cx.tasks().spawn(engine.run((*frames).clone()));
+                engine.start(cx.tasks(), (*frames).clone());
                 // `ui.frames` measures on them.
                 timers.set_frames((*frames).clone());
             }
