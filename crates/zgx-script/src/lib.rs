@@ -2012,19 +2012,17 @@ fn precompiled(
     if !matches!(files, Files::Disk) {
         return None;
     }
-    let bytecode = ahead::builtin(code)
-        .map(std::borrow::Cow::Borrowed)
-        .or_else(|| ahead::take(code).map(std::borrow::Cow::Owned));
-    if let Some(bytecode) = bytecode
-        && let Ok(function) = lua
-            .load(bytecode.as_ref())
+    let load = |bytecode: &[u8]| {
+        lua.load(bytecode)
             .set_mode(mlua::chunk::ChunkMode::Binary)
             .set_name(name)
             .into_function()
-    {
-        return Some(function);
-    }
-    bytecode_cached(lua, cache?, name, code)
+            .ok()
+    };
+    ahead::builtin(code)
+        .and_then(load)
+        .or_else(|| load(&ahead::get(code)?))
+        .or_else(|| bytecode_cached(lua, cache?, name, code))
 }
 
 /// The function `code` compiles to, from `dir`'s cache or freshly compiled

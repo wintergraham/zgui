@@ -6027,6 +6027,9 @@ struct GpuContextInner {
     /// own drawable format.
     #[cfg(windows)]
     blur: Arc<std::sync::OnceLock<BlurPipelines>>,
+    /// The image effects' pipeline (`prepare_image_effects`), made ahead too.
+    #[cfg(windows)]
+    image_effects: Arc<std::sync::OnceLock<wgpu::RenderPipeline>>,
     /// The first window's backdrop blur pipelines and direct Metal frame,
     /// made ahead by a launch's context (warm.rs).
     warm_blur: warm::Warming<BlurPipelines>,
@@ -6655,20 +6658,30 @@ impl GpuContext {
             warm: warm.quads,
         };
         // D3D12 can synchronously write its shader cache in CreatePipelineState.
-        // Prepare the blur passes before the first tab transition needs them.
+        // Prepare the blur passes before the first tab transition needs them,
+        // and the image effects': the first frame showing one compiled it on
+        // the main thread, which held every window for 0.35 s with no shader
+        // kept from an earlier launch.
         #[cfg(windows)]
-        let blur = {
+        let (blur, image_effects) = {
             let ready = Arc::new(std::sync::OnceLock::new());
+            let effects = Arc::new(std::sync::OnceLock::new());
             // (Nothing on the no-op backend a Direct3D 11 context has.)
             if info.backend == wgpu::Backend::Dx12 {
                 let (slot, device) = (ready.clone(), device.clone());
+                let (effects, layout) = (effects.clone(), quad_layout.clone());
+                // (WARP turns a pipeline into megabytes of code: once one shows.)
+                let ahead = !system::on_processor(&info);
                 let _ = std::thread::Builder::new()
                     .name("zgx blur".into())
                     .spawn(move || {
                         let _ = slot.set(BlurPipelines::new(&device));
+                        if ahead {
+                            effects.get_or_init(|| image_effect_pipeline(&device, &layout));
+                        }
                     });
             }
-            ready
+            (ready, effects)
         };
         Self {
             inner: Rc::new({
@@ -6698,6 +6711,8 @@ impl GpuContext {
                     shaders,
                     #[cfg(windows)]
                     blur,
+                    #[cfg(windows)]
+                    image_effects,
                     warm_blur: warm.blur,
                     #[cfg(target_os = "macos")]
                     warm_metal: warm.metal,
@@ -11998,22 +12013,15 @@ impl GpuRenderer {
             snap(bounds.x + inset, x),
         )
     }
-    /// Compile the image effects' pipeline if not yet.
+    /// Compile the image effects' pipeline if not yet: on Windows the
+    /// device's, made as it launched, or waited for if that's under way.
     fn prepare_image_effects(&self) {
         self.image_effect_pipeline.get_or_init(|| {
-            let module = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("image effects"),
-                    source: parsed_module(IMAGE_EFFECTS_MODULE, || image_effect_source().into()),
-                });
-            fill_pipeline(
-                &self.device,
-                &module,
-                &module,
-                &self.context.inner.quad_layout,
-                "zgx_image_effect",
-            )
+            let make = || image_effect_pipeline(&self.device, &self.context.inner.quad_layout);
+            #[cfg(windows)]
+            return self.context.inner.image_effects.get_or_init(make).clone();
+            #[cfg(not(windows))]
+            make()
         });
     }
     /// A box with continuous corners (`Scene::corner_curve`): its draw takes
@@ -27380,6 +27388,16 @@ fn image_effect_quad(
         },
         mask: NO_MASK,
     }
+}
+fn image_effect_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("image effects"),
+        source: parsed_module(IMAGE_EFFECTS_MODULE, || image_effect_source().into()),
+    });
+    fill_pipeline(device, &module, &module, layout, "zgx_image_effect")
 }
 /// draw.wgsl without the quad pipelines' own stages (`wgsl::QUADS_OWN` on):
 /// what the modules built on it take (shader fills, layer shaders, blended
