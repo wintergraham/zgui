@@ -4,8 +4,13 @@
 //! load (200 to 300 ms) compiling them, one after another.
 //!
 //! Safe as compiling at load is: an entry is the bytecode this process
-//! compiled from a file's source, used only for that same source, byte for
-//! byte. Nothing compiled is read from the disk.
+//! compiled from a file's source, used only for that same source (`Key`).
+//! Nothing compiled is read from the disk.
+//!
+//! The bytecode stays for as long as the app runs: every window runs the
+//! scripts anew (`ScriptHost::new`), and one opened later compiled them all
+//! again on the main thread, which held the windows already open for half of
+//! the 0.36 s a second one took on Windows.
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
@@ -13,13 +18,21 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Compiled scripts by their source's hash: the source and its bytecode.
-static COMPILED: Mutex<Option<HashMap<u64, (Vec<u8>, Vec<u8>)>>> = Mutex::new(None);
+/// Compiled scripts' bytecode by their source.
+static COMPILED: Mutex<Option<HashMap<Key, Arc<[u8]>>>> = Mutex::new(None);
 
-fn hash(source: &[u8]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    source.hash(&mut hasher);
-    hasher.finish()
+/// What stands for a source: its length and 128 bits of hash, so the sources
+/// (as large as their bytecode) needn't stay in memory to compare with.
+type Key = (usize, u64, u64);
+
+fn key(source: &[u8]) -> Key {
+    let hash = |salt: u8| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        salt.hash(&mut hasher);
+        source.hash(&mut hasher);
+        hasher.finish()
+    };
+    (source.len(), hash(0), hash(1))
 }
 
 /// Start compiling every `.luau` file under `dir` (its subdirectories too),
@@ -56,7 +69,7 @@ pub fn precompile(dir: impl Into<PathBuf>) {
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .get_or_insert_with(HashMap::new)
-                                    .insert(hash(&source), (source, bytecode));
+                                    .insert(key(&source), bytecode.into());
                             }
                         })
                         .ok()
@@ -69,16 +82,10 @@ pub fn precompile(dir: impl Into<PathBuf>) {
         });
 }
 
-/// The bytecode compiled ahead from exactly `source`, if any (taken: a
-/// script loaded again, by a reload, compiles as usual).
-pub(crate) fn take(source: &[u8]) -> Option<Vec<u8>> {
-    let mut compiled = COMPILED.lock().unwrap_or_else(|e| e.into_inner());
-    let map = compiled.as_mut()?;
-    let key = hash(source);
-    if map.get(&key).is_some_and(|(stored, _)| stored == source) {
-        return map.remove(&key).map(|(_, bytecode)| bytecode);
-    }
-    None
+/// The bytecode compiled ahead from exactly `source`, if any.
+pub(crate) fn get(source: &[u8]) -> Option<Arc<[u8]>> {
+    let compiled = COMPILED.lock().unwrap_or_else(|e| e.into_inner());
+    compiled.as_ref()?.get(&key(source)).cloned()
 }
 
 /// The `.luau` files under `dir`, with their sizes.

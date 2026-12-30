@@ -2012,9 +2012,9 @@ fn precompiled(
     if !matches!(files, Files::Disk) {
         return None;
     }
-    if let Some(bytecode) = ahead::take(code)
+    if let Some(bytecode) = ahead::get(code)
         && let Ok(function) = lua
-            .load(bytecode)
+            .load(&*bytecode)
             .set_mode(mlua::chunk::ChunkMode::Binary)
             .set_name(name)
             .into_function()
