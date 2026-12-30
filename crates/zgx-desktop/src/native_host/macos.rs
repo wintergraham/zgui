@@ -1691,8 +1691,11 @@ impl Surfaces {
             kept
         });
         for (node, content) in &views {
+            // Only the platform container lends us its layer. WebKit, terminal
+            // and glass backends own their layers and the innermost cut's fill.
+            let mode = if matches!(content, NativeContent::Platform(_)) { clip_mode() } else { ClipMode::Legacy };
             if !self.clips.iter().any(|(other, _)| other == node) {
-                let clip = self.clip(*node, &bounds);
+                let clip = self.clip(*node, &bounds, mode);
                 self.clips.push((*node, clip));
                 order_changed = true;
             }
@@ -1756,6 +1759,11 @@ impl Surfaces {
                 _ => false,
             };
             if !same || view.as_deref().is_some_and(|view| !held(view)) {
+                if clip.background.take().is_some()
+                    && let Some(layer) = inner.layer()
+                {
+                    layer.setBackgroundColor(None);
+                }
                 if let Some(old) = &clip.content
                     && held(old)
                 {
@@ -1776,7 +1784,7 @@ impl Surfaces {
             }
             clip.web = web;
             clip.term = term;
-            Self::place(self.mtm, *node, clip, &bounds, split.native(*node).cloned());
+            Self::place(self.mtm, *node, clip, &bounds, split.native(*node).cloned(), mode);
         }
         // Pages in paint order, under backdrops and the overlay.
         let mut ordered: Vec<(usize, usize, NodeId)> = self
@@ -1896,10 +1904,10 @@ impl Surfaces {
         self.router.zoom.set(zoom);
         self.shared.borrow_mut().zoom = zoom;
     }
-    fn clip(&self, node: NodeId, bounds: &NSRect) -> Clip {
+    fn clip(&self, node: NodeId, bounds: &NSRect, mode: ClipMode) -> Clip {
         // Legacy keeps 4 nested cut views up front; all other modes start with 1 routing
         // cut view and only allocate inner cut views if a frame needs 2+ simultaneous masks.
-        let levels = if clip_mode() == ClipMode::Legacy {
+        let levels = if mode == ClipMode::Legacy {
             NATIVE_CUTS
         } else {
             1
@@ -1994,6 +2002,7 @@ impl Surfaces {
         clip: &mut Clip,
         bounds: &NSRect,
         placement: Option<NativePlacement>,
+        mode: ClipMode,
     ) {
         let visible = placement
             .as_ref()
@@ -2017,6 +2026,10 @@ impl Surfaces {
             clip.placed = None;
             return;
         };
+        if mode == ClipMode::Legacy {
+            Self::clear_inner_bounds_clip(clip, bounds);
+            Self::ensure_cut_depth(mtm, node, clip, bounds, NATIVE_CUTS);
+        }
         for (i, cut) in clip.cuts.iter().enumerate() {
             if i == 1 && clip.inner_bounds_clip.is_some() {
                 continue;
@@ -2043,12 +2056,9 @@ impl Surfaces {
                 clip.background = Some(color);
             }
         }
-        if clip.placed.as_ref() != Some(&placement) {
-            if clip.inner_bounds_clip.is_none()
-                && let Some(content) = &clip.content
-            {
-                draw_scaled(content, clip.inner(), &placement);
-            }
+        if clip.placed.as_ref() != Some(&placement)
+            && clip.outer().alphaValue() != placement.opacity as f64
+        {
             clip.outer().setAlphaValue(placement.opacity as f64);
         }
         let (w, h) = placement.size;
@@ -2056,7 +2066,6 @@ impl Surfaces {
             && h > 0.
             && ((placement.frame.width / w - 1.).abs() > 1e-3
                 || (placement.frame.height / h - 1.).abs() > 1e-3);
-        let mode = clip_mode();
         match mode {
             ClipMode::None => {
                 Self::clear_inner_bounds_clip(clip, bounds);
@@ -2083,7 +2092,6 @@ impl Surfaces {
                 Self::set_content_clip(clip, 0., CA_ALL_CORNERS, true);
             }
             ClipMode::Legacy => {
-                Self::clear_inner_bounds_clip(clip, bounds);
                 let shapes = shapes(visible, &placement.rounded, clip.cuts.len());
                 for (cut, shape) in clip.cuts.iter_mut().zip(shapes) {
                     cut.cut(shape);
@@ -2134,11 +2142,6 @@ impl Surfaces {
                         for cut in &mut clip.cuts {
                             cut.cut(None);
                         }
-                        if clip.placed.is_none()
-                            && let Some(content) = &clip.content
-                        {
-                            draw_scaled(content, clip.inner(), &placement);
-                        }
                         Self::set_content_clip(clip, radius, mask, masks_to_bounds);
                     }
                     NativePlan::Double((r1, m1), (r2, m2)) => {
@@ -2176,7 +2179,9 @@ impl Surfaces {
                             if content.frame() != local {
                                 content.setFrame(local);
                             }
-                            if let Some(layer) = content.layer() {
+                            if clip.placed.as_ref() != Some(&placement)
+                                && let Some(layer) = content.layer()
+                            {
                                 layer.setAffineTransform(CGAffineTransform {
                                     a: 1.,
                                     b: 0.,
@@ -2192,14 +2197,9 @@ impl Surfaces {
                     NativePlan::Fallback => {
                         Self::clear_inner_bounds_clip(clip, bounds);
                         Self::ensure_cut_depth(mtm, node, clip, bounds, active.len().max(1));
-                        if clip.content_clip.is_some() {
-                            Self::set_content_clip(clip, 0., CA_ALL_CORNERS, false);
-                        }
-                        if clip.placed.is_none()
-                            && let Some(content) = &clip.content
-                        {
-                            draw_scaled(content, clip.inner(), &placement);
-                        }
+                        // A remounted platform view can still carry its old
+                        // layer clip even though this cut has no cached key.
+                        Self::set_content_clip(clip, 0., CA_ALL_CORNERS, false);
                         for (cut, shape) in clip.cuts.iter_mut().zip(shapes) {
                             cut.cut(shape);
                         }
@@ -2207,7 +2207,9 @@ impl Surfaces {
                 }
             }
         }
-        if clip.placed.is_none()
+        // Size the view once, after choosing its final parent. Setting the
+        // frame sooner can send redundant AppKit resize and layer updates.
+        if clip.placed.as_ref() != Some(&placement)
             && clip.inner_bounds_clip.is_none()
             && let Some(content) = &clip.content
         {
