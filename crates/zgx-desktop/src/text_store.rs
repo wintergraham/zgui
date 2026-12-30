@@ -77,9 +77,6 @@ impl TextStore {
     /// the editor it began in, as IMM32's is, not carried into the next.
     pub(crate) fn focus(&mut self, editor: Option<EditorHandle>) {
         if self.editor.as_ref().map(|e| e.node) != editor.as_ref().map(|e| e.node) {
-            // The editor keeps what was composed as it loses focus
-            // (`finish_preedit`): committed here too, it would be in twice.
-            self.drop_cancelled();
             self.end_composition();
             self.editor = editor;
             self.seen = self.editor.as_ref().map(seen);
@@ -414,10 +411,15 @@ impl TextStore {
         self.seen = Some(seen(&editor));
     }
     /// The input method ended its composition (`OnEndComposition`): what is
-    /// left of it is committed, as typed.
-    pub(crate) fn end_composition(&mut self) {
+    /// left of it is committed, as typed. Nothing is of one the editor ended
+    /// first (focus left it, which kept what was composed: committed here
+    /// too, it would be in twice): `false`, that edit still to be told.
+    pub(crate) fn end_composition(&mut self) -> bool {
+        if self.drop_cancelled() {
+            return false;
+        }
         let (Some(editor), Some(_)) = (self.editor.clone(), self.composition.take()) else {
-            return;
+            return true;
         };
         match (
             std::mem::take(&mut self.composing),
@@ -442,6 +444,7 @@ impl TextStore {
             _ => editor.cancel_composition(),
         }
         self.seen = Some(seen(&editor));
+        true
     }
     /// Whether the input method has heard of all there is.
     pub(crate) fn told(&self) -> bool {
