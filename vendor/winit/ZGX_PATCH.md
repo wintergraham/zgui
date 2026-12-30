@@ -500,6 +500,10 @@ focused the text view clicked before it, two runs in five. A button message
 whose position isn't the last one told now sends a `CursorMoved` there
 first (`send_button_position` in `platform_impl/windows/event_loop.rs`), as
 Win32's controls take a press's position from the message.
+Presses only: by a release the button is up, and zgx reads a move with no
+button down as a press whose release went elsewhere and cancels it, so the
+click was lost. winit's own release after `drag_window` (`WM_EXITSIZEMOVE`)
+is posted at 0, 0, so a button in a drag region was never clicked.
 `a_wheel_and_a_press_are_read_from_their_messages` then posts a press and release to the
 same hidden window with no move before them (one test: winit allows one
 event loop a process).
