@@ -13298,13 +13298,17 @@ impl Scene {
     }
     /// A walk ending at `id`, marked already (`walk_marked`): every node
     /// above it, up to the boundary that walk stopped at, is marked too.
+    /// Marked, not always queued: under a hidden node marks stay from frame
+    /// to frame, and the queue doesn't. `id`, left marked and faded this
+    /// frame, is queued again, and what holds it is marked alone, which is
+    /// all a layout reads once it is shown.
     #[cfg(debug_assertions)]
     fn check_marked_above(&self, id: NodeId) {
         let mut at = Some(id);
         while let Some(current) = at {
             let node = self.node(current);
             debug_assert!(
-                node.dirty & LAYOUT != 0 && node.queued,
+                node.dirty & LAYOUT != 0,
                 "a walk ended at {id:?}, marked, but {current:?} above it isn't"
             );
             // (Hidden, it lays nothing out above it: the walk stops there.)
