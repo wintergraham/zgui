@@ -209,7 +209,7 @@ mod windows;
 mod work;
 mod zip;
 
-pub use ahead::precompile;
+pub use ahead::{install_builtin_bytecode, precompile};
 pub use bundle::{Bundle, BundleFile, MemoryFiles, build};
 pub use calls::{Body, Request, Response};
 #[doc(hidden)]
@@ -2012,9 +2012,12 @@ fn precompiled(
     if !matches!(files, Files::Disk) {
         return None;
     }
-    if let Some(bytecode) = ahead::take(code)
+    let bytecode = ahead::builtin(code)
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| ahead::take(code).map(std::borrow::Cow::Owned));
+    if let Some(bytecode) = bytecode
         && let Ok(function) = lua
-            .load(bytecode)
+            .load(bytecode.as_ref())
             .set_mode(mlua::chunk::ChunkMode::Binary)
             .set_name(name)
             .into_function()

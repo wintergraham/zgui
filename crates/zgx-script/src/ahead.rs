@@ -16,6 +16,25 @@ use std::{
 /// Compiled scripts by their source's hash: the source and its bytecode.
 static COMPILED: Mutex<Option<HashMap<u64, (Vec<u8>, Vec<u8>)>>> = Mutex::new(None);
 
+type Builtin = fn(&[u8]) -> Option<&'static [u8]>;
+static BUILTIN: std::sync::OnceLock<Builtin> = std::sync::OnceLock::new();
+
+/// Supply bytecode from the executable for scripts the host still reads as
+/// source. The lookup runs on the source it just read, including on reload.
+/// A miss takes the normal path. The first registration lasts for the process.
+///
+/// # Safety
+/// As with an embedded bundle, the VM trusts bytecode. Return only bytecode
+/// built from the corresponding source by the same Luau compiler as the host.
+/// Never return bytes read from a writable cache or supplied by a script.
+pub unsafe fn install_builtin_bytecode(lookup: Builtin) {
+    let _ = BUILTIN.set(lookup);
+}
+
+pub(crate) fn builtin(source: &[u8]) -> Option<&'static [u8]> {
+    BUILTIN.get()?(source)
+}
+
 fn hash(source: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut hasher);
