@@ -6128,9 +6128,7 @@ fn compile_made_shaders(
         let _ = std::thread::Builder::new()
             .name("zgx shader fills".into())
             .spawn(move || {
-                loop {
-                    let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    let Ok((source, layer)) = next else { return };
+                for (source, layer) in compile::jobs(&receive) {
                     let Some(shaders) = shaders.upgrade() else {
                         return;
                     };
@@ -25813,7 +25811,7 @@ pub fn check_shaders_in_background() {
         let _ = std::thread::Builder::new()
             .name("zgx shader checks".into())
             .spawn(move || {
-                for (user, check) in jobs {
+                for (user, check) in compile::jobs(&std::sync::Mutex::new(jobs)) {
                     if let Err(error) = check(&user) {
                         eprintln!("zgx: a shader does not compile: {error}");
                     }
