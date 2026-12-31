@@ -298,14 +298,14 @@ struct NaturalMetrics {
     spans: Cell<u64>,
     /// Its line caches, made the first time it is measured: most editors
     /// never are, and a line cache's maps are made and dropped with it.
-    caches: std::cell::OnceCell<NaturalCaches>,
+    caches: std::cell::OnceCell<Box<NaturalCaches>>,
     sample: Cell<Option<EditorTextMetrics>>,
 }
 /// `NaturalMetrics`' line caches: one for its lines wrapped at the width
 /// asked, one for them unwrapped (a query doesn't evict the other's).
 struct NaturalCaches {
-    wrapped: Rc<crate::editor_lines::LineCache>,
-    unwrapped: Rc<crate::editor_lines::LineCache>,
+    wrapped: crate::editor_lines::LineCache,
+    unwrapped: crate::editor_lines::LineCache,
 }
 impl NaturalCaches {
     /// Two line caches styling lines as `lines` (the editor's own) does:
@@ -315,8 +315,8 @@ impl NaturalCaches {
     #[inline(never)]
     fn new(lines: Option<&crate::editor_lines::LineCache>) -> Self {
         let caches = Self {
-            wrapped: Rc::default(),
-            unwrapped: Rc::default(),
+            wrapped: Default::default(),
+            unwrapped: Default::default(),
         };
         if let Some(lines) = lines {
             for cache in [&caches.wrapped, &caches.unwrapped] {
@@ -384,15 +384,6 @@ impl NaturalMetrics {
         self.revision.set(self.revision.get().wrapping_add(1));
         self.sample.set(None);
         true
-    }
-}
-impl Drop for NaturalMetrics {
-    fn drop(&mut self) {
-        // Each line cache and its last layout hold each other.
-        if let Some(caches) = self.caches.get() {
-            caches.wrapped.forget_last();
-            caches.unwrapped.forget_last();
-        }
     }
 }
 /// A mounted text editor (a `text_input` or `text_area`): its editing
@@ -831,14 +822,6 @@ impl CodeHint {
     /// What its atoms need, made the first time.
     fn atoms_made(&self) -> &CodeAtoms {
         self.atoms.get_or_init(Box::default)
-    }
-}
-impl Drop for CodeHint {
-    /// A long text's last layout and its line cache hold each other.
-    fn drop(&mut self) {
-        if let Some(lines) = self.lines.get_mut().take() {
-            lines.forget_last();
-        }
     }
 }
 /// An editor's viewport, how far its text is scrolled in it, across and
@@ -1541,12 +1524,12 @@ impl EditorHandle {
         // lines shaped with neither: a script highlighter runs as a line is,
         // and may edit or measure this editor.
         let caches = (self.natural.caches).get_or_init(|| {
-            NaturalCaches::new(
+            Box::new(NaturalCaches::new(
                 self.hint
                     .code()
                     .and_then(|c| c.lines.borrow().clone())
                     .as_deref(),
-            )
+            ))
         });
         let (unwrapped, wrapped) = {
             let scene = self.scene.borrow();
@@ -3302,7 +3285,7 @@ fn editor_font_as(font: &FontStyle, align: crate::text_layout::TextAlign, scale:
 /// same.
 #[allow(clippy::too_many_arguments)]
 fn long_layout(
-    lines: &Rc<crate::editor_lines::LineCache>,
+    lines: &crate::editor_lines::LineCache,
     scene: &Scene,
     text: impl FnOnce() -> Text,
     revision: Option<u64>,
