@@ -12316,6 +12316,18 @@ impl GpuRenderer {
     fn prepare_fill(&mut self, shader: &Arc<zgx::decoration::FillShader>) -> bool {
         let wait = self.waits_for_shaders();
         if let Some(compiled) = self.fill_pipelines.get_mut(&shader.id()) {
+            // A declaration before the first Metal frame started only wgpu.
+            // Start its Metal counterpart when painting first needs it, before
+            // checking wgpu readiness. Avoid compiling unused declarations.
+            #[cfg(target_os = "macos")]
+            if matches!(compiled, compile::Compiled::Pending(_))
+                && self.mapped.is_some()
+                && self.layer_present.is_some()
+                && !self.in_layer
+                && let Some(Some(frame)) = self.metal_frame.get()
+            {
+                frame.start_fill(shader, wait);
+            }
             return match compiled.ready(wait) {
                 Some(ready) => ready,
                 None => {
@@ -12405,13 +12417,6 @@ impl GpuRenderer {
     #[cold]
     fn start_declared_fills(&mut self) {
         if let Some(declared) = compile::declared_since(&mut self.fill_shaders_declared) {
-            // The first declarations precede the first draw, which would
-            // normally create the Metal frame. Let start_fill warm both
-            // pipelines now so the first use can already draw directly.
-            #[cfg(target_os = "macos")]
-            if self.mapped.is_some() && self.layer_present.is_some() && !self.in_layer {
-                self.metal_frame.get_or_init(|| self.make_metal_frame());
-            }
             for shader in &declared {
                 self.start_fill(shader);
             }
