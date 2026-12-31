@@ -2012,12 +2012,18 @@ fn precompiled(
     if !matches!(files, Files::Disk) {
         return None;
     }
-    let bytecode = ahead::builtin(code)
-        .map(std::borrow::Cow::Borrowed)
-        .or_else(|| ahead::take(code).map(std::borrow::Cow::Owned));
+    // The executable owns built-ins. Only a miss consults the shared cache,
+    // whose Arc must live through the binary load.
+    let cached;
+    let bytecode = if let Some(builtin) = ahead::builtin(code) {
+        Some(builtin)
+    } else {
+        cached = ahead::get(code);
+        cached.as_deref()
+    };
     if let Some(bytecode) = bytecode
         && let Ok(function) = lua
-            .load(bytecode.as_ref())
+            .load(bytecode)
             .set_mode(mlua::chunk::ChunkMode::Binary)
             .set_name(name)
             .into_function()
