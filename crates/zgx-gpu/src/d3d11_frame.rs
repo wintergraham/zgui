@@ -68,6 +68,29 @@ use windows::{
 /// `ZGX_D3D11=1`: windows and offscreen renderers draw with Direct3D 11.
 pub(crate) static ENABLED: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_D3D11").is_some_and(|value| value != "0"));
+/// Set once Direct3D 11 made no device, or lost one: what is made from then on
+/// draws with Direct3D 12, for the rest of the run (`give_up`).
+static GIVEN_UP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Whether a context made now draws with Direct3D 11.
+pub(crate) fn wanted() -> bool {
+    *ENABLED && GIVEN_UP.get().is_none()
+}
+/// Direct3D 11 failed for `why`: Direct3D 12 from here on.
+pub(crate) fn give_up(why: &str) {
+    if GIVEN_UP.set(why.to_owned()).is_ok() {
+        eprintln!("zgx: {why}; drawing with Direct3D 12 from now on");
+        crate::diagnostics::failed(why);
+    }
+}
+/// Why Direct3D 11 was given up, once it is: a context on it then counts as
+/// lost (`GpuContext::lost`), which wgpu's no-op device beside it never says.
+pub(crate) fn given_up() -> Option<&'static str> {
+    GIVEN_UP.get().map(String::as_str)
+}
+/// `ZGX_D3D11_LOSE=<presents>`: the device counts as lost after so many, to
+/// try the way back to Direct3D 12.
+pub(crate) static LOSE: std::sync::LazyLock<Option<u32>> =
+    std::sync::LazyLock::new(|| zgx::env::var("ZGX_D3D11_LOSE").ok()?.parse().ok());
 /// `ZGX_D3D11_THREADED=1`: the driver's own threading left on. Off by
 /// default, as GPUI's renderer runs: on NVIDIA it moves a frame's cost to a
 /// thread of the driver's rather than saving it (docs/windows.md).
@@ -410,7 +433,14 @@ impl Device {
         if !*THREADED {
             flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
         }
-        let adapter = first_adapter();
+        let adapter = match zgx::env::var("ZGX_GPU_ADAPTER") {
+            Ok(name) => Some(adapter_named(&name).ok_or_else(|| {
+                GpuError(format!(
+                    "Direct3D 11 found no GPU named {name} (ZGX_GPU_ADAPTER)"
+                ))
+            })?),
+            Err(_) => first_adapter(),
+        };
         let driver = match adapter {
             Some(_) => D3D_DRIVER_TYPE_UNKNOWN,
             None => D3D_DRIVER_TYPE_HARDWARE,
@@ -679,6 +709,11 @@ impl Device {
         }
     }
 
+    /// Why the device was removed (a driver reset, a GPU gone), once it is.
+    pub(crate) fn removed(&self) -> Option<windows::core::Error> {
+        // SAFETY: Reads the device's removal state.
+        unsafe { self.device.GetDeviceRemovedReason() }.err()
+    }
     /// Wait until the GPU has run everything given it so far.
     pub(crate) fn wait_idle(&self) {
         // SAFETY: The device's own query, ended on its own context.
@@ -1085,6 +1120,23 @@ fn first_adapter() -> Option<IDXGIAdapter> {
             _ => DXGI_GPU_PREFERENCE_MINIMUM_POWER,
         },
     )
+}
+/// `ZGX_GPU_ADAPTER=<part of its name>`: the adapter Direct3D 11 draws on, for
+/// trying one GPU of several.
+fn adapter_named(name: &str) -> Option<IDXGIAdapter> {
+    // SAFETY: Plain DXGI calls on a factory made here.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        (0..)
+            .map_while(|index| factory.EnumAdapters(index).ok())
+            .find(|adapter| {
+                adapter.GetDesc().is_ok_and(|desc| {
+                    String::from_utf16_lossy(&desc.Description)
+                        .to_lowercase()
+                        .contains(&name.to_lowercase())
+                })
+            })
+    }
 }
 fn adapter_for(software: bool, power: DXGI_GPU_PREFERENCE) -> Option<IDXGIAdapter> {
     // SAFETY: Plain DXGI calls on a factory made here.

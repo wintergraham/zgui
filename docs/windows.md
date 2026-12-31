@@ -274,6 +274,13 @@ What it trades, measured with the Windows suite on an RTX 4090
 
 These are NVIDIA's numbers; AMD's and Intel's drivers have not been measured.
 
+Where Direct3D 11 makes no device, or loses the one it has (a driver reset, a
+GPU gone), the process draws with Direct3D 12 for the rest of its run: every
+window makes its renderer again, as after any lost device, and stderr and the
+diagnostics say why once. `ZGX_GPU_ADAPTER=<part of its name>` draws on one GPU
+of several, and with a name no GPU has is a start that fails;
+`ZGX_D3D11_LOSE=<presents>` loses the device after so many.
+
 ## Presentation
 
 wgpu runs on Direct3D 12 alone (`WGPU_BACKEND` still overrides, among the

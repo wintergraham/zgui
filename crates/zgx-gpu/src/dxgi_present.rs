@@ -358,15 +358,20 @@ impl Owner {
             Self::D3d11 { device, .. } => unsafe { device.device.GetDeviceRemovedReason() },
         }
         .is_err();
-        if removed
+        let lost = removed
             || [
                 DXGI_ERROR_DEVICE_REMOVED,
                 DXGI_ERROR_DEVICE_RESET,
                 DXGI_ERROR_DEVICE_HUNG,
                 DXGI_ERROR_DRIVER_INTERNAL_ERROR,
             ]
-            .contains(&error.code())
-        {
+            .contains(&error.code());
+        // The renderer made next draws with Direct3D 12.
+        #[cfg(d3d11)]
+        if let (true, Self::D3d11 { .. }) = (lost, self) {
+            crate::d3d11_frame::give_up(&format!("Direct3D 11 lost its device ({what}: {error})"));
+        }
+        if lost {
             GpuError::device_lost(&format!("{what}: {error}"))
         } else {
             GpuError(format!("{what}: {error}"))
@@ -774,6 +779,14 @@ impl Chain {
             pScrollRect: std::ptr::null_mut(),
             pScrollOffset: std::ptr::null_mut(),
         };
+        #[cfg(d3d11)]
+        if let Owner::D3d11 { presents, .. } = &self.owner
+            && crate::d3d11_frame::LOSE.is_some_and(|after| presents.get() as u32 >= after)
+        {
+            return Err(self
+                .owner
+                .failure("Present1", DXGI_ERROR_DEVICE_REMOVED.into()));
+        }
         // SAFETY: `params` points at `rects`, alive across the call; sync
         // interval 0: a present replaces one the compositor has not taken.
         let result = unsafe { self.swap_chain.Present1(0, DXGI_PRESENT(0), &params) };

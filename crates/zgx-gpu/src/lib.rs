@@ -6273,9 +6273,13 @@ impl GpuContext {
         // `ZGX_D3D11`: frames are drawn with Direct3D 11, and wgpu runs on
         // its no-op backend, opening no driver (d3d11_frame.rs).
         #[cfg(d3d11)]
-        let d3d11 = d3d11_frame::ENABLED
-            .then(d3d11_frame::Device::new)
-            .transpose()?;
+        let d3d11 = match d3d11_frame::wanted().then(d3d11_frame::Device::new) {
+            Some(Err(error)) => {
+                d3d11_frame::give_up(&error.0);
+                None
+            }
+            made => made.and_then(Result::ok),
+        };
         #[cfg(d3d11)]
         let window = window.filter(|_| d3d11.is_none());
         #[cfg(d3d11)]
@@ -6751,6 +6755,12 @@ impl GpuContext {
     /// Why its device was lost, once it is: every renderer on it then
     /// fails with `GpuError::is_device_lost`, and a new context is needed.
     pub fn lost(&self) -> Option<String> {
+        #[cfg(d3d11)]
+        if self.inner.d3d11.is_some()
+            && let Some(why) = d3d11_frame::given_up()
+        {
+            return Some(why.to_owned());
+        }
         self.inner
             .lost
             .lock()
@@ -23298,6 +23308,13 @@ impl GpuRenderer {
         }
         if error.is_device_lost() {
             return error;
+        }
+        #[cfg(d3d11)]
+        if let Some(reason) = self.d3d11.as_ref().and_then(|state| state.device.removed()) {
+            d3d11_frame::give_up(&format!(
+                "Direct3D 11 lost its device ({}: {reason})",
+                error.0
+            ));
         }
         if let Some(reason) = self.context.lost() {
             return GpuError::device_lost(&format!("{reason} ({})", error.0));
