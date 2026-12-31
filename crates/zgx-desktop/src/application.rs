@@ -2568,6 +2568,9 @@ const STARTUP_TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(2
 const SHOWN_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 #[cfg(windows)]
 const SHOWN_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
+/// The longest between two looks at the screen that couldn't tell.
+#[cfg(windows)]
+const SHOWN_CHECK_MOST: std::time::Duration = std::time::Duration::from_secs(60);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StartupTrim {
     Pending,
@@ -9794,9 +9797,36 @@ impl Host {
         match renderer.presents_never_shown() {
             None => self.shown_check = None,
             Some((presents, since)) if presents >= 2 && since >= SHOWN_WITHIN => {
+                // On some PCs the statistics it goes by fail for good while
+                // the window shows (three adapters, one of them a virtual
+                // display's): the screen says which.
+                let statistics = renderer.present_statistics();
+                // (Asked for by `ZGX_DXGI_NEVER_SHOWN=1`, no looking.)
+                let shows = match std::env::var_os("ZGX_DXGI_NEVER_SHOWN").is_some() {
+                    true => Some(false),
+                    false => (self.window.as_deref())
+                        .and_then(|window| crate::on_screen::shows(window, renderer)),
+                };
+                match shows {
+                    Some(true) => {
+                        zgx_gpu::present_log::log(|| {
+                            format!("the window shows, frame statistics or not ({statistics})")
+                        });
+                        renderer.presents_seen();
+                        self.shown_check = None;
+                        return;
+                    }
+                    // A plain frame, a covered window: looked at again, each
+                    // time later.
+                    None => {
+                        self.shown_check = Some(now + since.min(SHOWN_CHECK_MOST));
+                        return;
+                    }
+                    Some(false) => {}
+                }
                 self.shown_check = None;
                 let what = format!(
-                    "the compositor showed none of {presents} presents over {:.1} s through the window's own swap chain",
+                    "the compositor showed none of {presents} presents over {:.1} s through the window's own swap chain (frame statistics: {statistics})",
                     since.as_secs_f32()
                 );
                 eprintln!("zgx: {what}; presenting through wgpu's swap chain instead");
