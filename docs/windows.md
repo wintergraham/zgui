@@ -336,7 +336,12 @@ release, to compare with; renderers presenting into a caller's visual
 (`composition`) always do. `scripts/windows_present_probe.py` reads off the
 screen that every buffer is brought up to date; with
 `ZGX_DXGI_PRESENT_WHOLE=1` each present covers its whole buffer, which the
-compositor otherwise takes only within the dirty rectangles.
+compositor otherwise takes only within the dirty rectangles. Where
+`GetFrameStatistics` says a few seconds after a window opened that the
+compositor has shown none of its presents, the screen itself is compared with
+them (`on_screen.rs`): on some PCs the statistics never count one, though the
+window shows. Only a window the screen shows nothing of changes to wgpu's swap
+chain. `ZGX_DXGI_NEVER_SHOWN=1` tries the change, `0` never asks.
 
 While NVIDIA's Game Filter is on, its driver loads `NvCamera64.dll` into the
 process and draws the filter into each buffer as it is presented. A buffer

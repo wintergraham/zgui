@@ -810,6 +810,20 @@ impl Chain {
         };
         Some((count, since))
     }
+    /// The compositor shows its presents, by another way of telling than the
+    /// statistics `never_shown` asks (which fail for good on some PCs).
+    pub fn seen(&mut self) {
+        self.unshown = None;
+    }
+    /// What the statistics `never_shown` asks answer, for its message.
+    pub fn statistics(&self) -> String {
+        let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+        // SAFETY: As in `note_shown`.
+        match unsafe { self.swap_chain.GetFrameStatistics(&mut stats) } {
+            Ok(()) => format!("{} presents shown", stats.PresentCount),
+            Err(error) => format!("none, {:#010x}", error.code().0),
+        }
+    }
     /// Whether the window still can't be seen, asked without presenting
     /// (`DXGI_PRESENT_TEST`, what DXGI gives a window that stopped drawing on
     /// an occluded present to find when to start again). None when the test

@@ -22948,6 +22948,21 @@ impl GpuRenderer {
         #[cfg(not(windows))]
         None
     }
+    /// The window was seen to show its presents, whatever the compositor's
+    /// statistics say: `presents_never_shown` is None from now on.
+    #[cfg(windows)]
+    pub fn presents_seen(&mut self) {
+        if let Some(chain) = (self.layer_present.as_mut()).and_then(|p| p.chain.as_mut()) {
+            chain.seen();
+        }
+    }
+    /// What the compositor's statistics of this window's presents answer
+    /// (`presents_never_shown`), for a message.
+    #[cfg(windows)]
+    pub fn present_statistics(&self) -> String {
+        (self.layer_present.as_ref().and_then(|p| p.chain.as_ref()))
+            .map_or_else(String::new, |chain| chain.statistics())
+    }
     /// Windows: presenting through a swap chain of its own while a driver's
     /// filter draws into what is presented (`dxgi_present::filtered`), which
     /// would filter the retained frame over and over. A renderer made now

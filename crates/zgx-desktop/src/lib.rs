@@ -108,6 +108,8 @@ mod native_drag;
 mod native_events;
 mod native_prompt;
 mod notify;
+#[cfg(any(windows, test))]
+mod on_screen;
 mod platform;
 mod popup_window;
 #[cfg(target_os = "linux")]
