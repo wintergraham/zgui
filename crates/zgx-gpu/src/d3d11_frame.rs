@@ -41,6 +41,7 @@
 //! prints their hashes.
 use crate::{GpuError, Scissor, ScrollCopy, Shading};
 use std::cell::Cell;
+use std::sync::Arc;
 use windows::{
     Win32::{
         Foundation::{HMODULE, RECT},
@@ -193,6 +194,9 @@ impl AppShader {
 /// it did not compile), and the shader made from it once ready (`None`
 /// until then; `Some(None)`: Direct3D made none).
 struct AppEntry {
+    /// Its shader, held by the renderers and scenes drawing it: every
+    /// renderer of the device shares this entry (`drop_unheld_app_shaders`).
+    shader: std::sync::Weak<zgx::decoration::FillShader>,
     compiled: crate::compile::Compiled<Vec<u8>>,
     pixel: Option<Option<ID3D11PixelShader>>,
     /// zgx's own colour filter: frames wait for it, as wgpu's do
@@ -201,8 +205,9 @@ struct AppEntry {
     waits: bool,
 }
 impl AppEntry {
-    fn start(shader: &zgx::decoration::FillShader, kind: AppShader) -> Self {
+    fn start(shader: &Arc<zgx::decoration::FillShader>, kind: AppShader) -> Self {
         Self {
+            shader: Arc::downgrade(shader),
             compiled: start_app_shader(shader, kind),
             pixel: None,
             waits: shader.source() == zgx::decoration::color_filter_shader().source(),
@@ -577,7 +582,7 @@ impl Device {
     /// (`GpuRenderer::prepare_fill`), and draws again once it is.
     pub(crate) fn app_shader(
         &self,
-        shader: &zgx::decoration::FillShader,
+        shader: &Arc<zgx::decoration::FillShader>,
         kind: AppShader,
         wait: bool,
     ) -> Option<bool> {
@@ -608,17 +613,25 @@ impl Device {
 
     /// Start compiling `shader`'s pixel stage as `kind` off the frame
     /// (`crate::compile`), if not yet.
-    pub(crate) fn start_app_shader(&self, shader: &zgx::decoration::FillShader, kind: AppShader) {
+    pub(crate) fn start_app_shader(
+        &self,
+        shader: &Arc<zgx::decoration::FillShader>,
+        kind: AppShader,
+    ) {
         self.app_shaders
             .borrow_mut()
             .entry((shader.id(), kind))
             .or_insert_with(|| AppEntry::start(shader, kind));
     }
 
-    /// Keep only the app shaders `keep` names
-    /// (`GpuRenderer::drop_unheld_shaders`).
-    pub(crate) fn retain_app_shaders(&self, keep: impl Fn(u64) -> bool) {
-        self.app_shaders.borrow_mut().retain(|(id, _), _| keep(*id));
+    /// Drop the app shaders nothing holds any more
+    /// (`GpuRenderer::drop_unheld_shaders`). Not those one renderer doesn't
+    /// draw: the device is every window's, and a plane or popup going idle
+    /// would take its window's, whose next frame then draws without them.
+    pub(crate) fn drop_unheld_app_shaders(&self) {
+        self.app_shaders
+            .borrow_mut()
+            .retain(|_, entry| entry.shader.strong_count() > 0);
     }
 
     /// `info`, the no-op backend's, told of the adapter frames are drawn on:
@@ -1031,11 +1044,20 @@ impl Device {
                 context.PSSetShaderResources(POINTS, Some(&[Some(points.clone())]));
             }
             context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            // Catch-up copies draw before the frame's first own rectangle:
+            // what another renderer left here, or nothing after a
+            // `ClearState`, would cut them.
+            context.RSSetScissorRects(Some(&[RECT {
+                left: 0,
+                top: 0,
+                right: target.width as i32,
+                bottom: target.height as i32,
+            }]));
         }
         Frame {
             device: self,
             current: None,
-            scissor: None,
+            scissor: Some((0, 0, target.width, target.height)),
             nearest: false,
             points: state.points.as_ref().map(|(_, points, _)| points.clone()),
             regions: regions.clone(),

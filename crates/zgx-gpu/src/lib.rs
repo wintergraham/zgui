@@ -24061,10 +24061,8 @@ impl GpuRenderer {
         }
         #[cfg(d3d11)]
         if let Some(state) = &mut self.d3d11 {
-            state
-                .device
-                .retain_app_shaders(|id| fills.contains_key(&id) || filters.contains_key(&id));
             state.chains.retain(|id, _| filters.contains_key(id));
+            state.device.drop_unheld_app_shaders();
         }
     }
     /// Input arrived: if the window idled (`trim`) and has drawn nothing
@@ -31740,7 +31738,7 @@ mod shader_compile_tests {
     /// Whether `shader`'s fill compiled, within a while: wgpu's pipeline,
     /// and under Direct3D 11 its own pixel stage (wgpu's then is the no-op
     /// device's, ready at once).
-    fn compiled(gpu: &GpuRenderer, shader: &FillShader) -> bool {
+    fn compiled(gpu: &GpuRenderer, shader: &Arc<FillShader>) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let d3d11 = || {
             #[cfg(d3d11)]
@@ -31809,6 +31807,38 @@ mod shader_compile_tests {
         frame(&mut gpu, &mut scene);
         assert!(compiled(&gpu, &shader));
         filled(&mut scene, &shader);
+        let (pixel, awaited) = frame(&mut gpu, &mut scene);
+        assert_eq!(pixel, [0, 255, 0, 255]);
+        assert!(!awaited);
+    }
+
+    /// Another renderer of the same device (a window's plane over its
+    /// native views, a popup) letting go of its own shaders leaves this one
+    /// its own: its next frame draws them, not its boxes' colours.
+    #[test]
+    fn a_fill_stays_when_another_renderer_drops_its_own() {
+        let (mut gpu, mut scene) = renderer();
+        let shader = FillShader::new(
+            "fn fill(input: FillInput) -> vec4<f32> { return vec4(0.0, 1.0, 0.0, 1.0) * 1.00; }",
+            None,
+        );
+        filled(&mut scene, &shader);
+        frame(&mut gpu, &mut scene);
+        assert!(compiled(&gpu, &shader));
+        {
+            let mut other = GpuRenderer::new_with_context(64, 64, &gpu.context()).unwrap();
+            let mut scene = Scene::new(64., 64.);
+            scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+            filled(&mut scene, &green());
+            frame(&mut other, &mut scene);
+            drop(scene);
+            other.trim();
+        }
+        // Whatever compiles from here on isn't ready for the frame.
+        let _held = compile::held::hold();
+        // (The first frame may have gone without the fill.)
+        gpu.take_images_awaited();
+        gpu.repaint_all();
         let (pixel, awaited) = frame(&mut gpu, &mut scene);
         assert_eq!(pixel, [0, 255, 0, 255]);
         assert!(!awaited);
