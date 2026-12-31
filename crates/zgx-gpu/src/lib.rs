@@ -227,6 +227,12 @@ pub use zgx_text::{set_family_fallbacks, set_text_locale};
 const MARK_RADIUS: f32 = 2.;
 const MAX_ATLAS: u32 = 2048;
 const INITIAL_ATLAS: u32 = 512;
+/// The most glyphs the atlas lists. Its area is what fills it: at this many
+/// they would have 128 texels each at its largest, a third of a small glyph's
+/// at 2x. It bounds those that take none (blank ones, a colour glyph's
+/// offsets). At a quarter of this, a long session in Ask reached it before
+/// it filled the area.
+const MAX_GLYPHS: usize = 32768;
 /// An atlas that fills again within this many frames of its last recycle
 /// doubles instead (see `render_flat`).
 const ATLAS_THRASH_FRAMES: u64 = 600;
@@ -10247,7 +10253,8 @@ impl GpuRenderer {
                     if gave_back {
                         continue;
                     }
-                    if self.atlas_size < MAX_ATLAS {
+                    // (Out of glyphs, not of room: a larger one has no more.)
+                    if self.atlas_size < MAX_ATLAS && self.entries.len() < MAX_GLYPHS {
                         // Back to the size it had reached, not a doubling
                         // at a time, each of which rasterizes the frame's
                         // glyphs.
@@ -12704,7 +12711,7 @@ impl GpuRenderer {
         // needs rows).
         self.shelves.area() > u64::from(self.atlas_size).pow(2) * 9 / 16
             || self.shelves.rows() > self.atlas_size * 7 / 8
-            || self.entries.len() >= 8192
+            || self.entries.len() >= MAX_GLYPHS
     }
     /// Draw `items`, the window's whole paint as the walk found them with
     /// what they `inherited`, and keep it to patch: their quads and draws
@@ -20677,7 +20684,7 @@ impl GpuRenderer {
         let thrashing = self.frame.wrapping_sub(self.atlas_recycled_at) < ATLAS_THRASH_FRAMES;
         if thrashing
             && self.atlas_size < MAX_ATLAS
-            && self.entries.len() < 8192
+            && self.entries.len() < MAX_GLYPHS
             && (self.shelves.area() - self.unheld_area()) * 8
                 > u64::from(self.atlas_size).pow(2) * 3
             && !self.levels_replaced()
@@ -21271,6 +21278,26 @@ impl GpuRenderer {
         }
         entry
     }
+    /// Whether the atlas may list one more glyph. At its most, an error first,
+    /// as for one out of room: `render_frame` gives back what no text holds,
+    /// or starts it over, and draws the frame again. (Left out at once, a
+    /// glyph stayed missing from its text, whose quads counted as placed in
+    /// this atlas, for as long as the atlas lasted.) Only a frame that by
+    /// itself has more goes on without the rest.
+    fn glyph_room(&mut self) -> Result<bool, GpuError> {
+        if self.entries.len() < MAX_GLYPHS {
+            return Ok(true);
+        }
+        if !self.atlas_spent {
+            return Err(GpuError(
+                "glyph atlas capacity exceeded in one frame".into(),
+            ));
+        }
+        self.warn(&format!(
+            "more than {MAX_GLYPHS} glyphs in a frame: the rest aren't drawn"
+        ));
+        Ok(false)
+    }
     /// `raster_glyph` with its kept coverage.
     #[inline(always)]
     fn raster_glyph_from(
@@ -21286,8 +21313,7 @@ impl GpuRenderer {
             >,
         >,
     ) -> Result<Option<AtlasEntry>, GpuError> {
-        if self.entries.len() >= 8192 {
-            self.warn("more than 8192 glyphs in a frame: the rest aren't drawn");
+        if !self.glyph_room()? {
             return Ok(None);
         }
         // A colour glyph has one image wherever it falls between pixels: its
@@ -31062,7 +31088,7 @@ mod atlas_glyph_errors_tests {
             )
             .0
         };
-        for glyph in 0..8192 {
+        for glyph in 0..MAX_GLYPHS as u16 {
             gpu.entries.insert(AtlasKey::from(key(glyph, 12.)), None);
         }
         let mut shaped = Shaped {
@@ -31097,6 +31123,8 @@ mod atlas_glyph_errors_tests {
             prepared: None,
         };
         let mut stats = GpuStats::default();
+        // Started over this frame already: what doesn't fit is left out.
+        gpu.atlas_spent = true;
         let before = (gpu.entries.len(), gpu.entries.capacity(), gpu.atlas_epoch);
         // These paths finish before touching the font system.
         let fonts = gpu.fonts.clone();
@@ -31171,6 +31199,65 @@ mod atlas_glyph_errors_tests {
         );
         assert_eq!(stats.glyph_uploads, 0);
         assert_eq!(stats.geometry_rebuilds, 0);
+    }
+}
+
+#[cfg(test)]
+mod glyph_limit_tests {
+    use super::*;
+    use zgx::{compose::prelude::*, scene::Color, widgets::Ui};
+
+    /// `text` drawn at `size`, by an atlas listing `listed` glyphs already.
+    fn draw(listed: usize) -> (Vec<u8>, Vec<u8>, Vec<String>) {
+        let mut gpu = GpuRenderer::new(400, 60).expect("a renderer");
+        let mut ui = Ui::new(400., 60.);
+        gpu.install_text(&mut ui.scene.borrow_mut());
+        let color = ui.signal(Color(0, 0, 0, 255));
+        let shown = color.clone();
+        ui.mount(
+            div().size(400., 60.).bg(Color(255, 255, 255, 255)).child(
+                zgx::compose::text("Sphinx of black quartz, judge my vow")
+                    .text_size(17.)
+                    .reactive_style(move || zgx::style::Styles::new().text_color(shown.get())),
+            ),
+        );
+        // Left by texts gone since: what no text holds.
+        for glyph in 0..listed as u32 {
+            let key = CacheKey::new(
+                Default::default(),
+                glyph as u16,
+                3.,
+                (0., 0.),
+                cosmic_text::fontdb::Weight::NORMAL,
+                0,
+                cosmic_text::CacheKeyFlags::empty(),
+            )
+            .0;
+            gpu.entries.insert(AtlasKey::from(key), None);
+        }
+        let mut frame = |gpu: &mut GpuRenderer| {
+            ui.prepare_frame();
+            let mut scene = ui.scene.borrow_mut();
+            let damage = scene.flush().damage;
+            gpu.render(&scene, &damage).unwrap();
+            gpu.readback().unwrap()
+        };
+        let first = frame(&mut gpu);
+        color.set(Color(0, 0, 120, 255));
+        let second = frame(&mut gpu);
+        (first, second, gpu.take_issues())
+    }
+
+    /// A frame that meets the limit part way through its words gives back
+    /// what nothing shows and draws them all. It left out the rest of them,
+    /// in that frame and in those after it.
+    #[test]
+    fn a_frame_that_reaches_the_most_glyphs_draws_every_one() {
+        let fresh = draw(0);
+        let full = draw(MAX_GLYPHS - 5);
+        assert!(fresh.0 == full.0, "the frame that met it");
+        assert!(fresh.1 == full.1, "the frame after");
+        assert_eq!(full.2, Vec::<String>::new());
     }
 }
 

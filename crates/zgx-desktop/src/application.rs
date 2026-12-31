@@ -5837,11 +5837,10 @@ impl Host {
         }
         Ok(renderer)
     }
-    /// This window's issues since the last call: errors in its banner, and
-    /// what the renderer went on without (`IssueKind::Degraded`) there in
-    /// debug builds alone; release builds have logged them, once.
+    /// This window's errors since the last call, in its banner. What the
+    /// renderer went on without (`IssueKind::Degraded`) is logged, once.
     fn show_issues(&mut self) {
-        for message in crate::contain::banner(&self.issues, cfg!(debug_assertions)) {
+        for message in crate::contain::banner(&self.issues) {
             self.show_error(&message);
         }
     }
