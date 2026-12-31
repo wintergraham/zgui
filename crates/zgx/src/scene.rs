@@ -20170,14 +20170,15 @@ impl Scene {
         self.repaints_read.set(true);
         (self.repaints_from..=self.repaint_flushes, &self.repaints)
     }
-    /// Whether nodes were added or removed, or composite otherwise, since the
-    /// last flush: what [`repaint::CHILDREN`] and [`repaint::COMPOSITE`]
-    /// will say at the next. What knows the tree by its flushes
-    /// (`repaints`) and looks between two asks this first.
+    /// The nodes changed since the last flush, each with what the next one
+    /// will say of it so far (see [`repaint`]); a node gone says
+    /// [`repaint::CHILDREN`]. What knows the tree by its flushes
+    /// (`repaints`) and looks between two reads these as well.
     #[doc(hidden)]
-    pub fn restructured_since_flush(&self) -> bool {
-        self.dirty.iter().any(|id| {
-            !self.contains(*id) || self.tree_node(*id).dirty & (CHILDREN | COMPOSITE) != 0
+    pub fn unflushed(&self) -> impl Iterator<Item = (NodeId, u8)> + '_ {
+        self.dirty.iter().map(|id| match self.contains(*id) {
+            true => (*id, repaint_flags(self.tree_node(*id).dirty)),
+            false => (*id, CHILDREN),
         })
     }
     /// How many texts' colour changes the scene has noted
