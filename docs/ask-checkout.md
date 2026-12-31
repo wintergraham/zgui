@@ -211,7 +211,6 @@ Slower than on 0.1.3 and accepted, both well inside a 120 Hz frame:
 ## Open
 
 - Windows and Linux have only been type-checked at this version. First on Windows: driver filters, closing the last window on a real GPU, Geist at 100 to 150%.
-- `translated_hlsl_matches` fails until `blur.hlsl` and `dxbc/blur_*.dxbc` are made again on Windows with FXC. That is the `d3d11` feature, which Ask doesn't use.
 - The names in `bindings/odin/parity/ask.txt` aren't bound in Odin.
 - `ShownFrame::read` waits for the window's frame, but not for a loop's sheet just drawn.
 - Clippy hasn't run on the joined tree, and `cargo fmt --all --check` lists 172 places in it.

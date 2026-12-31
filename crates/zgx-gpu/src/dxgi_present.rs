@@ -67,9 +67,10 @@ static WHOLE: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_DXGI_PRESENT_WHOLE").is_some());
 
 /// `ZGX_DXGI_NEVER_SHOWN=1`: take every present as never shown by the
-/// compositor, to try the fall back to wgpu's swap chain (`never_shown`).
-static NEVER_SHOWN: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_DXGI_NEVER_SHOWN").is_some());
+/// compositor, to try the fall back to wgpu's swap chain (`never_shown`);
+/// `0`: as shown, to keep this swap chain where the statistics never say so.
+static NEVER_SHOWN: std::sync::LazyLock<Option<bool>> =
+    std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_DXGI_NEVER_SHOWN").map(|value| value != "0"));
 
 /// Set once a buffer came back from being presented with other pixels than
 /// it was given (`Watch`).
@@ -819,9 +820,13 @@ impl Chain {
         let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
         // SAFETY: Reads the swap chain's statistics into a local; they fail
         // until a present has shown.
-        let shown = !*NEVER_SHOWN
-            && unsafe { self.swap_chain.GetFrameStatistics(&mut stats) }.is_ok()
-            && stats.PresentCount > 0;
+        let shown = NEVER_SHOWN.map_or_else(
+            || {
+                unsafe { self.swap_chain.GetFrameStatistics(&mut stats) }.is_ok()
+                    && stats.PresentCount > 0
+            },
+            |never| !never,
+        );
         if shown {
             self.unshown = None;
         } else if !self.shown.cloaked() {
@@ -839,7 +844,7 @@ impl Chain {
         // Shown since the last present (an idle window presents no more)?
         let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
         // SAFETY: As in `note_shown`.
-        if !*NEVER_SHOWN
+        if NEVER_SHOWN.is_none()
             && unsafe { self.swap_chain.GetFrameStatistics(&mut stats) }.is_ok()
             && stats.PresentCount > 0
         {
