@@ -5422,6 +5422,15 @@ fn styled_rest(
             }),
         );
     }
+    if let Some(zoom) = &events.pinch_zoom {
+        let (zoom, written) = (zoom.clone(), zoom.clone());
+        view = view.pinch_zoom_with(
+            Box::new(move || number(&zoom.get())),
+            Box::new(move |next| {
+                written.set(Value::Num(f64::from(next)));
+            }),
+        );
+    }
     let handle: Option<Rc<OnceCell<NodeHandle>>> = loop_target.or_else(|| {
         (element.is_some()
             || events.any_input()

@@ -53,6 +53,7 @@ NodeProps.pointer_events           pointer_events
 NodeProps.visible_margin           visible_margin
 NodeProps.window_drag              window_drag
 NodeProps.zoomable                 zoomable
+NodeProps.pinch_zoom               luau-only: added for Ask, whose interface is Luau and Rust; not bound in Odin
 PointerEvent.alt                   Event.held
 PointerEvent.clicks                Event.clicks
 PointerEvent.cmd                   Event.held

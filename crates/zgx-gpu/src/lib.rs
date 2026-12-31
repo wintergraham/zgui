@@ -11253,8 +11253,16 @@ impl GpuRenderer {
         };
         let mut step = raster_step(magnification, current);
         let shrunk = shrinking && !moving;
+        // In a view a pinch magnifies, it draws only what shows of it.
+        let in_view = magnifying && scene.draws_in_view(id);
         let mut factor = match (exact || magnifying) && magnification != 1. {
             true if exact || !moving => magnification,
+            // Under a pinch, as it was drawn until twice as large, soft
+            // meanwhile; never finer than it shows, whose texture would be
+            // larger than what shows.
+            true if in_view => kept
+                .filter(|kept| *kept <= magnification && *kept * 2. >= magnification)
+                .unwrap_or(magnification),
             true => match kept {
                 // Fine enough (stretched by a hundredth at most) and not
                 // past √2 finer than it shows.
@@ -11386,14 +11394,14 @@ impl GpuRenderer {
         let mut area = content;
         let mut cropped = false;
         if magnifying
-            && !fits(factor, content)
+            && (in_view || !fits(factor, content))
             && let Some(visible) = visible
             && let Some(shows) = visible.intersection(content)
         {
             let around = (visible.expand(0.25 * shows.width.max(shows.height)))
                 .intersection(content)
                 .unwrap_or(shows);
-            area = match fits(factor, around) {
+            area = match !in_view && fits(factor, around) {
                 true => around,
                 false => shows,
             };

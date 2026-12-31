@@ -3743,6 +3743,8 @@ pub(crate) struct UiStorage {
     /// Nodes kept at their own size whatever zooms are around them
     /// (`Ui::set_zoom_fixed`).
     pub(crate) fixed_zooms: RefCell<Vec<NodeId>>,
+    /// Views a pinch magnifies (`View::pinch_zoom`).
+    pub(crate) pinch_views: RefCell<Vec<Rc<crate::pinch_zoom::PinchView>>>,
     /// The host's wheel recorder and player (`Ui::on_wheel_tape`).
     wheel_taper: RefCell<Option<WheelTaper>>,
     /// The display's refresh period (`Ui::set_refresh_interval`).
@@ -4218,6 +4220,7 @@ impl Ui {
             zoom_host: RefCell::new(Vec::new()),
             zoom_wheel: Cell::new(0.),
             fixed_zooms: RefCell::new(Vec::new()),
+            pinch_views: RefCell::new(Vec::new()),
             wheel_taper: RefCell::new(None),
             refresh_interval: Cell::new(std::time::Duration::from_micros(16_667)),
             last_scroll_at: Cell::new(None),
@@ -7640,6 +7643,18 @@ impl Ui {
         ) {
             self.storage.last_scroll_at.set(Some(Instant::now()));
         }
+        // A magnified view pans first; what is left past its edge scrolls.
+        let (event, panned) = crate::pinch_zoom::before_scroll(self, event);
+        let Some(event) = event else {
+            return crate::input::DispatchResult {
+                default_prevented: true,
+                ..Default::default()
+            };
+        };
+        let pinch = match event {
+            InputEvent::Pinch { x, y, delta } => Some((x, y, delta)),
+            _ => None,
+        };
         let elastic = self.storage.elastic.borrow().enabled;
         let event = match event {
             InputEvent::ScrollGesture(phase) => {
@@ -7694,6 +7709,13 @@ impl Ui {
         if let Some(event) = scroll {
             crate::elastic::after_scroll(self, &event, &result);
         }
+        // A pinch nothing took magnifies the view it is over.
+        if let Some((x, y, delta)) = pinch
+            && !result.default_prevented
+        {
+            result.default_prevented = crate::pinch_zoom::pinched(self, x, y, delta);
+        }
+        result.default_prevented |= panned;
         result
     }
     fn interaction_valid(&self, job: &EditorInteraction) -> bool {
@@ -7725,6 +7747,7 @@ impl Ui {
             crate::elastic::next_step(self),
             crate::paging::next_step(self),
             crate::scroll_reveal::next_step(self),
+            crate::pinch_zoom::next_step(self),
             crate::caret_blink::next(self),
             crate::caret_glide::next(self),
             crate::find::next_step(self),
@@ -7789,6 +7812,13 @@ impl Ui {
         };
         // A scroll view easing to where a reveal asked.
         let keys = if crate::scroll_reveal::advance(self, now) {
+            self.try_prepare_frame()?;
+            true
+        } else {
+            keys
+        };
+        // A view a double tap magnifies, on its way.
+        let keys = if crate::pinch_zoom::advance(self, now) {
             self.try_prepare_frame()?;
             true
         } else {

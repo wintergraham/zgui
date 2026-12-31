@@ -7765,6 +7765,11 @@ impl Host {
                     delta: delta as f32,
                 })?;
             }
+            // Two fingers' double tap on a trackpad (macOS's smart magnify),
+            // its place told just before it, as a pinch's is.
+            WindowEvent::DoubleTapGesture { .. } => {
+                self.context.ui.smart_magnify(self.cursor.0, self.cursor.1);
+            }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 self.wheel_tape.borrow_mut().received(
                     std::time::Instant::now(),
@@ -10267,6 +10272,7 @@ fn acts(event: &WindowEvent) -> bool {
         WindowEvent::Touch(touch) => touch.phase == winit::event::TouchPhase::Started,
         WindowEvent::MouseWheel { .. }
         | WindowEvent::PinchGesture { .. }
+        | WindowEvent::DoubleTapGesture { .. }
         | WindowEvent::Ime(winit::event::Ime::Preedit(..) | winit::event::Ime::Commit(_)) => true,
         _ => false,
     }

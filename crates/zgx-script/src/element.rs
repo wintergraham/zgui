@@ -1867,6 +1867,15 @@ impl UserData for ElementUd {
         // `max_width` pixels wide (480 if not given): the `src` of an image
         // showing it, replaced on each call; nil if it is not laid out, or
         // the host takes none. Native views in it show as what is under them.
+        // `x`, `y`, `width` and `height` as it shows: through the scales and
+        // zooms around it, which the fields leave out.
+        methods.add_method("window_bounds", |_, e, ()| {
+            let shown = e.0.handle.get().and_then(NodeHandle::window_bounds);
+            Ok(match shown {
+                Some(b) => (Some(b.x), Some(b.y), Some(b.width), Some(b.height)),
+                None => (None, None, None, None),
+            })
+        });
         methods.add_method("snapshot", |lua, e, max_width: Option<u32>| {
             let Some(handle) = e.0.handle.get() else {
                 return Ok(None);

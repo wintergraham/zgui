@@ -1414,6 +1414,10 @@ declare extern type Element with
 		revision: number,
 		exact: boolean,
 	}?
+	-- Where it shows in the window (x, y, width, height), through the scales
+	-- and zooms around it, which its fields leave out: what a menu hangs
+	-- from. Nil once it is gone.
+	function window_bounds(self): (number?, number?, number?, number?)
 	-- A picture of it as the window last showed it, at most `max_width`
 	-- pixels wide (480 if not given): the `src` of an image showing it,
 	-- replaced on each call. Nil if it is not laid out or the host takes
@@ -3173,6 +3177,9 @@ export type NodeProps = {
 	on_pinch: (((e: PinchEvent) -> ...boolean?) | Action)?,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: State<number>?,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: State<number>?,
 	on_mount: ((element: Element) -> ...unknown)?,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: ((size: Size, element: Element) -> ...unknown)?,
@@ -3684,6 +3691,9 @@ export type Props = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -4021,6 +4031,7 @@ export type Props_on_blur = (Handler | Action)?
 export type Props_on_wheel = (((e: WheelEvent) -> ...boolean?) | Action)?
 export type Props_on_pinch = (((e: PinchEvent) -> ...boolean?) | Action)?
 export type Props_zoomable = State<number>?
+export type Props_pinch_zoom = State<number>?
 export type Props_on_mount = ((element: Element) -> ...unknown)?
 export type Props_on_resize = ((size: Size, element: Element) -> ...unknown)?
 export type Props_on_bounds = ((bounds: { x: number, y: number, w: number, h: number }, element: Element) -> ...unknown)?
@@ -4479,6 +4490,9 @@ export type ContainerProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -5004,6 +5018,9 @@ export type GlassProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -5538,6 +5555,9 @@ export type ScrollProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -6092,6 +6112,9 @@ export type TextProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -6602,6 +6625,9 @@ export type MarkdownViewProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -7218,6 +7244,9 @@ export type RichProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -7722,6 +7751,9 @@ export type ImageProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -8243,6 +8275,9 @@ export type SvgProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -8875,6 +8910,9 @@ export type Scene3DProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -9402,6 +9440,9 @@ export type CanvasProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -9938,6 +9979,9 @@ export type CheckboxProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -10452,6 +10496,9 @@ export type InputProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -11187,6 +11234,9 @@ export type ProgressProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -11689,6 +11739,9 @@ export type SliderProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -12212,6 +12265,9 @@ export type SegmentedProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -12728,6 +12784,9 @@ export type StepperProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -13245,6 +13304,9 @@ export type DisclosureProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -13773,6 +13835,9 @@ export type AccordionProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -14275,6 +14340,9 @@ export type SectionProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -14802,6 +14870,9 @@ export type SeparatorProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -15312,6 +15383,9 @@ export type TabsProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -15844,6 +15918,9 @@ export type TreeProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -16372,6 +16449,9 @@ export type DataGridProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -16896,6 +16976,9 @@ export type CalendarProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -17413,6 +17496,9 @@ export type DatePickerProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -17928,6 +18014,9 @@ export type TimeFieldProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -18442,6 +18531,9 @@ export type ComboboxProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -18964,6 +19056,9 @@ export type CommandPaletteProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -19474,6 +19569,9 @@ export type SelectProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -19991,6 +20089,9 @@ export type SplitProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -20564,6 +20665,9 @@ export type ListProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -21168,6 +21272,9 @@ export type LayerProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -21692,6 +21799,9 @@ export type ModalProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -22234,6 +22344,9 @@ export type PopoverProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -22782,6 +22895,9 @@ export type MenuItemProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -23295,6 +23411,9 @@ export type SubmenuProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -23830,6 +23949,9 @@ export type NativeProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -24332,6 +24454,9 @@ export type WebViewProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -24881,6 +25006,9 @@ export type TerminalProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -25386,6 +25514,9 @@ export type HostViewProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -25891,6 +26022,9 @@ export type SlotProps = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -26494,6 +26628,9 @@ export type EachOptions = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
@@ -27014,6 +27151,9 @@ export type PresenceOptions = {
 	on_pinch: Props_on_pinch,
 	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
 	zoomable: Props_zoomable,
+	-- How magnified a pinch over it has it, 1 to 5, in place as a browser's page
+	-- (nothing is laid out again); setting it to 1 puts it back.
+	pinch_zoom: Props_pinch_zoom,
 	on_mount: Props_on_mount,
 	-- When layout gives it a new size, and at its first layout.
 	on_resize: Props_on_resize,
