@@ -161,6 +161,11 @@ compiled when it is built. Tested by `crates/zgx-gpu/tests/shader_cache.rs`:
 a second device reads the shaders the first compiled (spoilt on disk, its
 pipeline fails; restored, it works) and compiles none again.
 
+A shader the disk holds isn't kept in the device's in-memory `ShaderCache`
+as well, which kept each one's HLSL and bytecode for as long as the device
+lived (4 MB in Ask): a pipeline that needs it again reads the file. One the
+disk couldn't take stays in memory as before.
+
 `dx12::shader_cache_counts()` says what the cache did in the process: the
 shaders it read back, those FXC compiled, and those compiled that it could
 not keep (which compile again next launch). zgx's first-present startup

@@ -5,6 +5,8 @@
 //! renderer a visual: the swap chain becomes its content, and the tree shows
 //! a new one once the host's device commits. Frames themselves show at
 //! present, as they do in the visual wgpu makes for a window of zgx alone.
+//! With Direct3D 11 (d3d11_frame.rs) the content is a swap chain of the
+//! renderer's own (dxgi_present.rs), as a window's is there.
 use crate::{GpuError, GpuRenderer};
 use std::sync::Arc;
 use windows::{
@@ -18,6 +20,29 @@ pub(crate) struct Target {
     device: IDCompositionDevice,
 }
 impl Target {
+    /// wgpu's surface on the visual, or none where frames are drawn with
+    /// Direct3D 11: wgpu has no driver then (`GpuContext`).
+    fn surface_on(
+        &self,
+        context: &crate::GpuContext,
+    ) -> Result<Option<wgpu::Surface<'static>>, GpuError> {
+        #[cfg(d3d11)]
+        if context.inner.d3d11.is_some() {
+            return Ok(None);
+        }
+        self.surface(&context.inner.instance).map(Some)
+    }
+    /// How a renderer on `context` presents into it.
+    fn presents(&self, _context: &crate::GpuContext) -> crate::Presents {
+        #[cfg(d3d11)]
+        if _context.inner.d3d11.is_some() {
+            return crate::Presents::Visual(crate::dxgi_present::Shown::Visual(
+                self.visual.clone(),
+                self.device.clone(),
+            ));
+        }
+        crate::Presents::Surface
+    }
     pub fn surface(&self, instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, GpuError> {
         // SAFETY: `as_raw` is a live IDCompositionVisual (`self` holds a
         // reference) during the call, and wgpu keeps a reference of its own
@@ -58,15 +83,15 @@ impl GpuRenderer {
             }
         };
         let target = Target { visual, device };
-        let surface = target.surface(&context.inner.instance)?;
+        let surface = target.surface_on(context)?;
         let mut renderer = Self::create_on(
             Some(window),
-            Some(surface),
+            surface,
             size.width,
             size.height,
             context,
             true,
-            false,
+            target.presents(context),
         )?;
         target.commit();
         renderer.composition = Some(target);
@@ -84,8 +109,9 @@ impl GpuRenderer {
         scale: f32,
     ) -> Result<Self, GpuError> {
         let target = Target { visual, device };
-        let surface = target.surface(&context.inner.instance)?;
-        let mut renderer = Self::create_on(None, Some(surface), 1, 1, context, true, false)?;
+        let surface = target.surface_on(context)?;
+        let mut renderer =
+            Self::create_on(None, surface, 1, 1, context, true, target.presents(context))?;
         target.commit();
         renderer.composition = Some(target);
         renderer.set_scale_factor(scale);
@@ -95,6 +121,11 @@ impl GpuRenderer {
     /// window's, whose swap chain waits already (a second wait would halve
     /// the frame rate). The compositor shows its latest frame.
     pub fn present_unthrottled(&mut self) {
+        if let Some(chain) =
+            (self.layer_present.as_mut()).and_then(|present| present.chain.as_mut())
+        {
+            chain.unthrottled = true;
+        }
         let (Some(surface), Some(config)) = (&self.surface, &mut self.config) else {
             return;
         };

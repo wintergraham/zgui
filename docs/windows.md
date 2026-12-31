@@ -251,6 +251,15 @@ half-step one level apart, as an RTX 4090 does for three bytes of fire and
 liquid metal. The test allows that, on hardware alone, in up to four bytes of
 a frame of app shaders, and prints each one.
 
+A window with native views (`native_host`) has a second renderer for what it
+paints above them, and a popup window one of its own, presenting into a
+visual of the host's (`GpuRenderer::for_overlay_visual`): wgpu's swap chain
+on Direct3D 12, one of the renderer's own here. Direct3D 11 has only its own
+swap chain to present with, so two reasons Direct3D 12 has to change to
+wgpu's don't apply: a compositor that never reports a present shown, and a
+driver's filter (NVIDIA's Game Filter), which then draws over what a frame
+kept as well.
+
 What it trades, measured with the Windows suite on an RTX 4090
 ([results](results/d3d11-proof-windows-2026-10-27/)):
 - **Memory:** about half. The lab scene at rest takes 61 MiB of private

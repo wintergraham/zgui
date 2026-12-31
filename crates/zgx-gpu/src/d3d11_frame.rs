@@ -56,8 +56,9 @@ use windows::{
                     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_TYPELESS,
                     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
                 },
-                CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
-                IDXGIAdapter, IDXGIFactory6,
+                CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                IDXGIAdapter, IDXGIDevice, IDXGIFactory6,
             },
         },
     },
@@ -620,6 +621,43 @@ impl Device {
         self.app_shaders.borrow_mut().retain(|(id, _), _| keep(*id));
     }
 
+    /// `info`, the no-op backend's, told of the adapter frames are drawn on:
+    /// taken for the processor's, the window tried for a GPU again and its
+    /// host drew fewer frames (`system::on_processor`).
+    pub(crate) fn describe(&self, info: &mut wgpu::AdapterInfo) {
+        // SAFETY: Reads the device's adapter and its memory architecture
+        // into locals.
+        let (desc, unified) = unsafe {
+            let Ok(desc) = (self.device.cast::<IDXGIDevice>())
+                .and_then(|device| device.GetAdapter())
+                .and_then(|adapter| adapter.GetDesc())
+            else {
+                return;
+            };
+            let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+            let read = self.device.CheckFeatureSupport(
+                D3D11_FEATURE_D3D11_OPTIONS2,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            );
+            (
+                desc,
+                read.is_ok() && options.UnifiedMemoryArchitecture.as_bool(),
+            )
+        };
+        let name = String::from_utf16_lossy(&desc.Description);
+        info.name = name.trim_end_matches('\0').to_owned();
+        (info.vendor, info.device) = (desc.VendorId, desc.DeviceId);
+        info.device_type = match unified {
+            true => wgpu::DeviceType::IntegratedGpu,
+            false => wgpu::DeviceType::DiscreteGpu,
+        };
+        // (WARP says it is unified.)
+        if crate::system::on_processor(info) {
+            info.device_type = wgpu::DeviceType::Cpu;
+        }
+    }
+
     /// Wait until the GPU has run everything given it so far.
     pub(crate) fn wait_idle(&self) {
         // SAFETY: The device's own query, ended on its own context.
@@ -1006,22 +1044,26 @@ impl Device {
     }
 }
 
-/// The adapter DXGI lists first for low power, which GPU views look for
-/// first too (`view_host`, `preferred_dx12_adapter`); WARP where the
-/// software adapter is asked for (`crate::fallback_adapter_forced`).
+/// The adapter Direct3D 12 would draw on (`crate::power_preference`), which
+/// GPU views look for first too (`view_host`, `preferred_dx12_adapter`); WARP
+/// where the software adapter is asked for (`crate::fallback_adapter_forced`).
 fn first_adapter() -> Option<IDXGIAdapter> {
-    adapter_for(crate::fallback_adapter_forced())
+    adapter_for(
+        crate::software_asked() || crate::fallback_adapter_forced(),
+        match crate::power_preference() {
+            wgpu::PowerPreference::HighPerformance => DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            _ => DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+        },
+    )
 }
-fn adapter_for(software: bool) -> Option<IDXGIAdapter> {
+fn adapter_for(software: bool, power: DXGI_GPU_PREFERENCE) -> Option<IDXGIAdapter> {
     // SAFETY: Plain DXGI calls on a factory made here.
     unsafe {
         let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
         if software {
             return factory.EnumWarpAdapter().ok();
         }
-        factory
-            .EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
-            .ok()
+        factory.EnumAdapterByGpuPreference(0, power).ok()
     }
 }
 
@@ -2782,7 +2824,8 @@ mod tests {
     /// Microsoft's Basic Render Driver, as Direct3D 12's is.
     #[test]
     fn the_software_adapter_is_warp() {
-        let adapter = adapter_for(true).expect("every Windows has WARP");
+        let adapter =
+            adapter_for(true, DXGI_GPU_PREFERENCE_MINIMUM_POWER).expect("every Windows has WARP");
         // SAFETY: A plain query of an adapter made here.
         let desc = unsafe { adapter.GetDesc() }.unwrap();
         let name = String::from_utf16_lossy(&desc.Description);

@@ -373,10 +373,32 @@ impl Owner {
     }
 }
 
+/// Where a swap chain shows.
+#[derive(Clone)]
+pub(crate) enum Shown {
+    /// Through a visual of its own over this window.
+    Window(HWND),
+    /// As the content of a visual of the caller's, whose device commits it
+    /// (composition.rs): with Direct3D 12 wgpu's swap chain is that.
+    #[cfg(all(d3d11, feature = "composition"))]
+    Visual(IDCompositionVisual, IDCompositionDevice),
+}
+
+impl Shown {
+    /// Whether DWM keeps its window out of sight (`cloaked`).
+    fn cloaked(&self) -> bool {
+        match self {
+            Self::Window(hwnd) => cloaked(*hwnd),
+            #[cfg(all(d3d11, feature = "composition"))]
+            Self::Visual(..) => false,
+        }
+    }
+}
+
 /// The window's swap chain and the composition visual showing it.
 pub(crate) struct Chain {
     owner: Owner,
-    hwnd: HWND,
+    shown: Shown,
     swap_chain: IDXGISwapChain3,
     /// Signalled when a frame may start without queueing more than
     /// `LATENCY` frames ahead of the compositor.
@@ -395,10 +417,16 @@ pub(crate) struct Chain {
     /// Until the compositor reports a present of it shown (`never_shown`):
     /// presents made while the window could be seen, and when the first was.
     unshown: Option<(u32, Option<std::time::Instant>)>,
-    // Kept alive while the swap chain is shown.
-    _visual: IDCompositionVisual,
-    _target: IDCompositionTarget,
-    _dcomp: IDCompositionDevice,
+    /// Frames start without waiting for the compositor (`wait`): the plane
+    /// drawn after a window whose own swap chain waited already
+    /// (`GpuRenderer::present_unthrottled`).
+    pub unthrottled: bool,
+    // Kept alive while the swap chain is shown over a window.
+    _composed: Option<(
+        IDCompositionVisual,
+        IDCompositionTarget,
+        IDCompositionDevice,
+    )>,
     /// Last, so it goes after the raw objects above: when it is the last of
     /// its device, wgpu unloads Direct3D with it, and releasing them after
     /// that calls code that is no longer there.
@@ -429,7 +457,7 @@ impl Chain {
             device,
             Owner::D3d12 { queue, raw },
             &creator,
-            hwnd,
+            Shown::Window(hwnd),
             width,
             height,
             transparent,
@@ -441,7 +469,7 @@ impl Chain {
     pub fn new_d3d11(
         device: &wgpu::Device,
         d3d11: &std::rc::Rc<crate::d3d11_frame::Device>,
-        hwnd: HWND,
+        shown: Shown,
         width: u32,
         height: u32,
         transparent: bool,
@@ -455,15 +483,15 @@ impl Chain {
             views: Default::default(),
             presents: Default::default(),
         };
-        Self::compose(device, owner, &creator, hwnd, width, height, transparent)
+        Self::compose(device, owner, &creator, shown, width, height, transparent)
     }
     /// The swap chain made by `creator` (a queue or device of `owner`'s),
-    /// shown through a visual of `hwnd`'s.
+    /// shown as `shown` says.
     fn compose(
         device: &wgpu::Device,
         owner: Owner,
         creator: &IUnknown,
-        hwnd: HWND,
+        shown: Shown,
         width: u32,
         height: u32,
         transparent: bool,
@@ -490,7 +518,7 @@ impl Chain {
             Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
         };
         // SAFETY: Plain DXGI and DirectComposition calls on objects made
-        // here; `hwnd` is the live window the renderer presents to.
+        // here; `shown` is the live window or visual the renderer presents to.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
                 .map_err(|e| fail("CreateDXGIFactory2", e))?;
@@ -505,31 +533,44 @@ impl Chain {
                 .SetMaximumFrameLatency(LATENCY)
                 .map_err(|e| fail("SetMaximumFrameLatency", e))?;
             let waitable = chain2.GetFrameLatencyWaitableObject();
-            let dcomp: IDCompositionDevice =
-                DCompositionCreateDevice(None).map_err(|e| fail("DCompositionCreateDevice", e))?;
-            let target = dcomp
-                .CreateTargetForHwnd(hwnd, false)
-                .map_err(|e| fail("CreateTargetForHwnd", e))?;
-            let visual = dcomp.CreateVisual().map_err(|e| fail("CreateVisual", e))?;
-            visual
-                .SetContent(&swap_chain)
-                .map_err(|e| fail("SetContent", e))?;
-            target.SetRoot(&visual).map_err(|e| fail("SetRoot", e))?;
-            dcomp.Commit().map_err(|e| fail("Commit", e))?;
+            let composed = match &shown {
+                Shown::Window(hwnd) => {
+                    let dcomp: IDCompositionDevice = DCompositionCreateDevice(None)
+                        .map_err(|e| fail("DCompositionCreateDevice", e))?;
+                    let target = dcomp
+                        .CreateTargetForHwnd(*hwnd, false)
+                        .map_err(|e| fail("CreateTargetForHwnd", e))?;
+                    let visual = dcomp.CreateVisual().map_err(|e| fail("CreateVisual", e))?;
+                    visual
+                        .SetContent(&swap_chain)
+                        .map_err(|e| fail("SetContent", e))?;
+                    target.SetRoot(&visual).map_err(|e| fail("SetRoot", e))?;
+                    dcomp.Commit().map_err(|e| fail("Commit", e))?;
+                    Some((visual, target, dcomp))
+                }
+                #[cfg(all(d3d11, feature = "composition"))]
+                Shown::Visual(visual, device) => {
+                    visual
+                        .SetContent(&swap_chain)
+                        .map_err(|e| fail("SetContent", e))?;
+                    device.Commit().map_err(|e| fail("Commit", e))?;
+                    None
+                }
+            };
             Ok(Self {
                 device: device.clone(),
                 owner,
-                hwnd,
                 swap_chain,
                 waitable,
                 whole: true,
                 unseen: Default::default(),
                 wrapped: false,
                 transparent,
-                unshown: Some((0, None)),
-                _visual: visual,
-                _target: target,
-                _dcomp: dcomp,
+                // (A caller's visual may be out of its tree, showing nothing.)
+                unshown: composed.is_some().then_some((0, None)),
+                unthrottled: false,
+                shown,
+                _composed: composed,
             })
         }
     }
@@ -694,6 +735,9 @@ impl Chain {
     /// Wait, up to `timeout_ms`, until a frame may start without queueing
     /// too far ahead of the compositor. False on a timeout.
     pub fn wait(&self, timeout_ms: u32) -> bool {
+        if self.unthrottled {
+            return true;
+        }
         // SAFETY: The swap chain's own waitable handle, alive with it.
         unsafe { WaitForSingleObjectEx(self.waitable, timeout_ms, true) == WAIT_OBJECT_0 }
     }
@@ -780,7 +824,7 @@ impl Chain {
             && stats.PresentCount > 0;
         if shown {
             self.unshown = None;
-        } else if !cloaked(self.hwnd) {
+        } else if !self.shown.cloaked() {
             *count += 1;
             first.get_or_insert_with(std::time::Instant::now);
         }
@@ -805,7 +849,7 @@ impl Chain {
         let (count, first) = self.unshown?;
         // Cloaked, or nothing presented yet: no time counts.
         let since = match first {
-            Some(first) if !cloaked(self.hwnd) => first.elapsed(),
+            Some(first) if !self.shown.cloaked() => first.elapsed(),
             _ => std::time::Duration::ZERO,
         };
         Some((count, since))
@@ -862,18 +906,31 @@ impl Chain {
     /// once every wrapper of its buffers was `release`d. The old one, and
     /// the window's composition target with it, go first.
     pub fn remade(self, transparent: bool) -> Result<Self, GpuError> {
-        let (device, hwnd) = (self.device.clone(), self.hwnd);
         // SAFETY: Reads the swap chain's description.
         let desc =
             unsafe { self.swap_chain.GetDesc1() }.map_err(|e| self.owner.failure("GetDesc1", e))?;
+        self.again(desc.Width, desc.Height, transparent)
+    }
+    /// `remade` at another size.
+    fn again(self, width: u32, height: u32, transparent: bool) -> Result<Self, GpuError> {
+        let (device, shown, unthrottled) =
+            (self.device.clone(), self.shown.clone(), self.unthrottled);
         #[cfg(d3d11)]
         if let Owner::D3d11 { device: d3d11, .. } = &self.owner {
             let d3d11 = d3d11.clone();
             drop(self);
-            return Self::new_d3d11(&device, &d3d11, hwnd, desc.Width, desc.Height, transparent);
+            let mut chain = Self::new_d3d11(&device, &d3d11, shown, width, height, transparent)?;
+            chain.unthrottled = unthrottled;
+            return Ok(chain);
         }
         drop(self);
-        Self::new(&device, hwnd, desc.Width, desc.Height, transparent)
+        #[allow(irrefutable_let_patterns)] // (without `composition`)
+        let Shown::Window(hwnd) = shown else {
+            unreachable!("wgpu's swap chain presents to a caller's visual with Direct3D 12")
+        };
+        let mut chain = Self::new(&device, hwnd, width, height, transparent)?;
+        chain.unthrottled = unthrottled;
+        Ok(chain)
     }
     /// Resize the buffers as `resize` does, or, when the swap chain refuses
     /// (DXGI_ERROR_INVALID_CALL: something still holds one of its buffers),
@@ -886,16 +943,8 @@ impl Chain {
             Ok(()) => Ok(self),
             Err(error) if !error.is_device_lost() => {
                 eprintln!("zgx: {error}; making the window's swap chain again");
-                let (device, hwnd, transparent) =
-                    (self.device.clone(), self.hwnd, self.transparent);
-                #[cfg(d3d11)]
-                if let Owner::D3d11 { device: d3d11, .. } = &self.owner {
-                    let d3d11 = d3d11.clone();
-                    drop(self);
-                    return Self::new_d3d11(&device, &d3d11, hwnd, width, height, transparent);
-                }
-                drop(self);
-                Self::new(&device, hwnd, width, height, transparent)
+                let transparent = self.transparent;
+                self.again(width, height, transparent)
             }
             Err(error) => Err(error),
         }

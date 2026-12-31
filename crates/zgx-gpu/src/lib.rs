@@ -5089,6 +5089,20 @@ static DXGI_PRESENT: std::sync::LazyLock<bool> =
 #[cfg(windows)]
 static OWN_CHAINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// What a renderer's frames go to (`GpuRenderer::create_on`).
+enum Presents {
+    /// Its window's surface, which is the window's alone, so on Windows it
+    /// may be a swap chain of the renderer's own instead; or nothing, without
+    /// a window (offscreen).
+    Own,
+    /// A surface of the caller's.
+    Surface,
+    /// A caller's visual (composition.rs), through a swap chain of the
+    /// renderer's own: with Direct3D 11.
+    #[cfg(all(d3d11, feature = "composition"))]
+    Visual(dxgi_present::Shown),
+}
+
 /// Windows: present windows made from now on through wgpu's swap chain, not
 /// one of the renderer's own shown through DirectComposition, for the rest of
 /// the run (as `ZGX_DXGI_PRESENT=0`). For a machine whose compositor never
@@ -6422,7 +6436,12 @@ impl GpuContext {
             }
         }
         let (instance, adapter, areas, dx12_presentation) = found?;
-        let info = adapter.get_info();
+        #[allow(unused_mut)]
+        let mut info = adapter.get_info();
+        #[cfg(d3d11)]
+        if let Some(d3d11) = &d3d11 {
+            d3d11.describe(&mut info);
+        }
         #[cfg(windows)]
         if GPU_REQUIRED.get()
             && !software_asked()
@@ -8240,7 +8259,7 @@ impl GpuRenderer {
             size.height,
             context,
             transparent,
-            true,
+            Presents::Own,
         )?;
         renderer.set_scale_factor(scale);
         Ok(renderer)
@@ -8277,8 +8296,15 @@ impl GpuRenderer {
                 })
         }
         .map_err(|e| GpuError(e.to_string()))?;
-        let mut renderer =
-            Self::create_on(None, Some(surface), width, height, context, true, false)?;
+        let mut renderer = Self::create_on(
+            None,
+            Some(surface),
+            width,
+            height,
+            context,
+            true,
+            Presents::Surface,
+        )?;
         renderer.raw = Some((display, window));
         renderer.set_scale_factor(scale);
         Ok(renderer)
@@ -8294,12 +8320,10 @@ impl GpuRenderer {
             .map(|window| context.inner.instance.create_surface(window))
             .transpose()
             .map_err(|e| GpuError(e.to_string()))?;
-        Self::create_on(window, surface, width, height, context, true, true)
+        Self::create_on(window, surface, width, height, context, true, Presents::Own)
     }
     /// `create` presenting to `surface` (none: offscreen), with alpha where
-    /// the window may be `transparent` (else opaque, on Windows). `own`:
-    /// `surface` is `window`'s alone, so on Windows it may present through a
-    /// swap chain of its own instead (not into a caller's visual).
+    /// the window may be `transparent` (else opaque, on Windows).
     fn create_on(
         window: Option<Arc<winit::window::Window>>,
         surface: Option<wgpu::Surface<'static>>,
@@ -8307,8 +8331,9 @@ impl GpuRenderer {
         height: u32,
         context: &GpuContext,
         transparent: bool,
-        own: bool,
+        presents: Presents,
     ) -> Result<Self, GpuError> {
+        let own = matches!(presents, Presents::Own);
         let instance = context.inner.instance.clone();
         let device = context.inner.device.clone();
         let queue = context.inner.queue.clone();
@@ -8327,7 +8352,7 @@ impl GpuRenderer {
             ));
         }
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
-        let offscreen = window.is_none() && surface.is_none();
+        let offscreen = window.is_none() && surface.is_none() && own;
         // Exact-size offscreen renderers (such as `zgx-video` export stages)
         // must reject unsupported dimensions rather than silently shrinking the
         // target buffer; native surfaces fit within `1..=max_dim` before the
@@ -8374,14 +8399,20 @@ impl GpuRenderer {
         // Direct3D 11 has no other way to present: a window without one fails.
         #[cfg(d3d11)]
         let own_chain = match (&context.inner.d3d11, &window) {
-            (Some(d3d11), Some(window)) => {
-                let hwnd = hwnd(window).filter(|_| own).ok_or_else(|| {
-                    GpuError("Direct3D 11 presents to its own windows alone".into())
+            (Some(d3d11), window) if !offscreen => {
+                let shown = match (presents, window) {
+                    #[cfg(feature = "composition")]
+                    (Presents::Visual(shown), _) => Some(shown),
+                    (Presents::Own, Some(window)) => hwnd(window).map(dxgi_present::Shown::Window),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    GpuError("Direct3D 11 presents to its own windows and visuals alone".into())
                 })?;
                 Some(dxgi_present::Chain::new_d3d11(
                     &device,
                     d3d11,
-                    hwnd,
+                    shown,
                     dcomp_width,
                     dcomp_height,
                     transparent,
@@ -9787,7 +9818,7 @@ impl GpuRenderer {
     /// `Ok(false)` when unchanged, or `Err` when an exact-size offscreen
     /// request exceeds the device's maximum 2D texture dimension.
     pub fn try_resize(&mut self, width: u32, height: u32) -> Result<bool, GpuError> {
-        let offscreen = self.window.is_none() && self.surface.is_none() && self.config.is_none();
+        let offscreen = self.window.is_none() && !self.presents() && self.config.is_none();
         self.try_resize_within(width, height, self.max_dim, offscreen)
     }
     fn try_resize_within(
@@ -22924,6 +22955,12 @@ impl GpuRenderer {
     /// could be seen and how long since the first, while the compositor has
     /// shown none of them. None once one has shown, or elsewhere.
     pub fn presents_never_shown(&mut self) -> Option<(u32, std::time::Duration)> {
+        // Direct3D 11 has no other swap chain to go to: made again and again,
+        // the window's renderer compiled its shaders and drew nothing.
+        #[cfg(d3d11)]
+        if self.d3d11.is_some() {
+            return None;
+        }
         #[cfg(windows)]
         return self.layer_present.as_mut()?.chain.as_mut()?.never_shown();
         #[cfg(not(windows))]
@@ -22934,6 +22971,11 @@ impl GpuRenderer {
     /// would filter the retained frame over and over. A renderer made now
     /// presents through wgpu's instead.
     pub fn presents_filtered(&self) -> bool {
+        // (As `presents_never_shown`.)
+        #[cfg(d3d11)]
+        if self.d3d11.is_some() {
+            return false;
+        }
         #[cfg(windows)]
         return self.layer_present.is_some() && dxgi_present::filtered();
         #[cfg(not(windows))]
