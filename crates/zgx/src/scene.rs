@@ -20610,9 +20610,14 @@ impl Scene {
             let layered = std::iter::once(id)
                 .chain(self.ancestors(id))
                 .any(|node| self.is_layer(node));
-            if again && self.transformed + self.filtered.get() > 0 {
-                // Its clip, wherever transformed or blurred ancestors show it.
-                let (_, clip, placement) = self.placed(id);
+            let apart = (again || layered && (dx != 0. || dy != 0.))
+                && self.transformed + self.filtered.get() > 0;
+            if let Some((_, clip, placement)) = apart
+                .then(|| self.placed(id))
+                .filter(|(.., placement)| again || placement.is_some())
+            {
+                // Its clip, wherever transformed or blurred ancestors show
+                // it: `world_clip` is where it is laid out.
                 let shown = match (placement, clip) {
                     (Some(placement), Some(clip)) => placement.shows(clip),
                     (Some(placement), None) => Some(placement.clip),
@@ -32837,6 +32842,40 @@ mod local_transform_tests {
                 .iter()
                 .any(|d| near(*d, Rect::new(210., 90., 20., 40.)))
         );
+    }
+    #[test]
+    fn a_scroll_damages_its_view_where_a_scaled_ancestor_shows_it() {
+        let mut scene = Scene::new(400., 300.);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+        let page = scene.append(
+            scene.root(),
+            NodeKind::Container(Layout::Overlay),
+            fixed(200., 150.),
+        );
+        let view = scene.append(
+            page,
+            NodeKind::Container(Layout::Overlay),
+            Style {
+                clip: true,
+                ..fixed(100., 100.)
+            },
+        );
+        let content = scene.append(view, NodeKind::Rect(Color(1, 2, 3, 255)), fixed(100., 900.));
+        scene.set_transform(view, Transform { x: 50., y: 20. });
+        scene.set_scroll_copy(content, true);
+        scene.set_local_transform(
+            page,
+            LocalTransform {
+                scale: (2., 2.),
+                origin: (0., 0.),
+                ..LocalTransform::IDENTITY
+            },
+        );
+        scene.flush();
+        scene.set_transform(content, Transform { x: 0., y: -30. });
+        let frame = scene.flush();
+        assert!(scene.scroll_moves().is_empty());
+        assert!(near(union(&frame.damage), Rect::new(100., 40., 200., 200.)));
     }
     #[test]
     fn descendants_damage_where_a_transformed_ancestor_shows_them() {
