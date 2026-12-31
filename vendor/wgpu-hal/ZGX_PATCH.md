@@ -256,3 +256,9 @@ configured—even if a completion callback on a shared device configures another
 surface with an invalid configuration—while leaving zero idle CPU or memory
 overhead and keeping crates.io unpatched builds working behind
 `#[cfg(zgx_wgpu_hal_patched)]`.
+
+On Metal, `zgx_submit_tile` retains the terminal command buffer carrying a
+single synchronous submission's fence. zgx waits for scheduling before
+handing the IOSurface to Core Animation and tracks completion for reuse.
+The observer is thread-local. Empty or ambiguous submissions and builds
+without the patch keep wgpu's completion wait.

@@ -64,6 +64,13 @@ mod warm;
 pub use zgx_text::{core_text_glyph, read_faces_whole};
 #[cfg(target_os = "macos")]
 mod layer_present;
+
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct TileSubmission {
+    index: wgpu::SubmissionIndex,
+    writer: Option<metal_frame::CommandBuffer>,
+}
 #[cfg(target_os = "macos")]
 mod loops;
 #[cfg(target_os = "macos")]
@@ -7438,14 +7445,14 @@ pub struct GpuRenderer {
     /// A directly encoded frame, committed, not yet presented.
     #[cfg(target_os = "macos")]
     metal_inflight: RefCell<Option<metal_frame::CommandBuffer>>,
-    /// Directly encoded frames already scheduled & presented, kept until the
+    /// Metal frames already scheduled and presented, kept until the
     /// GPU completes them to harvest GPU timings and bound in-flight depth.
     #[cfg(target_os = "macos")]
     metal_submitted: RefCell<std::collections::VecDeque<metal_frame::CommandBuffer>>,
     /// A wgpu layer submission committed ahead of `present_layer` so base and
     /// overlay execute concurrently before synchronization.
     #[cfg(target_os = "macos")]
-    pending_submission: RefCell<Option<wgpu::SubmissionIndex>>,
+    pending_submission: RefCell<Option<TileSubmission>>,
     /// The latest async wgpu drawable submission, waited for by `ShownFrame::read`
     /// if a caller reads back pixels before the GPU finishes it.
     #[cfg(target_os = "macos")]
@@ -12398,6 +12405,13 @@ impl GpuRenderer {
     #[cold]
     fn start_declared_fills(&mut self) {
         if let Some(declared) = compile::declared_since(&mut self.fill_shaders_declared) {
+            // The first declarations precede the first draw, which would
+            // normally create the Metal frame. Let start_fill warm both
+            // pipelines now so the first use can already draw directly.
+            #[cfg(target_os = "macos")]
+            if self.mapped.is_some() && self.layer_present.is_some() && !self.in_layer {
+                self.metal_frame.get_or_init(|| self.make_metal_frame());
+            }
             for shader in &declared {
                 self.start_fill(shader);
             }
@@ -15996,35 +16010,44 @@ impl GpuRenderer {
         // to the queue by `flush_pending` above, so they land first: a frame
         // animating only layer transforms is a single direct pass.
         #[cfg(target_os = "macos")]
-        if !self.in_layer
-            && self.mapped.is_some()
-            && self.texture_uploads.is_empty()
-            && self.pending.get_mut().is_none()
-            && (shown.is_some() || copies.is_empty())
-            && (self.layer_present.is_some() || self.surface.is_none())
-            && self.single_pass_format.is_none()
+        let eligible = |ok: bool, reason: &'static str| {
+            if !ok {
+                present_log::log(|| format!("metal fallback reason={reason}"));
+            }
+            ok
+        };
+        #[cfg(target_os = "macos")]
+        let no_pending = self.pending.get_mut().is_none();
+        #[cfg(target_os = "macos")]
+        let metal = || {
+            let frame = self.metal_frame.get_or_init(|| self.make_metal_frame()).as_ref();
+            eligible(frame.is_some(), "no-metal-frame");
+            frame
+        };
+        #[cfg(target_os = "macos")]
+        if eligible(!self.in_layer, "layer-pass")
+            && eligible(self.mapped.is_some(), "no-mapped-ring")
+            && eligible(self.texture_uploads.is_empty(), "texture-uploads")
+            && eligible(no_pending, "pending-encoder")
+            && eligible(shown.is_some() || copies.is_empty(), "scroll-copy")
+            && eligible(self.layer_present.is_some() || self.surface.is_none(), "wgpu-surface")
+            && eligible(self.single_pass_format.is_none(), "single-pass-format")
             && draws
                 .iter()
                 .chain(bands.iter().flat_map(|band| &band.draws))
                 .all(|draw| match draw.source {
                 TextureSource::Atlas => true,
-                TextureSource::Layer(id) => self.layers.contains_key(&id),
+                TextureSource::Layer(id) => eligible(self.layers.contains_key(&id), "missing-layer"),
                 TextureSource::Image(id) | TextureSource::Pixelated(id) => {
-                    self.images.get(&id).is_some_and(|image| image.2.is_some())
+                    eligible(self.images.get(&id).is_some_and(|image| image.2.is_some()), "image")
                 }
             })
             && (batches.is_empty()
-                || self
-                    .device
-                    .features()
-                    .contains(wgpu::Features::DUAL_SOURCE_BLENDING))
-            // Shader fills and polylines compiled for Metal too.
-            && (!polylines
-                || self
-                    .metal_frame
-                    .get_or_init(|| self.make_metal_frame())
-                    .as_ref()
-                    .is_some_and(|frame| frame.polylines()))
+                || eligible(
+                    self.device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING),
+                    "dual-source-blending",
+                ))
+            && (!polylines || metal().is_some_and(|f| eligible(f.polylines(), "polylines")))
             // Special draws are emitted only after preparing their wgpu
             // pipeline. These caches live for the renderer's lifetime, so
             // empty caches prove the shading scan would accept every draw.
@@ -16037,47 +16060,30 @@ impl GpuRenderer {
                     .iter()
                     .chain(bands.iter().flat_map(|band| &band.draws))
                     .all(|draw| match draw.shading {
-                Shading::Fill(id) => self.fill_shaders.get(&id).is_some_and(|shader| {
-                    self.metal_frame
-                        .get_or_init(|| self.make_metal_frame())
-                        .as_ref()
-                        .is_some_and(|frame| {
-                            frame.fills(shader, self.offscreen_waits && !self.presents())
-                        })
-                }),
-                Shading::ImageEffect => self
-                    .metal_frame
-                    .get_or_init(|| self.make_metal_frame())
-                    .as_ref()
-                    .is_some_and(|frame| frame.image_effects()),
-                // The corners module (continuous corners, corners past the
-                // middle), compiled for Metal too.
-                Shading::Continuous => self
-                    .metal_frame
-                    .get_or_init(|| self.make_metal_frame())
-                    .as_ref()
-                    .is_some_and(|frame| frame.corners()),
-                // Layer shaders and blend modes take the wgpu path, as layers'
-                // own frames do (gradient text's, `!self.in_layer` above).
-                Shading::Filter(_)
-                | Shading::Blend
-                | Shading::FilterBlend(_)
-                | Shading::SourceIn
-                | Shading::Behind => false,
+                Shading::Fill(id) => match self.fill_shaders.get(&id) {
+                    None => eligible(false, "unknown-fill"),
+                    Some(shader) => metal().is_some_and(|frame| {
+                        frame.fills(shader, self.offscreen_waits && !self.presents())
+                    }),
+                },
+                Shading::ImageEffect => metal().is_some_and(|f| eligible(f.image_effects(), "image-effect")),
+                Shading::Continuous => metal().is_some_and(|f| eligible(f.corners(), "corners")),
+                Shading::Filter(_) => eligible(false, "filter"),
+                Shading::Blend => eligible(false, "blend"),
+                Shading::FilterBlend(_) => eligible(false, "filter-blend"),
+                Shading::SourceIn => eligible(false, "source-in"),
+                Shading::Behind => eligible(false, "behind"),
                 _ => true,
             }))
             && effect_jobs.iter().all(|job| {
-                job.mask
-                    .is_none_or(|id| self.images.get(&id).is_some_and(|image| image.2.is_some()))
-            })
-            && self
-                .metal_frame
-                .get_or_init(|| self.make_metal_frame())
-                .as_ref()
-                .is_some_and(|frame| {
-                    (batches.is_empty() || frame.blurs())
-                        && (effect_jobs.is_empty() || frame.effects())
+                job.mask.is_none_or(|id| {
+                    eligible(self.images.get(&id).is_some_and(|image| image.2.is_some()), "effect-mask")
                 })
+            })
+            && metal().is_some_and(|frame| {
+                (batches.is_empty() || eligible(frame.blurs(), "blur"))
+                    && (effect_jobs.is_empty() || eligible(frame.effects(), "effects"))
+            })
         {
             let catch_up = catch_up.map(|(_, instances)| instances);
             let effects = (&effect_jobs[..], effect_first);
@@ -17958,7 +17964,7 @@ impl GpuRenderer {
             self.finish_direct();
             if let Some(submission) = self.pending_submission.borrow_mut().take() {
                 let _ = self.device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission),
+                    submission_index: Some(submission.index),
                     timeout: None,
                 });
             }
@@ -22243,13 +22249,33 @@ impl GpuRenderer {
         let Some(encoder) = self.pending.get_mut().take() else {
             return;
         };
-        let submission = self.queue.submit([encoder.finish()]);
+        let submission = self.submit_tile(encoder);
+        *self.pending_submission.get_mut() = Some(submission);
+    }
+
+    /// Even when a draw needs wgpu, a tile is still a Metal-backed IOSurface.
+    /// Retain its actual writer. No extra submit, queue marker or drawable.
+    #[cfg(target_os = "macos")]
+    fn submit_tile(&mut self, encoder: wgpu::CommandEncoder) -> TileSubmission {
+        #[cfg(zgx_wgpu_hal_patched)]
+        static SCHEDULE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let commands = encoder.finish();
+        #[cfg(not(zgx_wgpu_hal_patched))]
+        let (index, writer) = (self.queue.submit([commands]), None);
+        #[cfg(zgx_wgpu_hal_patched)]
+        let (index, writer) = if *SCHEDULE.get_or_init(|| {
+            zgx::env::var_os("ZGX_SCHEDULE_WGPU_TILES").is_none_or(|v| v != "0")
+        }) {
+            wgpu::hal::metal::zgx_submit_tile(|| self.queue.submit([commands]))
+        } else {
+            (self.queue.submit([commands]), None)
+        };
         self.belt.get_mut().recall();
         self.submitted();
         if let Some(mapped) = self.mapped.as_mut() {
             mapped.get_mut().submitted();
         }
-        *self.pending_submission.get_mut() = Some(submission);
+        TileSubmission { index, writer }
     }
     /// Show the retained frame (the current surface) through the layer.
     #[cfg(target_os = "macos")]
@@ -22716,13 +22742,7 @@ impl GpuRenderer {
                 .get_mut()
                 .take()
                 .unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
-            let submission = self.queue.submit([encoder.finish()]);
-            self.belt.get_mut().recall();
-            self.submitted();
-            if let Some(mapped) = self.mapped.as_mut() {
-                mapped.get_mut().submitted();
-            }
-            Some(submission)
+            Some(self.submit_tile(encoder))
         };
         // A window's first frame that no one sees (`first_frame_unseen`) is
         // handed over without waiting for the GPU: the next frame's wait
@@ -22757,7 +22777,7 @@ impl GpuRenderer {
         });
     }
     /// Synchronize the frame's submission ahead of handing its IOSurface to
-    /// Core Animation. Direct Metal frames only need `waitUntilScheduled()` so
+    /// Core Animation. A retained Metal writer only needs `waitUntilScheduled()` so
     /// the kernel attaches the IOSurface write fence before `CATransaction`
     /// commits — WindowServer waits on that fence in hardware without stalling
     /// the main thread on `waitUntilCompleted()`. The upload ring's completion
@@ -22766,46 +22786,54 @@ impl GpuRenderer {
     #[cfg(target_os = "macos")]
     fn wait_submission(
         &mut self,
-        submission: Option<wgpu::SubmissionIndex>,
+        submission: Option<TileSubmission>,
         frame: u64,
     ) -> Option<metal_frame::CommandBuffer> {
-        if let Some(submission) = submission {
-            let _ = self.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            });
-            None
+        use objc2_metal::MTLCommandBuffer;
+        let cmd = if let Some(submission) = submission {
+            let Some(writer) = submission.writer else {
+                present_log::log(|| "wgpu tile wait=complete".into());
+                let _ = self.device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission.index),
+                    timeout: None,
+                });
+                return None;
+            };
+            present_log::log(|| "wgpu tile wait=scheduled".into());
+            // Drive wgpu's own completion callbacks (including upload remaps).
+            // The Metal fence below guards the tile, never CPU buffer reuse.
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            Some(writer)
         } else {
-            use objc2_metal::MTLCommandBuffer;
-            let cmd = self.metal_inflight.borrow_mut().take();
-            if let Some(buffer) = &cmd {
-                buffer.waitUntilScheduled();
-                let mut submitted = self.metal_submitted.borrow_mut();
-                submitted.push_back(buffer.clone());
-                drop(submitted);
-                self.poll_direct_completed();
-                // Bound GPU pipelining to at most 2 in-flight direct frames so
-                // heavy frames apply backpressure without queuing latency.
-                let mut submitted = self.metal_submitted.borrow_mut();
-                while submitted.len() > 2 {
-                    if let Some(oldest) = submitted.pop_front() {
-                        drop(submitted);
-                        oldest.waitUntilCompleted();
-                        let ran = oldest.GPUEndTime() - oldest.GPUStartTime();
-                        if ran > 0. {
-                            self.gpu_time
-                                .set(Some(std::time::Duration::from_secs_f64(ran)));
-                        }
-                        submitted = self.metal_submitted.borrow_mut();
+            self.metal_inflight.borrow_mut().take()
+        };
+        if let Some(buffer) = &cmd {
+            buffer.waitUntilScheduled();
+            let mut submitted = self.metal_submitted.borrow_mut();
+            submitted.push_back(buffer.clone());
+            drop(submitted);
+            self.poll_direct_completed();
+            // Bound GPU pipelining to at most 2 in-flight tile frames so
+            // heavy frames apply backpressure without queuing latency.
+            let mut submitted = self.metal_submitted.borrow_mut();
+            while submitted.len() > 2 {
+                if let Some(oldest) = submitted.pop_front() {
+                    drop(submitted);
+                    oldest.waitUntilCompleted();
+                    let ran = oldest.GPUEndTime() - oldest.GPUStartTime();
+                    if ran > 0. {
+                        self.gpu_time
+                            .set(Some(std::time::Duration::from_secs_f64(ran)));
                     }
+                    submitted = self.metal_submitted.borrow_mut();
                 }
             }
-            // wgpu still frees what was dropped once its own work is done.
-            if frame.is_multiple_of(64) {
-                let _ = self.device.poll(wgpu::PollType::Poll);
-            }
-            cmd
         }
+        // wgpu still frees what was dropped once its own work is done.
+        if frame.is_multiple_of(64) {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
+        cmd
     }
     /// Make the swap chain's current buffer the retained target for the
     /// frame about to draw, unless one is: once the compositor lets a frame

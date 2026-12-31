@@ -72,7 +72,7 @@ pub(crate) struct Buffer {
     pub drawable: bool,
 }
 impl Buffer {
-    /// Whether the last direct Metal command buffer writing this surface is
+    /// Whether the last Metal command buffer writing this surface is
     /// still running on the GPU. Clears it once completed.
     pub(crate) fn gpu_busy(&self) -> bool {
         use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
@@ -90,7 +90,7 @@ impl Buffer {
             true
         }
     }
-    /// Wait for the last direct Metal command buffer writing this surface to
+    /// Wait for the last Metal command buffer writing this surface to
     /// complete, if still in flight.
     pub(crate) fn wait_gpu(&self) {
         use objc2_metal::MTLCommandBuffer;

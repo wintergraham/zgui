@@ -494,7 +494,14 @@ impl MetalFrame {
         self.start_fill(shader, wait);
         let mut fills = self.fills.borrow_mut();
         let compiled = fills.get_mut(&shader.id()).expect("started");
-        compiled.ready(wait).unwrap_or(false)
+        let ready = compiled.ready(wait);
+        if ready != Some(true) {
+            crate::present_log::log(|| {
+                let reason = if ready.is_none() { "pending" } else { "failed" };
+                format!("metal fallback reason=fill-{reason} id={}", shader.id())
+            });
+        }
+        ready.unwrap_or(false)
     }
 
     /// Start compiling `shader`'s fill off the frame (`crate::compile`), if
