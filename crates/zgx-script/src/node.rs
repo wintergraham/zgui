@@ -1314,6 +1314,9 @@ pub(crate) struct Events {
     /// changes with Control and the wheel or a pinch over it
     /// (`View::zoomable`).
     pub zoomable: Option<Signal<Value>>,
+    /// `pinch_zoom = state`: how magnified a pinch has it, in place
+    /// (`View::pinch_zoom`).
+    pub pinch_zoom: Option<Signal<Value>>,
     /// `fn(element)` once mounted: start animations here.
     pub mount: Option<Function>,
     /// `fn({ w, h }, element)` when layout gives the node a new size (and
@@ -1483,6 +1486,7 @@ impl Events {
         wheel: None,
         pinch: None,
         zoomable: None,
+        pinch_zoom: None,
         mount: None,
         resize: None,
         bounds: None,
@@ -2333,6 +2337,9 @@ pub(crate) struct CodeProps {
     /// `on_top_line = function(line)`: the first line in view, whenever it
     /// changes.
     pub on_top_line: Option<Function>,
+    /// `on_scroll = function(x, y)`: how far its text is scrolled within
+    /// it, whenever that changes.
+    pub on_scroll: Option<Function>,
     /// `atoms = state`: its atoms, `{ id, from, to, data?, style? }` each,
     /// followed and kept (`atoms.rs`).
     pub atoms: Option<zgx::reactive::Signal<Value>>,
@@ -4911,6 +4918,7 @@ const WIDGET_FIELDS: &[&str] = &[
     "on_caret",
     "on_history",
     "on_top_line",
+    "on_scroll",
     "animate",
     "size",
     "vertical",
@@ -5304,6 +5312,7 @@ fn set_handler(
             "context_menu"
                 | "drag_when"
                 | "zoomable"
+                | "pinch_zoom"
                 | "drag_preview"
                 | "drag_preview_anchor"
                 | "drag_preview_offset"
@@ -5318,6 +5327,10 @@ fn set_handler(
     let events = events.get_or_insert_default();
     if key == "zoomable" {
         events.zoomable = Some(expect_state(&value, "`zoomable`")?);
+        return Ok(None);
+    }
+    if key == "pinch_zoom" {
+        events.pinch_zoom = Some(expect_state(&value, "`pinch_zoom`")?);
         return Ok(None);
     }
     if let "drag_preview_anchor" | "drag_preview_offset" = key {
@@ -7187,6 +7200,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                         let on_caret = table.raw_get::<Option<Function>>("on_caret")?;
                         let on_history = table.raw_get::<Option<Function>>("on_history")?;
                         let on_top_line = table.raw_get::<Option<Function>>("on_top_line")?;
+                        let on_scroll = table.raw_get::<Option<Function>>("on_scroll")?;
                         let find = match table.raw_get::<Option<Table>>("find")? {
                             None => None,
                             Some(find) => {
@@ -7222,6 +7236,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                             || on_caret.is_some()
                             || on_history.is_some()
                             || on_top_line.is_some()
+                            || on_scroll.is_some()
                             || find.is_some())
                         .then(|| {
                             Rc::new(CodeProps {
@@ -7237,6 +7252,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                                 on_caret,
                                 on_history,
                                 on_top_line,
+                                on_scroll,
                                 find,
                                 ..CodeProps::default()
                             })

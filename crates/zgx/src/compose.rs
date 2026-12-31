@@ -602,6 +602,7 @@ pub(crate) struct CodeOptions {
     on_caret: Option<Box<dyn FnMut(crate::widgets::Caret)>>,
     on_history: Option<Box<dyn FnMut(u64, crate::widgets::HistoryDirection)>>,
     on_top_line: Option<Box<dyn FnMut(usize)>>,
+    on_scroll: Option<Box<dyn FnMut(f32, f32)>>,
     atom_wash: Option<crate::scene::Color>,
     on_atoms: Option<crate::widgets::AtomListener>,
     atoms_when: Option<AtomsFollow>,
@@ -2878,6 +2879,12 @@ impl View {
     /// it changes; see `EditorHandle::on_top_line`.
     pub fn on_top_line(mut self, told: impl FnMut(usize) + 'static) -> Self {
         self.code_mut().on_top_line = Some(Box::new(told));
+        self
+    }
+    /// A text area's: `told` how far its text is scrolled within it, across
+    /// and down, whenever that changes; see `EditorHandle::on_scroll`.
+    pub fn on_scroll(mut self, told: impl FnMut(f32, f32) + 'static) -> Self {
+        self.code_mut().on_scroll = Some(Box::new(told));
         self
     }
     /// Make the view a window drag region, like CSS's
@@ -9843,6 +9850,7 @@ fn open_element(
                 on_caret,
                 on_history,
                 on_top_line,
+                on_scroll,
                 atom_wash,
                 on_atoms,
                 atoms_when,
@@ -9882,6 +9890,9 @@ fn open_element(
             }
             if let Some(told) = on_top_line {
                 editor.on_top_line(told);
+            }
+            if let Some(told) = on_scroll {
+                editor.on_scroll(told);
             }
             if let Some(color) = atom_wash {
                 editor.set_atom_wash(Some(color));

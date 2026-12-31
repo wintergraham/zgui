@@ -27,6 +27,7 @@ Element.tag                       luau-only: a script reads back what it declare
 Element.text_metrics              text_metrics
 Element.unlock_pointer            unlock_pointer
 Element.width                     ref_bounds
+Element.window_bounds             luau-only: added for Ask, whose interface is Luau and Rust; not bound in Odin
 Element.x                         ref_bounds
 Element.y                         ref_bounds
 FrameMeasure.finish               finish_frames

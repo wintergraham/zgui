@@ -1228,6 +1228,25 @@ struct Shaping {
 /// lines it shaped, by their text, and its last layout.
 #[derive(Default)]
 pub(crate) struct LineCache {
+    lines: Rc<SharedLines>,
+    last: RefCell<Option<Rc<LinesLayout>>>,
+    /// The editor's text revision `last` is of, if it is its committed text.
+    last_revision: Cell<Option<u64>>,
+}
+
+impl std::ops::Deref for LineCache {
+    type Target = SharedLines;
+
+    fn deref(&self) -> &SharedLines {
+        &self.lines
+    }
+}
+
+/// A layout can outlive its editor and still shape lines on demand. Only
+/// the editor's cache owns the last layout, so these lines never hold the
+/// layout that holds them.
+#[derive(Default)]
+pub(crate) struct SharedLines {
     shaping: RefCell<Option<Shaping>>,
     shaped: RefCell<ByLine<Box<str>, Shaped>>,
     /// Lines whose spans shape them (weights, italics), by their text and
@@ -1247,9 +1266,6 @@ pub(crate) struct LineCache {
     shown: RefCell<Vec<Shown>>,
     /// The last `LinesLayout::id` given.
     layouts: Cell<u64>,
-    last: RefCell<Option<Rc<LinesLayout>>>,
-    /// The editor's text revision `last` is of, if it is its committed text.
-    last_revision: Cell<Option<u64>>,
     highlighter: RefCell<Option<SpanHighlighter>>,
     /// Its atoms' spans and its spans' looks (`RareLines`): one pointer
     /// until it has any.
@@ -1412,16 +1428,8 @@ impl LineCache {
             None => Text::new(text),
         }
     }
-    /// A new layout's `LinesLayout::id`.
-    fn next_layout(&self) -> u64 {
-        let id = self.layouts.get() + 1;
-        self.layouts.set(id);
-        id
-    }
-    /// Let go of the last layout, which holds this cache in turn: called as
-    /// its editor goes (`widgets`), or the two would keep each other, their
-    /// lines and the shaper alive.
-    pub(crate) fn forget_last(&self) {
+    /// Invalidate the last layout when the lines need measuring again.
+    fn forget_last(&self) {
         self.last.borrow_mut().take();
         self.last_revision.set(None);
     }
@@ -1432,7 +1440,7 @@ impl LineCache {
     /// editor's shared text).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn layout(
-        self: &Rc<Self>,
+        &self,
         text: impl FnOnce() -> Text,
         text_revision: Option<u64>,
         size: f32,
@@ -1494,12 +1502,20 @@ impl LineCache {
                     }
                     None => self.edited(None, &text),
                 }
-                LinesLayout::new(text, wrap, shape(), self.clone())
+                LinesLayout::new(text, wrap, shape(), self.lines.clone())
             }
         });
         *self.last.borrow_mut() = Some(layout.clone());
         self.last_revision.set(text_revision);
         layout
+    }
+}
+impl SharedLines {
+    /// A new layout's `LinesLayout::id`.
+    fn next_layout(&self) -> u64 {
+        let id = self.layouts.get() + 1;
+        self.layouts.set(id);
+        id
     }
     /// The text went from `old` to `new`'s: what the lines above the edit
     /// leave holds, and what those below it left is kept for when the
@@ -1556,6 +1572,8 @@ impl LineCache {
             *tail = None;
         }
     }
+}
+impl LineCache {
     /// Give each line the room `insets` gives it (none: none), shaping
     /// lines anew.
     pub(crate) fn set_insets(&self, insets: Option<LineInsets>) {
@@ -1575,6 +1593,8 @@ impl LineCache {
         self.shown.borrow_mut().clear();
         self.forget_last();
     }
+}
+impl SharedLines {
     /// Whether its lines' heights differ beyond wrapping: kept for each
     /// line unwrapped too.
     pub(crate) fn keeps_heights(&self) -> bool {
@@ -1593,6 +1613,8 @@ impl LineCache {
         self.rare_set.get()
             && (self.rare.borrow().as_ref()).is_some_and(|rare| rare.insets.is_some())
     }
+}
+impl LineCache {
     /// Give each line the marks `marks` gives it (none: none). Whether its
     /// long lines are laid out anew for them.
     pub(crate) fn set_marks(&self, marks: Option<MarksGiver>) -> bool {
@@ -1613,6 +1635,8 @@ impl LineCache {
         }
         anew
     }
+}
+impl SharedLines {
     /// Whether a wrapped text's long lines are laid out in pieces: not where
     /// lines have room or marks of their own, which are given and drawn by
     /// the text's own lines.
@@ -1841,6 +1865,8 @@ impl LineCache {
             self.push_state(&mut self.states.borrow_mut(), leaves);
         }
     }
+}
+impl LineCache {
     /// Style lines with `highlighter` (none: the editor's style).
     pub(crate) fn set_highlighter(&self, highlighter: Option<SpanHighlighter>) {
         *self.highlighter.borrow_mut() = highlighter;
@@ -1877,6 +1903,8 @@ impl LineCache {
         let highlighter = self.highlighter.borrow().clone();
         self.set_highlighter(highlighter);
     }
+}
+impl SharedLines {
     pub(crate) fn highlighted(&self) -> bool {
         self.highlighter.borrow().is_some()
             || (self.rare_set.get()
@@ -2392,7 +2420,7 @@ pub(crate) struct LinesLayout {
     heights: Option<RefCell<Heights>>,
     shape: LineShaper,
     rich: RichLineShaper,
-    cache: Rc<LineCache>,
+    cache: Rc<SharedLines>,
     /// Its lines have room of their own (`set_line_insets`), as when it was
     /// made: a text area's insets set lay it out anew.
     room: bool,
@@ -2560,7 +2588,7 @@ impl LinesLayout {
         text: Text,
         wrap: Option<f32>,
         (shape, rich): (LineShaper, RichLineShaper),
-        cache: Rc<LineCache>,
+        cache: Rc<SharedLines>,
     ) -> Self {
         let longest = text.longest_line();
         let id = cache.next_layout();
@@ -4309,6 +4337,26 @@ mod tests {
             (Vec::new(), leaves)
         })
     }
+
+    // No editor owner is present to break a cycle on the cache's behalf.
+    #[test]
+    fn a_cache_dropped_lets_its_highlighter_go() {
+        let held = Rc::new(());
+        let cache = Rc::new(LineCache::default());
+        let keep = held.clone();
+        cache.set_highlighter(Some(Rc::new(move |_, _| {
+            let _ = &keep;
+            (Vec::new(), 0)
+        })));
+        let font = FontStyle::default();
+        for text in ["one", "one\ntwo"] {
+            let layout = cache.layout(|| Text::new(text), None, 14., None, &font, 0, shaper);
+            cache.spans(&layout, 0);
+        }
+        drop(cache);
+        assert_eq!(Rc::strong_count(&held), 1);
+    }
+
     fn laid(cache: &Rc<LineCache>, text: &str) -> Rc<LinesLayout> {
         cache.layout(
             || Text::new(text),

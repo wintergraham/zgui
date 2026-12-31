@@ -5422,6 +5422,15 @@ fn styled_rest(
             }),
         );
     }
+    if let Some(zoom) = &events.pinch_zoom {
+        let (zoom, written) = (zoom.clone(), zoom.clone());
+        view = view.pinch_zoom_with(
+            Box::new(move || number(&zoom.get())),
+            Box::new(move |next| {
+                written.set(Value::Num(f64::from(next)));
+            }),
+        );
+    }
     let handle: Option<Rc<OnceCell<NodeHandle>>> = loop_target.or_else(|| {
         (element.is_some()
             || events.any_input()
@@ -8709,6 +8718,14 @@ fn code_editor(
         let (told, vm) = (told.clone(), vm.clone());
         view = view.on_top_line(move |line| {
             if let Err(error) = vm.call_as::<()>("the on_top_line handler", &told, line) {
+                vm.report(error);
+            }
+        });
+    }
+    if let Some(told) = &code.on_scroll {
+        let (told, vm) = (told.clone(), vm.clone());
+        view = view.on_scroll(move |x, y| {
+            if let Err(error) = vm.call_as::<()>("the on_scroll handler", &told, (x, y)) {
                 vm.report(error);
             }
         });

@@ -1456,6 +1456,15 @@ pub(crate) fn install_editor(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<
             crate::value::to_lua(&list, lua, false).map(Some)
         })?,
     )?;
+    // `ui.editor.scroll_offset(el)`: how far a text area's text is scrolled
+    // within it, across and down.
+    table.set(
+        "scroll_offset",
+        lua.create_function(move |lua, e: El| {
+            settle(lua);
+            Ok(editor_of(&e).map_or((0., 0.), |editor| editor.scroll_offset()))
+        })?,
+    )?;
     // `ui.editor.scroll_to_line(el, n, { align })`: line `n` from 1 at that
     // place in the view, its caret left where it is.
     table.set(
@@ -1858,6 +1867,15 @@ impl UserData for ElementUd {
         // `max_width` pixels wide (480 if not given): the `src` of an image
         // showing it, replaced on each call; nil if it is not laid out, or
         // the host takes none. Native views in it show as what is under them.
+        // `x`, `y`, `width` and `height` as it shows: through the scales and
+        // zooms around it, which the fields leave out.
+        methods.add_method("window_bounds", |_, e, ()| {
+            let shown = e.0.handle.get().and_then(NodeHandle::window_bounds);
+            Ok(match shown {
+                Some(b) => (Some(b.x), Some(b.y), Some(b.width), Some(b.height)),
+                None => (None, None, None, None),
+            })
+        });
         methods.add_method("snapshot", |lua, e, max_width: Option<u32>| {
             let Some(handle) = e.0.handle.get() else {
                 return Ok(None);

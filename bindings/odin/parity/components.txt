@@ -162,6 +162,7 @@ ui.editor.can_undo                    editor_can_undo
 ui.editor.insert_atom                 editor_insert_atom
 ui.editor.offset_at                   editor_offset_at
 ui.editor.redo                        editor_redo
+ui.editor.scroll_offset               luau-only: added for Ask, whose interface is Luau and Rust; not bound in Odin
 ui.editor.scroll_to_line              editor_scroll_to_line
 ui.editor.undo                        editor_undo
 ui.form                               form

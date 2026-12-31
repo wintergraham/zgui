@@ -12,8 +12,8 @@
 //!   (`Fling`); none, and it is a drag of what it pressed (a slider, a
 //!   selection), as a mouse's.
 //!
-//! A second finger pans by the fingers' middle. Pinching does nothing: zgx
-//! has no gesture for it.
+//! A second finger pans by the fingers' middle, and spreading the two or
+//! bringing them together past `SLOP` pinches there (`InputEvent::Pinch`).
 use std::time::{Duration, Instant};
 use winit::event::TouchPhase;
 use zgx::input::{InputEvent, PointerButton};
@@ -102,6 +102,9 @@ pub(crate) struct Touches {
     contacts: Vec<(u64, (f32, f32))>,
     /// Where the pan last was: the fingers' middle.
     pan: (f32, f32),
+    /// How far apart two panning fingers last were, and whether they pinch
+    /// yet: from the start, until that changed by more than `SLOP`.
+    spread: Option<(f32, bool)>,
     /// The pan's recent positions, for its speed at lift.
     trail: Vec<(Instant, (f32, f32))>,
     /// A touchpad scroll's recent steps (`wheel`), for its speed at lift.
@@ -124,6 +127,7 @@ impl Default for Touches {
             mode: Mode::Idle,
             contacts: Vec::new(),
             pan: (0., 0.),
+            spread: None,
             trail: Vec::new(),
             #[cfg(target_os = "linux")]
             wheel_trail: Vec::new(),
@@ -145,6 +149,22 @@ fn middle(contacts: &[(u64, (f32, f32))]) -> (f32, f32) {
 }
 
 impl Touches {
+    /// How much two panning fingers spread since they last moved, as a
+    /// pinch's `delta`.
+    fn pinched(&mut self) -> Option<f32> {
+        let [(_, a), (_, b)] = self.contacts[..] else {
+            self.spread = None;
+            return None;
+        };
+        let now = (a.0 - b.0).hypot(a.1 - b.1).max(1.);
+        let (was, pinching) = *self.spread.get_or_insert((now, false));
+        if !pinching && (now - was).abs() < SLOP {
+            return None;
+        }
+        self.spread = Some((now, true));
+        // From here on: what took it to be a pinch doesn't jump.
+        (pinching && now != was).then_some(now / was - 1.)
+    }
     /// A touch of contact `id` at logical (`x`, `y`); `pen` if it is a pen's.
     pub(crate) fn touch(
         &mut self,
@@ -190,6 +210,7 @@ impl Touches {
             TouchPhase::Started => {
                 self.contacts.retain(|(c, _)| *c != id);
                 self.contacts.push((id, (x, y)));
+                self.spread = None;
                 match self.mode {
                     Mode::Idle => {
                         // A finger landing stops a fling.
@@ -255,15 +276,23 @@ impl Touches {
                         self.trail.push((now, at));
                         self.trail
                             .retain(|(t, _)| now.duration_since(*t) <= SPEED_WINDOW * 2);
-                        if dx == 0. && dy == 0. {
-                            return Vec::new();
+                        let mut steps = Vec::new();
+                        if dx != 0. || dy != 0. {
+                            steps.push(Step::Dispatch(Scroll {
+                                x: at.0,
+                                y: at.1,
+                                delta_x: dx,
+                                delta_y: dy,
+                            }));
                         }
-                        vec![Step::Dispatch(Scroll {
-                            x: at.0,
-                            y: at.1,
-                            delta_x: dx,
-                            delta_y: dy,
-                        })]
+                        if let Some(delta) = self.pinched() {
+                            steps.push(Step::Dispatch(Pinch {
+                                x: at.0,
+                                y: at.1,
+                                delta,
+                            }));
+                        }
+                        steps
                     }
                     _ => Vec::new(),
                 }
@@ -271,6 +300,7 @@ impl Touches {
             TouchPhase::Ended | TouchPhase::Cancelled => {
                 let cancelled = phase == TouchPhase::Cancelled;
                 self.contacts.retain(|(c, _)| *c != id);
+                self.spread = None;
                 if !self.contacts.is_empty() {
                     // A finger left the pan: it goes on from those still down.
                     if self.mode == Mode::Panning {

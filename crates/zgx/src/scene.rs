@@ -2666,6 +2666,9 @@ struct ColdMaps {
     /// The colour-filtered nodes `bound_blends` made groups for a blended
     /// node under them.
     blend_bounds: Vec<NodeId>,
+    /// Magnified nodes whose layers draw only what shows
+    /// (`set_draws_in_view`). Usually none; one gone never names another.
+    in_view: Vec<NodeId>,
     /// Nodes that stick in their scroll view (`set_sticky`).
     sticky: NodeMap<Sticky>,
     /// Nodes whose translation rests on whole device pixels
@@ -6184,6 +6187,32 @@ impl Scene {
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
         self.damage_subtree(id);
         self.invalidate(id, COMPOSITE);
+    }
+    /// Whether `id`'s layer, and those in it, draw only what of them shows
+    /// while magnified, however large they are laid out, and stay as they
+    /// were drawn while they move (a view a pinch magnifies,
+    /// `View::pinch_zoom`). Others draw whole while that fits.
+    #[doc(hidden)]
+    pub fn set_draws_in_view(&mut self, id: NodeId, on: bool) {
+        if !on && self.cold.is_none() {
+            return;
+        }
+        let list = &mut self.cold.get_or_insert_default().in_view;
+        match (list.contains(&id), on) {
+            (false, true) => list.push(id),
+            (true, false) => list.retain(|other| *other != id),
+            _ => {}
+        }
+    }
+    /// Whether `id` is one `set_draws_in_view` names, or is in one.
+    #[doc(hidden)]
+    pub fn draws_in_view(&self, id: NodeId) -> bool {
+        let Some(cold) = self.cold.as_ref().filter(|cold| !cold.in_view.is_empty()) else {
+            return false;
+        };
+        std::iter::once(id)
+            .chain(self.ancestors(id))
+            .any(|node| cold.in_view.contains(&node))
     }
     /// `id`'s zoom (`set_zoom`): 1 unless set.
     pub fn zoom(&self, id: NodeId) -> f32 {
