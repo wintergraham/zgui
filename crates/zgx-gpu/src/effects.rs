@@ -514,12 +514,6 @@ impl GpuRenderer {
                 }
             }
         }
-        // Direct3D 11 averages as it blurs across (effects_d3d11.wgsl), with
-        // no reduce pass of its own.
-        #[cfg(d3d11)]
-        let separate = self.d3d11.is_none();
-        #[cfg(not(d3d11))]
-        let separate = true;
         let atlas = self.effects.as_mut().expect("made above");
         let size = atlas.size();
         let size = [size.0 as f32, size.1 as f32, 0., 0.];
@@ -565,7 +559,7 @@ impl GpuRenderer {
                 mask: crate::NO_MASK,
             };
             let blurred = want.sigma > 0.;
-            let reduced = blurred && separate && want.factor > 1.5;
+            let reduced = blurred && want.factor > 1.5;
             let start = -(want.pad as f32) - want.factor;
             let content_range = [0., 0., want.content.0 as f32, want.content.1 as f32];
             atlas_jobs_push(
@@ -578,10 +572,8 @@ impl GpuRenderer {
                     across: blurred.then(|| {
                         if reduced {
                             quad([x, y, 1., want.sigma], inside)
-                        } else if separate {
-                            quad([start, start, 1., want.sigma], content_range)
                         } else {
-                            quad([start, start, want.factor, want.sigma], [0.; 4])
+                            quad([start, start, 1., want.sigma], content_range)
                         }
                     }),
                     down: match blurred {

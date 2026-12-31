@@ -17009,14 +17009,6 @@ impl GpuRenderer {
                 draw.end = draw.start;
             }
         }
-        for draw in draws.iter_mut() {
-            // draw.hlsl's corners are circular, each held to half the box:
-            // the rest of the box is drawn.
-            if draw.shading == Shading::Continuous && draw.end > draw.start {
-                d3d11_frame::left_out("continuous corners (drawn circular)");
-                draw.shading = Shading::Full;
-            }
-        }
     }
     /// What a frame needs that Direct3D 11 neither draws nor leaves out
     /// (`d3d11_leave_out`), if anything: it draws what the Windows suite's
@@ -17215,19 +17207,26 @@ impl GpuRenderer {
         let srv = |surface: &'_ d3d11_frame::Surface| surface.srv.clone();
         let blank = srv(blank).expect("sampled");
         let scratch_srv = srv(scratch).expect("sampled");
+        let output_srv = srv(output).expect("sampled");
+        use d3d11_frame::EffectStage as Stage;
         let mut views = Vec::new();
-        for down in [false, true] {
-            for job in jobs.iter().filter(|job| down || job.across.is_some()) {
-                let source = match down && job.across.is_some() {
-                    true => Some(scratch_srv.clone()),
-                    false => state
+        for stage in [Stage::Reduce, Stage::Across, Stage::Down] {
+            for job in jobs.iter().filter(|job| match stage {
+                Stage::Reduce => job.reduce.is_some(),
+                Stage::Across => job.across.is_some(),
+                Stage::Down => true,
+            }) {
+                let source = match stage {
+                    Stage::Across if job.reduce.is_some() => Some(output_srv.clone()),
+                    Stage::Down if job.across.is_some() => Some(scratch_srv.clone()),
+                    _ => state
                         .layers
                         .get(&self.layers.get(&job.node).ok_or_else(missing)?.texture)
                         .and_then(srv),
                 };
                 // A mask without texels masks with the blank one, as wgpu's.
-                let mask = match (down, job.mask) {
-                    (true, Some(id)) => self
+                let mask = match (stage, job.mask) {
+                    (Stage::Down, Some(id)) => self
                         .images
                         .get(&id)
                         .and_then(|entry| entry.2.as_ref())
@@ -17236,19 +17235,22 @@ impl GpuRenderer {
                     _ => None,
                 };
                 views.push((
-                    down,
+                    stage,
                     source.ok_or_else(missing)?,
                     mask.unwrap_or(blank.clone()),
                 ));
             }
         }
         let mut passes: Vec<d3d11_frame::EffectPass<'_>> = Vec::new();
-        for (index, (down, source, mask)) in views.iter().enumerate() {
-            let target = if *down { output } else { scratch };
-            if passes.last().is_none_or(|pass| pass.down != *down) {
+        for (index, (stage, source, mask)) in views.iter().enumerate() {
+            let target = match stage {
+                Stage::Across => scratch,
+                Stage::Reduce | Stage::Down => output,
+            };
+            if passes.last().is_none_or(|pass| pass.stage != *stage) {
                 passes.push(d3d11_frame::EffectPass {
                     target,
-                    down: *down,
+                    stage: *stage,
                     draws: Vec::new(),
                 });
             }

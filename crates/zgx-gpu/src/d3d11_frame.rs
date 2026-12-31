@@ -27,10 +27,9 @@
 //! to fall back to.
 //!
 //! Layer effects (content blurs and masks, `crate::effects`) draw their
-//! passes into the effect atlas here, with effects_d3d11.wgsl (effects.wgsl
-//! before its reduce became a pass of its own).
+//! passes into the effect atlas here, as they do with wgpu.
 //!
-//! The shaders are draw.wgsl, copy_offset.wgsl, effects_d3d11.wgsl and polyline.wgsl (after
+//! The shaders are draw.wgsl, copy_offset.wgsl, effects.wgsl and polyline.wgsl (after
 //! draw.wgsl, as `crate::polyline_source` joins them, without areas: FXC
 //! can't compile their shader, so canvases holding one rasterize here),
 //! translated by naga to HLSL (draw.hlsl, copy_offset.hlsl, effects.hlsl, polyline.hlsl)
@@ -88,10 +87,15 @@ const COPY_VS: &[u8] = include_bytes!("dxbc/copy_offset_vs.dxbc");
 const COPY_FS: &[u8] = include_bytes!("dxbc/copy_offset_fs.dxbc");
 const POLYLINE_VS: &[u8] = include_bytes!("dxbc/polyline_vs.dxbc");
 const POLYLINE_FS: &[u8] = include_bytes!("dxbc/polyline_fs_polyline.dxbc");
-/// effects_d3d11.wgsl's: layer effects' passes (`crate::effects`).
+/// effects.wgsl's: layer effects' passes (`crate::effects`).
 const EFFECTS_VS: &[u8] = include_bytes!("dxbc/effects_vs.dxbc");
+const EFFECTS_REDUCE: &[u8] = include_bytes!("dxbc/effects_fs_reduce.dxbc");
 const EFFECTS_ACROSS: &[u8] = include_bytes!("dxbc/effects_fs_across.dxbc");
 const EFFECTS_DOWN: &[u8] = include_bytes!("dxbc/effects_fs_down.dxbc");
+/// Boxes with continuous corners, or radii reaching past the middle
+/// (`crate::continuous_source`): both stages, as its vertex stage fits radii.
+const CONTINUOUS_VS: &[u8] = include_bytes!("dxbc/continuous_vs.dxbc");
+const CONTINUOUS_FS: &[u8] = include_bytes!("dxbc/continuous_fs.dxbc");
 /// Image effects' pixel stage (image_effects.wgsl after draw.wgsl,
 /// `crate::image_effect_source`).
 const IMAGE_EFFECT_FS: &[u8] = include_bytes!("dxbc/image_effects_zgx_image_effect.dxbc");
@@ -362,11 +366,14 @@ pub(crate) struct Device {
     pub(crate) context: ID3D11DeviceContext,
     /// By `Bound`, in its order.
     pipelines: [Pipeline; 9],
-    /// Layer effects' passes (`Device::effects`): across, then down.
-    effect_pipelines: [Pipeline; 2],
+    /// Layer effects' passes (`Device::effects`), by `EffectStage`.
+    effect_pipelines: [Pipeline; 3],
     /// Image effects' pixel stage (`Shading::ImageEffect`), made when an
     /// image first draws with one (`None`: Direct3D made none).
     image_effect: std::cell::OnceCell<Option<ID3D11PixelShader>>,
+    /// Continuous corners' stages (`Shading::Continuous`), made when a box
+    /// first asks for them (`None`: Direct3D made none).
+    continuous: std::cell::OnceCell<Option<(ID3D11VertexShader, ID3D11PixelShader)>>,
     /// The backdrop blur's stages (`Frame::blur`), made when a frame first
     /// blurs (`None`: Direct3D made none).
     blur: std::cell::OnceCell<Option<BlurPipelines>>,
@@ -516,7 +523,7 @@ impl Device {
         // Replacing, as effects.wgsl's pipelines write (no blending).
         let effect_vs = vertex(EFFECTS_VS)?;
         let effect_layout = layout(&input_layout(7), EFFECTS_VS)?;
-        let effect_pipelines = [EFFECTS_ACROSS, EFFECTS_DOWN].map(|code| {
+        let effect_pipelines = [EFFECTS_REDUCE, EFFECTS_ACROSS, EFFECTS_DOWN].map(|code| {
             Ok::<_, GpuError>(Pipeline {
                 vertex: effect_vs.clone(),
                 pixel: pixel(code)?,
@@ -524,8 +531,8 @@ impl Device {
                 blend: replace.clone(),
             })
         });
-        let [across, down] = effect_pipelines;
-        let effect_pipelines = [across?, down?];
+        let [reduce, across, down] = effect_pipelines;
+        let effect_pipelines = [reduce?, across?, down?];
         // As wgpu's quad pipelines: no culling, depth clipped, scissored.
         let rasterizer = {
             let desc = D3D11_RASTERIZER_DESC {
@@ -563,6 +570,7 @@ impl Device {
             pipelines,
             effect_pipelines,
             image_effect: std::cell::OnceCell::new(),
+            continuous: std::cell::OnceCell::new(),
             blur: std::cell::OnceCell::new(),
             blend: std::cell::OnceCell::new(),
             rasterizer,
@@ -975,10 +983,10 @@ impl Device {
                     right: width as i32,
                     bottom: height as i32,
                 }]));
-                if !pass.down {
+                if pass.stage == EffectStage::Across {
                     context.ClearRenderTargetView(&rtv, &[0.; 4]);
                 }
-                let pipeline = &self.effect_pipelines[usize::from(pass.down)];
+                let pipeline = &self.effect_pipelines[pass.stage as usize];
                 context.IASetInputLayout(&pipeline.layout);
                 context.VSSetShader(&pipeline.vertex, None);
                 context.PSSetShader(&pipeline.pixel, None);
@@ -1193,15 +1201,24 @@ fn query_done(context: &ID3D11DeviceContext, query: &ID3D11Query, flush: bool) -
 
 /// A texture of the device's: what shaders sample, and what a frame draws
 /// into where it has a render target view.
-/// A pass of layer effects (`Device::effects`) into `target`: the scratch
-/// atlas across (cleared first), or the effect atlas down.
+/// A pass of layer effects: what each averages down into the effect atlas
+/// first, across into the scratch atlas (cleared first), or down into the
+/// effect atlas.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EffectStage {
+    Reduce,
+    Across,
+    Down,
+}
+/// A stage's draws (`Device::effects`) into `target`.
 pub(crate) struct EffectPass<'a> {
     pub(crate) target: &'a Surface,
-    pub(crate) down: bool,
+    pub(crate) stage: EffectStage,
     pub(crate) draws: Vec<EffectDraw<'a>>,
 }
 /// One effect's quad, instance `instance`, sampling `source` (a layer's
-/// content, or the scratch atlas going down) and `mask` (the blank one but
+/// content, the effect atlas going across once reduced, or the scratch atlas
+/// going down) and `mask` (the blank one but
 /// for a masked layer going down).
 pub(crate) struct EffectDraw<'a> {
     pub(crate) source: &'a ID3D11ShaderResourceView,
@@ -2503,6 +2520,36 @@ impl Frame<'_> {
                 return;
             }
         }
+        // Continuous corners: continuous.wgsl's stages, the rest as a
+        // shader fill's.
+        if let (Shading::Continuous, false) = (shading, clear) {
+            let device = self.device;
+            let stages = device.continuous.get_or_init(|| {
+                let (mut vertex, mut pixel) = (None, None);
+                // SAFETY: DXBC compiled by FXC (`translated_hlsl_matches`).
+                unsafe {
+                    (device.device)
+                        .CreateVertexShader(CONTINUOUS_VS, None, Some(&mut vertex))
+                        .and_then(|()| {
+                            (device.device).CreatePixelShader(CONTINUOUS_FS, None, Some(&mut pixel))
+                        })
+                }
+                .ok()?;
+                vertex.zip(pixel)
+            });
+            if let Some((vertex, pixel)) = stages {
+                self.bind(Bound::Plain);
+                self.current = None;
+                // SAFETY: Two stages of one module, whose vertices are
+                // draw.wgsl's, in the registers it binds.
+                unsafe {
+                    device.context.VSSetShader(vertex, None);
+                    device.context.PSSetShader(pixel, None);
+                }
+                self.draw(instances);
+                return;
+            }
+        }
         let app = match (shading, clear) {
             (Shading::Fill(id), false) => Some((id, AppShader::Fill)),
             (Shading::Filter(id), false) => Some((id, AppShader::Filter)),
@@ -2534,8 +2581,7 @@ impl Frame<'_> {
             (Shading::Polyline, false) => Bound::Polyline,
             (Shading::SourceIn, false) => Bound::SourceIn,
             (Shading::Behind, false) => Bound::Behind,
-            // Continuous corners drawn circular (`GpuRenderer::d3d11_leave_out`)
-            // and shaders still compiling come as `Full`.
+            // Shaders still compiling come as `Full`.
             (Shading::Full, false) => Bound::Full,
             // Nothing else is drawn here (`GpuRenderer::d3d11_lacks`).
             (_, false) => Bound::Plain,
@@ -2972,17 +3018,27 @@ mod tests {
                 &[("zgx_blended", "ps_5_0", BLEND_FS)][..],
             ),
             (
+                crate::continuous_source().as_str(),
+                Module::Draw,
+                "continuous",
+                &[
+                    ("vs", "vs_5_0", CONTINUOUS_VS),
+                    ("fs", "ps_5_0", CONTINUOUS_FS),
+                ][..],
+            ),
+            (
                 crate::image_effect_source().as_str(),
                 Module::Draw,
                 "image_effects",
                 &[("zgx_image_effect", "ps_5_0", IMAGE_EFFECT_FS)][..],
             ),
             (
-                wgsl!("effects_d3d11.wgsl"),
+                wgsl!("effects.wgsl"),
                 Module::Effects,
                 "effects",
                 &[
                     ("vs", "vs_5_0", EFFECTS_VS),
+                    ("fs_reduce", "ps_5_0", EFFECTS_REDUCE),
                     ("fs_across", "ps_5_0", EFFECTS_ACROSS),
                     ("fs_down", "ps_5_0", EFFECTS_DOWN),
                 ][..],

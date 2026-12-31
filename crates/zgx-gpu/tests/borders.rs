@@ -325,13 +325,6 @@ fn sides_of_two_widths_meet_round_an_elliptical_inner_corner() {
         let mut scene = scene();
         panel(&mut scene, (100., 55.), sides, Corners::all(20.), false);
         let (_, p) = render(&mut gpu, &mut scene);
-        // Direct3D 11 draws the corners module's boxes circular, recorded
-        // by the frame drawn (`d3d11_left_out`).
-        #[cfg(d3d11)]
-        if GpuRenderer::debug_d3d11_left_out().contains(&"continuous corners (drawn circular)") {
-            eprintln!("skipped: Direct3D 11 draws inner corners circular (d3d11_left_out)");
-            return;
-        }
         // Rows through the right corners' curves: (the centre of a row, the
         // ellipse's centre's y, the first column wholly outside the inner
         // edge, within the outer).

@@ -102,14 +102,6 @@ fn blue(pixels: &[u8], x: f32, y: f32) -> bool {
 #[test]
 fn corners_reach_past_the_middle_as_css_fits_them() {
     let pixels = frame();
-    // Direct3D 11 (`ZGX_D3D11`) draws the corners module's boxes circular,
-    // each corner held to half the box, and records them left out
-    // (`d3d11_left_out`): no curve past the middle to hold there.
-    #[cfg(d3d11)]
-    if GpuRenderer::debug_d3d11_left_out().contains(&"continuous corners (drawn circular)") {
-        eprintln!("skipped: Direct3D 11 holds corners to half the box (d3d11_left_out)");
-        return;
-    }
     // The dome's top-left corner, centred (60, 60) at 50: (20, 20) is 56
     // from it, outside (held to 30, centred (40, 40), it was inside).
     assert!(!blue(&pixels, 20., 20.), "outside the dome's curve");
@@ -162,12 +154,6 @@ fn a_domes_border_keeps_its_width_round_the_curve() {
             .unwrap();
     }
     let pixels = gpu.readback().unwrap();
-    // (Recorded by a frame drawn: `corners_reach_past_the_middle_as_css_fits_them`.)
-    #[cfg(d3d11)]
-    if GpuRenderer::debug_d3d11_left_out().contains(&"continuous corners (drawn circular)") {
-        eprintln!("skipped: Direct3D 11 holds corners to half the box (d3d11_left_out)");
-        return;
-    }
     // How red each device pixel is (its border's share), summed along each
     // top corner's diagonal from 43 to 53 from the corner's centre, a
     // twentieth of a pixel a step: the border's width there.

@@ -9,45 +9,6 @@ use zgx::scene::*;
 use zgx::widgets::Ui;
 use zgx_gpu::GpuRenderer;
 
-/// Whether this process's renderer draws continuous corners, as it says
-/// itself: under Direct3D 11 (`ZGX_D3D11`) a box asking for them is drawn
-/// circular and the renderer records them left out (`d3d11_left_out`
-/// asserts it), so a test of the curve's own pixels has nothing to hold
-/// there. Metal, Vulkan and Direct3D 12 draw them.
-#[cfg(d3d11)]
-fn draws_continuous_corners() -> bool {
-    let (mut gpu, mut scene, width) = window((20., 20.), 1.);
-    let continuous = QuadStyle {
-        radius: 6.,
-        fill: Color(0, 0, 0, 255),
-        ..Default::default()
-    };
-    add_on(
-        &mut scene,
-        CornerCurve::Continuous,
-        continuous,
-        (0., 0.),
-        (20., 20.),
-    );
-    draw(&mut gpu, &mut scene, width);
-    !GpuRenderer::debug_d3d11_left_out().contains(&"continuous corners (drawn circular)")
-}
-/// (Built without Direct3D 11, nothing draws them circular.)
-#[cfg(not(d3d11))]
-fn draws_continuous_corners() -> bool {
-    true
-}
-
-/// For a test of the curve's pixels: false, saying why, where the renderer
-/// draws the corners circular.
-fn curve_drawn() -> bool {
-    let drawn = draws_continuous_corners();
-    if !drawn {
-        eprintln!("skipped: Direct3D 11 draws continuous corners circular (d3d11_left_out)");
-    }
-    drawn
-}
-
 fn gpu_fixture() -> std::sync::MutexGuard<'static, ()> {
     static DEVICE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     DEVICE_TEST
@@ -202,9 +163,6 @@ fn worst_level(drawn: &Drawn, at: f64, size: (f64, f64), radius: f64, scale: f64
 #[test]
 fn corners_are_what_the_function_read_from_quartzcore_draws() {
     let _gpu_fixture = gpu_fixture();
-    if !curve_drawn() {
-        return;
-    }
     for scale in [2., 3.] {
         for (w, h, r) in [
             (100., 100., 16.),
@@ -238,9 +196,6 @@ fn corners_are_what_the_function_read_from_quartzcore_draws() {
 #[test]
 fn corners_are_within_levels_of_calayers_own_pixels() {
     let _gpu_fixture = gpu_fixture();
-    if !curve_drawn() {
-        return;
-    }
     for line in include_str!("continuous_corners.calayer").lines() {
         if line.starts_with('#') {
             continue;
@@ -348,9 +303,6 @@ fn width_of(_: &Scene) -> u32 {
 #[test]
 fn the_curve_survives_every_path_a_box_can_take() {
     let _gpu_fixture = gpu_fixture();
-    if !curve_drawn() {
-        return;
-    }
     tells_curves_apart("plain", |gpu, scene, _| {
         let width = width_of(scene);
         draw(gpu, scene, width)
@@ -524,9 +476,6 @@ fn circular_boxes_beside_a_continuous_one_draw_what_they_draw_alone() {
 #[test]
 fn a_border_and_a_sharp_shadow_follow_the_curve() {
     let _gpu_fixture = gpu_fixture();
-    if !curve_drawn() {
-        return;
-    }
     let scale = 3.;
     let (w, h, r, b): (f32, f32, f32, f32) = (100., 100., 30., 2.);
     let (mut gpu, mut scene, width) = window((120., 120.), scale);
@@ -775,9 +724,6 @@ fn inset_style(r: f32, shadows: Vec<BoxShadow>) -> QuadStyle {
 #[test]
 fn a_sharp_inset_shadow_follows_the_curve() {
     let _gpu_fixture = gpu_fixture();
-    if !curve_drawn() {
-        return;
-    }
     let scale = 3.;
     let (side, r): (f32, f32) = (120., 30.);
     for ring in [1_f32, 8.] {
@@ -849,9 +795,6 @@ fn a_sharp_inset_shadow_follows_the_curve() {
 fn a_sharp_inset_shadow_follows_the_curve_over_every_fill() {
     use zgx::canvas::{Brush, GradientStop, Point};
     let _gpu_fixture = gpu_fixture();
-    if !curve_drawn() {
-        return;
-    }
     // (Its middle past both corners: they reach 1.53 radii.)
     let side = 280_f32;
     let white = Color(255, 255, 255, 255);
@@ -946,9 +889,6 @@ fn a_sharp_inset_shadow_follows_the_curve_over_every_fill() {
 fn a_dashed_border_follows_the_curve() {
     use zgx::decoration::BorderStyle;
     let _gpu_fixture = gpu_fixture();
-    if !curve_drawn() {
-        return;
-    }
     let scale = 2.;
     let (column, row) = probe(SIDE as f64, R as f64, scale as f64);
     for (name, border_style) in [
@@ -1005,7 +945,6 @@ fn a_dashed_border_follows_the_curve() {
 #[test]
 fn a_curve_set_changed_and_taken_away_redraws_its_box() {
     let _gpu_fixture = gpu_fixture();
-    let drawn = curve_drawn();
     let (column, row) = probe(SIDE as f64, R as f64, 2.);
     let (x, y) = (AT as u32 * 2 + column, AT as u32 * 2 + row);
     let plain = QuadStyle {
@@ -1036,10 +975,9 @@ fn a_curve_set_changed_and_taken_away_redraws_its_box() {
                     CornerCurve::Circular => {
                         assert!(alpha > 0, "{what} {frame}: the circle missed")
                     }
-                    CornerCurve::Continuous if drawn => {
+                    CornerCurve::Continuous => {
                         assert_eq!(alpha, 0, "{what} {frame}: drew the circle")
                     }
-                    CornerCurve::Continuous => {}
                 }
                 // What a patched frame drew is what one drawn afresh does.
                 let mut fresh = GpuRenderer::new(width, width).unwrap();
@@ -1082,9 +1020,6 @@ fn a_curve_set_changed_and_taken_away_redraws_its_box() {
 #[test]
 fn a_raster_is_drawn_again_for_another_curve() {
     let _gpu_fixture = gpu_fixture();
-    if !curve_drawn() {
-        return;
-    }
     let (column, row) = probe(SIDE as f64, R as f64, 2.);
     let (x, y) = (AT as u32 * 2 + column, AT as u32 * 2 + row);
     let stop = |offset| zgx::canvas::GradientStop { offset, color: INK };
@@ -1123,9 +1058,6 @@ fn a_raster_is_drawn_again_for_another_curve() {
 #[test]
 fn the_first_curved_frame_draws_the_circle_while_the_curve_compiles() {
     let _gpu_fixture = gpu_fixture();
-    if !curve_drawn() {
-        return;
-    }
     let (column, row) = probe(SIDE as f64, R as f64, 2.);
     let (x, y) = (AT as u32 * 2 + column, AT as u32 * 2 + row);
     let side = SIDE + 2. * AT;
