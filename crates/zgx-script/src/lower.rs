@@ -8713,6 +8713,14 @@ fn code_editor(
             }
         });
     }
+    if let Some(told) = &code.on_scroll {
+        let (told, vm) = (told.clone(), vm.clone());
+        view = view.on_scroll(move |x, y| {
+            if let Err(error) = vm.call_as::<()>("the on_scroll handler", &told, (x, y)) {
+                vm.report(error);
+            }
+        });
+    }
     if let Some(told) = &code.on_history {
         let (told, vm) = (told.clone(), vm.clone());
         view = view.on_history(move |token, how| {

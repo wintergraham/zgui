@@ -10689,6 +10689,10 @@ export type InputProps = {
 	-- The first line in view, from 1, whenever it changes: an outline following
 	-- the text.
 	on_top_line: ((line: number) -> ())?,
+	-- How far its text is scrolled within it, across and down in points,
+	-- whenever that changes (HTML's `scroll` event), before the frame that
+	-- shows it: what is drawn over the text can move with it.
+	on_scroll: ((x: number, y: number) -> ())?,
 	-- Its atoms (chips): ranges of the text that edit as one unit (a caret
 	-- goes to one's nearer edge, a selection into one takes it whole), `{ id,
 	-- from, to, data?, style? }` each, `from` and `to` in characters from 0
@@ -27523,6 +27527,8 @@ declare ui: {
 		-- Its id, or nil for elements that are not editors.
 		insert_atom: (el: Element, label: string, options: InsertAtomOptions?) -> string?,
 		atoms: (el: Element) -> { AtomItem }?,
+		-- How far a textarea's text is scrolled within it, across and down.
+		scroll_offset: (el: Element) -> (number, number),
 		-- A textarea's line, from 1, at that place in its view; its caret stays.
 		scroll_to_line: (el: Element, line: number, options: { align: ("start" | "center" | "end" | "nearest")? }?) -> boolean,
 	},

@@ -1456,6 +1456,15 @@ pub(crate) fn install_editor(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<
             crate::value::to_lua(&list, lua, false).map(Some)
         })?,
     )?;
+    // `ui.editor.scroll_offset(el)`: how far a text area's text is scrolled
+    // within it, across and down.
+    table.set(
+        "scroll_offset",
+        lua.create_function(move |lua, e: El| {
+            settle(lua);
+            Ok(editor_of(&e).map_or((0., 0.), |editor| editor.scroll_offset()))
+        })?,
+    )?;
     // `ui.editor.scroll_to_line(el, n, { align })`: line `n` from 1 at that
     // place in the view, its caret left where it is.
     table.set(

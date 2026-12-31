@@ -778,6 +778,11 @@ struct CodeHint {
     top_line_listened: Cell<bool>,
     top_line_drawn: Cell<Option<usize>>,
     top_line_told: Cell<Option<usize>>,
+    /// Told how far its text is scrolled when that changes
+    /// (`EditorHandle::on_scroll`), as `on_caret`.
+    on_scroll: RefCell<Option<ScrollListener>>,
+    scroll_drawn: Cell<(f32, f32)>,
+    scroll_told: Cell<(f32, f32)>,
     /// Its spans' edges the caret tells apart (`EditorHandle::
     /// set_caret_edges`), made when the app first sets them; most text
     /// areas never do.
@@ -1322,6 +1327,8 @@ fn context_menu_holds(storage: &std::rc::Weak<UiStorage>, editor: NodeId, tracke
 }
 /// What an editor tells its first line in view (`EditorHandle::on_top_line`).
 type TopLineListener = Box<dyn FnMut(usize)>;
+/// What an editor tells how far it is scrolled (`EditorHandle::on_scroll`).
+type ScrollListener = Box<dyn FnMut(f32, f32)>;
 /// What an editor tells where its caret is (`EditorHandle::on_caret`).
 type CaretListener = Box<dyn FnMut(Caret)>;
 /// What an editor tells of an app's step undone or redone
@@ -2529,6 +2536,15 @@ impl EditorHandle {
         *code.on_top_line.borrow_mut() = Some(Box::new(told));
         code.top_line_listened.set(true);
         code.top_line_told.set(None);
+        self.refresh();
+    }
+    /// Call `told` with how far its text is scrolled within it, across and
+    /// down, whenever that changes, after the editor is drawn and before the
+    /// frame is: what the app draws over the text can move with it.
+    pub fn on_scroll(&self, told: impl FnMut(f32, f32) + 'static) {
+        let code = self.hint.code_made();
+        *code.on_scroll.borrow_mut() = Some(Box::new(told));
+        code.scroll_told.set((0., 0.));
         self.refresh();
     }
     /// Scroll line `line` (from 0) to `align` of the view, its caret and
@@ -8956,6 +8972,9 @@ impl Ui {
                 // One line, centred in the box (negative: pushed down).
                 (line_height - inner_height) / 2.
             };
+            if let Some(code) = draw_hint.code() {
+                code.scroll_drawn.set(*scroll);
+            }
             if let Some(code) = draw_hint.code()
                 && code.top_line_listened.get()
             {
@@ -10182,6 +10201,21 @@ impl Ui {
                         code.top_line_told.set(line);
                         callback(line.unwrap_or(1));
                         let mut slot = code.on_top_line.borrow_mut();
+                        if slot.is_none() {
+                            *slot = Some(callback);
+                        }
+                    }
+                    for _ in 0..4 {
+                        let (x, y) = code.scroll_drawn.get();
+                        if (x, y) == code.scroll_told.get() {
+                            break;
+                        }
+                        let Some(mut callback) = code.on_scroll.borrow_mut().take() else {
+                            break;
+                        };
+                        code.scroll_told.set((x, y));
+                        callback(x, y);
+                        let mut slot = code.on_scroll.borrow_mut();
                         if slot.is_none() {
                             *slot = Some(callback);
                         }

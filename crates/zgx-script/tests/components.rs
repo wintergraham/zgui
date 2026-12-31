@@ -559,6 +559,37 @@ fn a_comboboxs_items_may_be_a_plain_list() {
     assert_eq!(with_role(&mut h, Role::ListBoxOption).len(), 2);
 }
 
+/// What a script draws over a text area's words moves with them, in the same
+/// frame: Ask's dictated words stood still over a selection that scrolled.
+#[test]
+fn a_textarea_tells_its_scroll_before_the_frame_that_shows_it() {
+    let mut h = Harness::inline(
+        r#"local lines = {}
+        for i = 1, 60 do lines[i] = `line {i}` end
+        local text = ui.state("text", table.concat(lines, "\n"))
+        local down = ui.state("down", 0)
+        return ui.overlay { w = 300, h = 152,
+            ui.textarea { id = "note", label = "Note", w = 300, h = 152, value = text,
+                on_scroll = function(_x, y) down:set(y) end },
+            ui.div { id = "over", absolute = true, left = 0, w = 300, h = 20, pointer_events = "none",
+                top = function() return -down:get() end },
+        }"#,
+    );
+    assert_eq!(h.error(), None);
+    h.frames(2);
+    let note = h.find("note").expect("the editor");
+    let rest = h.bounds("over").y;
+    let mut last = 0.;
+    for by in [40., 12.5, 0.75, 130., -60.25] {
+        h.scroll("note", by);
+        h.frame();
+        let at = h.ui.editor(note).unwrap().scroll_offset().1;
+        assert_ne!(at, last, "it scrolled");
+        assert_eq!(rest - h.bounds("over").y, at, "by {by}, in one frame");
+        last = at;
+    }
+}
+
 #[test]
 fn a_textarea_scrolls_to_a_line_and_says_which_is_on_top() {
     let mut h = Harness::inline(
