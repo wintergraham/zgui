@@ -3673,6 +3673,53 @@ impl InputDispatcher {
         let target = fallback.filter(|id| self.enabled(scene, *id));
         (target, target)
     }
+    /// The innermost node `wanted` picks that the pointer at `x`, `y` is in,
+    /// and what it is over there: past the overlays `pointer_targets` passes,
+    /// and none where something else that listens covers it. The node itself
+    /// need not listen, nor anything in it.
+    pub(crate) fn pointer_within(
+        &self,
+        scene: &Scene,
+        x: f32,
+        y: f32,
+        wanted: impl Fn(NodeId) -> bool,
+    ) -> Option<(NodeId, NodeId)> {
+        scene.with_hits(x, y, |hits| {
+            'hits: for &hit in hits {
+                if self.boxless(scene, hit) || !self.receives_pointer(scene, hit) {
+                    continue;
+                }
+                let (mut node, mut found, mut listens) = (Some(hit), None, false);
+                while let Some(id) = node {
+                    let (options, hollow) = self.options_hollow(id);
+                    if options.is_some_and(|options| options.pass_through)
+                        || (hollow && !scene.displays_content(id))
+                    {
+                        continue 'hits;
+                    }
+                    if found.is_none() && wanted(id) {
+                        found = Some(id);
+                    }
+                    // A press goes no further up; nor does what lets it through.
+                    listens = self.has_listeners(id) && id != scene.root();
+                    if listens {
+                        break;
+                    }
+                    node = scene.parent(id);
+                }
+                while found.is_none()
+                    && let Some(id) = node.and_then(|id| scene.parent(id))
+                {
+                    found = wanted(id).then_some(id);
+                    node = Some(id);
+                }
+                if found.is_some() || listens {
+                    return found.map(|found| (found, hit));
+                }
+            }
+            None
+        })
+    }
     /// `pointer_targets` while a press may be held: a pointer still where
     /// what it pressed was as it went down is still on it. A button that
     /// shrinks under a press draws away from a pointer near its edge, and

@@ -165,18 +165,18 @@ fn placed(scene: &Scene, node: NodeId, x: f32, y: f32) -> Option<(Rect, (f32, f3
     (bounds.width > 0. && bounds.height > 0.).then_some((bounds, (x - bounds.x, y - bounds.y)))
 }
 
-/// The innermost view a pinch at (`x`, `y`) magnifies, and what is under it.
+/// The innermost view a pinch at (`x`, `y`) magnifies, and what is under it,
+/// as the pointer finds it: an app's empty overlays over the page (its
+/// menus' layer) are in the way of neither.
 fn under(ui: &Ui, x: f32, y: f32) -> Option<(Rc<PinchView>, NodeId)> {
     let views = ui.storage.pinch_views.borrow();
     if views.is_empty() {
         return None;
     }
     let scene = ui.scene.borrow();
-    let hit = scene.hit_test(x, y)?;
-    std::iter::once(hit)
-        .chain(scene.ancestors(hit))
-        .find_map(|node| views.iter().find(|view| view.node == node))
-        .map(|view| (view.clone(), hit))
+    let view = |node: NodeId| views.iter().find(|view| view.node == node);
+    let (node, hit) = (ui.input).pointer_within(&scene, x, y, |node| view(node).is_some())?;
+    Some((view(node)?.clone(), hit))
 }
 
 /// Before a scroll goes anywhere: a magnified view under it pans, and only
