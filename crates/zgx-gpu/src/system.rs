@@ -21,7 +21,7 @@ pub struct Adapter {
 pub struct InUse {
     /// The adapter, as its device describes it.
     pub adapter: Adapter,
-    /// The graphics API: "Dx12", "Metal", "Vulkan" or "Gl".
+    /// The graphics API: "Dx12", "Direct3D 11", "Metal", "Vulkan" or "Gl".
     pub backend: String,
     /// Uploads written in place in memory the CPU and GPU share.
     pub mapped_uploads: bool,
@@ -58,6 +58,7 @@ pub(crate) fn chose(
     vertex_ring: bool,
     power: wgpu::PowerPreference,
     switches: Vec<String>,
+    with: Option<&str>,
 ) {
     let adapter = Adapter {
         name: info.name.clone(),
@@ -78,7 +79,7 @@ pub(crate) fn chose(
     let own_swap_chain = slot.as_ref().and_then(|used| used.own_swap_chain);
     *slot = Some(InUse {
         adapter,
-        backend: format!("{:?}", info.backend),
+        backend: with.map_or_else(|| format!("{:?}", info.backend), str::to_owned),
         mapped_uploads,
         vertex_ring,
         power: match power {
@@ -189,16 +190,56 @@ pub(crate) fn low_power_gpu_drives_no_display() -> bool {
     }
 }
 
+/// What DXGI says of `adapter`. Opens no device.
+#[cfg(windows)]
+fn describe(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> Option<Adapter> {
+    use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIDevice};
+    use windows::core::Interface;
+    // SAFETY: Reads a live adapter's description and its driver's version.
+    let (desc, version) = unsafe {
+        (
+            adapter.GetDesc1().ok()?,
+            adapter.CheckInterfaceSupport(&IDXGIDevice::IID),
+        )
+    };
+    let len = (desc.Description.iter().position(|&c| c == 0)).unwrap_or(desc.Description.len());
+    // The user-mode driver's version, in four 16-bit parts.
+    let driver = version
+        .map(|v| {
+            let v = v as u64;
+            let part = |shift: u32| (v >> shift) & 0xFFFF;
+            format!("{}.{}.{}.{}", part(48), part(32), part(16), part(0))
+        })
+        .unwrap_or_default();
+    Some(Adapter {
+        name: String::from_utf16_lossy(&desc.Description[..len]),
+        vendor: desc.VendorId,
+        device: desc.DeviceId,
+        driver,
+        kind: if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            "software"
+        } else if desc.DedicatedVideoMemory <= 512 << 20 {
+            "integrated"
+        } else {
+            "discrete"
+        },
+    })
+}
+/// `describe` of an adapter as Direct3D 11 takes it.
+#[cfg(d3d11)]
+pub(crate) fn adapter_of(
+    adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter,
+) -> Option<Adapter> {
+    describe(&windows::core::Interface::cast(adapter).ok()?)
+}
+
 /// Every GPU adapter of the system, without opening a device on any (a
 /// driver keeps memory for each one opened). Windows: DXGI's list, whose
 /// kind is a guess from the adapter's own memory, since only a device says
 /// for certain (the one zgx draws with: `in_use`).
 #[cfg(windows)]
 pub fn adapters() -> Vec<Adapter> {
-    use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIDevice, IDXGIFactory1,
-    };
-    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     let mut adapters = Vec::new();
     // SAFETY: Plain DXGI calls on objects made here; only read.
     unsafe {
@@ -208,34 +249,13 @@ pub fn adapters() -> Vec<Adapter> {
         let mut index = 0;
         while let Ok(adapter) = factory.EnumAdapters1(index) {
             index += 1;
-            let Ok(desc) = adapter.GetDesc1() else {
-                continue;
-            };
-            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            let name = String::from_utf16_lossy(&desc.Description[..len]);
-            // The user-mode driver's version, in four 16-bit parts.
-            let driver = adapter
-                .CheckInterfaceSupport(&IDXGIDevice::IID)
-                .map(|v| {
-                    let v = v as u64;
-                    format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xFFFF, (v >> 16) & 0xFFFF, v & 0xFFFF)
-                })
-                .unwrap_or_default();
-            const MIB: usize = 1024 * 1024;
-            let kind = if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                "software"
-            } else if desc.DedicatedVideoMemory <= 512 * MIB {
-                "integrated"
-            } else {
-                "discrete"
-            };
-            adapters.push(Adapter {
-                name: format!("{name} ({} MiB own memory)", desc.DedicatedVideoMemory / MIB),
-                vendor: desc.VendorId,
-                device: desc.DeviceId,
-                driver,
-                kind,
-            });
+            if let Some(found) = describe(&adapter) {
+                let own = adapter.GetDesc1().map_or(0, |desc| desc.DedicatedVideoMemory);
+                adapters.push(Adapter {
+                    name: format!("{} ({} MiB own memory)", found.name, own >> 20),
+                    ..found
+                });
+            }
         }
     }
     adapters

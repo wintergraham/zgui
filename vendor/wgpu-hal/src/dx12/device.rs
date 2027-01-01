@@ -490,7 +490,9 @@ impl super::Device {
             &full_stage,
         )?;
 
-        {
+        // zgx patch: one the disk cache holds (`shader_disk_cache`) is read
+        // from there again: its HLSL and bytecode needn't stay in memory too.
+        if !matches!(compiled_shader, super::CompiledShader::Precompiled(_)) {
             let mut shader_cache = self.shader_cache.lock();
             shader_cache.nr_of_shaders_compiled += 1;
             let nr_of_shaders_compiled = shader_cache.nr_of_shaders_compiled;

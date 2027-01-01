@@ -109,12 +109,13 @@ fn encode(key: &str, code: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// Keep `code`, just compiled for `key`. A cache that cannot be written is
-/// passed over (counted): the shader compiles again next launch.
-pub(super) fn write(key: &str, code: &[u8]) {
+/// Keep `code`, just compiled for `key`: whether the cache holds it now. One
+/// that cannot be written is passed over (counted): the shader compiles again
+/// next launch.
+pub(super) fn write(key: &str, code: &[u8]) -> bool {
     COMPILED.fetch_add(1, Ordering::Relaxed);
     let Some(dir) = dir() else {
-        return;
+        return false;
     };
     let path = path(&dir, key);
     // A file of this writer's own, not the process's alone: threads making
@@ -130,4 +131,5 @@ pub(super) fn write(key: &str, code: &[u8]) {
         UNWRITTEN.fetch_add(1, Ordering::Relaxed);
         let _ = std::fs::remove_file(&partial);
     }
+    written
 }

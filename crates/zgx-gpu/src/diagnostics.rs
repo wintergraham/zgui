@@ -129,12 +129,13 @@ pub(crate) fn presented(seen: bool) {
     if seen { &PRESENTS } else { &OCCLUDED }.fetch_add(1, Ordering::Relaxed);
 }
 
-pub(crate) fn opened(info: &wgpu::AdapterInfo) {
+/// `with`: what draws, where it isn't wgpu (whose backend is then a stand-in).
+pub(crate) fn opened(info: &wgpu::AdapterInfo, with: Option<&str>) {
+    let backend = with.map_or_else(|| format!("{:?}", info.backend), str::to_owned);
     let line = format!(
-        "{} ({:?}, {:?}, driver {} {}, vendor {:#06x} device {:#06x})",
+        "{} ({:?}, {backend}, driver {} {}, vendor {:#06x} device {:#06x})",
         info.name,
         info.device_type,
-        info.backend,
         info.driver,
         info.driver_info,
         info.vendor,

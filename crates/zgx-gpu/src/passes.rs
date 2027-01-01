@@ -654,8 +654,10 @@ impl GpuRenderer {
             blend: reading,
             textures,
         };
+        let shaders = self.context.inner.shaders.clone();
         let slot = compile::start(self.waits_for_shaders(), move || {
             Self::app_built(
+                &shaders,
                 &device,
                 backend,
                 apps,
@@ -919,7 +921,7 @@ impl GpuRenderer {
                 }
             }
         };
-        match chain.ready(&device, wait) {
+        match chain.ready(wait) {
             Some(true) => {}
             Some(false) => return false,
             None => {

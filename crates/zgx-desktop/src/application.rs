@@ -9833,9 +9833,15 @@ impl Host {
                     "the compositor showed none of {presents} presents over {:.1} s through the window's own swap chain (frame statistics: {statistics})",
                     since.as_secs_f32()
                 );
-                eprintln!("zgx: {what}; presenting through wgpu's swap chain instead");
-                zgx_gpu::diagnostics::failed(&what);
-                zgx_gpu::stop_own_swap_chains();
+                if renderer.draws_with_d3d11() {
+                    // (It has no other swap chain: made again and again, the
+                    // window's renderer drew nothing.)
+                    zgx_gpu::direct3d11::end(&what);
+                } else {
+                    eprintln!("zgx: {what}; presenting through wgpu's swap chain instead");
+                    zgx_gpu::diagnostics::failed(&what);
+                    zgx_gpu::stop_own_swap_chains();
+                }
                 // Made again on the same device, as after a lost one.
                 self.renderer_retry = Some(now);
                 self.force = true;
@@ -9852,8 +9858,12 @@ impl Host {
             return;
         }
         self.filter_check = now + SHOWN_CHECK_EVERY;
-        if self.renderer.as_ref().is_some_and(|renderer| renderer.presents_filtered()) {
-            eprintln!("zgx: a driver's filter draws into presented frames; presenting through wgpu's swap chain instead");
+        if let Some(renderer) = self.renderer.as_ref().filter(|renderer| renderer.presents_filtered()) {
+            if renderer.draws_with_d3d11() {
+                zgx_gpu::direct3d11::end_for_filter();
+            } else {
+                eprintln!("zgx: a driver's filter draws into presented frames; presenting through wgpu's swap chain instead");
+            }
             self.renderer_retry = Some(now);
             self.force = true;
         }

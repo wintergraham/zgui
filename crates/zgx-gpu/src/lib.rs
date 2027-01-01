@@ -28,6 +28,7 @@ mod compile;
 mod composition;
 mod device_text;
 pub mod diagnostics;
+pub mod direct3d11;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use zgx_text::{
@@ -5102,6 +5103,20 @@ static DXGI_PRESENT: std::sync::LazyLock<bool> =
 #[cfg(windows)]
 static OWN_CHAINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// What a renderer's frames go to (`GpuRenderer::create_on`).
+enum Presents {
+    /// Its window's surface, which is the window's alone, so on Windows it
+    /// may be a swap chain of the renderer's own instead; or nothing, without
+    /// a window (offscreen).
+    Own,
+    /// A surface of the caller's.
+    Surface,
+    /// A caller's visual (composition.rs), through a swap chain of the
+    /// renderer's own: with Direct3D 11.
+    #[cfg(all(d3d11, feature = "composition"))]
+    Visual(dxgi_present::Shown),
+}
+
 /// Windows: present windows made from now on through wgpu's swap chain, not
 /// one of the renderer's own shown through DirectComposition, for the rest of
 /// the run (as `ZGX_DXGI_PRESENT=0`). For a machine whose compositor never
@@ -6064,6 +6079,11 @@ struct GpuContextInner {
 #[derive(Default)]
 struct SharedShaders(
     std::sync::Mutex<FxHashMap<(&'static str, Arc<str>), compile::Slot<SharedPipeline>>>,
+    /// The quad shader for the vertex stage of every app shader whose
+    /// fragment stage came as bytecode (`app_fragment`): each holds the same
+    /// one, and wgpu keeps a pipeline's modules, about 250 KB, with it.
+    #[cfg(windows)]
+    std::sync::OnceLock<wgpu::ShaderModule>,
 );
 type SharedPipeline = Option<wgpu::RenderPipeline>;
 impl SharedShaders {
@@ -6107,6 +6127,7 @@ impl SharedShaders {
                 (fill_source(user), apps)
             };
             GpuRenderer::app_built(
+                self,
                 device,
                 backend,
                 apps,
@@ -6263,12 +6284,10 @@ impl GpuContext {
         // Direct3D 12 has no adapter. On Linux, GL stands in where no Vulkan
         // driver is (VMs and older GPUs without one): made only then, so a
         // Vulkan system loads no EGL.
-        // `ZGX_D3D11`: frames are drawn with Direct3D 11, and wgpu runs on
+        // Direct3D 11, where wanted: frames are drawn with it, and wgpu runs on
         // its no-op backend, opening no driver (d3d11_frame.rs).
         #[cfg(d3d11)]
-        let d3d11 = d3d11_frame::ENABLED
-            .then(d3d11_frame::Device::new)
-            .transpose()?;
+        let d3d11 = d3d11_frame::device();
         #[cfg(d3d11)]
         let window = window.filter(|_| d3d11.is_none());
         #[cfg(d3d11)]
@@ -6429,7 +6448,12 @@ impl GpuContext {
             }
         }
         let (instance, adapter, areas, dx12_presentation) = found?;
-        let info = adapter.get_info();
+        #[allow(unused_mut)]
+        let mut info = adapter.get_info();
+        #[cfg(d3d11)]
+        if let Some(d3d11) = &d3d11 {
+            d3d11.describe(&mut info);
+        }
         #[cfg(windows)]
         if GPU_REQUIRED.get()
             && !software_asked()
@@ -6438,7 +6462,11 @@ impl GpuContext {
         {
             return Err(GpuError("only software opened".into()));
         }
-        diagnostics::opened(&info);
+        #[cfg(d3d11)]
+        let with = d3d11.as_ref().map(|_| "Direct3D 11");
+        #[cfg(not(d3d11))]
+        let with = None;
+        diagnostics::opened(&info, with);
         // CPU-written vertex buffers avoid a GPU copy per frame; only worth it
         // where CPU and GPU share memory.
         let mappable = adapter
@@ -6497,7 +6525,7 @@ impl GpuContext {
             Some(format!("{name}={}", value.to_string_lossy()))
         })
         .collect();
-        system::chose(&info, mapped_uploads, vertex_ring, power, switches);
+        system::chose(&info, mapped_uploads, vertex_ring, power, switches, with);
         zgx::profile::mark("GPU adapter");
         // WARP (Direct3D 12 on the CPU) takes one device for the process:
         // renderers on threads, each with a device of its own, made WARP
@@ -6739,6 +6767,12 @@ impl GpuContext {
     /// Why its device was lost, once it is: every renderer on it then
     /// fails with `GpuError::is_device_lost`, and a new context is needed.
     pub fn lost(&self) -> Option<String> {
+        #[cfg(d3d11)]
+        if self.inner.d3d11.is_some()
+            && let Some(why) = d3d11_frame::given_up()
+        {
+            return Some(why.to_owned());
+        }
         self.inner
             .lost
             .lock()
@@ -8247,7 +8281,7 @@ impl GpuRenderer {
             size.height,
             context,
             transparent,
-            true,
+            Presents::Own,
         )?;
         renderer.set_scale_factor(scale);
         Ok(renderer)
@@ -8284,8 +8318,15 @@ impl GpuRenderer {
                 })
         }
         .map_err(|e| GpuError(e.to_string()))?;
-        let mut renderer =
-            Self::create_on(None, Some(surface), width, height, context, true, false)?;
+        let mut renderer = Self::create_on(
+            None,
+            Some(surface),
+            width,
+            height,
+            context,
+            true,
+            Presents::Surface,
+        )?;
         renderer.raw = Some((display, window));
         renderer.set_scale_factor(scale);
         Ok(renderer)
@@ -8301,12 +8342,10 @@ impl GpuRenderer {
             .map(|window| context.inner.instance.create_surface(window))
             .transpose()
             .map_err(|e| GpuError(e.to_string()))?;
-        Self::create_on(window, surface, width, height, context, true, true)
+        Self::create_on(window, surface, width, height, context, true, Presents::Own)
     }
     /// `create` presenting to `surface` (none: offscreen), with alpha where
-    /// the window may be `transparent` (else opaque, on Windows). `own`:
-    /// `surface` is `window`'s alone, so on Windows it may present through a
-    /// swap chain of its own instead (not into a caller's visual).
+    /// the window may be `transparent` (else opaque, on Windows).
     fn create_on(
         window: Option<Arc<winit::window::Window>>,
         surface: Option<wgpu::Surface<'static>>,
@@ -8314,8 +8353,9 @@ impl GpuRenderer {
         height: u32,
         context: &GpuContext,
         transparent: bool,
-        own: bool,
+        presents: Presents,
     ) -> Result<Self, GpuError> {
+        let own = matches!(presents, Presents::Own);
         let instance = context.inner.instance.clone();
         let device = context.inner.device.clone();
         let queue = context.inner.queue.clone();
@@ -8334,7 +8374,7 @@ impl GpuRenderer {
             ));
         }
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
-        let offscreen = window.is_none() && surface.is_none();
+        let offscreen = window.is_none() && surface.is_none() && own;
         // Exact-size offscreen renderers (such as `zgx-video` export stages)
         // must reject unsupported dimensions rather than silently shrinking the
         // target buffer; native surfaces fit within `1..=max_dim` before the
@@ -8381,14 +8421,20 @@ impl GpuRenderer {
         // Direct3D 11 has no other way to present: a window without one fails.
         #[cfg(d3d11)]
         let own_chain = match (&context.inner.d3d11, &window) {
-            (Some(d3d11), Some(window)) => {
-                let hwnd = hwnd(window).filter(|_| own).ok_or_else(|| {
-                    GpuError("Direct3D 11 presents to its own windows alone".into())
+            (Some(d3d11), window) if !offscreen => {
+                let shown = match (presents, window) {
+                    #[cfg(feature = "composition")]
+                    (Presents::Visual(shown), _) => Some(shown),
+                    (Presents::Own, Some(window)) => hwnd(window).map(dxgi_present::Shown::Window),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    GpuError("Direct3D 11 presents to its own windows and visuals alone".into())
                 })?;
                 Some(dxgi_present::Chain::new_d3d11(
                     &device,
                     d3d11,
-                    hwnd,
+                    shown,
                     dcomp_width,
                     dcomp_height,
                     transparent,
@@ -9794,7 +9840,7 @@ impl GpuRenderer {
     /// `Ok(false)` when unchanged, or `Err` when an exact-size offscreen
     /// request exceeds the device's maximum 2D texture dimension.
     pub fn try_resize(&mut self, width: u32, height: u32) -> Result<bool, GpuError> {
-        let offscreen = self.window.is_none() && self.surface.is_none() && self.config.is_none();
+        let offscreen = self.window.is_none() && !self.presents() && self.config.is_none();
         self.try_resize_within(width, height, self.max_dim, offscreen)
     }
     fn try_resize_within(
@@ -12198,7 +12244,9 @@ impl GpuRenderer {
     /// no gate has compiled: on Direct3D 12 with FXC its fragment stage
     /// compiles in a process of its own (`app_fragment`), so one FXC can't
     /// survive fails alone, drawing nothing.
+    #[allow(clippy::too_many_arguments)]
     fn app_built(
+        shaders: &SharedShaders,
         device: &wgpu::Device,
         backend: wgpu::Backend,
         apps: bool,
@@ -12220,18 +12268,31 @@ impl GpuRenderer {
             };
         #[cfg(not(windows))]
         let fragment: Option<wgpu::ShaderModule> = {
-            let _ = (backend, apps, entry, layout);
+            let _ = (shaders, backend, apps, entry, layout);
             None
         };
+        #[cfg(windows)]
+        if let Some(fragment) = &fragment {
+            drop(module);
+            return shader_pipeline(device, || {
+                let vertex = shaders.1.get_or_init(|| {
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("shader vertices"),
+                        source: wgpu::ShaderSource::Wgsl(DRAW_SHARED.into()),
+                    })
+                });
+                build(vertex, fragment)
+            });
+        }
         shader_pipeline(device, || {
             let module = single_use_module(device, "shader", source, module);
             build(&module, fragment.as_ref().unwrap_or(&module))
         })
     }
-    /// An app's fragment stage compiled by FXC in a process of its own and
-    /// handed to wgpu as bytecode (`dx12_fill`, `fxc_child`), where wgpu's
-    /// Direct3D 12 would compile it with FXC here; `None` builds it as wgpu
-    /// does (another backend or compiler, no passthrough, no child).
+    /// An app's fragment stage compiled by FXC in a process of its own (where
+    /// one can be started, `fxc_child`) and handed to wgpu as bytecode
+    /// (`dx12_fill`); `None` builds it as wgpu does (another backend or
+    /// compiler, no passthrough).
     #[cfg(windows)]
     fn app_fragment(
         device: &wgpu::Device,
@@ -12248,11 +12309,9 @@ impl GpuRenderer {
                 .features()
                 .contains(wgpu::Features::PASSTHROUGH_SHADERS)
             || APP_SHADERS_IN_PROCESS.load(std::sync::atomic::Ordering::Relaxed)
-            || !fxc_child::available()
         {
             return Ok(None);
         }
-        std::hint::black_box(fxc_child::keep());
         let layout = match layout {
             AppLayout::Quads => dx12_fill::Layout::Quads,
             AppLayout::Blend => dx12_fill::Layout::Blend,
@@ -12273,11 +12332,7 @@ impl GpuRenderer {
             target: "ps_5_1",
             flags,
         };
-        let code = match fxc_child::compile(&job) {
-            None => return Ok(None),
-            Some(Err(error)) => return Err(error),
-            Some(Ok(code)) => code,
-        };
+        let code = fxc_child::compile(&job)?;
         // SAFETY: DXBC FXC compiled from the HLSL `dx12_fill` writes for
         // this layout's root signature (checked by `app_shaders_d3d12`).
         Ok(Some(unsafe {
@@ -12540,8 +12595,10 @@ impl GpuRenderer {
             let device = self.device.clone();
             let backend = self.info.backend;
             // One the frame waits for is made here, not queued behind others.
+            let shaders = self.context.inner.shaders.clone();
             let slot = compile::start(!apps || self.waits_for_shaders(), move || {
                 Self::app_built(
+                    &shaders,
                     &device,
                     backend,
                     apps,
@@ -16987,14 +17044,6 @@ impl GpuRenderer {
                 draw.end = draw.start;
             }
         }
-        for draw in draws.iter_mut() {
-            // draw.hlsl's corners are circular, each held to half the box:
-            // the rest of the box is drawn.
-            if draw.shading == Shading::Continuous && draw.end > draw.start {
-                d3d11_frame::left_out("continuous corners (drawn circular)");
-                draw.shading = Shading::Full;
-            }
-        }
     }
     /// What a frame needs that Direct3D 11 neither draws nor leaves out
     /// (`d3d11_leave_out`), if anything: it draws what the Windows suite's
@@ -17193,19 +17242,26 @@ impl GpuRenderer {
         let srv = |surface: &'_ d3d11_frame::Surface| surface.srv.clone();
         let blank = srv(blank).expect("sampled");
         let scratch_srv = srv(scratch).expect("sampled");
+        let output_srv = srv(output).expect("sampled");
+        use d3d11_frame::EffectStage as Stage;
         let mut views = Vec::new();
-        for down in [false, true] {
-            for job in jobs.iter().filter(|job| down || job.across.is_some()) {
-                let source = match down && job.across.is_some() {
-                    true => Some(scratch_srv.clone()),
-                    false => state
+        for stage in [Stage::Reduce, Stage::Across, Stage::Down] {
+            for job in jobs.iter().filter(|job| match stage {
+                Stage::Reduce => job.reduce.is_some(),
+                Stage::Across => job.across.is_some(),
+                Stage::Down => true,
+            }) {
+                let source = match stage {
+                    Stage::Across if job.reduce.is_some() => Some(output_srv.clone()),
+                    Stage::Down if job.across.is_some() => Some(scratch_srv.clone()),
+                    _ => state
                         .layers
                         .get(&self.layers.get(&job.node).ok_or_else(missing)?.texture)
                         .and_then(srv),
                 };
                 // A mask without texels masks with the blank one, as wgpu's.
-                let mask = match (down, job.mask) {
-                    (true, Some(id)) => self
+                let mask = match (stage, job.mask) {
+                    (Stage::Down, Some(id)) => self
                         .images
                         .get(&id)
                         .and_then(|entry| entry.2.as_ref())
@@ -17214,19 +17270,22 @@ impl GpuRenderer {
                     _ => None,
                 };
                 views.push((
-                    down,
+                    stage,
                     source.ok_or_else(missing)?,
                     mask.unwrap_or(blank.clone()),
                 ));
             }
         }
         let mut passes: Vec<d3d11_frame::EffectPass<'_>> = Vec::new();
-        for (index, (down, source, mask)) in views.iter().enumerate() {
-            let target = if *down { output } else { scratch };
-            if passes.last().is_none_or(|pass| pass.down != *down) {
+        for (index, (stage, source, mask)) in views.iter().enumerate() {
+            let target = match stage {
+                Stage::Across => scratch,
+                Stage::Reduce | Stage::Down => output,
+            };
+            if passes.last().is_none_or(|pass| pass.stage != *stage) {
                 passes.push(d3d11_frame::EffectPass {
                     target,
-                    down: *down,
+                    stage: *stage,
                     draws: Vec::new(),
                 });
             }
@@ -22994,10 +23053,18 @@ impl GpuRenderer {
         (self.layer_present.as_ref().and_then(|p| p.chain.as_ref()))
             .map_or_else(String::new, |chain| chain.statistics())
     }
+    /// Whether it draws with Direct3D 11 (`direct3d11`).
+    pub fn draws_with_d3d11(&self) -> bool {
+        #[cfg(d3d11)]
+        return self.d3d11.is_some();
+        #[cfg(not(d3d11))]
+        false
+    }
     /// Windows: presenting through a swap chain of its own while a driver's
     /// filter draws into what is presented (`dxgi_present::filtered`), which
     /// would filter the retained frame over and over. A renderer made now
-    /// presents through wgpu's instead.
+    /// presents through wgpu's instead (Direct3D 11 has none: the host ends it,
+    /// `direct3d11::end_for_filter`).
     pub fn presents_filtered(&self) -> bool {
         #[cfg(windows)]
         return self.layer_present.is_some() && dxgi_present::filtered();
@@ -23304,6 +23371,13 @@ impl GpuRenderer {
         }
         if error.is_device_lost() {
             return error;
+        }
+        #[cfg(d3d11)]
+        if let Some(reason) = self.d3d11.as_ref().and_then(|state| state.device.removed()) {
+            d3d11_frame::give_up(
+                &format!("Direct3D 11 lost its device ({}: {reason})", error.0),
+                true,
+            );
         }
         if let Some(reason) = self.context.lost() {
             return GpuError::device_lost(&format!("{reason} ({})", error.0));
@@ -24069,10 +24143,8 @@ impl GpuRenderer {
         }
         #[cfg(d3d11)]
         if let Some(state) = &mut self.d3d11 {
-            state
-                .device
-                .retain_app_shaders(|id| fills.contains_key(&id) || filters.contains_key(&id));
             state.chains.retain(|id, _| filters.contains_key(id));
+            state.device.drop_unheld_app_shaders();
         }
     }
     /// Input arrived: if the window idled (`trim`) and has drawn nothing
@@ -31809,7 +31881,7 @@ mod shader_compile_tests {
     /// Whether `shader`'s fill compiled, within a while: wgpu's pipeline,
     /// and under Direct3D 11 its own pixel stage (wgpu's then is the no-op
     /// device's, ready at once).
-    fn compiled(gpu: &GpuRenderer, shader: &FillShader) -> bool {
+    fn compiled(gpu: &GpuRenderer, shader: &Arc<FillShader>) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let d3d11 = || {
             #[cfg(d3d11)]
@@ -31878,6 +31950,38 @@ mod shader_compile_tests {
         frame(&mut gpu, &mut scene);
         assert!(compiled(&gpu, &shader));
         filled(&mut scene, &shader);
+        let (pixel, awaited) = frame(&mut gpu, &mut scene);
+        assert_eq!(pixel, [0, 255, 0, 255]);
+        assert!(!awaited);
+    }
+
+    /// Another renderer of the same device (a window's plane over its
+    /// native views, a popup) letting go of its own shaders leaves this one
+    /// its own: its next frame draws them, not its boxes' colours.
+    #[test]
+    fn a_fill_stays_when_another_renderer_drops_its_own() {
+        let (mut gpu, mut scene) = renderer();
+        let shader = FillShader::new(
+            "fn fill(input: FillInput) -> vec4<f32> { return vec4(0.0, 1.0, 0.0, 1.0) * 1.00; }",
+            None,
+        );
+        filled(&mut scene, &shader);
+        frame(&mut gpu, &mut scene);
+        assert!(compiled(&gpu, &shader));
+        {
+            let mut other = GpuRenderer::new_with_context(64, 64, &gpu.context()).unwrap();
+            let mut scene = Scene::new(64., 64.);
+            scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+            filled(&mut scene, &green());
+            frame(&mut other, &mut scene);
+            drop(scene);
+            other.trim();
+        }
+        // Whatever compiles from here on isn't ready for the frame.
+        let _held = compile::held::hold();
+        // (The first frame may have gone without the fill.)
+        gpu.take_images_awaited();
+        gpu.repaint_all();
         let (pixel, awaited) = frame(&mut gpu, &mut scene);
         assert_eq!(pixel, [0, 255, 0, 255]);
         assert!(!awaited);

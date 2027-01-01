@@ -290,7 +290,10 @@ fn compile_fxc(
                     shader_data.GetBufferSize(),
                 )
             };
-            super::shader_disk_cache::write(&cache_key, code);
+            // (As read back: `load_shader` then keeps no copy in memory.)
+            if super::shader_disk_cache::write(&cache_key, code) {
+                return Ok(super::CompiledShader::Precompiled(code.to_vec()));
+            }
             Ok(super::CompiledShader::Fxc(shader_data))
         }
         Err(e) => {
@@ -508,7 +511,9 @@ fn compile_dxc(
         let code = unsafe {
             core::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
         };
-        super::shader_disk_cache::write(key, code);
+        if super::shader_disk_cache::write(key, code) {
+            return Ok(crate::dx12::CompiledShader::Precompiled(code.to_vec()));
+        }
     }
 
     Ok(crate::dx12::CompiledShader::Dxc(blob))

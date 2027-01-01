@@ -94,13 +94,6 @@ fn a_sharp_shadow_edge_antialiases_over_a_device_pixel() {
         let damage = ui.scene.borrow_mut().flush().damage;
         gpu.render(&ui.scene.borrow(), &damage).unwrap();
         let pixels = gpu.readback().unwrap();
-        // (Direct3D 11 draws a sharp shadow's quads with draw.hlsl's
-        // shader, `d3d11_leave_out`: a step.)
-        #[cfg(d3d11)]
-        if GpuRenderer::debug_d3d11_left_out().contains(&"continuous corners (drawn circular)") {
-            eprintln!("skipped: Direct3D 11 draws sharp shadows stepped (d3d11_left_out)");
-            return;
-        }
         let y = (25. * scale) as usize;
         let grey = |x: usize| pixels[(y * size as usize + x) * 4 + 1];
         let row: Vec<u8> = (0..size as usize).map(grey).collect();

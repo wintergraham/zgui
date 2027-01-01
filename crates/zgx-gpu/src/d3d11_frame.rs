@@ -27,10 +27,9 @@
 //! to fall back to.
 //!
 //! Layer effects (content blurs and masks, `crate::effects`) draw their
-//! passes into the effect atlas here, with effects_d3d11.wgsl (effects.wgsl
-//! before its reduce became a pass of its own).
+//! passes into the effect atlas here, as they do with wgpu.
 //!
-//! The shaders are draw.wgsl, copy_offset.wgsl, effects_d3d11.wgsl and polyline.wgsl (after
+//! The shaders are draw.wgsl, copy_offset.wgsl, effects.wgsl and polyline.wgsl (after
 //! draw.wgsl, as `crate::polyline_source` joins them, without areas: FXC
 //! can't compile their shader, so canvases holding one rasterize here),
 //! translated by naga to HLSL (draw.hlsl, copy_offset.hlsl, effects.hlsl, polyline.hlsl)
@@ -41,6 +40,7 @@
 //! prints their hashes.
 use crate::{GpuError, Scissor, ScrollCopy, Shading};
 use std::cell::Cell;
+use std::sync::Arc;
 use windows::{
     Win32::{
         Foundation::{HMODULE, RECT},
@@ -56,17 +56,83 @@ use windows::{
                     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_TYPELESS,
                     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
                 },
-                CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
-                IDXGIAdapter, IDXGIFactory6,
+                CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                IDXGIAdapter, IDXGIDevice, IDXGIFactory6,
             },
         },
     },
     core::{Interface, s},
 };
 
-/// `ZGX_D3D11=1`: windows and offscreen renderers draw with Direct3D 11.
-pub(crate) static ENABLED: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_D3D11").is_some_and(|value| value != "0"));
+/// `ZGX_D3D11=1`: windows and offscreen renderers draw with Direct3D 11; `0`:
+/// none do. Unset, the host says (`crate::direct3d11`).
+static ENABLED: std::sync::LazyLock<Option<bool>> =
+    std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_D3D11").map(|value| value != "0"));
+/// Set once Direct3D 11 made no device, or lost one: what is made from then on
+/// draws with Direct3D 12, for the rest of the run (`give_up`).
+static GIVEN_UP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// The device for a context made now, if it draws with Direct3D 11: on the
+/// adapter the host was asked about. None for Direct3D 12, a start that failed
+/// (`give_up`) too.
+pub(crate) fn device() -> Option<Device> {
+    if GIVEN_UP.get().is_some() || *ENABLED == Some(false) {
+        return None;
+    }
+    if ENABLED.is_none() && !crate::direct3d11::hosted() {
+        return None;
+    }
+    let adapter = match zgx::env::var("ZGX_GPU_ADAPTER") {
+        Ok(name) => match adapter_named(&name) {
+            Some(adapter) => Some(adapter),
+            None => {
+                give_up(
+                    &format!("Direct3D 11 found no GPU named {name} (ZGX_GPU_ADAPTER)"),
+                    true,
+                );
+                return None;
+            }
+        },
+        Err(_) => first_adapter(),
+    };
+    if ENABLED.is_none() {
+        let adapter = adapter.as_ref().and_then(crate::system::adapter_of)?;
+        if !crate::direct3d11::wants(&adapter) {
+            return None;
+        }
+    }
+    let device = Device::new(adapter)
+        .map_err(|error| give_up(&error.0, true))
+        .ok()?;
+    // NVIDIA's driver loads its filter as it makes a device: as on Direct3D 12,
+    // a retained frame would be filtered at every present, and there is no
+    // other way to present here.
+    if crate::dxgi_present::filtered() {
+        give_up(FILTERED, false);
+        return None;
+    }
+    Some(device)
+}
+/// Why a driver's filter ends Direct3D 11 (`dxgi_present::filtered`).
+pub(crate) const FILTERED: &str = "a driver's filter draws into what Direct3D 11 presents";
+/// Direct3D 11 ends for `why`, its own failure (`faulty`) or not: Direct3D 12
+/// from here on.
+pub(crate) fn give_up(why: &str, faulty: bool) {
+    if GIVEN_UP.set(why.to_owned()).is_ok() {
+        eprintln!("zgx: {why}; drawing with Direct3D 12 from now on");
+        crate::diagnostics::failed(why);
+        crate::direct3d11::ended(why, faulty);
+    }
+}
+/// Why Direct3D 11 was given up, once it is: a context on it then counts as
+/// lost (`GpuContext::lost`), which wgpu's no-op device beside it never says.
+pub(crate) fn given_up() -> Option<&'static str> {
+    GIVEN_UP.get().map(String::as_str)
+}
+/// `ZGX_D3D11_LOSE=<presents>`: the device counts as lost after so many, to
+/// try the way back to Direct3D 12.
+pub(crate) static LOSE: std::sync::LazyLock<Option<u32>> =
+    std::sync::LazyLock::new(|| zgx::env::var("ZGX_D3D11_LOSE").ok()?.parse().ok());
 /// `ZGX_D3D11_THREADED=1`: the driver's own threading left on. Off by
 /// default, as GPUI's renderer runs: on NVIDIA it moves a frame's cost to a
 /// thread of the driver's rather than saving it (docs/windows.md).
@@ -86,10 +152,15 @@ const COPY_VS: &[u8] = include_bytes!("dxbc/copy_offset_vs.dxbc");
 const COPY_FS: &[u8] = include_bytes!("dxbc/copy_offset_fs.dxbc");
 const POLYLINE_VS: &[u8] = include_bytes!("dxbc/polyline_vs.dxbc");
 const POLYLINE_FS: &[u8] = include_bytes!("dxbc/polyline_fs_polyline.dxbc");
-/// effects_d3d11.wgsl's: layer effects' passes (`crate::effects`).
+/// effects.wgsl's: layer effects' passes (`crate::effects`).
 const EFFECTS_VS: &[u8] = include_bytes!("dxbc/effects_vs.dxbc");
+const EFFECTS_REDUCE: &[u8] = include_bytes!("dxbc/effects_fs_reduce.dxbc");
 const EFFECTS_ACROSS: &[u8] = include_bytes!("dxbc/effects_fs_across.dxbc");
 const EFFECTS_DOWN: &[u8] = include_bytes!("dxbc/effects_fs_down.dxbc");
+/// Boxes with continuous corners, or radii reaching past the middle
+/// (`crate::continuous_source`): both stages, as its vertex stage fits radii.
+const CONTINUOUS_VS: &[u8] = include_bytes!("dxbc/continuous_vs.dxbc");
+const CONTINUOUS_FS: &[u8] = include_bytes!("dxbc/continuous_fs.dxbc");
 /// Image effects' pixel stage (image_effects.wgsl after draw.wgsl,
 /// `crate::image_effect_source`).
 const IMAGE_EFFECT_FS: &[u8] = include_bytes!("dxbc/image_effects_zgx_image_effect.dxbc");
@@ -188,32 +259,51 @@ impl AppShader {
     }
 }
 
-/// An app's shader's pixel stage: its DXBC compiling or compiled (`None`:
-/// it did not compile), and the shader made from it once ready (`None`
-/// until then; `Some(None)`: Direct3D made none).
+/// What the compile thread makes of a shader: a stage of the device's own.
+struct OffThread<T>(T);
+// SAFETY: A Direct3D 11 device and its shaders are free-threaded: the device
+// isn't made `D3D11_CREATE_DEVICE_SINGLETHREADED`, and a shader never changes
+// once made. Only the immediate context is one thread's (`Made`).
+unsafe impl<T> Send for OffThread<T> {}
+unsafe impl<T> Sync for OffThread<T> {}
+
+/// An app's shader's pixel stage, compiling or compiled (`None`: it did not
+/// compile, or Direct3D made none of it).
 struct AppEntry {
-    compiled: crate::compile::Compiled<Vec<u8>>,
-    pixel: Option<Option<ID3D11PixelShader>>,
+    /// Its shader, held by the renderers and scenes drawing it: every
+    /// renderer of the device shares this entry (`drop_unheld_app_shaders`).
+    shader: std::sync::Weak<zgx::decoration::FillShader>,
+    pixel: crate::compile::Compiled<OffThread<ID3D11PixelShader>>,
     /// zgx's own colour filter: frames wait for it, as wgpu's do
     /// (`GpuRenderer::prepare_filter`), as it's what the view looks like.
     /// (Its shader is a thread's, so known by its source, once.)
     waits: bool,
 }
 impl AppEntry {
-    fn start(shader: &zgx::decoration::FillShader, kind: AppShader) -> Self {
+    fn start(
+        device: &ID3D11Device,
+        shader: &Arc<zgx::decoration::FillShader>,
+        kind: AppShader,
+    ) -> Self {
+        let waits = shader.source() == zgx::decoration::color_filter_shader().source();
         Self {
-            compiled: start_app_shader(shader, kind),
-            pixel: None,
-            waits: shader.source() == zgx::decoration::color_filter_shader().source(),
+            shader: Arc::downgrade(shader),
+            pixel: start_app_shader(device, shader, kind, waits),
+            waits,
         }
     }
 }
 
-/// Start compiling `shader`'s pixel stage as `kind` on the compile thread.
+/// Start compiling `shader`'s pixel stage as `kind` on the compile thread
+/// (`here`: now, on this one). The stage is made there too: NVIDIA's driver
+/// compiles the bytecode for the GPU as it is, 56 ms for one of Ask's, which
+/// held the frame first drawing it.
 fn start_app_shader(
+    device: &ID3D11Device,
     shader: &zgx::decoration::FillShader,
     kind: AppShader,
-) -> crate::compile::Compiled<Vec<u8>> {
+    here: bool,
+) -> crate::compile::Compiled<OffThread<ID3D11PixelShader>> {
     // A layer shader with inputs declares them first, at `INPUTS` (as
     // Direct3D 12's module, `passes::composite_source`).
     let filter = || match shader.inputs() {
@@ -226,18 +316,31 @@ fn start_app_shader(
         AppShader::FilterBlend => (filter(), "zgx_filter_blended"),
     };
     let id = shader.id();
-    crate::compile::Compiled::Pending(crate::compile::spawn(move || {
+    let device = OffThread(device.clone());
+    crate::compile::Compiled::Pending(crate::compile::start(here, move || {
+        // (Whole: the closure would take its field alone, which isn't `Send`.)
+        let OffThread(device) = { device };
         if !crate::validated_module(&source).is_some() {
             return None;
         }
-        fragment(&source, entry)
+        let code = fragment(&source, entry)
             .map_err(|error| {
                 eprintln!(
                     "zgx: {} {id} doesn't compile for Direct3D 11: {error}",
                     kind.what()
                 )
             })
-            .ok()
+            .ok()?;
+        let mut pixel = None;
+        // SAFETY: DXBC FXC compiled for shader model 5.0 from the HLSL
+        // `translate` writes with the quads' registers.
+        if let Err(error) = unsafe { device.CreatePixelShader(&code, None, Some(&mut pixel)) } {
+            eprintln!(
+                "zgx: Direct3D 11 made no pixel shader for {} {id}: {error}",
+                kind.what()
+            );
+        }
+        pixel.map(OffThread)
     }))
 }
 
@@ -356,11 +459,15 @@ pub(crate) struct Device {
     pub(crate) context: ID3D11DeviceContext,
     /// By `Bound`, in its order.
     pipelines: [Pipeline; 9],
-    /// Layer effects' passes (`Device::effects`): across, then down.
-    effect_pipelines: [Pipeline; 2],
+    /// Layer effects' passes (`Device::effects`), by `EffectStage`.
+    effect_pipelines: [Pipeline; 3],
     /// Image effects' pixel stage (`Shading::ImageEffect`), made when an
     /// image first draws with one (`None`: Direct3D made none).
     image_effect: std::cell::OnceCell<Option<ID3D11PixelShader>>,
+    /// Continuous corners' stages (`Shading::Continuous`; `None`: Direct3D
+    /// made none), made with the device, which opens off the main thread:
+    /// the driver compiles them as they are.
+    continuous: Option<(ID3D11VertexShader, ID3D11PixelShader)>,
     /// The backdrop blur's stages (`Frame::blur`), made when a frame first
     /// blurs (`None`: Direct3D made none).
     blur: std::cell::OnceCell<Option<BlurPipelines>>,
@@ -389,15 +496,13 @@ pub(crate) struct Made(pub(crate) Device);
 unsafe impl Send for Made {}
 
 impl Device {
-    /// A device on the adapter DXGI lists first (its own order, as the
-    /// Direct3D 12 path takes it), at feature level 11_0, with every
-    /// pipeline made.
-    pub(crate) fn new() -> Result<Self, GpuError> {
+    /// A device on `adapter` (none: the system's choice), at feature level
+    /// 11_0, with every pipeline made.
+    fn new(adapter: Option<IDXGIAdapter>) -> Result<Self, GpuError> {
         let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         if !*THREADED {
             flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
         }
-        let adapter = first_adapter();
         let driver = match adapter {
             Some(_) => D3D_DRIVER_TYPE_UNKNOWN,
             None => D3D_DRIVER_TYPE_HARDWARE,
@@ -510,7 +615,7 @@ impl Device {
         // Replacing, as effects.wgsl's pipelines write (no blending).
         let effect_vs = vertex(EFFECTS_VS)?;
         let effect_layout = layout(&input_layout(7), EFFECTS_VS)?;
-        let effect_pipelines = [EFFECTS_ACROSS, EFFECTS_DOWN].map(|code| {
+        let effect_pipelines = [EFFECTS_REDUCE, EFFECTS_ACROSS, EFFECTS_DOWN].map(|code| {
             Ok::<_, GpuError>(Pipeline {
                 vertex: effect_vs.clone(),
                 pixel: pixel(code)?,
@@ -518,8 +623,20 @@ impl Device {
                 blend: replace.clone(),
             })
         });
-        let [across, down] = effect_pipelines;
-        let effect_pipelines = [across?, down?];
+        let [reduce, across, down] = effect_pipelines;
+        let effect_pipelines = [reduce?, across?, down?];
+        let continuous = {
+            let (mut vertex, mut fragment) = (None, None);
+            // SAFETY: DXBC compiled by FXC (`translated_hlsl_matches`).
+            let made = unsafe {
+                device
+                    .CreateVertexShader(CONTINUOUS_VS, None, Some(&mut vertex))
+                    .and_then(|()| {
+                        device.CreatePixelShader(CONTINUOUS_FS, None, Some(&mut fragment))
+                    })
+            };
+            made.ok().and_then(|()| vertex.zip(fragment))
+        };
         // As wgpu's quad pipelines: no culling, depth clipped, scissored.
         let rasterizer = {
             let desc = D3D11_RASTERIZER_DESC {
@@ -557,6 +674,7 @@ impl Device {
             pipelines,
             effect_pipelines,
             image_effect: std::cell::OnceCell::new(),
+            continuous,
             blur: std::cell::OnceCell::new(),
             blend: std::cell::OnceCell::new(),
             rasterizer,
@@ -576,50 +694,83 @@ impl Device {
     /// (`GpuRenderer::prepare_fill`), and draws again once it is.
     pub(crate) fn app_shader(
         &self,
-        shader: &zgx::decoration::FillShader,
+        shader: &Arc<zgx::decoration::FillShader>,
         kind: AppShader,
         wait: bool,
     ) -> Option<bool> {
         let mut shaders = self.app_shaders.borrow_mut();
         let entry = shaders
             .entry((shader.id(), kind))
-            .or_insert_with(|| AppEntry::start(shader, kind));
-        if !entry.compiled.ready(wait || entry.waits)? {
-            return Some(false);
-        }
-        if entry.pixel.is_none() {
-            let code = entry.compiled.get().expect("ready");
-            let mut pixel = None;
-            // SAFETY: DXBC FXC compiled for shader model 5.0 from the HLSL
-            // `translate` writes with the quads' registers.
-            let made = unsafe { self.device.CreatePixelShader(code, None, Some(&mut pixel)) };
-            if let Err(error) = made {
-                eprintln!(
-                    "zgx: Direct3D 11 made no pixel shader for {} {}: {error}",
-                    kind.what(),
-                    shader.id()
-                );
-            }
-            entry.pixel = Some(pixel);
-        }
-        Some(entry.pixel.as_ref().is_some_and(Option::is_some))
+            .or_insert_with(|| AppEntry::start(&self.device, shader, kind));
+        entry.pixel.ready(wait || entry.waits)
     }
 
     /// Start compiling `shader`'s pixel stage as `kind` off the frame
     /// (`crate::compile`), if not yet.
-    pub(crate) fn start_app_shader(&self, shader: &zgx::decoration::FillShader, kind: AppShader) {
+    pub(crate) fn start_app_shader(
+        &self,
+        shader: &Arc<zgx::decoration::FillShader>,
+        kind: AppShader,
+    ) {
         self.app_shaders
             .borrow_mut()
             .entry((shader.id(), kind))
-            .or_insert_with(|| AppEntry::start(shader, kind));
+            .or_insert_with(|| AppEntry::start(&self.device, shader, kind));
     }
 
-    /// Keep only the app shaders `keep` names
-    /// (`GpuRenderer::drop_unheld_shaders`).
-    pub(crate) fn retain_app_shaders(&self, keep: impl Fn(u64) -> bool) {
-        self.app_shaders.borrow_mut().retain(|(id, _), _| keep(*id));
+    /// Drop the app shaders nothing holds any more
+    /// (`GpuRenderer::drop_unheld_shaders`). Not those one renderer doesn't
+    /// draw: the device is every window's, and a plane or popup going idle
+    /// would take its window's, whose next frame then draws without them.
+    pub(crate) fn drop_unheld_app_shaders(&self) {
+        self.app_shaders
+            .borrow_mut()
+            .retain(|_, entry| entry.shader.strong_count() > 0);
     }
 
+    /// `info`, the no-op backend's, told of the adapter frames are drawn on:
+    /// taken for the processor's, the window tried for a GPU again and its
+    /// host drew fewer frames (`system::on_processor`).
+    pub(crate) fn describe(&self, info: &mut wgpu::AdapterInfo) {
+        // SAFETY: Reads the device's adapter and its memory architecture
+        // into locals.
+        let (adapter, unified) = unsafe {
+            let Some(adapter) = (self.device.cast::<IDXGIDevice>())
+                .and_then(|device| device.GetAdapter())
+                .ok()
+                .and_then(|adapter| crate::system::adapter_of(&adapter))
+            else {
+                return;
+            };
+            let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+            let read = self.device.CheckFeatureSupport(
+                D3D11_FEATURE_D3D11_OPTIONS2,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            );
+            (
+                adapter,
+                read.is_ok() && options.UnifiedMemoryArchitecture.as_bool(),
+            )
+        };
+        info.name = adapter.name;
+        (info.vendor, info.device) = (adapter.vendor, adapter.device);
+        (info.driver, info.driver_info) = (adapter.driver, String::new());
+        info.device_type = match unified {
+            true => wgpu::DeviceType::IntegratedGpu,
+            false => wgpu::DeviceType::DiscreteGpu,
+        };
+        // (WARP says it is unified.)
+        if crate::system::on_processor(info) {
+            info.device_type = wgpu::DeviceType::Cpu;
+        }
+    }
+
+    /// Why the device was removed (a driver reset, a GPU gone), once it is.
+    pub(crate) fn removed(&self) -> Option<windows::core::Error> {
+        // SAFETY: Reads the device's removal state.
+        unsafe { self.device.GetDeviceRemovedReason() }.err()
+    }
     /// Wait until the GPU has run everything given it so far.
     pub(crate) fn wait_idle(&self) {
         // SAFETY: The device's own query, ended on its own context.
@@ -924,10 +1075,10 @@ impl Device {
                     right: width as i32,
                     bottom: height as i32,
                 }]));
-                if !pass.down {
+                if pass.stage == EffectStage::Across {
                     context.ClearRenderTargetView(&rtv, &[0.; 4]);
                 }
-                let pipeline = &self.effect_pipelines[usize::from(pass.down)];
+                let pipeline = &self.effect_pipelines[pass.stage as usize];
                 context.IASetInputLayout(&pipeline.layout);
                 context.VSSetShader(&pipeline.vertex, None);
                 context.PSSetShader(&pipeline.pixel, None);
@@ -993,11 +1144,20 @@ impl Device {
                 context.PSSetShaderResources(POINTS, Some(&[Some(points.clone())]));
             }
             context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            // Catch-up copies draw before the frame's first own rectangle:
+            // what another renderer left here, or nothing after a
+            // `ClearState`, would cut them.
+            context.RSSetScissorRects(Some(&[RECT {
+                left: 0,
+                top: 0,
+                right: target.width as i32,
+                bottom: target.height as i32,
+            }]));
         }
         Frame {
             device: self,
             current: None,
-            scissor: None,
+            scissor: Some((0, 0, target.width, target.height)),
             nearest: false,
             points: state.points.as_ref().map(|(_, points, _)| points.clone()),
             regions: regions.clone(),
@@ -1006,22 +1166,43 @@ impl Device {
     }
 }
 
-/// The adapter DXGI lists first for low power, which GPU views look for
-/// first too (`view_host`, `preferred_dx12_adapter`); WARP where the
-/// software adapter is asked for (`crate::fallback_adapter_forced`).
+/// The adapter Direct3D 12 would draw on (`crate::power_preference`), which
+/// GPU views look for first too (`view_host`, `preferred_dx12_adapter`); WARP
+/// where the software adapter is asked for (`crate::fallback_adapter_forced`).
 fn first_adapter() -> Option<IDXGIAdapter> {
-    adapter_for(crate::fallback_adapter_forced())
+    adapter_for(
+        crate::software_asked() || crate::fallback_adapter_forced(),
+        match crate::power_preference() {
+            wgpu::PowerPreference::HighPerformance => DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            _ => DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+        },
+    )
 }
-fn adapter_for(software: bool) -> Option<IDXGIAdapter> {
+/// `ZGX_GPU_ADAPTER=<part of its name>`: the adapter Direct3D 11 draws on, for
+/// trying one GPU of several.
+fn adapter_named(name: &str) -> Option<IDXGIAdapter> {
+    // SAFETY: Plain DXGI calls on a factory made here.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        (0..)
+            .map_while(|index| factory.EnumAdapters(index).ok())
+            .find(|adapter| {
+                adapter.GetDesc().is_ok_and(|desc| {
+                    String::from_utf16_lossy(&desc.Description)
+                        .to_lowercase()
+                        .contains(&name.to_lowercase())
+                })
+            })
+    }
+}
+fn adapter_for(software: bool, power: DXGI_GPU_PREFERENCE) -> Option<IDXGIAdapter> {
     // SAFETY: Plain DXGI calls on a factory made here.
     unsafe {
         let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
         if software {
             return factory.EnumWarpAdapter().ok();
         }
-        factory
-            .EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
-            .ok()
+        factory.EnumAdapterByGpuPreference(0, power).ok()
     }
 }
 
@@ -1129,15 +1310,24 @@ fn query_done(context: &ID3D11DeviceContext, query: &ID3D11Query, flush: bool) -
 
 /// A texture of the device's: what shaders sample, and what a frame draws
 /// into where it has a render target view.
-/// A pass of layer effects (`Device::effects`) into `target`: the scratch
-/// atlas across (cleared first), or the effect atlas down.
+/// A pass of layer effects: what each averages down into the effect atlas
+/// first, across into the scratch atlas (cleared first), or down into the
+/// effect atlas.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EffectStage {
+    Reduce,
+    Across,
+    Down,
+}
+/// A stage's draws (`Device::effects`) into `target`.
 pub(crate) struct EffectPass<'a> {
     pub(crate) target: &'a Surface,
-    pub(crate) down: bool,
+    pub(crate) stage: EffectStage,
     pub(crate) draws: Vec<EffectDraw<'a>>,
 }
 /// One effect's quad, instance `instance`, sampling `source` (a layer's
-/// content, or the scratch atlas going down) and `mask` (the blank one but
+/// content, the effect atlas going across once reduced, or the scratch atlas
+/// going down) and `mask` (the blank one but
 /// for a masked layer going down).
 pub(crate) struct EffectDraw<'a> {
     pub(crate) source: &'a ID3D11ShaderResourceView,
@@ -1227,10 +1417,9 @@ pub(crate) struct ChainView {
     pub(crate) made: Option<(wgpu::Texture, Surface)>,
 }
 struct Pass {
-    /// Its vertex and pixel stages' DXBC, compiling or compiled, and the
-    /// shaders made from them once ready (`Some(None)`: Direct3D made none).
-    compiled: crate::compile::Compiled<(Vec<u8>, Vec<u8>)>,
-    stages: Option<Option<(ID3D11VertexShader, ID3D11PixelShader)>>,
+    /// Its vertex and pixel stages, compiling or compiled, and made, on the
+    /// compile thread (`None`: they didn't compile, or Direct3D made none).
+    stages: crate::compile::Compiled<OffThread<(ID3D11VertexShader, ID3D11PixelShader)>>,
     format: DXGI_FORMAT,
     /// One texture, or two to flip between. `surfaces[current]` is its
     /// last result.
@@ -1265,7 +1454,9 @@ impl Chain {
         let passes = passes
             .into_iter()
             .map(|(source, format)| {
+                let device = OffThread(device.device.clone());
                 let slot = crate::compile::start(here, move || {
+                    let OffThread(device) = { device };
                     if !crate::validated_module(&source).is_some() {
                         return None;
                     }
@@ -1273,17 +1464,30 @@ impl Chain {
                         let vertex = fxc(&hlsl, &names, "zgx_pass_vertex", "vs_5_0")?;
                         Ok((vertex, fxc(&hlsl, &names, "zgx_pass_fragment", "ps_5_0")?))
                     });
-                    stages
+                    let (vertex_code, pixel_code) = stages
                         .map_err(|error| {
                             eprintln!(
                                 "zgx: a shader's pass doesn't compile for Direct3D 11: {error}"
                             )
                         })
-                        .ok()
+                        .ok()?;
+                    let (mut vertex, mut pixel) = (None, None);
+                    // SAFETY: DXBC FXC compiled for shader model 5.0 from the
+                    // HLSL `translate` writes with the inputs' registers.
+                    let made = unsafe {
+                        device
+                            .CreateVertexShader(&vertex_code, None, Some(&mut vertex))
+                            .and_then(|()| {
+                                device.CreatePixelShader(&pixel_code, None, Some(&mut pixel))
+                            })
+                    };
+                    if let Err(error) = made {
+                        eprintln!("zgx: Direct3D 11 made no shader for a pass: {error}");
+                    }
+                    vertex.zip(pixel).map(OffThread)
                 });
                 Pass {
-                    compiled: crate::compile::Compiled::Pending(slot),
-                    stages: None,
+                    stages: crate::compile::Compiled::Pending(slot),
                     format: match format {
                         zgx::decoration::PassFormat::Rgba8 => DXGI_FORMAT_R8G8B8A8_UNORM,
                         zgx::decoration::PassFormat::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -1329,41 +1533,16 @@ impl Chain {
 
     /// Whether every pass can draw (`Some(false)`: one didn't compile), or
     /// `None` while one compiles, unless it `wait`s for them.
-    pub(crate) fn ready(&mut self, device: &Device, wait: bool) -> Option<bool> {
+    pub(crate) fn ready(&mut self, wait: bool) -> Option<bool> {
         let mut compiling = false;
         for pass in &mut self.passes {
-            match pass.compiled.ready(wait) {
+            match pass.stages.ready(wait) {
                 Some(true) => {}
                 Some(false) => return Some(false),
                 None => compiling = true,
             }
         }
-        if compiling {
-            return None;
-        }
-        for pass in &mut self.passes {
-            let stages = pass.stages.get_or_insert_with(|| {
-                let (vertex_code, pixel_code) = pass.compiled.get().expect("ready");
-                let (mut vertex, mut pixel) = (None, None);
-                // SAFETY: DXBC FXC compiled for shader model 5.0 from the
-                // HLSL `translate` writes with the inputs' registers.
-                let made = unsafe {
-                    (device.device)
-                        .CreateVertexShader(vertex_code, None, Some(&mut vertex))
-                        .and_then(|()| {
-                            (device.device).CreatePixelShader(pixel_code, None, Some(&mut pixel))
-                        })
-                };
-                if let Err(error) = made {
-                    eprintln!("zgx: Direct3D 11 made no shader for a pass: {error}");
-                }
-                vertex.zip(pixel)
-            });
-            if stages.is_none() {
-                return Some(false);
-            }
-        }
-        Some(true)
+        (!compiling).then_some(true)
     }
 
     /// Pass `at`'s textures for `size`, two where it keeps its last result
@@ -1446,7 +1625,7 @@ impl Chain {
     pub(crate) fn draw(&mut self, device: &Device, at: usize, block: &[f32; 28]) {
         let inputs = self.inputs(Some(at));
         let pass = &self.passes[at];
-        let Some(Some((vertex, pixel))) = &pass.stages else {
+        let Some(OffThread((vertex, pixel))) = pass.stages.get() else {
             return;
         };
         let target = &pass.surfaces[if pass.surfaces.len() > 1 {
@@ -2295,7 +2474,7 @@ impl Frame<'_> {
                 .app_shaders
                 .borrow()
                 .get(&(id, AppShader::FilterBlend))
-                .and_then(|entry| entry.pixel.clone()?),
+                .and_then(|entry| Some(entry.pixel.get()?.0.clone())),
         };
         let Some(pixel) = pixel else {
             return false;
@@ -2439,6 +2618,23 @@ impl Frame<'_> {
                 return;
             }
         }
+        // Continuous corners: continuous.wgsl's stages, the rest as a
+        // shader fill's.
+        if let (Shading::Continuous, false) = (shading, clear) {
+            let device = self.device;
+            if let Some((vertex, pixel)) = &device.continuous {
+                self.bind(Bound::Plain);
+                self.current = None;
+                // SAFETY: Two stages of one module, whose vertices are
+                // draw.wgsl's, in the registers it binds.
+                unsafe {
+                    device.context.VSSetShader(vertex, None);
+                    device.context.PSSetShader(pixel, None);
+                }
+                self.draw(instances);
+                return;
+            }
+        }
         let app = match (shading, clear) {
             (Shading::Fill(id), false) => Some((id, AppShader::Fill)),
             (Shading::Filter(id), false) => Some((id, AppShader::Filter)),
@@ -2447,16 +2643,13 @@ impl Frame<'_> {
         if let Some(key) = app {
             let device = self.device;
             let shaders = device.app_shaders.borrow();
-            if let Some(pixel) = shaders
-                .get(&key)
-                .and_then(|entry| entry.pixel.as_ref()?.as_ref())
-            {
+            if let Some(pixel) = shaders.get(&key).and_then(|entry| entry.pixel.get()) {
                 self.bind(Bound::Plain);
                 self.current = None;
                 // SAFETY: A pixel stage reading what the full vertex stage
                 // writes (the same `Out`, from draw.wgsl), in the registers it
                 // binds.
-                unsafe { device.context.PSSetShader(pixel, None) };
+                unsafe { device.context.PSSetShader(&pixel.0, None) };
                 drop(shaders);
                 self.draw(instances);
                 return;
@@ -2470,8 +2663,7 @@ impl Frame<'_> {
             (Shading::Polyline, false) => Bound::Polyline,
             (Shading::SourceIn, false) => Bound::SourceIn,
             (Shading::Behind, false) => Bound::Behind,
-            // Continuous corners drawn circular (`GpuRenderer::d3d11_leave_out`)
-            // and shaders still compiling come as `Full`.
+            // Shaders still compiling come as `Full`.
             (Shading::Full, false) => Bound::Full,
             // Nothing else is drawn here (`GpuRenderer::d3d11_lacks`).
             (_, false) => Bound::Plain,
@@ -2726,13 +2918,7 @@ fn fxc(
         target,
         flags: STRICTNESS | if debug { DEBUG_SKIP_OPTIMIZATION } else { 0 },
     };
-    if crate::fxc_child::available() {
-        std::hint::black_box(crate::fxc_child::keep());
-        if let Some(compiled) = crate::fxc_child::compile(&job) {
-            return compiled;
-        }
-    }
-    crate::fxc_child::compile_here(&job)
+    crate::fxc_child::compile(&job)
 }
 
 /// FXC's DXBC for `entry` (an HLSL name) of `hlsl`, as wgpu's Direct3D 12
@@ -2788,7 +2974,8 @@ mod tests {
     /// Microsoft's Basic Render Driver, as Direct3D 12's is.
     #[test]
     fn the_software_adapter_is_warp() {
-        let adapter = adapter_for(true).expect("every Windows has WARP");
+        let adapter =
+            adapter_for(true, DXGI_GPU_PREFERENCE_MINIMUM_POWER).expect("every Windows has WARP");
         // SAFETY: A plain query of an adapter made here.
         let desc = unsafe { adapter.GetDesc() }.unwrap();
         let name = String::from_utf16_lossy(&desc.Description);
@@ -2913,17 +3100,27 @@ mod tests {
                 &[("zgx_blended", "ps_5_0", BLEND_FS)][..],
             ),
             (
+                crate::continuous_source().as_str(),
+                Module::Draw,
+                "continuous",
+                &[
+                    ("vs", "vs_5_0", CONTINUOUS_VS),
+                    ("fs", "ps_5_0", CONTINUOUS_FS),
+                ][..],
+            ),
+            (
                 crate::image_effect_source().as_str(),
                 Module::Draw,
                 "image_effects",
                 &[("zgx_image_effect", "ps_5_0", IMAGE_EFFECT_FS)][..],
             ),
             (
-                wgsl!("effects_d3d11.wgsl"),
+                wgsl!("effects.wgsl"),
                 Module::Effects,
                 "effects",
                 &[
                     ("vs", "vs_5_0", EFFECTS_VS),
+                    ("fs_reduce", "ps_5_0", EFFECTS_REDUCE),
                     ("fs_across", "ps_5_0", EFFECTS_ACROSS),
                     ("fs_down", "ps_5_0", EFFECTS_DOWN),
                 ][..],
