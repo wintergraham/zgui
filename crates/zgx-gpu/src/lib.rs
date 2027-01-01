@@ -1404,11 +1404,9 @@ enum CopyBlocker {
     Reads(NodeId),
     /// A dithered picture: its dots lie on the screen's grid.
     Dots(NodeId),
-    /// A layer under a fade whose bands can't draw as one with it
+    /// A layer that can't draw as one with the band of a fade in the content
     /// (`bands::fades_apart`).
     FilteredUnderFade(NodeId),
-    /// The view lies under two fades around it.
-    TwoFades,
     /// A content item fades with this mask (`fade_edges`): the move copies
     /// within its interior, if the mask holds still (`scroll_copies`).
     Fade(NodeId, zgx::scene::FadeMask),
@@ -1434,10 +1432,9 @@ impl CopyBlocker {
                 node(id)
             ),
             Self::FilteredUnderFade(id) => format!(
-                "{} in it is a blurred, masked or shaded layer under a fade",
+                "{} in it is a blurred, masked or shaded layer under a fade in it",
                 node(id)
             ),
-            Self::TwoFades => "it lies under two fades around it".into(),
             Self::Fade(id, _) => format!(
                 "{} in it fades with bands cut short as it scrolls (`fade_overflow`) or not \
                  its view's own",
@@ -1454,6 +1451,17 @@ impl CopyBlocker {
             ),
         }
     }
+}
+/// What fades a scroll view's content from around it (`copy_blocker`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Fades {
+    /// The nearest (`PaintItem::mask`).
+    pub(crate) mask: zgx::scene::FadeMask,
+    /// The next one out (`PaintItem::outer_mask`).
+    pub(crate) outer: Option<zgx::scene::FadeMask>,
+    /// The clips of the content's layers that can't fade apart
+    /// (`bands::fades_apart`): a band one reaches fades item by item.
+    pub(crate) filtered: Vec<Rect>,
 }
 /// Which paint items are a node's subtree's, asked in paint order, without a
 /// walk up the tree for each: an item's parent is the item before it or one
@@ -1586,15 +1594,16 @@ fn past_round(
 /// frame copied: `carried` gets where the copy puts them, to repaint.
 /// Masks, fades, layers and filters of the content's own move with it, and
 /// after a move of whole pixels draw what they drew (`cut_fades` for those
-/// that don't). A fade around the content is no obstacle: `fade` gets the
-/// mask, for the move to copy within its interior (`scroll_copies`).
+/// that don't). Fades around the content (one, or one in another) are no
+/// obstacle: `fade` gets their masks, for the move to copy where neither
+/// fades anything (`scroll_copies`).
 fn copy_blocker(
     scene: &Scene,
     scroll: &zgx::scene::ScrollMove,
     damage: &[Rect],
     scale: f32,
     carried: &mut Vec<Rect>,
-    fade: &mut Option<zgx::scene::FadeMask>,
+    fade: &mut Option<Fades>,
 ) -> Option<CopyBlocker> {
     let clip = scroll.clip;
     // What lies around the content alone, where its own items need no look
@@ -1653,7 +1662,7 @@ fn copy_blocker_of(
     damage: &[Rect],
     scale: f32,
     carried: &mut Vec<Rect>,
-    fade: &mut Option<zgx::scene::FadeMask>,
+    fade: &mut Option<Fades>,
     items: &[zgx::scene::PaintItem<'_>],
     around_only: bool,
 ) -> Option<Option<CopyBlocker>> {
@@ -1668,10 +1677,11 @@ fn copy_blocker_of(
     let Some(around) = items[first..=last].iter().find(|i| i.id == scroll.node) else {
         return Some(Some(CopyBlocker::NoContent));
     };
-    if around.outer_mask().is_some() {
-        return Some(Some(CopyBlocker::TwoFades));
-    }
-    *fade = around.mask();
+    *fade = around.mask().map(|mask| Fades {
+        mask,
+        outer: around.outer_mask(),
+        filtered: Vec::new(),
+    });
     if let Some(extras) = &around.extras {
         for round in extras.rounded.iter().flatten() {
             carried.extend(past_round(round, scroll, scale));
@@ -1723,10 +1733,20 @@ fn copy_blocker_of(
         {
             return Some(Some(CopyBlocker::Dots(item.id)));
         }
-        // Under a fade, such a layer has its whole run fade item by item
-        // where it paints whole, and a copy's bands are walked without it.
+        // A band such a layer's clip reaches fades item by item, and a copy's
+        // bands are walked without the layer where it paints elsewhere in the
+        // view (words blurring in at a transcript's foot): they are told of it
+        // (`GpuRenderer::filtered_in_copies`).
         if item.mask().is_some() && !bands::fades_apart(scene, item) {
-            return Some(Some(CopyBlocker::FilteredUnderFade(item.id)));
+            match fade {
+                Some(fades) if item.mask() == around.mask() => {
+                    if item.effects.opacity > 0. {
+                        fades.filtered.push(item.clip.unwrap_or(clip));
+                    }
+                }
+                // In a fade of the content's own, whose bands move.
+                _ => return Some(Some(CopyBlocker::FilteredUnderFade(item.id))),
+            }
         }
         // A loop a layer plays isn't in the frames, and its layer goes where
         // its node is whatever a frame walks (`sync_loops`): nothing of it
@@ -1744,7 +1764,17 @@ fn copy_blocker_of(
         {
             looked = Some(&**extras);
             if item.mask() != around.mask() {
-                cut_fades(scene, item, around.mask(), scroll, carried);
+                match around.outer_mask() {
+                    None => cut_fades(scene, item, around.mask(), scroll, carried),
+                    // A fade of its own under two: those are joined into one
+                    // of the item's (`PaintItem::outer_mask`), some edges of
+                    // which move and some not. All it shows repaints.
+                    Some(_) => carried.extend(
+                        (item.clip.unwrap_or(item.bounds))
+                            .expand(1.)
+                            .intersection(clip),
+                    ),
+                }
             }
         }
     }
@@ -2008,7 +2038,19 @@ fn uniform_across(item: &zgx::scene::PaintItem<'_>, clip: Rect, scale: f32) -> O
             (r.height - 2. * by).max(0.),
         )
     };
-    if quad.decoration.is_some()
+    // (Decorated with a background of one colour alone: as plain as a fill.)
+    let decorated = quad.decoration.as_deref().is_some_and(|detail| {
+        detail
+            .background
+            .as_ref()
+            .is_none_or(|b| b.one_colour().is_none())
+            || *detail
+                != zgx::decoration::Decoration {
+                    background: detail.background.clone(),
+                    ..Default::default()
+                }
+    });
+    if decorated
         || quad.border_over
         || quad.outline.is_some_and(|outline| outline.visible())
         || item.isolated
@@ -7202,6 +7244,9 @@ pub struct GpuRenderer {
     scroll_copied: std::cell::Cell<u64>,
     /// A scroll this frame could have copied, had the pixels not been new.
     copy_next: std::cell::Cell<bool>,
+    /// For this frame's scroll copies under a fade: its mask, and the clip of
+    /// each layer in the view that can't fade apart (`Fades::filtered`).
+    filtered_in_copies: std::cell::RefCell<Vec<(zgx::scene::FadeMask, Rect)>>,
     /// Frames presented to the drawable alone (`Deferred::direct`).
     direct_frames: u64,
     /// Frames encoded with Metal directly (`render_direct`).
@@ -8799,6 +8844,7 @@ impl GpuRenderer {
             debug_scroll_copy: false,
             scroll_copied: std::cell::Cell::new(0),
             copy_next: std::cell::Cell::new(false),
+            filtered_in_copies: Default::default(),
             direct_frames: 0,
             metal_frames: 0,
             warms: 0,
@@ -17810,6 +17856,7 @@ impl GpuRenderer {
         // doesn't reach the work below, which is a call and a big frame.
         let serial = scene.flush_serial();
         self.copy_next.set(false);
+        self.filtered_in_copies.borrow_mut().clear();
         if scene.scroll_moves().iter().all(|m| m.serial != serial) {
             return (Vec::new(), Vec::new());
         }
@@ -17892,8 +17939,8 @@ impl GpuRenderer {
                 let clear =
                     copy_blocker(scene, scroll, damage, self.scale, &mut carried, &mut fade)
                         .is_none()
-                        && fade.is_none_or(|mask| {
-                            self.fade_copy(scene, scroll, mask, &pixels_of).is_some()
+                        && fade.is_none_or(|fades| {
+                            self.fade_copy(scene, scroll, &fades, &pixels_of).is_ok()
                         })
                         && scene.scroll_corners(scroll.node).is_some();
                 carried.clear();
@@ -17918,7 +17965,7 @@ impl GpuRenderer {
                 }
                 Some(copy) => Ok(copy),
             };
-            // Under a fade, the interior's pixels move (the mask is 1 there)
+            // Under fades, the interior's pixels move (each mask is 1 there)
             // and the rest of the view repaints: its bands, and what of the
             // interior the copy leaves.
             let refused = refused.map(|copy| {
@@ -17926,12 +17973,14 @@ impl GpuRenderer {
                 match copy_blocker(scene, scroll, damage, self.scale, &mut carried, &mut fade) {
                     None => match fade {
                         None => (copy, None),
-                        Some(mask) => match self.fade_copy(scene, scroll, mask, &pixels_of) {
-                            Some((copy, rest)) => {
+                        Some(fades) => match self.fade_copy(scene, scroll, &fades, &pixels_of) {
+                            Ok((copy, rest)) => {
                                 carried.extend(rest);
+                                (self.filtered_in_copies.borrow_mut())
+                                    .extend(fades.filtered.iter().map(|clip| (fades.mask, *clip)));
                                 (copy, None)
                             }
-                            None => (copy, Some(CopyBlocker::Fade(scroll.node, mask))),
+                            Err(blocker) => (copy, Some(blocker)),
                         },
                     },
                     blocker => (copy, blocker),
@@ -32771,8 +32820,8 @@ mod copy_refusal_tests {
     }
 
     #[test]
-    fn a_view_under_two_fades_says_so() {
-        let (blocker, note) = refusal(
+    fn a_view_under_two_fades_has_no_refusal() {
+        let (refused, _) = refusal_around(
             |view| {
                 div()
                     .w(240.)
@@ -32782,10 +32831,8 @@ mod copy_refusal_tests {
                     .child(view.fade_edges(20., 20.))
             },
             |_, _| {},
-        )
-        .expect("refused");
-        assert_eq!(blocker, CopyBlocker::TwoFades);
-        assert!(note.contains("two fades"), "{note}");
+        );
+        assert_eq!(refused, None);
     }
 
     /// Every blocker `copy_blocker` names, by where it lies: in the content
@@ -32799,17 +32846,15 @@ mod copy_refusal_tests {
         Reads,
         Dots,
         FilteredUnderFade,
-        TwoFades,
         Over,
         Under,
         NoContent,
     }
-    const CASES: [Case; 8] = [
+    const CASES: [Case; 7] = [
         Case::Between,
         Case::Reads,
         Case::Dots,
         Case::FilteredUnderFade,
-        Case::TwoFades,
         Case::Over,
         Case::Under,
         Case::NoContent,
@@ -32820,7 +32865,6 @@ mod copy_refusal_tests {
             CopyBlocker::Reads(_) => Case::Reads,
             CopyBlocker::Dots(_) => Case::Dots,
             CopyBlocker::FilteredUnderFade(_) => Case::FilteredUnderFade,
-            CopyBlocker::TwoFades => Case::TwoFades,
             CopyBlocker::Over(_) => Case::Over,
             CopyBlocker::Under(_) => Case::Under,
             CopyBlocker::NoContent => Case::NoContent,
@@ -32831,7 +32875,7 @@ mod copy_refusal_tests {
     fn inside(case: Case) -> bool {
         match case {
             Case::Between | Case::Reads | Case::Dots | Case::FilteredUnderFade => true,
-            Case::TwoFades | Case::Over | Case::Under | Case::NoContent => false,
+            Case::Over | Case::Under | Case::NoContent => false,
         }
     }
     /// The case's scene: what the copy makes of it, and whether the walk
@@ -32874,23 +32918,19 @@ mod copy_refusal_tests {
                     scene.set_kind(row, NodeKind::Image(dotted));
                 },
             ),
+            // (Under a fade around the view, `GpuRenderer::fade_copy` says
+            // whether it lies in a band: this one is under its own.)
             Case::FilteredUnderFade => refusal_around(
-                |view| view.fade_edges(20., 20.),
+                |view| view,
                 |scene, content| {
                     let row = first(scene, content);
+                    let style = zgx::scene::Style {
+                        fade_edges: [20., 20.],
+                        ..scene.style(content).clone()
+                    };
+                    scene.set_style(content, style);
                     scene.set_filter_blur(row, 4.);
                 },
-            ),
-            Case::TwoFades => refusal_around(
-                |view| {
-                    div()
-                        .w(240.)
-                        .h(180.)
-                        .overflow_hidden()
-                        .fade_edges(10., 10.)
-                        .child(view.fade_edges(20., 20.))
-                },
-                |_, _| {},
             ),
             // A layer that stays put over the view, mixing with what lies
             // under it (a blend): what it reads moves under it, and may lie

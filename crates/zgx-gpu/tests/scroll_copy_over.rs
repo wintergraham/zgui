@@ -1293,8 +1293,8 @@ fn a_shader_reading_the_window_in_the_content_still_blocks() {
 
 /// Boxes stacking in a fading view's bands, and a blurred layer in the same
 /// view. A run holding such a layer fades item by item where it paints whole
-/// (`band_strips`), and a copy's bands, walked without that layer, would fade
-/// as one: the view repaints, and its bands look as they do every other frame.
+/// (`band_strips`); a copy's bands, walked without that layer, do too, as the
+/// frame is told of it: they look as they do every other frame.
 #[test]
 fn stacked_boxes_in_the_bands_with_a_blurred_layer_in_view() {
     let _gpu = gpu_fixture();
@@ -1323,7 +1323,7 @@ fn stacked_boxes_in_the_bands_with_a_blurred_layer_in_view() {
             },
             |_| {},
         );
-        assert_eq!(copies, 0, "stacked and blurred at {scale}x copied");
+        assert!(copies > 0, "stacked and blurred at {scale}x never copied");
     }
 }
 

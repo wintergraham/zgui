@@ -1430,6 +1430,7 @@ fn main() {
         a_scroll_under_glass_copies_beside_it_and_matches_drawing_whole();
         println!("layer_frames: a scroll under glass copies beside it and matches drawing whole");
         faded_scrolls_copy_their_interior_and_match_drawing_whole();
+        a_scroll_under_two_fades_copies_and_matches_drawing_whole();
         println!("layer_frames: faded scrolls copy their interior and match drawing whole");
         rounded_corners_scrolled_by_a_copy_match_drawing_whole();
         println!("layer_frames: rounded corners scrolled by a copy match drawing whole");
@@ -1471,6 +1472,79 @@ fn faded(offset: Signal<f32>, cards: bool) -> View {
                 .top(10.)
                 .fade_edges(40., 40.)
                 .child(list),
+        )
+}
+/// `faded`'s cards under two fades, as a transcript lies in its panel: one
+/// that starts down the view (a prompt pinned over it), and one at its foot
+/// further out. A word blurs in on the rows named by `blurred`, and the
+/// fourth row holds a fade of its own.
+#[cfg(target_os = "macos")]
+fn twice_faded(offset: Signal<f32>, blurred: &'static [usize]) -> View {
+    let mut list = column().gap(8.).p(8.);
+    for i in 0..40usize {
+        let shade = Color(40 + (i % 5 * 20) as u8, 40, 90, 255);
+        let mut card = overlay()
+            .w(300.)
+            .h(60.)
+            .rounded(10.)
+            .bg(Color(240, 238, 232, 255))
+            .child(div().w(120.).h(60.).bg(shade));
+        if blurred.contains(&i) {
+            card = card.child(
+                div()
+                    .absolute()
+                    .left(140.)
+                    .top(20.)
+                    .size(50., 16.)
+                    .bg(Color(200, 60, 40, 255))
+                    .blur(2.)
+                    .opacity(0.6),
+            );
+        }
+        if i == 3 {
+            card = card.child(
+                div()
+                    .absolute()
+                    .left(200.)
+                    .top(5.)
+                    .size(80., 50.)
+                    .overflow_hidden()
+                    .fade_edges(12., 12.)
+                    .child(div().size(80., 50.).bg(shade)),
+            );
+        }
+        list = list.child(card);
+    }
+    overlay()
+        .size(SIZE.0, SIZE.1)
+        .bg(Color(47, 107, 58, 255))
+        .child(
+            overlay()
+                .w(330.)
+                .h(380.)
+                .left(20.)
+                .top(10.)
+                .overflow_hidden()
+                .fade_edges(0., 24.)
+                .child(
+                    overlay()
+                        .absolute()
+                        .left(0.)
+                        .top(46.)
+                        .w(330.)
+                        .h(334.)
+                        .overflow_hidden()
+                        .fade_edges(30., 0.)
+                        .child(
+                            scroll(offset)
+                                .absolute()
+                                .left(0.)
+                                .top(-46.)
+                                .w(330.)
+                                .h(380.)
+                                .child(list),
+                        ),
+                ),
         )
 }
 /// Rounded cards in a scroll view, unfaded.
@@ -1698,6 +1772,30 @@ fn a_scroll_under_glass_copies_beside_it_and_matches_drawing_whole() {
     for scale in [2., 1., 1.5] {
         let copies = scrolled_matches_drawing_whole_at(under_glass, &steps, scale);
         assert!(copies > 0, "scale {scale}: no copy beside the glass");
+    }
+}
+/// Under two fades the part neither fades copies, also while words blur in,
+/// clear of the bands or across them. Each frame as the scene drawn whole.
+#[cfg(target_os = "macos")]
+fn a_scroll_under_two_fades_copies_and_matches_drawing_whole() {
+    let steps = [0., 3., 7., 30., 31., 90., 400., 380., 0.];
+    for scale in [2., 1., 1.5] {
+        let plain = scrolled_matches_drawing_whole_at(|o| twice_faded(o, &[]), &steps, scale);
+        assert!(plain > 4, "scale {scale}: {plain} copies");
+        // The third card stays clear of both bands over the first steps.
+        let steps = [0., 1., 2., 3., 5.];
+        let clear = scrolled_matches_drawing_whole_at(|o| twice_faded(o, &[2]), &steps, scale);
+        assert!(
+            clear > 2,
+            "scale {scale}: a word clear of the bands, {clear}"
+        );
+        let across: Vec<f32> = (0..30).map(|i| i as f32 * 9.).collect();
+        let crossed =
+            scrolled_matches_drawing_whole_at(|o| twice_faded(o, &[2, 5]), &across, scale);
+        assert!(
+            crossed > 20,
+            "scale {scale}: words across the bands, {crossed}"
+        );
     }
 }
 /// A faded scroll copies its interior and repaints its bands and what it

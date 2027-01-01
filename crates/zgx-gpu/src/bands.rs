@@ -18,7 +18,7 @@
 //! the frame that is no layer (so nothing the scene says about that id
 //! makes it composite otherwise), held until the next frame has drawn any
 //! frame deferred before it.
-use crate::{Draw, GpuRenderer, LayerCache, Scissor, ScrollCopy};
+use crate::{CopyBlocker, Draw, Fades, GpuRenderer, LayerCache, Scissor, ScrollCopy};
 use std::rc::Rc;
 use zgx::scene::{FadeMask, NodeId, NodeKind, PaintExtras, PaintItem, Rect, Scene};
 
@@ -590,11 +590,20 @@ impl GpuRenderer {
             let crossing = |item: &PaintItem<'_>, reach: Pixels| {
                 item.effects.opacity > 0. && cut.iter().any(|strip| !strip.meet(reach).empty())
             };
-            match run
-                .iter()
-                .zip(&item_reach)
-                .filter(|(item, reach)| crossing(item, **reach))
-                .all(|(item, _)| fades_apart(scene, item))
+            // One of a view a scroll copies, which a walk of its bands alone
+            // doesn't find: they fade as they do in a frame that draws it.
+            let unwalked = !self.in_layer
+                && self.filtered_in_copies.borrow().iter().any(|(at, clip)| {
+                    let reach = Pixels::around(*clip, scale);
+                    *at == (rect, [top, right, bottom, left])
+                        && cut.iter().any(|strip| !strip.meet(reach).empty())
+                });
+            match !unwalked
+                && run
+                    .iter()
+                    .zip(&item_reach)
+                    .filter(|(item, reach)| crossing(item, **reach))
+                    .all(|(item, _)| fades_apart(scene, item))
             {
                 true => found.as_one.extend(cut),
                 false => found.by_item.extend(drawn),
@@ -823,49 +832,11 @@ impl GpuRenderer {
             );
         }
     }
-    /// A scroll move under `mask` as a copy of its interior (where the
-    /// mask is 1, on the device pixels its bands end on, as `band_strips`
-    /// puts them): the copy `pixels` makes of it, and what of
-    /// the view repaints (its bands, and the interior the copy leaves). Only
-    /// for a fade around the content, its bands its own in full (a
-    /// `fade_overflow` band cut short moves as the content does, and one that
-    /// changes repaints all the node shows) and the content's own nothing of
-    /// it: the frame before drew the same interior.
-    pub(crate) fn fade_copy(
-        &self,
-        scene: &Scene,
-        scroll: &zgx::scene::ScrollMove,
-        (rect, bands): FadeMask,
-        pixels: &dyn Fn(Rect) -> Option<ScrollCopy>,
-    ) -> Option<(ScrollCopy, Vec<Rect>)> {
-        // The fade: the nearest node around the content that fades (not
-        // the content, which moves), its bands its own still.
-        let band = |band: f32| if band.is_finite() { band.max(0.) } else { 0. };
-        let mut at = scene.parent(scroll.node);
-        let style = loop {
-            let style = scene.style(at?);
-            if style
-                .fade_edges
-                .iter()
-                .chain(&style.fade_edges_x)
-                .any(|edge| band(*edge) > 0.)
-            {
-                break style;
-            }
-            at = scene.parent(at?);
-        };
-        let own = [
-            band(style.fade_edges[0]),
-            band(style.fade_edges_x[1]),
-            band(style.fade_edges[1]),
-            band(style.fade_edges_x[0]),
-        ];
-        if own != bands {
-            return None;
-        }
+    /// Where `mask` fades nothing of a scroll's `clip` (it is 1 there), on the
+    /// device pixels its bands end on (as `band_strips` puts them).
+    fn unfaded(&self, clip: Pixels, (rect, bands): FadeMask) -> Option<Pixels> {
         let scale = self.scale;
         let px = |v: f32| (v * scale).round();
-        let clip = Pixels::around(scroll.clip, scale);
         let [top, right, bottom, left] = bands;
         let [cl, ct, cr, cb] = clip.0;
         let (ol, ot) = (
@@ -913,11 +884,64 @@ impl GpuRenderer {
             },
         ])
         .meet(clip);
-        if interior.empty() {
-            return None;
+        (!interior.empty()).then_some(interior)
+    }
+    /// A scroll move under `fades` as a copy of its interior (where their
+    /// masks are 1): the copy `pixels` makes of it, and what of
+    /// the view repaints (the bands, and the interior the copy leaves). Only
+    /// for fades around the content, the bands their nodes' own in full (a
+    /// `fade_overflow` band cut short moves as the content does, and one that
+    /// changes repaints all the node shows) and the content's own nothing of
+    /// them: the frame before drew the same interior.
+    pub(crate) fn fade_copy(
+        &self,
+        scene: &Scene,
+        scroll: &zgx::scene::ScrollMove,
+        fades: &Fades,
+        pixels: &dyn Fn(Rect) -> Option<ScrollCopy>,
+    ) -> Result<(ScrollCopy, Vec<Rect>), CopyBlocker> {
+        let refused = CopyBlocker::Fade(scroll.node, fades.mask);
+        // The fades: the nearest nodes around the content that fade (not
+        // the content, which moves), their bands their own still.
+        let band = |band: f32| if band.is_finite() { band.max(0.) } else { 0. };
+        let mut at = scroll.node;
+        let mut next = || loop {
+            at = scene.parent(at)?;
+            let style = scene.style(at);
+            let own = [
+                band(style.fade_edges[0]),
+                band(style.fade_edges_x[1]),
+                band(style.fade_edges[1]),
+                band(style.fade_edges_x[0]),
+            ];
+            if own.iter().any(|edge| *edge > 0.) {
+                break Some(own);
+            }
+        };
+        if next() != Some(fades.mask.1) {
+            return Err(refused);
         }
+        // (A third further out is joined into the second's mask, its bands
+        // then neither's own.)
+        if let Some(outer) = fades.outer
+            && (next() != Some(outer.1) || next().is_some())
+        {
+            return Err(refused);
+        }
+        let scale = self.scale;
+        let clip = Pixels::around(scroll.clip, scale);
+        let interior = self
+            .unfaded(clip, fades.mask)
+            .and_then(|inner| match fades.outer {
+                None => Some(inner),
+                Some(outer) => {
+                    let both = inner.meet(self.unfaded(clip, outer)?);
+                    (!both.empty()).then_some(both)
+                }
+            })
+            .ok_or(refused)?;
         let interior = interior.rect(scale);
-        let copy = pixels(interior)?;
+        let copy = pixels(interior).ok_or(refused)?;
         // The view less where the copy lands: up to four rectangles.
         let ((x, y, w, h), _) = copy;
         let landed = Rect::new(
@@ -946,7 +970,7 @@ impl GpuRenderer {
         .into_iter()
         .filter(|r| r.width > 0. && r.height > 0.)
         .collect();
-        Some((copy, rest))
+        Ok((copy, rest))
     }
     /// The viewport uniform of a target `viewport` in size, and its bind
     /// group with no regions (made if new), leaving the frame's as it is.
@@ -1007,6 +1031,12 @@ mod tests {
             serial: 0,
         };
         let mask = (Rect::new(20., 100., 160., 80.), [16., 0., 0., 0.]);
-        assert!(gpu.fade_copy(&scene, &scroll, mask, &|_| None).is_none());
+        let fades = Fades {
+            mask,
+            outer: None,
+            filtered: Vec::new(),
+        };
+        let refused = gpu.fade_copy(&scene, &scroll, &fades, &|_| None);
+        assert_eq!(refused.unwrap_err(), CopyBlocker::Fade(node, mask));
     }
 }
