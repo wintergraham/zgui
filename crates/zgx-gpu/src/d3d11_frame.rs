@@ -217,36 +217,51 @@ impl AppShader {
     }
 }
 
-/// An app's shader's pixel stage: its DXBC compiling or compiled (`None`:
-/// it did not compile), and the shader made from it once ready (`None`
-/// until then; `Some(None)`: Direct3D made none).
+/// What the compile thread makes of a shader: a stage of the device's own.
+struct OffThread<T>(T);
+// SAFETY: A Direct3D 11 device and its shaders are free-threaded: the device
+// isn't made `D3D11_CREATE_DEVICE_SINGLETHREADED`, and a shader never changes
+// once made. Only the immediate context is one thread's (`Made`).
+unsafe impl<T> Send for OffThread<T> {}
+unsafe impl<T> Sync for OffThread<T> {}
+
+/// An app's shader's pixel stage, compiling or compiled (`None`: it did not
+/// compile, or Direct3D made none of it).
 struct AppEntry {
     /// Its shader, held by the renderers and scenes drawing it: every
     /// renderer of the device shares this entry (`drop_unheld_app_shaders`).
     shader: std::sync::Weak<zgx::decoration::FillShader>,
-    compiled: crate::compile::Compiled<Vec<u8>>,
-    pixel: Option<Option<ID3D11PixelShader>>,
+    pixel: crate::compile::Compiled<OffThread<ID3D11PixelShader>>,
     /// zgx's own colour filter: frames wait for it, as wgpu's do
     /// (`GpuRenderer::prepare_filter`), as it's what the view looks like.
     /// (Its shader is a thread's, so known by its source, once.)
     waits: bool,
 }
 impl AppEntry {
-    fn start(shader: &Arc<zgx::decoration::FillShader>, kind: AppShader) -> Self {
+    fn start(
+        device: &ID3D11Device,
+        shader: &Arc<zgx::decoration::FillShader>,
+        kind: AppShader,
+    ) -> Self {
+        let waits = shader.source() == zgx::decoration::color_filter_shader().source();
         Self {
             shader: Arc::downgrade(shader),
-            compiled: start_app_shader(shader, kind),
-            pixel: None,
-            waits: shader.source() == zgx::decoration::color_filter_shader().source(),
+            pixel: start_app_shader(device, shader, kind, waits),
+            waits,
         }
     }
 }
 
-/// Start compiling `shader`'s pixel stage as `kind` on the compile thread.
+/// Start compiling `shader`'s pixel stage as `kind` on the compile thread
+/// (`here`: now, on this one). The stage is made there too: NVIDIA's driver
+/// compiles the bytecode for the GPU as it is, 56 ms for one of Ask's, which
+/// held the frame first drawing it.
 fn start_app_shader(
+    device: &ID3D11Device,
     shader: &zgx::decoration::FillShader,
     kind: AppShader,
-) -> crate::compile::Compiled<Vec<u8>> {
+    here: bool,
+) -> crate::compile::Compiled<OffThread<ID3D11PixelShader>> {
     // A layer shader with inputs declares them first, at `INPUTS` (as
     // Direct3D 12's module, `passes::composite_source`).
     let filter = || match shader.inputs() {
@@ -259,18 +274,31 @@ fn start_app_shader(
         AppShader::FilterBlend => (filter(), "zgx_filter_blended"),
     };
     let id = shader.id();
-    crate::compile::Compiled::Pending(crate::compile::spawn(move || {
+    let device = OffThread(device.clone());
+    crate::compile::Compiled::Pending(crate::compile::start(here, move || {
+        // (Whole: the closure would take its field alone, which isn't `Send`.)
+        let OffThread(device) = { device };
         if !crate::validated_module(&source).is_some() {
             return None;
         }
-        fragment(&source, entry)
+        let code = fragment(&source, entry)
             .map_err(|error| {
                 eprintln!(
                     "zgx: {} {id} doesn't compile for Direct3D 11: {error}",
                     kind.what()
                 )
             })
-            .ok()
+            .ok()?;
+        let mut pixel = None;
+        // SAFETY: DXBC FXC compiled for shader model 5.0 from the HLSL
+        // `translate` writes with the quads' registers.
+        if let Err(error) = unsafe { device.CreatePixelShader(&code, None, Some(&mut pixel)) } {
+            eprintln!(
+                "zgx: Direct3D 11 made no pixel shader for {} {id}: {error}",
+                kind.what()
+            );
+        }
+        pixel.map(OffThread)
     }))
 }
 
@@ -394,9 +422,10 @@ pub(crate) struct Device {
     /// Image effects' pixel stage (`Shading::ImageEffect`), made when an
     /// image first draws with one (`None`: Direct3D made none).
     image_effect: std::cell::OnceCell<Option<ID3D11PixelShader>>,
-    /// Continuous corners' stages (`Shading::Continuous`), made when a box
-    /// first asks for them (`None`: Direct3D made none).
-    continuous: std::cell::OnceCell<Option<(ID3D11VertexShader, ID3D11PixelShader)>>,
+    /// Continuous corners' stages (`Shading::Continuous`; `None`: Direct3D
+    /// made none), made with the device, which opens off the main thread:
+    /// the driver compiles them as they are.
+    continuous: Option<(ID3D11VertexShader, ID3D11PixelShader)>,
     /// The backdrop blur's stages (`Frame::blur`), made when a frame first
     /// blurs (`None`: Direct3D made none).
     blur: std::cell::OnceCell<Option<BlurPipelines>>,
@@ -563,6 +592,18 @@ impl Device {
         });
         let [reduce, across, down] = effect_pipelines;
         let effect_pipelines = [reduce?, across?, down?];
+        let continuous = {
+            let (mut vertex, mut fragment) = (None, None);
+            // SAFETY: DXBC compiled by FXC (`translated_hlsl_matches`).
+            let made = unsafe {
+                device
+                    .CreateVertexShader(CONTINUOUS_VS, None, Some(&mut vertex))
+                    .and_then(|()| {
+                        device.CreatePixelShader(CONTINUOUS_FS, None, Some(&mut fragment))
+                    })
+            };
+            made.ok().and_then(|()| vertex.zip(fragment))
+        };
         // As wgpu's quad pipelines: no culling, depth clipped, scissored.
         let rasterizer = {
             let desc = D3D11_RASTERIZER_DESC {
@@ -600,7 +641,7 @@ impl Device {
             pipelines,
             effect_pipelines,
             image_effect: std::cell::OnceCell::new(),
-            continuous: std::cell::OnceCell::new(),
+            continuous,
             blur: std::cell::OnceCell::new(),
             blend: std::cell::OnceCell::new(),
             rasterizer,
@@ -627,26 +668,8 @@ impl Device {
         let mut shaders = self.app_shaders.borrow_mut();
         let entry = shaders
             .entry((shader.id(), kind))
-            .or_insert_with(|| AppEntry::start(shader, kind));
-        if !entry.compiled.ready(wait || entry.waits)? {
-            return Some(false);
-        }
-        if entry.pixel.is_none() {
-            let code = entry.compiled.get().expect("ready");
-            let mut pixel = None;
-            // SAFETY: DXBC FXC compiled for shader model 5.0 from the HLSL
-            // `translate` writes with the quads' registers.
-            let made = unsafe { self.device.CreatePixelShader(code, None, Some(&mut pixel)) };
-            if let Err(error) = made {
-                eprintln!(
-                    "zgx: Direct3D 11 made no pixel shader for {} {}: {error}",
-                    kind.what(),
-                    shader.id()
-                );
-            }
-            entry.pixel = Some(pixel);
-        }
-        Some(entry.pixel.as_ref().is_some_and(Option::is_some))
+            .or_insert_with(|| AppEntry::start(&self.device, shader, kind));
+        entry.pixel.ready(wait || entry.waits)
     }
 
     /// Start compiling `shader`'s pixel stage as `kind` off the frame
@@ -659,7 +682,7 @@ impl Device {
         self.app_shaders
             .borrow_mut()
             .entry((shader.id(), kind))
-            .or_insert_with(|| AppEntry::start(shader, kind));
+            .or_insert_with(|| AppEntry::start(&self.device, shader, kind));
     }
 
     /// Drop the app shaders nothing holds any more
@@ -1360,10 +1383,9 @@ pub(crate) struct ChainView {
     pub(crate) made: Option<(wgpu::Texture, Surface)>,
 }
 struct Pass {
-    /// Its vertex and pixel stages' DXBC, compiling or compiled, and the
-    /// shaders made from them once ready (`Some(None)`: Direct3D made none).
-    compiled: crate::compile::Compiled<(Vec<u8>, Vec<u8>)>,
-    stages: Option<Option<(ID3D11VertexShader, ID3D11PixelShader)>>,
+    /// Its vertex and pixel stages, compiling or compiled, and made, on the
+    /// compile thread (`None`: they didn't compile, or Direct3D made none).
+    stages: crate::compile::Compiled<OffThread<(ID3D11VertexShader, ID3D11PixelShader)>>,
     format: DXGI_FORMAT,
     /// One texture, or two to flip between. `surfaces[current]` is its
     /// last result.
@@ -1398,7 +1420,9 @@ impl Chain {
         let passes = passes
             .into_iter()
             .map(|(source, format)| {
+                let device = OffThread(device.device.clone());
                 let slot = crate::compile::start(here, move || {
+                    let OffThread(device) = { device };
                     if !crate::validated_module(&source).is_some() {
                         return None;
                     }
@@ -1406,17 +1430,30 @@ impl Chain {
                         let vertex = fxc(&hlsl, &names, "zgx_pass_vertex", "vs_5_0")?;
                         Ok((vertex, fxc(&hlsl, &names, "zgx_pass_fragment", "ps_5_0")?))
                     });
-                    stages
+                    let (vertex_code, pixel_code) = stages
                         .map_err(|error| {
                             eprintln!(
                                 "zgx: a shader's pass doesn't compile for Direct3D 11: {error}"
                             )
                         })
-                        .ok()
+                        .ok()?;
+                    let (mut vertex, mut pixel) = (None, None);
+                    // SAFETY: DXBC FXC compiled for shader model 5.0 from the
+                    // HLSL `translate` writes with the inputs' registers.
+                    let made = unsafe {
+                        device
+                            .CreateVertexShader(&vertex_code, None, Some(&mut vertex))
+                            .and_then(|()| {
+                                device.CreatePixelShader(&pixel_code, None, Some(&mut pixel))
+                            })
+                    };
+                    if let Err(error) = made {
+                        eprintln!("zgx: Direct3D 11 made no shader for a pass: {error}");
+                    }
+                    vertex.zip(pixel).map(OffThread)
                 });
                 Pass {
-                    compiled: crate::compile::Compiled::Pending(slot),
-                    stages: None,
+                    stages: crate::compile::Compiled::Pending(slot),
                     format: match format {
                         zgx::decoration::PassFormat::Rgba8 => DXGI_FORMAT_R8G8B8A8_UNORM,
                         zgx::decoration::PassFormat::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -1462,41 +1499,16 @@ impl Chain {
 
     /// Whether every pass can draw (`Some(false)`: one didn't compile), or
     /// `None` while one compiles, unless it `wait`s for them.
-    pub(crate) fn ready(&mut self, device: &Device, wait: bool) -> Option<bool> {
+    pub(crate) fn ready(&mut self, wait: bool) -> Option<bool> {
         let mut compiling = false;
         for pass in &mut self.passes {
-            match pass.compiled.ready(wait) {
+            match pass.stages.ready(wait) {
                 Some(true) => {}
                 Some(false) => return Some(false),
                 None => compiling = true,
             }
         }
-        if compiling {
-            return None;
-        }
-        for pass in &mut self.passes {
-            let stages = pass.stages.get_or_insert_with(|| {
-                let (vertex_code, pixel_code) = pass.compiled.get().expect("ready");
-                let (mut vertex, mut pixel) = (None, None);
-                // SAFETY: DXBC FXC compiled for shader model 5.0 from the
-                // HLSL `translate` writes with the inputs' registers.
-                let made = unsafe {
-                    (device.device)
-                        .CreateVertexShader(vertex_code, None, Some(&mut vertex))
-                        .and_then(|()| {
-                            (device.device).CreatePixelShader(pixel_code, None, Some(&mut pixel))
-                        })
-                };
-                if let Err(error) = made {
-                    eprintln!("zgx: Direct3D 11 made no shader for a pass: {error}");
-                }
-                vertex.zip(pixel)
-            });
-            if stages.is_none() {
-                return Some(false);
-            }
-        }
-        Some(true)
+        (!compiling).then_some(true)
     }
 
     /// Pass `at`'s textures for `size`, two where it keeps its last result
@@ -1579,7 +1591,7 @@ impl Chain {
     pub(crate) fn draw(&mut self, device: &Device, at: usize, block: &[f32; 28]) {
         let inputs = self.inputs(Some(at));
         let pass = &self.passes[at];
-        let Some(Some((vertex, pixel))) = &pass.stages else {
+        let Some(OffThread((vertex, pixel))) = pass.stages.get() else {
             return;
         };
         let target = &pass.surfaces[if pass.surfaces.len() > 1 {
@@ -2428,7 +2440,7 @@ impl Frame<'_> {
                 .app_shaders
                 .borrow()
                 .get(&(id, AppShader::FilterBlend))
-                .and_then(|entry| entry.pixel.clone()?),
+                .and_then(|entry| Some(entry.pixel.get()?.0.clone())),
         };
         let Some(pixel) = pixel else {
             return false;
@@ -2576,20 +2588,7 @@ impl Frame<'_> {
         // shader fill's.
         if let (Shading::Continuous, false) = (shading, clear) {
             let device = self.device;
-            let stages = device.continuous.get_or_init(|| {
-                let (mut vertex, mut pixel) = (None, None);
-                // SAFETY: DXBC compiled by FXC (`translated_hlsl_matches`).
-                unsafe {
-                    (device.device)
-                        .CreateVertexShader(CONTINUOUS_VS, None, Some(&mut vertex))
-                        .and_then(|()| {
-                            (device.device).CreatePixelShader(CONTINUOUS_FS, None, Some(&mut pixel))
-                        })
-                }
-                .ok()?;
-                vertex.zip(pixel)
-            });
-            if let Some((vertex, pixel)) = stages {
+            if let Some((vertex, pixel)) = &device.continuous {
                 self.bind(Bound::Plain);
                 self.current = None;
                 // SAFETY: Two stages of one module, whose vertices are
@@ -2610,16 +2609,13 @@ impl Frame<'_> {
         if let Some(key) = app {
             let device = self.device;
             let shaders = device.app_shaders.borrow();
-            if let Some(pixel) = shaders
-                .get(&key)
-                .and_then(|entry| entry.pixel.as_ref()?.as_ref())
-            {
+            if let Some(pixel) = shaders.get(&key).and_then(|entry| entry.pixel.get()) {
                 self.bind(Bound::Plain);
                 self.current = None;
                 // SAFETY: A pixel stage reading what the full vertex stage
                 // writes (the same `Out`, from draw.wgsl), in the registers it
                 // binds.
-                unsafe { device.context.PSSetShader(pixel, None) };
+                unsafe { device.context.PSSetShader(&pixel.0, None) };
                 drop(shaders);
                 self.draw(instances);
                 return;

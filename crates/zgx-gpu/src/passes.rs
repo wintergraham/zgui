@@ -921,7 +921,7 @@ impl GpuRenderer {
                 }
             }
         };
-        match chain.ready(&device, wait) {
+        match chain.ready(wait) {
             Some(true) => {}
             Some(false) => return false,
             None => {
