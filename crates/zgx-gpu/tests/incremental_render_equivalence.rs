@@ -340,3 +340,84 @@ fn direct_metal_frames_match_wgpu_frames() {
         mutate(&mut scene, &tree, step);
     }
 }
+
+/// A column growing a block at a time, its followers moving down, under and
+/// beside nodes turned, zoomed and blurred, or so itself: each frame, damage
+/// alone repainted, as the scene drawn whole.
+#[test]
+fn a_column_growing_among_turned_and_blurred_nodes_matches_a_whole_render() {
+    let sized = |w: f32, h: f32| Style {
+        width: Some(w),
+        height: Some(h),
+        ..Style::default()
+    };
+    // What is done to the box around the column, the column, a block of it and
+    // a node beside them.
+    let marks: [fn(&mut Scene, NodeId); 4] = [
+        |_, _| {},
+        |scene, id| {
+            scene.set_local_transform(
+                id,
+                LocalTransform {
+                    rotate: 0.2,
+                    ..LocalTransform::IDENTITY
+                },
+            )
+        },
+        |scene, id| {
+            scene.set_local_transform(
+                id,
+                LocalTransform {
+                    scale: (1.2, 0.8),
+                    ..LocalTransform::IDENTITY
+                },
+            )
+        },
+        |scene, id| scene.set_filter_blur(id, 3.),
+    ];
+    let full = [zgx::scene::Rect::new(0., 0., W, H)];
+    for case in 0..marks.len().pow(4) {
+        let mark = |place: u32| marks[case / marks.len().pow(place) % marks.len()];
+        let mut scene = Scene::new(W, H);
+        let root = scene.root();
+        scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+        scene.append(root, NodeKind::Rect(Color(20, 24, 30, 255)), sized(W, H));
+        let around = scene.append(root, NodeKind::Container(Layout::Column), Style::default());
+        let head = scene.append(around, NodeKind::Container(Layout::Row), Style::default());
+        let beside = scene.append(head, quad(Color(200, 80, 40, 255), true), sized(30., 18.));
+        let column = scene.append(
+            around,
+            NodeKind::Container(Layout::Column),
+            Style::default(),
+        );
+        let block = scene.append(
+            column,
+            quad(Color(40, 120, 200, 255), true),
+            sized(90., 22.),
+        );
+        scene.append(
+            around,
+            quad(Color(220, 200, 60, 200), false),
+            sized(120., 16.),
+        );
+        mark(0)(&mut scene, around);
+        mark(1)(&mut scene, column);
+        mark(2)(&mut scene, block);
+        mark(3)(&mut scene, beside);
+        let renderer = || GpuRenderer::new(W as u32, H as u32).unwrap();
+        let (mut partial, mut whole) = (renderer(), renderer());
+        scene.flush();
+        partial.render(&scene, &full).unwrap();
+        for step in 0..4u8 {
+            let fill = Color(60 + step * 40, 200 - step * 30, 120, 255);
+            let wide = 60. + f32::from(step) * 20.;
+            scene.append(column, quad(fill, step % 2 == 0), sized(wide, 20.));
+            let damage = scene.flush().damage;
+            partial.render(&scene, &damage).unwrap();
+            whole.render(&scene, &full).unwrap();
+            let (shown, expected) = (partial.readback().unwrap(), whole.readback().unwrap());
+            let off = shown.iter().zip(&expected).filter(|(a, b)| a != b).count();
+            assert_eq!(off, 0, "case {case}, block {step}: {off} bytes differ");
+        }
+    }
+}

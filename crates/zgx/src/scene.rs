@@ -18809,8 +18809,22 @@ impl Scene {
             && clip_axes(&node.style) == (false, false)
             && !fades(&node.style)
             && !node.style.fade_overflow
-            && !node.layered
-            && self.transformed + self.filtered.get() == 0
+            && self.composites_plainly(node)
+    }
+    /// Whether `node` puts its subtree on the screen as it is: no layer of its
+    /// own, and no turn, zoom or blur, which its box would have a part in. One
+    /// elsewhere has none: around it, its box is not this one's, and what it
+    /// holds damages itself as it moves, through whatever it lies in
+    /// (`damage_subtree_with`). (A window nearly always has one somewhere
+    /// while anything works in it: a spinner, a word blurring in. Asked of
+    /// the whole scene, each line a reply grew by repainted all of it.)
+    #[inline(always)]
+    fn composites_plainly(&self, node: &Node) -> bool {
+        !node.layered
+            && !node.transformed()
+            && !node.filtered()
+            && self.filtered.get() & (POPUPS_BIT | PENDING_CHILDREN_BIT) == 0
+            && (!node.isolated || self.transformed + self.filtered.get() == 0)
     }
     /// `resized_in_place` for the grid's walk, its corner compared by the
     /// caller: fields, cheapest first, any fade band set taken for a fade.
@@ -18819,10 +18833,9 @@ impl Scene {
     #[inline(never)]
     fn paints_nothing_itself(&self, node: &Node) -> bool {
         let style = &node.style;
-        self.transformed + self.filtered.get() == 0
+        self.composites_plainly(node)
             && matches!(node.kind, NodeKind::Container(_))
             && node.effects.blur_radius <= 0.
-            && !node.layered
             && clip_axes(style) == (false, false)
             // Fading nothing: any band set, whatever its value, is taken for
             // a fade.
@@ -24980,6 +24993,64 @@ mod tests {
             plain[3][0] > 4 * plain[0][0],
             "filtering every child, inks asked a chunk at {sizes:?} blocks: {plain:?}"
         );
+    }
+    /// A column that grows damages what it adds alone, also while something
+    /// else in the window is turned or blurred (a spinner, a word coming in).
+    #[test]
+    fn a_growing_column_damages_what_it_adds_beside_a_spinner() {
+        let sized = |w: f32, h: f32| Style {
+            width: Some(w),
+            height: Some(h),
+            ..Style::default()
+        };
+        for (turned, blurred) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut scene = Scene::new(400., 300.);
+            let root = scene.root();
+            scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+            let column = scene.append(root, NodeKind::Container(Layout::Column), Style::default());
+            for _ in 0..8 {
+                scene.append(
+                    column,
+                    NodeKind::Rect(Color(9, 9, 9, 255)),
+                    sized(200., 20.),
+                );
+            }
+            let other = scene.append(
+                root,
+                NodeKind::Rect(Color(90, 9, 9, 255)),
+                Style {
+                    margin: Insets {
+                        left: 350.,
+                        ..Insets::default()
+                    },
+                    ..sized(20., 20.)
+                },
+            );
+            if turned {
+                scene.set_local_transform(
+                    other,
+                    LocalTransform {
+                        rotate: 0.3,
+                        ..LocalTransform::IDENTITY
+                    },
+                );
+            }
+            if blurred {
+                scene.set_filter_blur(other, 2.);
+            }
+            scene.flush();
+            scene.append(
+                column,
+                NodeKind::Rect(Color(9, 90, 9, 255)),
+                sized(200., 20.),
+            );
+            let damage = scene.flush().damage;
+            assert_eq!(
+                damage,
+                vec![Rect::new(0., 160., 200., 20.)],
+                "turned {turned} blurred {blurred}"
+            );
+        }
     }
     #[test]
     fn a_killed_nodes_shader_reads_nothing() {
