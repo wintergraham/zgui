@@ -39,6 +39,11 @@ where
     // the weak pointer will get free'd at the end of the scope.
     // However we want to keep that weak reference around after the function.
     std::mem::forget(info_from_raw);
+    // zgx patch: the event loop is gone and the app turns the run loop itself (a last look for Apple events as it
+    // quits). The observers stay in it, and have nothing to run.
+    if panic_info.strong_count() == 0 {
+        return;
+    }
 
     let mtm = MainThreadMarker::new().unwrap();
     stop_app_on_panic(mtm, Weak::clone(&panic_info), move || {

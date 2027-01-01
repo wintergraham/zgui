@@ -729,4 +729,4 @@ into zgx's field went to the page.
 
 The event loop's run loop observers stay in the main run loop after `run_app` returns. One more turn of it, by an app
 that looks for waiting Apple events as it quits, panicked inside the observer ("The panic info must exist here"), which
-aborts. They now return when the event loop is gone (`src/platform_impl/macos/app_state.rs` `wakeup`, `cleared`).
+aborts. They now return when the event loop is gone (`src/platform_impl/macos/observer.rs` `control_flow_handler`).

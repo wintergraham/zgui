@@ -371,9 +371,9 @@ impl ApplicationDelegate {
     // Called by RunLoopObserver after finishing waiting for new events
     pub fn wakeup(&self, panic_info: Weak<PanicInfo>) {
         let mtm = MainThreadMarker::from(self);
-        // zgx patch: the event loop is gone and the app turns the run loop itself (a last look for Apple events as it
-        // quits). The observers stay in it, and have nothing to run.
-        let Some(panic_info) = panic_info.upgrade() else { return };
+        let panic_info = panic_info
+            .upgrade()
+            .expect("The panic info must exist here. This failure indicates a developer error.");
 
         // Return when in event handler due to https://github.com/rust-windowing/winit/issues/1779
         if panic_info.is_panicking() || !self.ivars().event_handler.ready() || !self.is_running() {
@@ -404,9 +404,9 @@ impl ApplicationDelegate {
     // Called by RunLoopObserver before waiting for new events
     pub fn cleared(&self, panic_info: Weak<PanicInfo>) {
         let mtm = MainThreadMarker::from(self);
-        // zgx patch: the event loop is gone and the app turns the run loop itself (a last look for Apple events as it
-        // quits). The observers stay in it, and have nothing to run.
-        let Some(panic_info) = panic_info.upgrade() else { return };
+        let panic_info = panic_info
+            .upgrade()
+            .expect("The panic info must exist here. This failure indicates a developer error.");
 
         // Return when in event handler due to https://github.com/rust-windowing/winit/issues/1779
         // XXX: how does it make sense that `event_handler.ready()` can ever return `false` here if
