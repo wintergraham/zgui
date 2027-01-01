@@ -724,3 +724,9 @@ into zgx's field went to the page.
     whose (`KEYBOARD_WINDOWS`), and `platform::x11::keyboard_window` tells an
     embedded view's host, which hands the focus back to it directly
     (`src/platform/x11.rs`).
+
+## macOS: a run loop turned after the event loop
+
+The event loop's run loop observers stay in the main run loop after `run_app` returns. One more turn of it, by an app
+that looks for waiting Apple events as it quits, panicked inside the observer ("The panic info must exist here"), which
+aborts. They now return when the event loop is gone (`src/platform_impl/macos/app_state.rs` `wakeup`, `cleared`).
