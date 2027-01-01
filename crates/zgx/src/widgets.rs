@@ -298,14 +298,14 @@ struct NaturalMetrics {
     spans: Cell<u64>,
     /// Its line caches, made the first time it is measured: most editors
     /// never are, and a line cache's maps are made and dropped with it.
-    caches: std::cell::OnceCell<NaturalCaches>,
+    caches: std::cell::OnceCell<Box<NaturalCaches>>,
     sample: Cell<Option<EditorTextMetrics>>,
 }
 /// `NaturalMetrics`' line caches: one for its lines wrapped at the width
 /// asked, one for them unwrapped (a query doesn't evict the other's).
 struct NaturalCaches {
-    wrapped: Rc<crate::editor_lines::LineCache>,
-    unwrapped: Rc<crate::editor_lines::LineCache>,
+    wrapped: crate::editor_lines::LineCache,
+    unwrapped: crate::editor_lines::LineCache,
 }
 impl NaturalCaches {
     /// Two line caches styling lines as `lines` (the editor's own) does:
@@ -315,8 +315,8 @@ impl NaturalCaches {
     #[inline(never)]
     fn new(lines: Option<&crate::editor_lines::LineCache>) -> Self {
         let caches = Self {
-            wrapped: Rc::default(),
-            unwrapped: Rc::default(),
+            wrapped: Default::default(),
+            unwrapped: Default::default(),
         };
         if let Some(lines) = lines {
             for cache in [&caches.wrapped, &caches.unwrapped] {
@@ -384,15 +384,6 @@ impl NaturalMetrics {
         self.revision.set(self.revision.get().wrapping_add(1));
         self.sample.set(None);
         true
-    }
-}
-impl Drop for NaturalMetrics {
-    fn drop(&mut self) {
-        // Each line cache and its last layout hold each other.
-        if let Some(caches) = self.caches.get() {
-            caches.wrapped.forget_last();
-            caches.unwrapped.forget_last();
-        }
     }
 }
 /// A mounted text editor (a `text_input` or `text_area`): its editing
@@ -778,6 +769,11 @@ struct CodeHint {
     top_line_listened: Cell<bool>,
     top_line_drawn: Cell<Option<usize>>,
     top_line_told: Cell<Option<usize>>,
+    /// Told how far its text is scrolled when that changes
+    /// (`EditorHandle::on_scroll`), as `on_caret`.
+    on_scroll: RefCell<Option<ScrollListener>>,
+    scroll_drawn: Cell<(f32, f32)>,
+    scroll_told: Cell<(f32, f32)>,
     /// Its spans' edges the caret tells apart (`EditorHandle::
     /// set_caret_edges`), made when the app first sets them; most text
     /// areas never do.
@@ -826,14 +822,6 @@ impl CodeHint {
     /// What its atoms need, made the first time.
     fn atoms_made(&self) -> &CodeAtoms {
         self.atoms.get_or_init(Box::default)
-    }
-}
-impl Drop for CodeHint {
-    /// A long text's last layout and its line cache hold each other.
-    fn drop(&mut self) {
-        if let Some(lines) = self.lines.get_mut().take() {
-            lines.forget_last();
-        }
     }
 }
 /// An editor's viewport, how far its text is scrolled in it, across and
@@ -1322,6 +1310,8 @@ fn context_menu_holds(storage: &std::rc::Weak<UiStorage>, editor: NodeId, tracke
 }
 /// What an editor tells its first line in view (`EditorHandle::on_top_line`).
 type TopLineListener = Box<dyn FnMut(usize)>;
+/// What an editor tells how far it is scrolled (`EditorHandle::on_scroll`).
+type ScrollListener = Box<dyn FnMut(f32, f32)>;
 /// What an editor tells where its caret is (`EditorHandle::on_caret`).
 type CaretListener = Box<dyn FnMut(Caret)>;
 /// What an editor tells of an app's step undone or redone
@@ -1534,12 +1524,12 @@ impl EditorHandle {
         // lines shaped with neither: a script highlighter runs as a line is,
         // and may edit or measure this editor.
         let caches = (self.natural.caches).get_or_init(|| {
-            NaturalCaches::new(
+            Box::new(NaturalCaches::new(
                 self.hint
                     .code()
                     .and_then(|c| c.lines.borrow().clone())
                     .as_deref(),
-            )
+            ))
         });
         let (unwrapped, wrapped) = {
             let scene = self.scene.borrow();
@@ -2531,6 +2521,15 @@ impl EditorHandle {
         code.top_line_told.set(None);
         self.refresh();
     }
+    /// Call `told` with how far its text is scrolled within it, across and
+    /// down, whenever that changes, after the editor is drawn and before the
+    /// frame is: what the app draws over the text can move with it.
+    pub fn on_scroll(&self, told: impl FnMut(f32, f32) + 'static) {
+        let code = self.hint.code_made();
+        *code.on_scroll.borrow_mut() = Some(Box::new(told));
+        code.scroll_told.set((0., 0.));
+        self.refresh();
+    }
     /// Scroll line `line` (from 0) to `align` of the view, its caret and
     /// selection left as they are; past the last line, the end.
     pub fn scroll_to_line(&self, line: usize, align: crate::compose::RowAlign) {
@@ -3286,7 +3285,7 @@ fn editor_font_as(font: &FontStyle, align: crate::text_layout::TextAlign, scale:
 /// same.
 #[allow(clippy::too_many_arguments)]
 fn long_layout(
-    lines: &Rc<crate::editor_lines::LineCache>,
+    lines: &crate::editor_lines::LineCache,
     scene: &Scene,
     text: impl FnOnce() -> Text,
     revision: Option<u64>,
@@ -3727,6 +3726,8 @@ pub(crate) struct UiStorage {
     /// Nodes kept at their own size whatever zooms are around them
     /// (`Ui::set_zoom_fixed`).
     pub(crate) fixed_zooms: RefCell<Vec<NodeId>>,
+    /// Views a pinch magnifies (`View::pinch_zoom`).
+    pub(crate) pinch_views: RefCell<Vec<Rc<crate::pinch_zoom::PinchView>>>,
     /// The host's wheel recorder and player (`Ui::on_wheel_tape`).
     wheel_taper: RefCell<Option<WheelTaper>>,
     /// The display's refresh period (`Ui::set_refresh_interval`).
@@ -4202,6 +4203,7 @@ impl Ui {
             zoom_host: RefCell::new(Vec::new()),
             zoom_wheel: Cell::new(0.),
             fixed_zooms: RefCell::new(Vec::new()),
+            pinch_views: RefCell::new(Vec::new()),
             wheel_taper: RefCell::new(None),
             refresh_interval: Cell::new(std::time::Duration::from_micros(16_667)),
             last_scroll_at: Cell::new(None),
@@ -7624,6 +7626,18 @@ impl Ui {
         ) {
             self.storage.last_scroll_at.set(Some(Instant::now()));
         }
+        // A magnified view pans first; what is left past its edge scrolls.
+        let (event, panned) = crate::pinch_zoom::before_scroll(self, event);
+        let Some(event) = event else {
+            return crate::input::DispatchResult {
+                default_prevented: true,
+                ..Default::default()
+            };
+        };
+        let pinch = match event {
+            InputEvent::Pinch { x, y, delta } => Some((x, y, delta)),
+            _ => None,
+        };
         let elastic = self.storage.elastic.borrow().enabled;
         let event = match event {
             InputEvent::ScrollGesture(phase) => {
@@ -7678,6 +7692,13 @@ impl Ui {
         if let Some(event) = scroll {
             crate::elastic::after_scroll(self, &event, &result);
         }
+        // A pinch nothing took magnifies the view it is over.
+        if let Some((x, y, delta)) = pinch
+            && !result.default_prevented
+        {
+            result.default_prevented = crate::pinch_zoom::pinched(self, x, y, delta);
+        }
+        result.default_prevented |= panned;
         result
     }
     fn interaction_valid(&self, job: &EditorInteraction) -> bool {
@@ -7709,6 +7730,7 @@ impl Ui {
             crate::elastic::next_step(self),
             crate::paging::next_step(self),
             crate::scroll_reveal::next_step(self),
+            crate::pinch_zoom::next_step(self),
             crate::caret_blink::next(self),
             crate::caret_glide::next(self),
             crate::find::next_step(self),
@@ -7773,6 +7795,13 @@ impl Ui {
         };
         // A scroll view easing to where a reveal asked.
         let keys = if crate::scroll_reveal::advance(self, now) {
+            self.try_prepare_frame()?;
+            true
+        } else {
+            keys
+        };
+        // A view a double tap magnifies, on its way.
+        let keys = if crate::pinch_zoom::advance(self, now) {
             self.try_prepare_frame()?;
             true
         } else {
@@ -8956,6 +8985,9 @@ impl Ui {
                 // One line, centred in the box (negative: pushed down).
                 (line_height - inner_height) / 2.
             };
+            if let Some(code) = draw_hint.code() {
+                code.scroll_drawn.set(*scroll);
+            }
             if let Some(code) = draw_hint.code()
                 && code.top_line_listened.get()
             {
@@ -10182,6 +10214,21 @@ impl Ui {
                         code.top_line_told.set(line);
                         callback(line.unwrap_or(1));
                         let mut slot = code.on_top_line.borrow_mut();
+                        if slot.is_none() {
+                            *slot = Some(callback);
+                        }
+                    }
+                    for _ in 0..4 {
+                        let (x, y) = code.scroll_drawn.get();
+                        if (x, y) == code.scroll_told.get() {
+                            break;
+                        }
+                        let Some(mut callback) = code.on_scroll.borrow_mut().take() else {
+                            break;
+                        };
+                        code.scroll_told.set((x, y));
+                        callback(x, y);
+                        let mut slot = code.on_scroll.borrow_mut();
                         if slot.is_none() {
                             *slot = Some(callback);
                         }

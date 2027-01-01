@@ -244,12 +244,14 @@ fn logged_first(issue: &str) -> bool {
     LOGGED.with(|logged| logged.borrow_mut().insert(issue.to_string()))
 }
 /// What a window's banner says of what it heard since the last call: its
-/// errors, and what the renderer went on without in `debug` builds alone.
-pub(crate) fn banner(issues: &WindowIssues, debug: bool) -> Vec<String> {
+/// errors. What the renderer went on without is logged (`window_issues`), in
+/// debug builds too: the window still works, and "Something went wrong" over
+/// it says it doesn't.
+pub(crate) fn banner(issues: &WindowIssues) -> Vec<String> {
     let heard = std::mem::take(&mut *issues.borrow_mut());
     heard
         .into_iter()
-        .filter(|(kind, _)| *kind != zgx::issues::IssueKind::Degraded || debug)
+        .filter(|(kind, _)| *kind != zgx::issues::IssueKind::Degraded)
         .map(|(_, message)| message)
         .collect()
 }
@@ -576,10 +578,9 @@ mod tests {
     }
 
     /// A budget miss drawing window A: logged, heard by A's listeners as a
-    /// degradation, in A's banner in debug builds alone, and never in B's.
-    /// An error (a script's) is in A's banner either way.
+    /// degradation, and in no banner. An error (a script's) is in A's.
     #[test]
-    fn a_degradation_stays_in_its_window_and_out_of_release_banners() {
+    fn a_degradation_stays_in_its_window_and_out_of_banners() {
         let (a, b) = (zgx::reactive::Runtime::new(), zgx::reactive::Runtime::new());
         let (_a_listener, a_issues) = window_issues(&a);
         let (_b_listener, b_issues) = window_issues(&b);
@@ -588,25 +589,15 @@ mod tests {
         let _app = zgx::issues::on_issue_kind(&a, move |kind, _| hears.borrow_mut().push(kind));
         queue_issue("the images one frame draws exceed the 64 MiB budget".into());
         report_issues(&a);
-        assert!(banner(&b_issues, true).is_empty(), "nothing in B's banner");
-        let (debug, release) = (a_issues.clone(), a_issues.clone());
-        assert!(
-            banner(&release, false).is_empty(),
-            "nothing in A's in release"
-        );
-        queue_issue("a layer went coarser".into());
-        report_issues(&a);
-        assert_eq!(
-            banner(&debug, true),
-            ["a layer went coarser"],
-            "A's, in debug"
-        );
+        assert!(b_issues.borrow().is_empty(), "B heard nothing");
+        assert_eq!(a_issues.borrow().len(), 1, "A heard it");
+        assert!(banner(&a_issues).is_empty(), "nothing in A's banner");
         zgx::issues::report(&a, "a script failed");
-        assert_eq!(banner(&a_issues, false), ["a script failed"]);
+        assert_eq!(banner(&a_issues), ["a script failed"]);
         use zgx::issues::IssueKind::{Degraded, Error};
         assert_eq!(
             *kinds.borrow(),
-            [Degraded, Degraded, Error],
+            [Degraded, Error],
             "apps hear each, by kind"
         );
     }

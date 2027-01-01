@@ -401,7 +401,7 @@ impl GpuRenderer {
         if let Some(entry) = self.entries.get(&atlas_key) {
             return Ok(*entry);
         }
-        if self.entries.len() >= 8192 {
+        if !self.glyph_room()? {
             return Ok(None);
         }
         let offset = (key.x_bin.as_float(), key.y_bin.as_float());

@@ -216,6 +216,16 @@ struct Walk {
     /// changes only coming near the window or going from it.
     moving: HashMap<NodeId, Vec<NodeId>>,
     riding: HashMap<NodeId, Vec<NodeId>>,
+    /// Inert content was there, and left out: let go of (which no flush
+    /// says), it is back in the tree.
+    inert: bool,
+    /// The window's size: at another, nodes that stayed where they were come
+    /// near it or go from it, their text told or let go.
+    window: (f32, f32),
+}
+fn window_size(scene: &Scene) -> (f32, f32) {
+    let window = scene.bounds(scene.root());
+    (window.width, window.height)
 }
 /// What of a node's information decides the tree around it: changed, the
 /// update walks the whole scene.
@@ -413,19 +423,32 @@ impl AccessibilityTree {
             || (geometry && changes.geometry)
             || walk.scale != scale
             || scene.has_inert()
+            // Something left out as inert may be back.
+            || walk.inert
+            || walk.window != window_size(scene)
             || semantics.has_errors()
-            // Between flushes (a held update falling due after a handler
-            // unmounted something): no flush has said so yet, and what they
-            // said moved may be gone.
-            || scene.restructured_since_flush()
             // Placed by holders as translations, but something now scales
             // or turns: placed otherwise.
             || (!walk.holders.is_empty() && scene.any_transformed())
         {
             return None;
         }
+        // Between flushes (a held update falling due after a handler hid,
+        // moved or unmounted something) no flush has said so yet, and what
+        // they said moved may be gone: what changed since counts as theirs.
+        // The next flush says it again.
+        use zgx::scene::repaint;
+        let mut unflushed = Vec::new();
+        for (id, flags) in scene.unflushed() {
+            if flags & (repaint::CHILDREN | repaint::COMPOSITE) != 0 {
+                return None;
+            }
+            if flags & (repaint::PAINT | repaint::MOVED) != 0 {
+                unflushed.push(id);
+            }
+        }
         // Painted differently, it may have been hidden or shown.
-        for id in &changes.painted {
+        for id in changes.painted.iter().chain(&unflushed) {
             if walk.faded_out.contains(id) || (scene.contains(*id) && !scene.layout_visible(*id)) {
                 return None;
             }
@@ -444,7 +467,10 @@ impl AccessibilityTree {
             }
         }
         if geometry {
-            for id in changes.moved.iter().chain(&changes.restyled) {
+            for id in (changes.moved.iter())
+                .chain(&changes.restyled)
+                .chain(&unflushed)
+            {
                 // A node without its own is its nearest around it, which may
                 // read where it is and how it looks (the text showing its
                 // name).
@@ -455,7 +481,8 @@ impl AccessibilityTree {
             }
             // Scrolled: its holder's transform, what doesn't go with it, and
             // what comes near the window or goes from it (shaped or let go
-            // there), or near and as sent elsewhere.
+            // there), or near and as sent elsewhere, or far and as sent (its
+            // box from before what is above it moved it) not on its side.
             if !changes.scrolled.is_empty() {
                 let window = scene.bounds(scene.root());
                 let window = accesskit::Rect::new(
@@ -478,10 +505,15 @@ impl AccessibilityTree {
                         let cached = self.ids.get(id).and_then(|native| self.cache.get(native));
                         let (sx, sy) = self.sent_frame(walk, *id);
                         let was = shown + accesskit::Vec2::new(sx - fx, sy - fy);
-                        let near = far_side(shown, window).is_none();
-                        let as_sent = cached.and_then(Node::bounds)
-                            == Some(shown + accesskit::Vec2::new(-fx, -fy));
-                        if far_side(was, window) != far_side(shown, window) || (near && !as_sent) {
+                        let sent = cached.and_then(Node::bounds);
+                        let as_sent = sent == Some(shown + accesskit::Vec2::new(-fx, -fy));
+                        let side = far_side(shown, window);
+                        let near = side.is_none();
+                        let placed = sent.map(|sent| sent + accesskit::Vec2::new(fx, fy));
+                        if far_side(was, window) != side
+                            || placed.is_none_or(|placed| far_side(placed, window) != side)
+                            || (near && !as_sent)
+                        {
                             dirty.push(*id);
                         }
                     }
@@ -849,6 +881,7 @@ impl AccessibilityTree {
             self.walk = None;
         }
         let dirty = self.dirty_nodes(scene, semantics, focused, scale, geometry);
+        let walked = dirty.is_none();
         #[cfg(debug_assertions)]
         {
             self.looked_at_changes = dirty.is_some();
@@ -1673,6 +1706,9 @@ impl AccessibilityTree {
         self.last_focused = focused;
         self.changes.structure = false;
         self.changes.painted.clear();
+        // Names alone, and the tree is another: what else that changes (how
+        // many items a list has) is still to send, with the next whole update.
+        self.changes.geometry |= walked;
         if geometry {
             self.changes.geometry = false;
             self.changes.moved.clear();
@@ -1858,6 +1894,8 @@ impl AccessibilityTree {
                 frames,
                 moving,
                 riding,
+                inert: scene.has_inert(),
+                window: window_size(scene),
             },
         )
     }
@@ -4579,6 +4617,388 @@ mod projection_key_tests {
             window.is_some_and(|(_, node)| !node.children().contains(&gone)),
             "the window no longer holds it"
         );
+    }
+
+    /// Twelve rows of a text and a button in a scroll view, for a change to
+    /// one of them.
+    struct Rows {
+        scene: Scene,
+        semantics: Semantics,
+        tree: AccessibilityTree,
+        /// What the scroll view scrolls.
+        content: NodeId,
+        list: NodeId,
+        rows: Vec<NodeId>,
+        texts: Vec<NodeId>,
+        buttons: Vec<NodeId>,
+        made: usize,
+    }
+    /// How far the scene is with a change as an update looks.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Told {
+        /// Its handler ran: nothing is laid out again.
+        Changed,
+        /// Laid out (something asked where a node is), not flushed.
+        LaidOut,
+        /// Flushed, and the flush heard.
+        Flushed,
+    }
+    impl Rows {
+        fn new() -> Self {
+            let mut scene = Scene::new(400., 300.);
+            let column = NodeKind::Container(Layout::Column);
+            let clip = Style {
+                clip: true,
+                ..fixed(300., 150.)
+            };
+            let view = scene.append(scene.root(), column.clone(), clip);
+            let content = scene.append(view, column.clone(), Style::default());
+            scene.set_scroll_copy(content, true);
+            let list = scene.append(content, column, Style::default());
+            let mut semantics = Semantics::new();
+            semantics.set(view, zgx::semantics::SemanticNode::new(Role::Group, "View"));
+            semantics.set(list, zgx::semantics::SemanticNode::new(Role::List, "Rows"));
+            let mut all = Self {
+                scene,
+                semantics,
+                tree: AccessibilityTree::new(),
+                content,
+                list,
+                rows: Vec::new(),
+                texts: Vec::new(),
+                buttons: Vec::new(),
+                made: 0,
+            };
+            for _ in 0..12 {
+                all.add();
+            }
+            for _ in 0..2 {
+                all.update(Told::Flushed, false, None);
+            }
+            all
+        }
+        fn add(&mut self) {
+            use zgx::semantics::SemanticNode;
+            let (scene, at) = (&mut self.scene, self.made);
+            self.made += 1;
+            let row = scene.append(
+                self.list,
+                NodeKind::Container(Layout::Row),
+                Style::default(),
+            );
+            let words = format!("Row {at}");
+            let text = scene.append(
+                row,
+                NodeKind::Text {
+                    text: words.as_str().into(),
+                    color: Color(0, 0, 0, 255),
+                    font_size: 12.,
+                },
+                Style::default(),
+            );
+            let button = scene.append(row, NodeKind::Rect(Color(0, 0, 0, 255)), fixed(16., 16.));
+            self.semantics
+                .set(row, SemanticNode::new(Role::ListItem, ""));
+            self.semantics
+                .set(text, SemanticNode::new(Role::Label, words));
+            self.semantics.set(
+                button,
+                SemanticNode::new(Role::Button, format!("Mute {at}")),
+            );
+            self.rows.push(row);
+            self.texts.push(text);
+            self.buttons.push(button);
+        }
+        fn all(&self) -> Vec<NodeId> {
+            [&self.rows, &self.texts, &self.buttons]
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect()
+        }
+        fn swap(&mut self, a: usize, b: usize) {
+            for of in [&mut self.rows, &mut self.texts, &mut self.buttons] {
+                of.swap(a, b);
+            }
+            self.scene.reorder_children(self.list, &self.rows);
+        }
+        fn drop_row(&mut self, at: usize) {
+            let gone = [
+                self.rows.remove(at),
+                self.texts.remove(at),
+                self.buttons.remove(at),
+            ];
+            self.scene.remove(gone[0]);
+            for id in gone {
+                self.semantics.remove(id);
+            }
+        }
+        fn style(&mut self, id: NodeId, change: impl FnOnce(&mut Style)) {
+            let mut style = self.scene.style(id);
+            change(&mut style);
+            self.scene.set_style(id, style);
+        }
+        fn options(&mut self, id: NodeId, change: impl FnOnce(&mut zgx::layout::LayoutOptions)) {
+            self.style(id, |style| {
+                let mut options = style.layout_options.as_deref().cloned().unwrap_or_default();
+                change(&mut options);
+                style.layout_options = Some(std::sync::Arc::new(options));
+            });
+        }
+        fn hide(&mut self, id: NodeId, hidden: bool) {
+            self.options(id, |options| {
+                options.display = hidden.then_some(zgx::layout::Display::None);
+            });
+        }
+        fn see(&mut self, id: NodeId, visible: bool) {
+            self.options(id, |options| options.visible = Some(visible));
+        }
+        fn fade(&mut self, id: NodeId, opacity: f32) {
+            let effects = zgx::scene::Effects {
+                opacity,
+                ..self.scene.effects(id)
+            };
+            self.scene.set_effects(id, effects);
+        }
+        fn scroll(&mut self, to: f32) {
+            let to = Transform { x: 0., y: -to };
+            self.scene.set_transform(self.content, to);
+        }
+        fn recolor(&mut self, id: NodeId, red: u8) {
+            let NodeKind::Text {
+                text, font_size, ..
+            } = self.scene.kind(id).clone()
+            else {
+                unreachable!("a text");
+            };
+            self.scene.set_kind(
+                id,
+                NodeKind::Text {
+                    text,
+                    color: Color(red, 0, 0, 255),
+                    font_size,
+                },
+            );
+        }
+        /// The tree's own check (`assert_same_as`) is what fails here: what
+        /// this tells a client is what a whole walk would.
+        fn update(&mut self, told: Told, names: bool, focused: Option<NodeId>) {
+            match told {
+                Told::Changed => {}
+                Told::LaidOut => self.scene.prepare_layout(),
+                Told::Flushed => {
+                    self.scene.flush();
+                    self.tree.note_flush(&self.scene);
+                }
+            }
+            let (scene, semantics) = (&self.scene, &self.semantics);
+            match names {
+                true => self
+                    .tree
+                    .update_names(scene, semantics, focused, "Test", 1.),
+                false => self.tree.update(scene, semantics, focused, "Test", 1.),
+            };
+        }
+    }
+    /// A client hears what a whole walk would tell it whenever an update
+    /// looks: with a change flushed, laid out alone, or just made (a held
+    /// update falling due as a handler ran). A button hidden as the pointer
+    /// leaves its row, and shown again, first.
+    #[test]
+    fn an_update_between_flushes_says_what_a_whole_walk_says() {
+        type Change = fn(&mut Rows);
+        let cases: [(&str, Change, Change); 17] = [
+            (
+                "hidden",
+                |r| r.hide(r.buttons[3], true),
+                |r| r.hide(r.buttons[3], false),
+            ),
+            (
+                "a hidden row",
+                |r| r.hide(r.rows[3], true),
+                |r| r.hide(r.rows[3], false),
+            ),
+            (
+                "invisible",
+                |r| r.see(r.buttons[3], false),
+                |r| r.see(r.buttons[3], true),
+            ),
+            (
+                "an invisible row",
+                |r| r.see(r.rows[3], false),
+                |r| r.see(r.rows[3], true),
+            ),
+            (
+                "faded out",
+                |r| r.fade(r.rows[3], 0.),
+                |r| r.fade(r.rows[3], 1.),
+            ),
+            (
+                "leaving, and back",
+                |r| r.scene.set_inert(r.rows[3], true),
+                |r| r.scene.set_inert(r.rows[3], false),
+            ),
+            (
+                "leaving, then gone",
+                |r| r.scene.set_inert(r.rows[3], true),
+                |r| r.drop_row(3),
+            ),
+            ("a row", Rows::add, |r| r.drop_row(12)),
+            ("a row gone", |r| r.drop_row(3), Rows::add),
+            ("reordered", |r| r.swap(2, 5), |r| r.swap(2, 5)),
+            (
+                "raised",
+                |r| r.scene.set_z(r.rows[3], 1),
+                |r| r.scene.set_z(r.rows[3], 0),
+            ),
+            (
+                "resized",
+                |r| r.style(r.buttons[3], |style| style.width = Some(40.)),
+                |r| r.style(r.buttons[3], |style| style.width = Some(16.)),
+            ),
+            (
+                "recoloured",
+                |r| r.recolor(r.texts[3], 200),
+                |r| r.recolor(r.texts[3], 0),
+            ),
+            (
+                "a hidden button, its row's text changing",
+                |r| {
+                    r.hide(r.buttons[3], true);
+                    r.scene.set_text(r.texts[3], "Renamed");
+                    let id = r.texts[3];
+                    r.semantics.update(id, |node| node.label = "Renamed".into());
+                },
+                |r| r.hide(r.buttons[3], false),
+            ),
+            ("scrolled", |r| r.scroll(60.), |r| r.scroll(0.)),
+            (
+                "scrolled, a button hidden",
+                |r| {
+                    r.scroll(60.);
+                    r.hide(r.buttons[3], true);
+                },
+                |r| r.hide(r.buttons[3], false),
+            ),
+            (
+                "a smaller window",
+                |r| r.scene.resize(400., 60.),
+                |r| r.scene.resize(400., 300.),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, change, undo) in cases {
+            for told in [Told::Changed, Told::LaidOut, Told::Flushed] {
+                for names in [false, true] {
+                    let ran = std::panic::catch_unwind(|| {
+                        let mut rows = Rows::new();
+                        for change in [change, undo] {
+                            change(&mut rows);
+                            rows.update(told, names, None);
+                            rows.update(Told::Flushed, names, None);
+                            rows.update(Told::Flushed, false, None);
+                        }
+                    });
+                    if ran.is_err() {
+                        wrong.push(format!("{what}, {told:?}, names alone: {names}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "wrong for:\n{}", wrong.join("\n"));
+    }
+    /// As above for changes in any order and number, updates coming at any
+    /// point among them.
+    #[test]
+    fn updates_among_any_changes_say_what_a_whole_walk_says() {
+        // Updates made, and those of them that walked nothing: enough to have
+        // tried what this checks.
+        let (mut updates, mut looked) = (0, 0);
+        for seed in 1..=300_u64 {
+            let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = |below: usize| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                (random >> 32) as usize % below
+            };
+            let mut did = Vec::new();
+            let mut rows = Rows::new();
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for _ in 0..60 {
+                    for _ in 0..1 + next(3) {
+                        // Mostly what changes no tree (a size, a colour,
+                        // words, a scroll), which an update looks at alone.
+                        let what = match next(6) {
+                            0 => next(14),
+                            _ => [8, 9, 10, 12][next(4)],
+                        };
+                        let on = next(2) == 0;
+                        if rows.rows.len() < 6 {
+                            rows.add();
+                        }
+                        let at = next(rows.rows.len());
+                        let id = match next(3) {
+                            0 => rows.rows[at],
+                            1 => rows.texts[at],
+                            _ => rows.buttons[at],
+                        };
+                        did.push(format!("change {what} {on} of {id:?}"));
+                        match what {
+                            0 => rows.hide(id, on),
+                            1 => rows.see(id, on),
+                            2 => rows.fade(id, if on { 1. } else { 0. }),
+                            3 => rows.scene.set_inert(id, on),
+                            4 => rows.add(),
+                            5 => rows.drop_row(at),
+                            6 => {
+                                let to = next(rows.rows.len());
+                                rows.swap(at, to);
+                            }
+                            7 => rows.scene.set_z(id, i32::from(on)),
+                            8 => rows.style(id, |style| style.height = on.then_some(30.)),
+                            9 => rows.recolor(rows.texts[at], if on { 200 } else { 0 }),
+                            10 => {
+                                let words = ["Other", "Other words", ""][next(5).saturating_sub(2)];
+                                rows.scene.set_text(rows.texts[at], words);
+                                let text = rows.texts[at];
+                                rows.semantics
+                                    .update(text, |node| node.label = words.into());
+                            }
+                            11 => {
+                                rows.semantics.update(id, |node| node.hidden = on);
+                            }
+                            12 => rows.scroll(next(5) as f32 * 20.),
+                            _ => rows.scene.resize(400., if on { 300. } else { 60. }),
+                        }
+                    }
+                    let told = [Told::Changed, Told::LaidOut, Told::Flushed][next(3)];
+                    let names = next(3) == 0;
+                    let focused = (next(3) == 0).then(|| rows.buttons[next(rows.buttons.len())]);
+                    did.push(format!("{told:?}, names alone: {names}, focus {focused:?}"));
+                    rows.update(told, names, focused);
+                    updates += 1;
+                    #[cfg(debug_assertions)]
+                    {
+                        looked += usize::from(rows.tree.looked_at_changes);
+                    }
+                    // Seldom inert for long: with anything inert every
+                    // update walks.
+                    if next(2) == 0 {
+                        for id in rows.all() {
+                            rows.scene.set_inert(id, false);
+                        }
+                    }
+                }
+            }));
+            if ran.is_err() {
+                let last = &did[did.len().saturating_sub(12)..];
+                panic!("seed {seed}, wrong after:\n{}", last.join("\n"));
+            }
+        }
+        #[cfg(debug_assertions)]
+        assert!(looked * 5 > updates, "{looked} of {updates} walked nothing");
+        let _ = (updates, looked);
     }
 
     /// A row playing its exit (inert, gone from its data) is no control a

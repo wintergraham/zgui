@@ -70,6 +70,7 @@ pub mod find;
 mod find_text;
 pub(crate) mod mark_turn;
 pub(crate) mod paging;
+mod pinch_zoom;
 pub(crate) mod portable;
 pub mod rich_text;
 mod scroll_keys;

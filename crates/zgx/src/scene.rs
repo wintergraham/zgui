@@ -2666,6 +2666,9 @@ struct ColdMaps {
     /// The colour-filtered nodes `bound_blends` made groups for a blended
     /// node under them.
     blend_bounds: Vec<NodeId>,
+    /// Magnified nodes whose layers draw only what shows
+    /// (`set_draws_in_view`). Usually none; one gone never names another.
+    in_view: Vec<NodeId>,
     /// Nodes that stick in their scroll view (`set_sticky`).
     sticky: NodeMap<Sticky>,
     /// Nodes whose translation rests on whole device pixels
@@ -6184,6 +6187,32 @@ impl Scene {
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
         self.damage_subtree(id);
         self.invalidate(id, COMPOSITE);
+    }
+    /// Whether `id`'s layer, and those in it, draw only what of them shows
+    /// while magnified, however large they are laid out, and stay as they
+    /// were drawn while they move (a view a pinch magnifies,
+    /// `View::pinch_zoom`). Others draw whole while that fits.
+    #[doc(hidden)]
+    pub fn set_draws_in_view(&mut self, id: NodeId, on: bool) {
+        if !on && self.cold.is_none() {
+            return;
+        }
+        let list = &mut self.cold.get_or_insert_default().in_view;
+        match (list.contains(&id), on) {
+            (false, true) => list.push(id),
+            (true, false) => list.retain(|other| *other != id),
+            _ => {}
+        }
+    }
+    /// Whether `id` is one `set_draws_in_view` names, or is in one.
+    #[doc(hidden)]
+    pub fn draws_in_view(&self, id: NodeId) -> bool {
+        let Some(cold) = self.cold.as_ref().filter(|cold| !cold.in_view.is_empty()) else {
+            return false;
+        };
+        std::iter::once(id)
+            .chain(self.ancestors(id))
+            .any(|node| cold.in_view.contains(&node))
     }
     /// `id`'s zoom (`set_zoom`): 1 unless set.
     pub fn zoom(&self, id: NodeId) -> f32 {
@@ -20141,14 +20170,15 @@ impl Scene {
         self.repaints_read.set(true);
         (self.repaints_from..=self.repaint_flushes, &self.repaints)
     }
-    /// Whether nodes were added or removed, or composite otherwise, since the
-    /// last flush: what [`repaint::CHILDREN`] and [`repaint::COMPOSITE`]
-    /// will say at the next. What knows the tree by its flushes
-    /// (`repaints`) and looks between two asks this first.
+    /// The nodes changed since the last flush, each with what the next one
+    /// will say of it so far (see [`repaint`]); a node gone says
+    /// [`repaint::CHILDREN`]. What knows the tree by its flushes
+    /// (`repaints`) and looks between two reads these as well.
     #[doc(hidden)]
-    pub fn restructured_since_flush(&self) -> bool {
-        self.dirty.iter().any(|id| {
-            !self.contains(*id) || self.tree_node(*id).dirty & (CHILDREN | COMPOSITE) != 0
+    pub fn unflushed(&self) -> impl Iterator<Item = (NodeId, u8)> + '_ {
+        self.dirty.iter().map(|id| match self.contains(*id) {
+            true => (*id, repaint_flags(self.tree_node(*id).dirty)),
+            false => (*id, CHILDREN),
         })
     }
     /// How many texts' colour changes the scene has noted
@@ -20581,9 +20611,14 @@ impl Scene {
             let layered = std::iter::once(id)
                 .chain(self.ancestors(id))
                 .any(|node| self.is_layer(node));
-            if again && self.transformed + self.filtered.get() > 0 {
-                // Its clip, wherever transformed or blurred ancestors show it.
-                let (_, clip, placement) = self.placed(id);
+            let apart = (again || layered && (dx != 0. || dy != 0.))
+                && self.transformed + self.filtered.get() > 0;
+            if let Some((_, clip, placement)) = apart
+                .then(|| self.placed(id))
+                .filter(|(.., placement)| again || placement.is_some())
+            {
+                // Its clip, wherever transformed or blurred ancestors show
+                // it: `world_clip` is where it is laid out.
                 let shown = match (placement, clip) {
                     (Some(placement), Some(clip)) => placement.shows(clip),
                     (Some(placement), None) => Some(placement.clip),
@@ -32808,6 +32843,40 @@ mod local_transform_tests {
                 .iter()
                 .any(|d| near(*d, Rect::new(210., 90., 20., 40.)))
         );
+    }
+    #[test]
+    fn a_scroll_damages_its_view_where_a_scaled_ancestor_shows_it() {
+        let mut scene = Scene::new(400., 300.);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+        let page = scene.append(
+            scene.root(),
+            NodeKind::Container(Layout::Overlay),
+            fixed(200., 150.),
+        );
+        let view = scene.append(
+            page,
+            NodeKind::Container(Layout::Overlay),
+            Style {
+                clip: true,
+                ..fixed(100., 100.)
+            },
+        );
+        let content = scene.append(view, NodeKind::Rect(Color(1, 2, 3, 255)), fixed(100., 900.));
+        scene.set_transform(view, Transform { x: 50., y: 20. });
+        scene.set_scroll_copy(content, true);
+        scene.set_local_transform(
+            page,
+            LocalTransform {
+                scale: (2., 2.),
+                origin: (0., 0.),
+                ..LocalTransform::IDENTITY
+            },
+        );
+        scene.flush();
+        scene.set_transform(content, Transform { x: 0., y: -30. });
+        let frame = scene.flush();
+        assert!(scene.scroll_moves().is_empty());
+        assert!(near(union(&frame.damage), Rect::new(100., 40., 200., 200.)));
     }
     #[test]
     fn descendants_damage_where_a_transformed_ancestor_shows_them() {

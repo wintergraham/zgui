@@ -296,6 +296,19 @@ pub(crate) fn gesture(ui: &Ui, phase: ScrollGesture) {
     }
 }
 
+/// Whether the scrolls under way are elastic scrolling's before anything
+/// else's: a swipe between pages, or a view the fingers hold stretched.
+pub(crate) fn holds_scroll(ui: &Ui) -> bool {
+    ui.elastic_state().borrow().swiping
+        || active(ui).is_some_and(|view| view.stretched() && view.spring.get().is_none())
+}
+
+/// A scroll went to a magnified view (`pinch_zoom`), none of it to a scroll
+/// view: the gesture is no swipe between pages.
+pub(crate) fn scroll_taken(ui: &Ui) {
+    ui.elastic_state().borrow_mut().first = false;
+}
+
 /// Before a scroll is dispatched: a stretched view takes what pulls it back
 /// first, and only the rest scrolls. Returns the event to dispatch, if any.
 pub(crate) fn before_scroll(ui: &Ui, event: InputEvent) -> Option<InputEvent> {

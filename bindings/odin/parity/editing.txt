@@ -55,6 +55,7 @@ InputProps.on_change                 on_change
 InputProps.on_commit                 on_commit
 InputProps.on_paste                  on_paste
 InputProps.on_submit                 on_submit
+InputProps.on_scroll                 luau-only: added for Ask, whose interface is Luau and Rust; not bound in Odin
 InputProps.on_top_line               on_top_line
 InputProps.overscroll                overscroll_contain
 InputProps.placeholder               placeholder
@@ -112,6 +113,7 @@ rust:View::on_atom_hover             on_atom_hover
 rust:View::on_atom_press             on_atom_press
 rust:View::on_atoms                  on_atoms
 rust:View::on_caret                  on_caret
+rust:View::on_scroll                 not-for-apps: added for Ask, whose interface is Luau and Rust; not bound in Odin
 rust:View::on_top_line               on_top_line
 rust:View::placeholder               placeholder
 rust:View::placeholder_color         placeholder_color
@@ -281,6 +283,7 @@ rust:zgx::widgets::EditorHandle::offset_at                    editor_offset_at
 rust:zgx::widgets::EditorHandle::on_atoms                     on_atoms
 rust:zgx::widgets::EditorHandle::on_caret                     on_caret
 rust:zgx::widgets::EditorHandle::on_drawn                     not-for-apps: the hook zgx's atom pointer tests the pointer again by after a scroll or an edit; an app hears that as on_atom_hover
+rust:zgx::widgets::EditorHandle::on_scroll                    not-for-apps: added for Ask, whose interface is Luau and Rust; not bound in Odin
 rust:zgx::widgets::EditorHandle::on_top_line                  on_top_line
 rust:zgx::widgets::EditorHandle::paste                        replace_selection
 rust:zgx::widgets::EditorHandle::placeholder                  placeholder
