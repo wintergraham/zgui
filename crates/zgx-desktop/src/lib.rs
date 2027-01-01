@@ -150,6 +150,8 @@ mod window_snapshot;
 mod window_snapshot;
 mod zoom_store;
 pub use window_place::Tabbing;
+#[cfg(target_os = "macos")]
+pub use application::{menu_bar_now, menu_bar_waits};
 #[cfg(target_os = "linux")]
 mod x11_nudge;
 #[cfg(target_os = "linux")]

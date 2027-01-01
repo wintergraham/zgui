@@ -11372,14 +11372,15 @@ impl Drop for WindowManager {
 impl WindowManager {
     /// The menu bar is about 70 M instructions of AppKit's (its first
     /// `setMainMenu` above all, then the menus' items): made once the first
-    /// frame shows rather than on the way to it, at once with no window
+    /// frame shows (or the app says, `menu_bar_waits`) rather than on the way to it, at once with no window
     /// about to show one, and after `MENU_BAR_LATEST` in any case.
     #[cfg(target_os = "macos")]
     fn install_menu_bar(&mut self) {
         let Some(latest) = self.menu_bar_due else {
             return;
         };
-        if !FIRST_PRESENT.is_completed()
+        let waits = MENU_BAR_WAITS.load(std::sync::atomic::Ordering::Relaxed);
+        if (waits || !FIRST_PRESENT.is_completed())
             && std::time::Instant::now() < latest
             && self
                 .hosts
@@ -13514,6 +13515,23 @@ static FIRST_PRESENT: std::sync::Once = std::sync::Once::new();
 /// a first frame showed (`WindowManager::install_menu_bar`).
 #[cfg(target_os = "macos")]
 const MENU_BAR_LATEST: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(target_os = "macos")]
+static MENU_BAR_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// At launch: the menu bar isn't made as the first frame shows but once the
+/// app says so (`menu_bar_now`), or at the latest a second after the event
+/// loop starts. Making it holds the main thread for tens of milliseconds,
+/// which an app whose first frame isn't what the person waits for has better
+/// uses for. A key pressed meanwhile makes it at once, so no shortcut is lost.
+#[cfg(target_os = "macos")]
+pub fn menu_bar_waits() {
+    MENU_BAR_WAITS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+/// What the launch was for shows: the menu bar is made in the event loop's
+/// next turn (`menu_bar_waits`).
+#[cfg(target_os = "macos")]
+pub fn menu_bar_now() {
+    MENU_BAR_WAITS.store(false, std::sync::atomic::Ordering::Relaxed);
+}
 /// A `zgx::profile::mark` the first time only (the process's first frame).
 fn first_mark(once: &std::sync::Once, what: &str) {
     once.call_once(|| zgx::profile::mark(what));
