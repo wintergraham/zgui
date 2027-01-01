@@ -27,7 +27,7 @@
 //! layer-backed views' layers upright), so a layer's space is top-down when
 //! an odd number of it and its superlayers are flipped. Cuts recheck it
 //! every frame (AppKit may settle it after a view first shows).
-use super::{Shape, shapes, webkit};
+use super::{ClipMode, Shape, clip_mode, hide_idle_overlay_views, no_overlay_plane, page_opaque, shapes, webkit};
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
@@ -59,6 +59,94 @@ use zgx::{
     scene::{NodeId, Rect, Scene},
     widgets::Ui,
 };
+
+/// Core Animation `CACornerMask` bits (`QuartzCore/CALayer.h`).
+const CA_MIN_X_MIN_Y: usize = 1 << 0;
+const CA_MAX_X_MIN_Y: usize = 1 << 1;
+const CA_MIN_X_MAX_Y: usize = 1 << 2;
+const CA_MAX_X_MAX_Y: usize = 1 << 3;
+const CA_ALL_CORNERS: usize = CA_MIN_X_MIN_Y | CA_MAX_X_MIN_Y | CA_MIN_X_MAX_Y | CA_MAX_X_MAX_Y;
+
+/// If every non-zero corner radius in `radii` (`[tl, tr, br, bl]` in top-down space) has
+/// the same value `r`, returns `Some((r, CACornerMask))` for a layer with orientation `top_down`.
+fn uniform_corner_mask(radii: [f32; 4], top_down: bool) -> Option<(f32, usize)> {
+    let mut radius: Option<f32> = None;
+    for r in radii {
+        if r > 0.01 {
+            match radius {
+                None => radius = Some(r),
+                Some(first) if (r - first).abs() <= 0.01 => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    let Some(r) = radius else {
+        return Some((0., CA_ALL_CORNERS));
+    };
+    let bits = if top_down {
+        [CA_MIN_X_MIN_Y, CA_MAX_X_MIN_Y, CA_MAX_X_MAX_Y, CA_MIN_X_MAX_Y]
+    } else {
+        [CA_MIN_X_MAX_Y, CA_MAX_X_MAX_Y, CA_MAX_X_MIN_Y, CA_MIN_X_MIN_Y]
+    };
+    let mut mask = 0usize;
+    for (val, bit) in radii.into_iter().zip(bits) {
+        if val > 0.01 {
+            mask |= bit;
+        }
+    }
+    Some((r, mask))
+}
+
+/// If the non-zero radii in `radii` (`[tl, tr, br, bl]` in top-down space) take
+/// exactly two distinct values (e.g. `[10, 10, 15, 15]` with a hidden navbar or
+/// `[10, 10, 10, 15]` in split view), returns `Some(((r1, mask1), (r2, mask2)))` so
+/// two nested layers can clip both radii natively without any `CALayer.mask` or
+/// `CAShapeLayer`.
+fn two_radius_corner_masks(radii: [f32; 4], top_down: bool) -> Option<((f32, usize), (f32, usize))> {
+    let bits = if top_down {
+        [CA_MIN_X_MIN_Y, CA_MAX_X_MIN_Y, CA_MAX_X_MAX_Y, CA_MIN_X_MAX_Y]
+    } else {
+        [CA_MIN_X_MAX_Y, CA_MAX_X_MAX_Y, CA_MAX_X_MIN_Y, CA_MIN_X_MIN_Y]
+    };
+    let mut first: Option<(f32, usize)> = None;
+    let mut second: Option<(f32, usize)> = None;
+    for (r, bit) in radii.into_iter().zip(bits) {
+        if r <= 0.01 {
+            continue;
+        }
+        if let Some((r1, m1)) = &mut first
+            && (r - *r1).abs() <= 0.01
+        {
+            *m1 |= bit;
+        } else if first.is_none() {
+            first = Some((r, bit));
+        } else if let Some((r2, m2)) = &mut second
+            && (r - *r2).abs() <= 0.01
+        {
+            *m2 |= bit;
+        } else if second.is_none() {
+            second = Some((r, bit));
+        } else {
+            return None;
+        }
+    }
+    Some((first?, second?))
+}
+
+fn rect_close(a: Rect, b: Rect) -> bool {
+    // A partial point can cover a whole pixel on a Retina display.
+    const EPS: f32 = 0.01;
+    (a.x - b.x).abs() <= EPS
+        && (a.y - b.y).abs() <= EPS
+        && (a.width - b.width).abs() <= EPS
+        && (a.height - b.height).abs() <= EPS
+}
+
+/// Count of `Cut::cut` mask mutations (for `ZGX_GPU_DIAG=1`).
+static CUT_MUTATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn cut_mutations() -> u64 {
+    CUT_MUTATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Cut levels around a native view: its rectangular clip, its own corners
 /// and its two nearest rounded clipping ancestors (`RoundedClip`).
@@ -860,6 +948,9 @@ impl DragShield {
         unsafe { msg_send![&*page, performDragOperation: sender] }
     }
     fn set_shielding(&self, on: bool) {
+        if hide_idle_overlay_views() {
+            self.setHidden(!on);
+        }
         if on {
             // What a drag of the app's carries (`native_drag::writer`).
             // SAFETY: AppKit's constant type names, immutable statics.
@@ -1163,6 +1254,7 @@ impl Cut {
             return;
         }
         self.shape = Some(key);
+        CUT_MUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(shape) = shape else {
             // SAFETY: removing a mask has no precondition.
             unsafe { layer.setMask(None) };
@@ -1173,7 +1265,15 @@ impl Cut {
             Shape::Rect(rect) => (rect, [0.; 4]),
             Shape::Round(round) => (round.rect, round.radii),
         };
-        let wants_shape = !radii.iter().all(|r| (r - radii[0]).abs() < 0.01);
+        let uniform = if clip_mode() == ClipMode::Legacy {
+            radii
+                .iter()
+                .all(|r| (r - radii[0]).abs() < 0.01)
+                .then_some((radii[0], CA_ALL_CORNERS))
+        } else {
+            uniform_corner_mask(radii, down)
+        };
+        let wants_shape = uniform.is_none();
         let reusable = self
             .mask
             .as_ref()
@@ -1194,7 +1294,13 @@ impl Cut {
         }
         let mask = self.mask.as_ref().expect("made above");
         mask.setFrame(in_space(frame, height, down));
-        if wants_shape {
+        if let Some((radius, corner_mask)) = uniform {
+            mask.setCornerRadius(radius as CGFloat);
+            // SAFETY: standard macOS 10.13+ `CALayer` property taking `CACornerMask` (NSUInteger).
+            unsafe {
+                let _: () = msg_send![&**mask, setMaskedCorners: corner_mask];
+            }
+        } else {
             let shape = mask
                 .downcast_ref::<CAShapeLayer>()
                 .expect("made as a shape");
@@ -1203,8 +1309,6 @@ impl Cut {
                 radii,
                 down,
             )));
-        } else {
-            mask.setCornerRadius(radii[0] as CGFloat);
         }
     }
 }
@@ -1219,6 +1323,11 @@ struct Clip {
     /// How much its node showed zoomed when it last painted
     /// (`PlaneSplit::native_zoom`), which its content keeps while hidden.
     zoom: f64,
+    /// Native corner clip last applied directly to `content.layer` (`(radius, maskedCorners, masksToBounds)`).
+    content_clip: Option<(u32, usize, bool)>,
+    /// Native corner clip last applied to `cuts[1]` when clipping two distinct non-zero radii
+    /// without a `CALayer.mask` (`(radius, maskedCorners)`).
+    inner_bounds_clip: Option<(u32, usize)>,
 }
 /// Whether another clip than the one ending in `inner` (another window's: a
 /// window has one a page) holds `view`.
@@ -1257,6 +1366,7 @@ struct Backdrop {
 }
 
 pub(crate) struct Surfaces {
+    last_scale: Option<CGFloat>,
     mtm: MainThreadMarker,
     parent: Retained<NSView>,
     router: Rc<Router>,
@@ -1434,6 +1544,9 @@ impl Surfaces {
                 NSAutoresizingMaskOptions::ViewWidthSizable
                     | NSAutoresizingMaskOptions::ViewHeightSizable,
             );
+            if hide_idle_overlay_views() {
+                view.setHidden(true);
+            }
             view
         };
         let shield = DragShield::new(mtm, parent.bounds());
@@ -1468,6 +1581,7 @@ impl Surfaces {
             shield,
             overlay_root,
             overlay_host,
+            last_scale: None,
             overlay_shown: None,
             focus: None,
             zgx_focus: None,
@@ -1490,6 +1604,7 @@ impl Surfaces {
     }
     /// Show the overlay layer at `rect`, or hide it.
     pub fn show_overlay(&mut self, rect: Option<Rect>) {
+        let rect = if no_overlay_plane() { None } else { rect };
         let down = top_down(&self.overlay_root);
         let height = self.overlay_root.bounds().size.height as f32;
         let key = (rect, down, height);
@@ -1498,8 +1613,16 @@ impl Surfaces {
         }
         self.overlay_shown = Some(key);
         match rect {
-            None => self.overlay_host.setHidden(true),
+            None => {
+                self.overlay_host.setHidden(true);
+                if hide_idle_overlay_views() {
+                    self.overlay_view.setHidden(true);
+                }
+            }
             Some(rect) => {
+                if hide_idle_overlay_views() {
+                    self.overlay_view.setHidden(false);
+                }
                 self.overlay_host.setFrame(in_space(rect, height, down));
                 // The presenting layers fill it exactly. Autoresizing alone
                 // drifts: it applies each change's delta to their old frames,
@@ -1512,6 +1635,11 @@ impl Surfaces {
                 if let Some(layers) = unsafe { self.overlay_host.sublayers() } {
                     for layer in layers.iter() {
                         layer.setFrame(bounds);
+                        if let Some(tiles) = unsafe { layer.sublayers() } {
+                            for tile in tiles.iter() {
+                                tile.setFrame(bounds);
+                            }
+                        }
                     }
                 }
                 self.overlay_host.setHidden(false);
@@ -1521,6 +1649,15 @@ impl Surfaces {
     /// Move native views and backdrops to `split`'s placements.
     pub fn apply(&mut self, natives: &NativeViews, split: &PlaneSplit) {
         let bounds = self.parent.bounds();
+        // Even with unchanged point geometry, realign fractional native
+        // frames when the window moves to a display with a different scale.
+        let scale = self.parent.window().map(|window| window.backingScaleFactor());
+        if self.last_scale != scale {
+            self.last_scale = scale;
+            for (_, clip) in &mut self.clips {
+                clip.placed = None;
+            }
+        }
         // The overlay stays the window's size.
         if self.overlay_view.frame() != bounds {
             self.overlay_view.setFrame(bounds);
@@ -1554,8 +1691,11 @@ impl Surfaces {
             kept
         });
         for (node, content) in &views {
+            // Only the platform container lends us its layer. WebKit, terminal
+            // and glass backends own their layers and the innermost cut's fill.
+            let mode = if matches!(content, NativeContent::Platform(_)) { clip_mode() } else { ClipMode::Legacy };
             if !self.clips.iter().any(|(other, _)| other == node) {
-                let clip = self.clip(*node, &bounds);
+                let clip = self.clip(*node, &bounds, mode);
                 self.clips.push((*node, clip));
                 order_changed = true;
             }
@@ -1619,6 +1759,11 @@ impl Surfaces {
                 _ => false,
             };
             if !same || view.as_deref().is_some_and(|view| !held(view)) {
+                if clip.background.take().is_some()
+                    && let Some(layer) = inner.layer()
+                {
+                    layer.setBackgroundColor(None);
+                }
                 if let Some(old) = &clip.content
                     && held(old)
                 {
@@ -1635,10 +1780,11 @@ impl Surfaces {
                 }
                 clip.content = view;
                 clip.placed = None;
+                clip.content_clip = None;
             }
             clip.web = web;
             clip.term = term;
-            Self::place(clip, &bounds, split.native(*node).cloned());
+            Self::place(self.mtm, *node, clip, &bounds, split.native(*node).cloned(), mode);
         }
         // Pages in paint order, under backdrops and the overlay.
         let mut ordered: Vec<(usize, usize, NodeId)> = self
@@ -1758,18 +1904,106 @@ impl Surfaces {
         self.router.zoom.set(zoom);
         self.shared.borrow_mut().zoom = zoom;
     }
-    fn clip(&self, node: NodeId, bounds: &NSRect) -> Clip {
+    fn clip(&self, node: NodeId, bounds: &NSRect, mode: ClipMode) -> Clip {
+        // Legacy keeps 4 nested cut views up front; all other modes start with 1 routing
+        // cut view and only allocate inner cut views if a frame needs 2+ simultaneous masks.
+        let levels = if mode == ClipMode::Legacy {
+            NATIVE_CUTS
+        } else {
+            1
+        };
         Clip {
-            cuts: self.cuts(NATIVE_CUTS, bounds, Some(node), Role::Route, Role::Inner),
+            cuts: self.cuts(levels, bounds, Some(node), Role::Route, Role::Inner),
             content: None,
             web: None,
             term: None,
             placed: None,
             background: None,
             zoom: 1.,
+            content_clip: None,
+            inner_bounds_clip: None,
         }
     }
-    fn place(clip: &mut Clip, bounds: &NSRect, placement: Option<NativePlacement>) {
+    /// Adjust `clip.cuts` to hold exactly `wanted` (1..=`NATIVE_CUTS`) nested cut views,
+    /// reparenting `clip.content` into the innermost cut while keeping keyboard focus intact.
+    fn ensure_cut_depth(mtm: MainThreadMarker, node: NodeId, clip: &mut Clip, bounds: &NSRect, wanted: usize) {
+        let wanted = wanted.clamp(1, NATIVE_CUTS);
+        if clip.cuts.len() == wanted {
+            return;
+        }
+        // The page container isn't necessarily the responder. Keep the
+        // actual focused descendant across a clip-depth change.
+        let refocus = clip.content.as_ref().and_then(|content| {
+            content.window()?.firstResponder()?.downcast::<NSView>().ok()
+                .filter(|responder| responder.isDescendantOf(content))
+        });
+        if let Some(content) = &clip.content {
+            content.removeFromSuperview();
+            clip.content_clip = None;
+        }
+        while clip.cuts.len() > wanted {
+            let extra = clip.cuts.pop().unwrap();
+            extra.view.removeFromSuperview();
+        }
+        while clip.cuts.len() < wanted {
+            let cut = Cut::new(mtm, *bounds, Some(node), Role::Inner, None);
+            clip.cuts.last().unwrap().view.addSubview(&cut.view);
+            clip.cuts.push(cut);
+        }
+        if let Some(content) = &clip.content {
+            clip.inner().addSubview(content);
+            if let Some(focused) = refocus
+                && let Some(window) = focused.window()
+            {
+                window.makeFirstResponder(Some(&focused));
+            }
+        }
+    }
+    fn set_content_clip(clip: &mut Clip, radius: f32, corner_mask: usize, masks_to_bounds: bool) {
+        let key = (radius.to_bits(), corner_mask, masks_to_bounds);
+        if clip.content_clip == Some(key) {
+            return;
+        }
+        let Some(layer) = clip.content.as_ref().and_then(|content| content.layer()) else {
+            return;
+        };
+        clip.content_clip = Some(key);
+        layer.setCornerRadius(radius as CGFloat);
+        // SAFETY: `setMaskedCorners:` is a standard macOS 10.13+ `CALayer` property taking `CACornerMask` (NSUInteger).
+        unsafe {
+            let _: () = msg_send![&*layer, setMaskedCorners: corner_mask];
+        }
+        layer.setMasksToBounds(masks_to_bounds);
+        if page_opaque() {
+            layer.setOpaque(true);
+        }
+    }
+    fn clear_inner_bounds_clip(clip: &mut Clip, bounds: &NSRect) {
+        if clip.inner_bounds_clip.take().is_none() {
+            return;
+        }
+        if let Some(cut1) = clip.cuts.get(1) {
+            if cut1.view.frame() != *bounds {
+                cut1.view.setFrame(*bounds);
+            }
+            if let Some(layer) = cut1.view.layer() {
+                layer.setCornerRadius(0.);
+                unsafe {
+                    let _: () = msg_send![&*layer, setMaskedCorners: CA_ALL_CORNERS];
+                }
+                layer.setMasksToBounds(false);
+            }
+        }
+        clip.placed = None;
+    }
+    fn place(
+        mtm: MainThreadMarker,
+        node: NodeId,
+        clip: &mut Clip,
+        bounds: &NSRect,
+        placement: Option<NativePlacement>,
+        mode: ClipMode,
+    ) {
         let visible = placement
             .as_ref()
             .and_then(|p| p.visible())
@@ -1792,7 +2026,14 @@ impl Surfaces {
             clip.placed = None;
             return;
         };
-        for cut in &clip.cuts {
+        if mode == ClipMode::Legacy {
+            Self::clear_inner_bounds_clip(clip, bounds);
+            Self::ensure_cut_depth(mtm, node, clip, bounds, NATIVE_CUTS);
+        }
+        for (i, cut) in clip.cuts.iter().enumerate() {
+            if i == 1 && clip.inner_bounds_clip.is_some() {
+                continue;
+            }
             if cut.view.frame() != *bounds {
                 cut.view.setFrame(*bounds);
             }
@@ -1815,16 +2056,164 @@ impl Surfaces {
                 clip.background = Some(color);
             }
         }
-        if clip.placed.as_ref() != Some(&placement) {
-            if let Some(content) = &clip.content {
-                draw_scaled(content, clip.inner(), &placement);
-            }
+        if clip.placed.as_ref() != Some(&placement)
+            && clip.outer().alphaValue() != placement.opacity as f64
+        {
             clip.outer().setAlphaValue(placement.opacity as f64);
         }
-        // Every frame: cuts recheck the orientation AppKit gave their layers.
-        let shapes = shapes(visible, &placement.rounded, clip.cuts.len());
-        for (cut, shape) in clip.cuts.iter_mut().zip(shapes) {
-            cut.cut(shape);
+        let (w, h) = placement.size;
+        let scaled = w > 0.
+            && h > 0.
+            && ((placement.frame.width / w - 1.).abs() > 1e-3
+                || (placement.frame.height / h - 1.).abs() > 1e-3);
+        match mode {
+            ClipMode::None => {
+                Self::clear_inner_bounds_clip(clip, bounds);
+                Self::ensure_cut_depth(mtm, node, clip, bounds, 1);
+                for cut in &mut clip.cuts {
+                    cut.cut(None);
+                }
+                Self::set_content_clip(clip, 0., CA_ALL_CORNERS, false);
+            }
+            ClipMode::RectMask => {
+                // Diagnostic arm: one rectangular CALayer.mask on Cut 0, no content rounding.
+                Self::clear_inner_bounds_clip(clip, bounds);
+                Self::ensure_cut_depth(mtm, node, clip, bounds, 1);
+                Self::set_content_clip(clip, 0., CA_ALL_CORNERS, false);
+                clip.cuts[0].cut(Some(Shape::Rect(visible)));
+            }
+            ClipMode::RectBounds => {
+                // Diagnostic arm: no mask object, native rectangular masksToBounds on content.
+                Self::clear_inner_bounds_clip(clip, bounds);
+                Self::ensure_cut_depth(mtm, node, clip, bounds, 1);
+                for cut in &mut clip.cuts {
+                    cut.cut(None);
+                }
+                Self::set_content_clip(clip, 0., CA_ALL_CORNERS, true);
+            }
+            ClipMode::Legacy => {
+                let shapes = shapes(visible, &placement.rounded, clip.cuts.len());
+                for (cut, shape) in clip.cuts.iter_mut().zip(shapes) {
+                    cut.cut(shape);
+                }
+            }
+            ClipMode::Native => {
+                let shapes = shapes(visible, &placement.rounded, NATIVE_CUTS);
+                let active: Vec<Shape> = shapes.iter().copied().flatten().collect();
+                enum NativePlan {
+                    Single(f32, usize, bool),
+                    Double((f32, usize), (f32, usize)),
+                    Fallback,
+                }
+                let plan = if !scaled
+                    && clip.background.is_none()
+                    && rect_close(visible, placement.frame)
+                    && active.len() <= 1
+                {
+                    let content_layer = clip.content.as_ref().and_then(|c| c.layer());
+                    match (active.first().copied(), content_layer) {
+                        (None, Some(_)) => NativePlan::Single(0., CA_ALL_CORNERS, false),
+                        (Some(Shape::Rect(rect)), Some(_)) if rect_close(rect, placement.frame) => {
+                            NativePlan::Single(0., CA_ALL_CORNERS, true)
+                        }
+                        (Some(Shape::Round(round)), Some(layer))
+                            if rect_close(round.rect, placement.frame) =>
+                        {
+                            let down = top_down(&layer);
+                            if let Some((r, mask)) = uniform_corner_mask(round.radii, down) {
+                                NativePlan::Single(r, mask, r > 0.01)
+                            } else if let Some((first, second)) =
+                                two_radius_corner_masks(round.radii, down)
+                            {
+                                NativePlan::Double(first, second)
+                            } else {
+                                NativePlan::Fallback
+                            }
+                        }
+                        _ => NativePlan::Fallback,
+                    }
+                } else {
+                    NativePlan::Fallback
+                };
+                match plan {
+                    NativePlan::Single(radius, mask, masks_to_bounds) => {
+                        Self::clear_inner_bounds_clip(clip, bounds);
+                        Self::ensure_cut_depth(mtm, node, clip, bounds, 1);
+                        for cut in &mut clip.cuts {
+                            cut.cut(None);
+                        }
+                        Self::set_content_clip(clip, radius, mask, masks_to_bounds);
+                    }
+                    NativePlan::Double((r1, m1), (r2, m2)) => {
+                        Self::ensure_cut_depth(mtm, node, clip, bounds, 2);
+                        for cut in &mut clip.cuts {
+                            cut.cut(None);
+                        }
+                        let aligned = clip.cuts[0].view.backingAlignedRect_options(
+                            ns(placement.frame),
+                            NSAlignmentOptions::AlignAllEdgesNearest,
+                        );
+                        if clip.cuts[1].view.frame() != aligned {
+                            clip.cuts[1].view.setFrame(aligned);
+                        }
+                        // A cut's layer can be flipped relative to the
+                        // embedded NSView. Each mask uses its own layer space.
+                        let m1 = match (clip.cuts[1].view.layer(), clip.content.as_ref().and_then(|v| v.layer())) {
+                            (Some(inner), Some(content)) if top_down(&inner) != top_down(&content) =>
+                                ((m1 & 3) << 2) | ((m1 & 12) >> 2),
+                            _ => m1,
+                        };
+                        let inner_key = (r1.to_bits(), m1);
+                        if clip.inner_bounds_clip != Some(inner_key)
+                            && let Some(layer) = clip.cuts[1].view.layer()
+                        {
+                            clip.inner_bounds_clip = Some(inner_key);
+                            layer.setCornerRadius(r1 as CGFloat);
+                            unsafe {
+                                let _: () = msg_send![&*layer, setMaskedCorners: m1];
+                            }
+                            layer.setMasksToBounds(true);
+                        }
+                        if let Some(content) = &clip.content {
+                            let local = NSRect::new(NSPoint::new(0., 0.), aligned.size);
+                            if content.frame() != local {
+                                content.setFrame(local);
+                            }
+                            if clip.placed.as_ref() != Some(&placement)
+                                && let Some(layer) = content.layer()
+                            {
+                                layer.setAffineTransform(CGAffineTransform {
+                                    a: 1.,
+                                    b: 0.,
+                                    c: 0.,
+                                    d: 1.,
+                                    tx: 0.,
+                                    ty: 0.,
+                                });
+                            }
+                        }
+                        Self::set_content_clip(clip, r2, m2, true);
+                    }
+                    NativePlan::Fallback => {
+                        Self::clear_inner_bounds_clip(clip, bounds);
+                        Self::ensure_cut_depth(mtm, node, clip, bounds, active.len().max(1));
+                        // A remounted platform view can still carry its old
+                        // layer clip even though this cut has no cached key.
+                        Self::set_content_clip(clip, 0., CA_ALL_CORNERS, false);
+                        for (cut, shape) in clip.cuts.iter_mut().zip(shapes) {
+                            cut.cut(shape);
+                        }
+                    }
+                }
+            }
+        }
+        // Size the view once, after choosing its final parent. Setting the
+        // frame sooner can send redundant AppKit resize and layer updates.
+        if clip.placed.as_ref() != Some(&placement)
+            && clip.inner_bounds_clip.is_none()
+            && let Some(content) = &clip.content
+        {
+            draw_scaled(content, clip.inner(), &placement);
         }
         clip.placed = Some(placement);
         if clip.outer().isHidden() {
@@ -2224,16 +2613,34 @@ impl NativeDiagnostics {
             shared
                 .clips
                 .iter()
-                .map(|(node, cuts, content)| NativeViewReport {
-                    node: *node,
-                    hidden: cuts[0].isHidden(),
-                    alpha: cuts[0].alphaValue(),
-                    frame: content.as_ref().map(|content| {
+                .map(|(node, cuts, content)| {
+                    let mut masks = masks_of(cuts, shared.zoom);
+                    let frame = content.as_ref().map(|content| {
                         let frame = content.convertRect_toView(content.bounds(), Some(parent));
                         unzoomed(rect_of(frame), shared.zoom)
-                    }),
-                    masks: masks_of(cuts, shared.zoom),
-                    index: index_in(parent, &cuts[0]),
+                    });
+                    if masks.is_empty()
+                        && let (Some(content), Some(frame)) = (content, frame)
+                        && let Some(layer) = content.layer()
+                        && layer.masksToBounds()
+                    {
+                        let r = layer.cornerRadius();
+                        let masked: usize = unsafe { msg_send![&*layer, maskedCorners] };
+                        let radius = if r > 0. && masked != CA_ALL_CORNERS {
+                            -1.
+                        } else {
+                            r / shared.zoom as f64
+                        };
+                        masks.push((frame, radius));
+                    }
+                    NativeViewReport {
+                        node: *node,
+                        hidden: cuts[0].isHidden(),
+                        alpha: cuts[0].alphaValue(),
+                        frame,
+                        masks,
+                        index: index_in(parent, &cuts[0]),
+                    }
                 })
                 .collect()
         })
@@ -2386,6 +2793,138 @@ impl NativeDiagnostics {
         })
         .flatten()
     }
+    /// Full macOS `NSWindow` (`NSThemeFrame` down through every `CALayer`, `CAMetalLayer`,
+    /// `CutView`, `PageView`, `PageHost`, `RenderWidgetHostViewCocoa`, `CALayerHost`,
+    /// `OverlayView`, `BackdropView`, titlebar) diagnostic tree with WindowServer-relevant flags.
+    pub fn full_window_layer_tree(&self) -> String {
+        fn describe(layer: &CALayer, depth: usize, out: &mut String) {
+            if depth > 14 {
+                return;
+            }
+            let frame = layer.frame();
+            let class = layer.class().name().to_string_lossy().into_owned();
+            let hidden = layer.isHidden();
+            let opaque = layer.isOpaque();
+            let opacity = layer.opacity();
+            let mtb = layer.masksToBounds();
+            let cr = layer.cornerRadius();
+            let mc: usize = unsafe { msg_send![layer, maskedCorners] };
+            let aa = layer.allowsEdgeAntialiasing();
+            let shadow = layer.shadowOpacity();
+            let mask = layer
+                .mask()
+                .map(|m| {
+                    let f = m.frame();
+                    format!(
+                        " mask={}({:.1},{:.1} {:.1}x{:.1} r{:.1})",
+                        m.class().name().to_string_lossy(),
+                        f.origin.x,
+                        f.origin.y,
+                        f.size.width,
+                        f.size.height,
+                        m.cornerRadius()
+                    )
+                })
+                .unwrap_or_default();
+            let filters = unsafe {
+                let arr: *mut AnyObject = msg_send![layer, filters];
+                arr.as_ref()
+                    .map(|arr| {
+                        let n: usize = msg_send![arr, count];
+                        if n == 0 {
+                            String::new()
+                        } else {
+                            format!(" filters={n}")
+                        }
+                    })
+                    .unwrap_or_default()
+            };
+            let contents = unsafe {
+                let obj: *mut AnyObject = msg_send![layer, contents];
+                obj.as_ref()
+                    .map(|obj| {
+                        let cname: Retained<NSString> = msg_send![obj, className];
+                        format!(" contents={cname}")
+                    })
+                    .unwrap_or_default()
+            };
+            let ctx = if class == "CALayerHost" {
+                let id: u32 = unsafe { msg_send![layer, contextId] };
+                format!(" ctx={id}")
+            } else {
+                String::new()
+            };
+            let delegate = unsafe {
+                let del: *mut AnyObject = msg_send![layer, delegate];
+                del.as_ref()
+                    .map(|del| {
+                        let dname: Retained<NSString> = msg_send![del, className];
+                        format!(" view={dname}")
+                    })
+                    .unwrap_or_default()
+            };
+            out.push_str(&format!(
+                "{}{}{} ({:.0},{:.0} {:.0}x{:.0}) hid={} opq={} a={:.2} mtb={} r={:.1} mc=0x{:x} aa={} sh={:.2}{}{}{}{}\n",
+                "  ".repeat(depth),
+                class,
+                delegate,
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+                usize::from(hidden),
+                usize::from(opaque),
+                opacity,
+                usize::from(mtb),
+                cr,
+                mc,
+                usize::from(aa),
+                shadow,
+                mask,
+                filters,
+                contents,
+                ctx,
+            ));
+            if let Some(sublayers) = unsafe { layer.sublayers() } {
+                for sublayer in sublayers.iter().take(32) {
+                    describe(&sublayer, depth + 1, out);
+                }
+            }
+        }
+        self.with(|shared| {
+            let mut out = String::new();
+            let Some(parent) = shared.parent.as_ref() else {
+                return out;
+            };
+            if let Some(window) = parent.window() {
+                let radius: f64 = if window.class().responds_to(sel!(_cornerRadius)) {
+                    unsafe { msg_send![&*window, _cornerRadius] }
+                } else {
+                    -1.
+                };
+                out.push_str(&format!(
+                    "WINDOW opaque={} shadow={} alpha={:.2} scale={:.1} corner={:.1} frame=({:.0},{:.0} {:.0}x{:.0})\n",
+                    window.isOpaque(),
+                    window.hasShadow(),
+                    window.alphaValue(),
+                    window.backingScaleFactor(),
+                    radius,
+                    window.frame().origin.x,
+                    window.frame().origin.y,
+                    window.frame().size.width,
+                    window.frame().size.height,
+                ));
+            }
+            let root_view = unsafe { parent.superview() }.unwrap_or_else(|| parent.clone());
+            if let Some(layer) = root_view.layer() {
+                describe(&layer, 0, &mut out);
+            } else if let Some(layer) = parent.layer() {
+                describe(&layer, 0, &mut out);
+            }
+            out
+        })
+        .unwrap_or_default()
+    }
     /// The content view's layer tree, described (for debugging).
     pub fn layer_tree(&self) -> String {
         fn describe(layer: &CALayer, depth: usize, out: &mut String) {
@@ -2499,4 +3038,54 @@ fn glass_view(
         }
     }
     Some(view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_corner_mask_handles_plain_and_bottom_rounded() {
+        assert_eq!(
+            uniform_corner_mask([0., 0., 0., 0.], true),
+            Some((0., CA_ALL_CORNERS))
+        );
+        // Bottom-left and bottom-right in top-down space map to MaxY corners (0xc).
+        assert_eq!(
+            uniform_corner_mask([0., 0., 15., 15.], true),
+            Some((15., CA_MIN_X_MAX_Y | CA_MAX_X_MAX_Y))
+        );
+        // Same corners in bottom-up space map to MinY corners (0x3).
+        assert_eq!(
+            uniform_corner_mask([0., 0., 15., 15.], false),
+            Some((15., CA_MIN_X_MIN_Y | CA_MAX_X_MIN_Y))
+        );
+        // Split-view single corner.
+        assert_eq!(
+            uniform_corner_mask([0., 0., 0., 15.], true),
+            Some((15., CA_MIN_X_MAX_Y))
+        );
+        // Two distinct non-zero radii require the two-radius path.
+        assert_eq!(uniform_corner_mask([10., 10., 15., 15.], true), None);
+    }
+
+    #[test]
+    fn two_radius_corner_masks_splits_top_and_bottom_radii() {
+        assert_eq!(
+            two_radius_corner_masks([10., 10., 15., 15.], true),
+            Some((
+                (10., CA_MIN_X_MIN_Y | CA_MAX_X_MIN_Y),
+                (15., CA_MIN_X_MAX_Y | CA_MAX_X_MAX_Y),
+            ))
+        );
+        assert_eq!(
+            two_radius_corner_masks([10., 10., 10., 15.], true),
+            Some((
+                (10., CA_MIN_X_MIN_Y | CA_MAX_X_MIN_Y | CA_MAX_X_MAX_Y),
+                (15., CA_MIN_X_MAX_Y),
+            ))
+        );
+        assert_eq!(two_radius_corner_masks([10., 12., 15., 15.], true), None);
+        assert_eq!(two_radius_corner_masks([0., 0., 15., 15.], true), None);
+    }
 }

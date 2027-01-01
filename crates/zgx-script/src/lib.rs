@@ -209,7 +209,7 @@ mod windows;
 mod work;
 mod zip;
 
-pub use ahead::precompile;
+pub use ahead::{install_builtin_bytecode, precompile};
 pub use bundle::{Bundle, BundleFile, MemoryFiles, build};
 pub use calls::{Body, Request, Response};
 #[doc(hidden)]
@@ -2012,9 +2012,18 @@ fn precompiled(
     if !matches!(files, Files::Disk) {
         return None;
     }
-    if let Some(bytecode) = ahead::get(code)
+    // The executable owns built-ins. Only a miss consults the shared cache,
+    // whose Arc must live through the binary load.
+    let cached;
+    let bytecode = if let Some(builtin) = ahead::builtin(code) {
+        Some(builtin)
+    } else {
+        cached = ahead::get(code);
+        cached.as_deref()
+    };
+    if let Some(bytecode) = bytecode
         && let Ok(function) = lua
-            .load(&*bytecode)
+            .load(bytecode)
             .set_mode(mlua::chunk::ChunkMode::Binary)
             .set_name(name)
             .into_function()

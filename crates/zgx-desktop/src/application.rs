@@ -1819,6 +1819,30 @@ impl Rest {
         .map(|delay| self.at + delay)
     }
 }
+
+/// Optional display-scale override (`ZGX_BENCH_SCALE=2`) for measuring HiDPI
+/// GPU memory on a 1x VM display. Completely inert when unset.
+fn bench_scale() -> Option<f64> {
+    static SCALE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var_os("ZGX_BENCH_SCALE")
+            .and_then(|v| v.to_str()?.parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s >= 1.0 && *s <= 4.0)
+    })
+}
+
+fn scaled_size(window: &winit::window::Window, size: winit::dpi::PhysicalSize<u32>) -> winit::dpi::PhysicalSize<u32> {
+    if let Some(target) = bench_scale() {
+        let ratio = target / window.scale_factor().max(1.0);
+        winit::dpi::PhysicalSize::new(
+            ((size.width as f64) * ratio).round().max(1.0) as u32,
+            ((size.height as f64) * ratio).round().max(1.0) as u32,
+        )
+    } else {
+        size
+    }
+}
+
 /// A window that has presented nothing for this long releases animation-only
 /// renderer memory.
 const TRIM_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -2612,7 +2636,79 @@ fn make_accessibility_adapter(
         .then(|| accesskit_winit::Adapter::with_event_loop_proxy(event_loop, window, proxy))
 }
 
+/// `ZGX_GPU_DIAG=1` / `ASK_GPU_DIAG=1`: periodic present/render counters and
+/// full macOS `NSWindow` layer-tree dump to stderr (zero cost when disabled).
+#[cfg(target_os = "macos")]
+struct GpuDiag {
+    started: std::time::Instant,
+    last_log: std::time::Instant,
+    last_tree_key: Option<(usize, bool, usize, u64)>,
+    dumped_settled: bool,
+    draws: u64,
+    base_renders: u64,
+    base_presents: u64,
+}
+#[cfg(target_os = "macos")]
+impl GpuDiag {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            started: now,
+            last_log: now,
+            last_tree_key: None,
+            dumped_settled: false,
+            draws: 0,
+            base_renders: 0,
+            base_presents: 0,
+        }
+    }
+    fn maybe_report(&mut self, native: &crate::native_host::NativeHost, force: bool) {
+        let now = std::time::Instant::now();
+        let (ov_nodes, ov_live, ov_bounds, backdrops, cuts, ov_renders, ov_presents, applies) =
+            native.diag_summary();
+        let elapsed = now.duration_since(self.started).as_secs_f64();
+        let key = (ov_nodes, ov_live, backdrops, cuts);
+        let settled = elapsed >= 2.5 && !self.dumped_settled;
+        let tree_changed = self.last_tree_key != Some(key) && elapsed >= 1.0;
+        if force
+            || settled
+            || tree_changed
+            || now.duration_since(self.last_log) >= std::time::Duration::from_secs(1)
+        {
+            self.last_log = now;
+            eprintln!(
+                "[gpu-diag] t={elapsed:.2}s draws={} base_renders={} base_presents={} ov_renders={} ov_presents={} applies={} cuts={} ov_nodes={} ov_live={} ov_bounds={:?} backdrops={}",
+                self.draws,
+                self.base_renders,
+                self.base_presents,
+                ov_renders,
+                ov_presents,
+                applies,
+                cuts,
+                ov_nodes,
+                ov_live,
+                ov_bounds,
+                backdrops,
+            );
+        }
+        if settled || tree_changed || force {
+            if settled {
+                self.dumped_settled = true;
+            }
+            self.last_tree_key = Some(key);
+            let tree = native.diagnostics.full_window_layer_tree();
+            if !tree.is_empty() {
+                eprintln!(
+                    "[gpu-diag] === LAYER TREE t={elapsed:.2}s ===\n{tree}[gpu-diag] === END LAYER TREE ==="
+                );
+            }
+        }
+    }
+}
+
 struct Host {
+    #[cfg(target_os = "macos")]
+    gpu_diag: Option<GpuDiag>,
     #[cfg(target_os = "linux")]
     file_surface: Option<u32>,
     menu_binding: zgx::actions::KeymapBinding,
@@ -3426,6 +3522,8 @@ impl Host {
             unmapped: false,
             present_ready: false,
             gpu_stats: crate::gpu_stats::GpuStatsLog::from_env(),
+            #[cfg(target_os = "macos")]
+            gpu_diag: crate::native_host::gpu_diag_enabled().then(GpuDiag::new),
             damage_check: zgx::env::var_os("ZGX_DAMAGE_CHECK").map(|_| 0),
             frames,
             #[cfg(any(target_os = "macos", windows))]
@@ -4244,11 +4342,14 @@ impl Host {
             return Ok(());
         };
         #[cfg(target_os = "macos")]
-        let size = *self
-            .reported_size
-            .get_or_insert_with(|| window.inner_size());
+        let size = scaled_size(
+            &window,
+            *self
+                .reported_size
+                .get_or_insert_with(|| window.inner_size()),
+        );
         #[cfg(not(target_os = "macos"))]
-        let size = window.inner_size();
+        let size = scaled_size(&window, window.inner_size());
         let visible = match (self.draw_hidden, self.unmapped) {
             (true, _) => Some(true),
             (false, true) => Some(false),
@@ -4358,6 +4459,10 @@ impl Host {
             }
             self.force = true;
             self.hidden_background(&window, color);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(diag) = &mut self.gpu_diag {
+            diag.draws += 1;
         }
         // Content the raster doesn't draw (a GPU view, a layer shader), or a
         // native view, which is put in the window by the planes its renderer
@@ -4528,6 +4633,10 @@ impl Host {
                             renderer.hide_loops();
                         }
                         let stats = stats?;
+                        #[cfg(target_os = "macos")]
+                        if let Some(diag) = &mut self.gpu_diag {
+                            diag.base_renders += 1;
+                        }
                         first_mark(&FIRST_RENDER, "first frame rendered");
                         self.native.render(&scene, damage)?;
                         if let Some(frame) = &mut self.damage_check {
@@ -4885,6 +4994,10 @@ impl Host {
                     }
                 }
                 if status == zgx_gpu::PresentationStatus::Presented {
+                    #[cfg(target_os = "macos")]
+                    if let Some(diag) = &mut self.gpu_diag {
+                        diag.base_presents += 1;
+                    }
                     self.present_ready = false;
                     let now = std::time::Instant::now();
                     self.context.presents.presented(now);
@@ -5011,6 +5124,10 @@ impl Host {
         self.sync_cursor(&window);
         self.sync_ime_area(&window);
         self.sync_accessibility();
+        #[cfg(target_os = "macos")]
+        if let Some(diag) = &mut self.gpu_diag {
+            diag.maybe_report(&self.native, false);
+        }
         // What its render returned, for `draw` to answer.
         match failure {
             Some(error) => Err(Box::new(error)),
@@ -6276,7 +6393,7 @@ impl Host {
             self.make_window_renderer(&window)?
         };
         zgx::profile::mark("renderer made");
-        self.display_scale = window.scale_factor();
+        self.display_scale = bench_scale().unwrap_or_else(|| window.scale_factor());
         // At the zoom it was left at, kept with its frame (before the zoom's
         // host is told of changes: nothing to apply yet).
         if let Some(zoom) = self
@@ -6296,7 +6413,7 @@ impl Host {
         // covers, bounds, a saved frame, the platform's choice), not at the
         // size asked for and again as `Resized` reports it: one layout, and
         // the app never sees a size the window never had.
-        let size = window.inner_size();
+        let size = scaled_size(&window, window.inner_size());
         if size.width > 0 && size.height > 0 {
             self.native_size = Some(size);
         }
@@ -7364,6 +7481,10 @@ impl Host {
                 if size.width > 0 && size.height > 0 {
                     self.presentation.expose();
                 }
+                let size = match self.window.as_deref() {
+                    Some(window) => scaled_size(window, size),
+                    None => size,
+                };
                 let native_changed = native_size_changed(&mut self.native_size, size);
                 let scale = self.scale_factor;
                 let plan = plan_window_target(

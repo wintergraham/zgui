@@ -23,7 +23,7 @@ mod buffer_writes;
 mod command;
 mod conv;
 mod device;
-pub use device::shared_library;
+pub use device::{purge_shared_libraries, shared_library};
 mod library_from_metallib;
 mod surface;
 mod time;
@@ -647,6 +647,32 @@ impl core::borrow::Borrow<dyn crate::DynTexture> for SurfaceTexture {
 unsafe impl Send for SurfaceTexture {}
 unsafe impl Sync for SurfaceTexture {}
 
+// zgx patch: expose exactly the command buffer carrying this submission's
+// fence. A queue-wide "last" could belong to another thread or window.
+type TileWriter = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+std::thread_local! {
+    static TILE: core::cell::Cell<Option<Option<TileWriter>>> = const { core::cell::Cell::new(None) };
+}
+
+/// Run one synchronous wgpu submission, retaining its terminal Metal command
+/// buffer for the IOSurface scheduling fence. If submission is reentrant or
+/// ambiguous, leave synchronization to wgpu.
+pub fn zgx_submit_tile<T>(submit: impl FnOnce() -> T) -> (T, Option<TileWriter>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TILE.set(None);
+        }
+    }
+    if TILE.take().is_some() {
+        return (submit(), None);
+    }
+    let _reset = Reset;
+    TILE.set(Some(None));
+    let result = submit();
+    (result, TILE.take().flatten())
+}
+
 impl crate::Queue for Queue {
     type A = Api;
 
@@ -688,6 +714,11 @@ impl crate::Queue for Queue {
                             .unwrap()
                     }
                 };
+                // zgx patch: never use an empty submission or guess among
+                // multiple submits. The caller sees this only after commit.
+                if matches!(TILE.take(), Some(None)) && has_last {
+                    TILE.set(Some(Some(raw.clone())));
+                }
                 raw.setLabel(Some(ns_string!("(wgpu internal) Signal")));
                 unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
 

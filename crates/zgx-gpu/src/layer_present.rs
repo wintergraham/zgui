@@ -72,7 +72,7 @@ pub(crate) struct Buffer {
     pub drawable: bool,
 }
 impl Buffer {
-    /// Whether the last direct Metal command buffer writing this surface is
+    /// Whether the last Metal command buffer writing this surface is
     /// still running on the GPU. Clears it once completed.
     pub(crate) fn gpu_busy(&self) -> bool {
         use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
@@ -90,7 +90,7 @@ impl Buffer {
             true
         }
     }
-    /// Wait for the last direct Metal command buffer writing this surface to
+    /// Wait for the last Metal command buffer writing this surface to
     /// complete, if still in flight.
     pub(crate) fn wait_gpu(&self) {
         use objc2_metal::MTLCommandBuffer;
@@ -1210,6 +1210,13 @@ fn hide_tiles(plain: &CALayer, shown: Option<&CALayer>) {
         }
     }
 }
+/// Whether the base layer and its host `CAMetalLayer` mirror the tile's `opaque` flag
+/// (`ZGX_LAYER_OPAQUE_HOST=0` restores legacy non-opaque host/plain layers for A/B).
+fn layer_opaque_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| zgx::env::var_os("ZGX_LAYER_OPAQUE_HOST").map_or(true, |v| v != "0"))
+}
+
 /// Run `change` as one Core Animation transaction, without animation.
 pub(crate) fn transaction(change: impl FnOnce()) {
     CATransaction::begin();
@@ -2016,6 +2023,9 @@ impl Layer {
             self.tiles.retain(|(id, tile)| {
                 let kept = surfaces.clone().any(|kept| kept == *id);
                 if !kept {
+                    // Clear contents before detaching so CoreAnimation drops
+                    // its IOSurface retain immediately.
+                    unsafe { tile.setContents(None) };
                     tile.removeFromSuperlayer();
                 }
                 kept
@@ -2112,6 +2122,10 @@ impl Layer {
     fn set_opaque(&self, opaque: bool) {
         if self.opaque.replace(opaque) != opaque {
             transaction(|| {
+                if layer_opaque_host() {
+                    self.host.setOpaque(opaque);
+                    self.plain.setOpaque(opaque);
+                }
                 for (_, tile) in &self.tiles {
                     tile.setOpaque(opaque);
                 }
@@ -2137,6 +2151,10 @@ impl Drop for Layer {
         }
         self.generation.set(self.generation.get() + 1);
         transaction(|| {
+            for (_, tile) in &self.tiles {
+                unsafe { tile.setContents(None) };
+                tile.removeFromSuperlayer();
+            }
             if let Some(video) = &self.video {
                 video.layer.removeFromSuperlayer();
             }

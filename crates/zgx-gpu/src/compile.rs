@@ -13,6 +13,29 @@ pub(crate) type Slot<T> = Arc<OnceLock<T>>;
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// Collect scratch allocations on the thread that made them, once per
+/// burst before it parks. Another worker can already be waiting in recv
+/// with the lock held. Never wait for it before resting, or rest under
+/// the lock or the compile gate.
+pub(crate) fn jobs<T>(
+    receive: &Mutex<std::sync::mpsc::Receiver<T>>,
+) -> impl Iterator<Item = T> + '_ {
+    let mut worked = false;
+    std::iter::from_fn(move || {
+        if worked {
+            if let Ok(queue) = receive.try_lock() {
+                if let Ok(job) = queue.try_recv() {
+                    return Some(job);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            zgx::image::rest_thread();
+        }
+        worked = true;
+        receive.lock().unwrap_or_else(|e| e.into_inner()).recv().ok()
+    })
+}
+
 /// Run `make` on the compile thread; its result lands in the slot returned,
 /// and the host is woken for any frame that went without it.
 pub(crate) fn spawn<T: Send + Sync + 'static>(
@@ -32,7 +55,7 @@ pub(crate) fn spawn<T: Send + Sync + 'static>(
         std::thread::Builder::new()
             .name("zgx shader compile".into())
             .spawn(move || {
-                for job in receive {
+                for job in jobs(&Mutex::new(receive)) {
                     // Not while the host holds compiles off (`warm::hold`).
                     crate::warm::gated(job);
                 }

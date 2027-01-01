@@ -494,7 +494,14 @@ impl MetalFrame {
         self.start_fill(shader, wait);
         let mut fills = self.fills.borrow_mut();
         let compiled = fills.get_mut(&shader.id()).expect("started");
-        compiled.ready(wait).unwrap_or(false)
+        let ready = compiled.ready(wait);
+        if ready != Some(true) {
+            crate::present_log::log(|| {
+                let reason = if ready.is_none() { "pending" } else { "failed" };
+                format!("metal fallback reason=fill-{reason} id={}", shader.id())
+            });
+        }
+        ready.unwrap_or(false)
     }
 
     /// Start compiling `shader`'s fill off the frame (`crate::compile`), if
@@ -1484,13 +1491,19 @@ pub(crate) static COMPILED: std::sync::atomic::AtomicUsize = std::sync::atomic::
 pub(crate) static COMPILE_AT_START: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+static TRANSLATED_CACHE: std::sync::Mutex<std::collections::BTreeMap<(u8, u64, usize), Translated>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Drops cached MSL translations once pipelines have been built into `SHARED`.
+pub(crate) fn purge_translate_cache() {
+    TRANSLATED_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// A WGSL module in MSL with zgx's fixed slots (`Kind`) and any sampler
 /// inline, and its entry points' names there. Translated once in the process,
 /// whichever device or thread asks: parsing, validating and writing one takes
 /// milliseconds.
 fn translate(source: &str, kind: Kind) -> Result<Translated, GpuError> {
-    static DONE: std::sync::Mutex<std::collections::BTreeMap<(u8, u64, usize), Translated>> =
-        std::sync::Mutex::new(std::collections::BTreeMap::new());
     /// More than an app's shaders come to; scripts that write new source as
     /// they run start over.
     const MOST: usize = 256;
@@ -1500,7 +1513,7 @@ fn translate(source: &str, kind: Kind) -> Result<Translated, GpuError> {
         source.hash(&mut hasher);
         (kind as u8, hasher.finish(), source.len())
     };
-    let done = || DONE.lock().unwrap_or_else(|e| e.into_inner());
+    let done = || TRANSLATED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(found) = done().get(&key) {
         return Ok(found.clone());
     }
