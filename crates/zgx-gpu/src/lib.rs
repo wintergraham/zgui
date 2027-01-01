@@ -14888,7 +14888,8 @@ impl GpuRenderer {
                         if item.border_pass {
                             // Its border alone, over what it holds, and its outline.
                             if ring && style.border_over {
-                                quads.push(ring_quad(style, bounds, opacity, edge_fade));
+                                let ring = ring_quad(style, bounds, opacity, edge_fade);
+                                push_ring(&mut quads, ring, self.scale, self.split_shading);
                             }
                             if let Some(outline) = style.outline.filter(|o| o.visible()) {
                                 if scene.has_outline_styles()
@@ -15055,7 +15056,8 @@ impl GpuRenderer {
                                     Some(zgx::decoration::Background::Brush(
                                         zgx::canvas::Brush::Solid(color),
                                     )) => *color,
-                                    Some(_) => return None,
+                                    // One colour all along: no gradient to draw.
+                                    Some(background) => background.one_colour()?,
                                 };
                                 (!style.has_border() || ring).then_some(fill)
                             });
@@ -15171,7 +15173,8 @@ impl GpuRenderer {
                                     );
                                 }
                                 if ring && !later {
-                                    quads.push(ring_quad(style, bounds, opacity, edge_fade));
+                                    let ring = ring_quad(style, bounds, opacity, edge_fade);
+                                    push_ring(&mut quads, ring, self.scale, self.split_shading);
                                 }
                                 if continuous
                                     && scene.corner_curve(item.id) == CornerCurve::Continuous
@@ -15240,7 +15243,8 @@ impl GpuRenderer {
                                     );
                                 }
                                 if ring && !later {
-                                    quads.push(ring_quad(style, bounds, opacity, edge_fade));
+                                    let ring = ring_quad(style, bounds, opacity, edge_fade);
+                                    push_ring(&mut quads, ring, self.scale, self.split_shading);
                                 }
                                 if continuous
                                     && scene.corner_curve(item.id) == CornerCurve::Continuous
@@ -28173,7 +28177,11 @@ fn blur_damage(damage: &[Rect], filters: &[(Rect, f32)], viewport: Rect, scale: 
 /// pixel centre across them.
 fn push_panel(quads: &mut Vec<Quad>, quad: Quad, scale: f32, split: bool) {
     if panel_whole(&quad, split) {
-        quads.push(quad);
+        // (Most boxes end here: what shows nothing inside, out of line.)
+        match split && quad.color[3] <= 0. && quad.rect[2] * quad.rect[3] >= PANEL_INTERIOR {
+            true => push_clear_panel(quads, quad, scale),
+            false => quads.push(quad),
+        }
         return;
     }
     let radius = if quad.options[3] > 0.5 {
@@ -28220,6 +28228,85 @@ fn push_panel(quads: &mut Vec<Quad>, quad: Quad, scale: f32, split: bool) {
         border: [0.; 4],
         ..quad
     });
+}
+/// `push_panel` for a large box of no colour (one that clips, or whose border
+/// alone shows): what of it shows nothing isn't shaded. Blended, every pixel
+/// of it would cost what one that shows does: a window's page card, its
+/// clips and the outlines over it were most of what drawing the window whole
+/// cost the GPU.
+#[inline(never)]
+fn push_clear_panel(quads: &mut Vec<Quad>, quad: Quad, scale: f32) {
+    // A plain box's own border (`plain_panel_quad`: `border` its colour); a
+    // decorated one's is a ring of its own (`push_ring`), this its fill.
+    let bordered = quad.options[3] <= 0.5 && quad.shape[1] > 0. && quad.border[3] > 0.;
+    if quad.options[..3] != [0.; 3]
+        || quad.shape[2] > 0.
+        || quad.shape[3] <= 0.5
+        || quad.rect != quad.fade
+    {
+        quads.push(quad);
+    } else if bordered {
+        let band = quad.shape[0].max(quad.shape[1]).max(0.) + 2.;
+        push_hollow(quads, quad, band, scale);
+    } else {
+        // (Still a quad: a kept frame patches the colour it comes to have
+        // into its place.)
+        let [x, y, ..] = quad.rect;
+        quads.push(Quad {
+            rect: [x, y, 0., 0.],
+            ..quad
+        });
+    }
+}
+/// Push a border's quad (`ring_quad`): it paints nothing further in than its
+/// widths and corners, so a large one goes as the four bands around that.
+fn push_ring(quads: &mut Vec<Quad>, quad: Quad, scale: f32, split: bool) {
+    if !split
+        || quad.options[..3] != [0.; 3]
+        || quad.rect != quad.fade
+        || quad.rect[2] * quad.rect[3] < PANEL_INTERIOR
+    {
+        quads.push(quad);
+        return;
+    }
+    // (`shape`: two widths each, in sixteenths of a point.)
+    let widths = |packed: f32| [packed % 4096., (packed / 4096.).floor()].map(|w| w / 16.);
+    let band = [widths(quad.shape[0]), widths(quad.shape[2])]
+        .iter()
+        .flatten()
+        .chain(&quad.border)
+        .copied()
+        .fold(0., f32::max);
+    push_hollow(quads, quad, band + 2., scale);
+}
+/// Push `quad`, which paints only within `band` of its box's edges, as the
+/// four bands along them where what they leave out is large. Each keeps the
+/// box's own edges; the seams lie on whole device pixels (as `push_panel`'s).
+#[inline(never)]
+fn push_hollow(quads: &mut Vec<Quad>, quad: Quad, band: f32, scale: f32) {
+    let [x, y, width, height] = quad.rect;
+    let (right, bottom) = (x + width, y + height);
+    let (left, top) = (
+        ((x + band) * scale).ceil() / scale,
+        ((y + band) * scale).ceil() / scale,
+    );
+    let (inner_right, inner_bottom) = (
+        ((right - band) * scale).floor() / scale,
+        ((bottom - band) * scale).floor() / scale,
+    );
+    let (inner_width, inner_height) = (inner_right - left, inner_bottom - top);
+    if inner_width <= 0. || inner_height <= 0. || inner_width * inner_height < PANEL_INTERIOR {
+        quads.push(quad);
+        return;
+    }
+    for rect in [
+        [x, y, width, top - y],
+        [x, bottom, width, inner_bottom - bottom],
+        [x, top, left - x, inner_height],
+        [right, top, inner_right - right, inner_height],
+    ] {
+        quads.push(Quad { rect, ..quad });
+    }
 }
 /// Push a box shadow's quad. It paints only outside its box (draw.wgsl's
 /// `hole`), so away from the box's edges (past its largest corner radius

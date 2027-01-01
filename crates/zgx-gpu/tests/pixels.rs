@@ -6530,6 +6530,134 @@ fn split_shading_matches_the_full_shader() {
     assert_eq!(worst, 0, "split shading differs by up to {worst}");
 }
 
+/// Large boxes of no colour, and borders, leave out the middle that shows
+/// nothing (`debug_split_shading`): the same bytes as shading all of it, at
+/// any scale, on any edges, in a clip's corners, faded, turned and with every
+/// kind of border.
+#[test]
+fn large_clear_boxes_and_borders_match_shading_all_of_them() {
+    let _gpu_fixture = gpu_fixture();
+    use zgx::{compose::prelude::*, widgets::Ui};
+    let clear = rgba(0xffffff00);
+    let boxes: Vec<fn(zgx::scene::Color) -> View> = vec![
+        // Nothing at all, rounded, clipping what it holds.
+        |clear| {
+            div()
+                .rounded(17.3)
+                .overflow_hidden()
+                .bg(clear)
+                .child(div().size(300., 30.).bg(rgb(0x88aa44)))
+        },
+        // A border alone, solid and translucent.
+        |clear| {
+            div()
+                .rounded(14.)
+                .bg(clear)
+                .border(1.)
+                .border_color(rgb(0xb89230))
+        },
+        |clear| div().bg(clear).border(3.5).border_color(rgba(0x3366ff90)),
+        // Wider than its corners, and as wide as half the box.
+        |clear| {
+            div()
+                .rounded(4.)
+                .bg(clear)
+                .border(20.)
+                .border_color(rgb(0x209060))
+        },
+        |clear| div().bg(clear).border(80.).border_color(rgba(0x20906080)),
+        // Its sides apart, its corners apart.
+        |clear| {
+            div()
+                .bg(clear)
+                .border_color(rgb(0xcc3355))
+                .border_edges(Insets {
+                    top: 1.,
+                    right: 0.,
+                    bottom: 0.,
+                    left: 9.,
+                })
+                .rounded_corners(zgx::decoration::Corners {
+                    top_left: 30.,
+                    bottom_right: 12.5,
+                    ..zgx::decoration::Corners::all(0.)
+                })
+        },
+        // Faded as a whole, and an outline over it.
+        |clear| {
+            div()
+                .rounded(10.)
+                .bg(clear)
+                .border(2.)
+                .border_color(rgb(0xffcc00))
+                .opacity(0.4)
+        },
+        // Turned.
+        |clear| {
+            div()
+                .rounded(12.)
+                .bg(clear)
+                .border(2.)
+                .border_color(rgb(0x66ddff))
+                .rotate(0.21)
+        },
+    ];
+    let render = |split: bool, scale: f32, made: fn(zgx::scene::Color) -> View| {
+        let mut gpu = GpuRenderer::new((320. * scale) as u32, (240. * scale) as u32).unwrap();
+        gpu.set_scale_factor(scale);
+        gpu.debug_split_shading(split);
+        let mut ui = Ui::new(320., 240.);
+        ui.scene.borrow_mut().set_pixel_scale(scale);
+        ui.mount(
+            overlay().size(320., 240.).bg(rgb(0x20242c)).child(
+                div()
+                    .absolute()
+                    .left(10.)
+                    .top(8.)
+                    .size(290., 220.)
+                    .rounded(21.)
+                    .overflow_hidden()
+                    .child(made(clear).absolute().left(7.3).top(5.6).size(271.4, 201.7)),
+            ),
+        );
+        ui.prepare_frame();
+        let damage = ui.scene.borrow_mut().flush().damage;
+        gpu.render(&ui.scene.borrow(), &damage).unwrap();
+        gpu.readback().unwrap()
+    };
+    for scale in [1., 1.5, 2.] {
+        for (at, made) in boxes.iter().enumerate() {
+            let (whole, split) = (render(false, scale, *made), render(true, scale, *made));
+            let off = whole.iter().zip(&split).filter(|(a, b)| a != b).count();
+            assert_eq!(off, 0, "box {at} at {scale}x: {off} bytes differ");
+        }
+    }
+}
+
+/// A gradient whose stops are one opaque colour paints that colour, as a
+/// plain fill does.
+#[test]
+fn a_gradient_of_one_colour_is_a_plain_fill() {
+    use zgx::decoration::Background;
+    let stop = |offset, color| zgx::canvas::GradientStop { offset, color };
+    let linear = |stops: Vec<_>| Background::Linear {
+        angle: 1.,
+        stops: stops.into(),
+    };
+    let (ground, other) = (Color(14, 12, 16, 255), Color(14, 12, 17, 255));
+    let one = linear(vec![stop(0., ground), stop(0.4, ground), stop(1., ground)]);
+    assert_eq!(one.one_colour(), Some(ground));
+    assert_eq!(
+        linear(vec![stop(0., ground), stop(1., other)]).one_colour(),
+        None
+    );
+    let sheer = Color(14, 12, 16, 200);
+    assert_eq!(
+        linear(vec![stop(0., sheer), stop(1., sheer)]).one_colour(),
+        None
+    );
+}
+
 /// A flat fill reaching past where its clip region changes nothing (a
 /// page's background into its rounded card's corners, a list's under its
 /// fade) draws its middle without the region, in the lighter shader, and

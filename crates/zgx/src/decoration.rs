@@ -153,6 +153,20 @@ pub enum Background {
     #[doc(hidden)]
     Layers(Arc<BackgroundLayers>),
 }
+impl Background {
+    /// The one opaque colour a gradient paints all over its box, its stops
+    /// all having it (a theme whose two ends are the same); `None` for any
+    /// other background, and one that shows what's under it (whose dither
+    /// a plain fill would not draw).
+    #[doc(hidden)]
+    pub fn one_colour(&self) -> Option<crate::scene::Color> {
+        let (Self::Linear { stops, .. } | Self::Brush(Brush::Linear { stops, .. })) = self else {
+            return None;
+        };
+        let first = stops.first()?.color;
+        (first.3 == 255 && stops.iter().all(|stop| stop.color == first)).then_some(first)
+    }
+}
 /// The sources of every shader made ([`FillShader::new`]), in order, so a
 /// renderer can compile them ahead of their first draw (compiling one takes
 /// tens of milliseconds, and more on Direct3D 12) instead of in the frame
