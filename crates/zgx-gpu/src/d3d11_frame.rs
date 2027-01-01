@@ -65,21 +65,63 @@ use windows::{
     core::{Interface, s},
 };
 
-/// `ZGX_D3D11=1`: windows and offscreen renderers draw with Direct3D 11.
-pub(crate) static ENABLED: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_D3D11").is_some_and(|value| value != "0"));
+/// `ZGX_D3D11=1`: windows and offscreen renderers draw with Direct3D 11; `0`:
+/// none do. Unset, the host says (`crate::direct3d11`).
+static ENABLED: std::sync::LazyLock<Option<bool>> =
+    std::sync::LazyLock::new(|| zgx::env::var_os("ZGX_D3D11").map(|value| value != "0"));
 /// Set once Direct3D 11 made no device, or lost one: what is made from then on
 /// draws with Direct3D 12, for the rest of the run (`give_up`).
 static GIVEN_UP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-/// Whether a context made now draws with Direct3D 11.
-pub(crate) fn wanted() -> bool {
-    *ENABLED && GIVEN_UP.get().is_none()
+/// The device for a context made now, if it draws with Direct3D 11: on the
+/// adapter the host was asked about. None for Direct3D 12, a start that failed
+/// (`give_up`) too.
+pub(crate) fn device() -> Option<Device> {
+    if GIVEN_UP.get().is_some() || *ENABLED == Some(false) {
+        return None;
+    }
+    if ENABLED.is_none() && !crate::direct3d11::hosted() {
+        return None;
+    }
+    let adapter = match zgx::env::var("ZGX_GPU_ADAPTER") {
+        Ok(name) => match adapter_named(&name) {
+            Some(adapter) => Some(adapter),
+            None => {
+                give_up(
+                    &format!("Direct3D 11 found no GPU named {name} (ZGX_GPU_ADAPTER)"),
+                    true,
+                );
+                return None;
+            }
+        },
+        Err(_) => first_adapter(),
+    };
+    if ENABLED.is_none() {
+        let adapter = adapter.as_ref().and_then(crate::system::adapter_of)?;
+        if !crate::direct3d11::wants(&adapter) {
+            return None;
+        }
+    }
+    let device = Device::new(adapter)
+        .map_err(|error| give_up(&error.0, true))
+        .ok()?;
+    // NVIDIA's driver loads its filter as it makes a device: as on Direct3D 12,
+    // a retained frame would be filtered at every present, and there is no
+    // other way to present here.
+    if crate::dxgi_present::filtered() {
+        give_up(FILTERED, false);
+        return None;
+    }
+    Some(device)
 }
-/// Direct3D 11 failed for `why`: Direct3D 12 from here on.
-pub(crate) fn give_up(why: &str) {
+/// Why a driver's filter ends Direct3D 11 (`dxgi_present::filtered`).
+pub(crate) const FILTERED: &str = "a driver's filter draws into what Direct3D 11 presents";
+/// Direct3D 11 ends for `why`, its own failure (`faulty`) or not: Direct3D 12
+/// from here on.
+pub(crate) fn give_up(why: &str, faulty: bool) {
     if GIVEN_UP.set(why.to_owned()).is_ok() {
         eprintln!("zgx: {why}; drawing with Direct3D 12 from now on");
         crate::diagnostics::failed(why);
+        crate::direct3d11::ended(why, faulty);
     }
 }
 /// Why Direct3D 11 was given up, once it is: a context on it then counts as
@@ -454,22 +496,13 @@ pub(crate) struct Made(pub(crate) Device);
 unsafe impl Send for Made {}
 
 impl Device {
-    /// A device on the adapter DXGI lists first (its own order, as the
-    /// Direct3D 12 path takes it), at feature level 11_0, with every
-    /// pipeline made.
-    pub(crate) fn new() -> Result<Self, GpuError> {
+    /// A device on `adapter` (none: the system's choice), at feature level
+    /// 11_0, with every pipeline made.
+    fn new(adapter: Option<IDXGIAdapter>) -> Result<Self, GpuError> {
         let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         if !*THREADED {
             flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
         }
-        let adapter = match zgx::env::var("ZGX_GPU_ADAPTER") {
-            Ok(name) => Some(adapter_named(&name).ok_or_else(|| {
-                GpuError(format!(
-                    "Direct3D 11 found no GPU named {name} (ZGX_GPU_ADAPTER)"
-                ))
-            })?),
-            Err(_) => first_adapter(),
-        };
         let driver = match adapter {
             Some(_) => D3D_DRIVER_TYPE_UNKNOWN,
             None => D3D_DRIVER_TYPE_HARDWARE,
@@ -701,10 +734,11 @@ impl Device {
     pub(crate) fn describe(&self, info: &mut wgpu::AdapterInfo) {
         // SAFETY: Reads the device's adapter and its memory architecture
         // into locals.
-        let (desc, unified) = unsafe {
-            let Ok(desc) = (self.device.cast::<IDXGIDevice>())
+        let (adapter, unified) = unsafe {
+            let Some(adapter) = (self.device.cast::<IDXGIDevice>())
                 .and_then(|device| device.GetAdapter())
-                .and_then(|adapter| adapter.GetDesc())
+                .ok()
+                .and_then(|adapter| crate::system::adapter_of(&adapter))
             else {
                 return;
             };
@@ -715,13 +749,13 @@ impl Device {
                 size_of_val(&options) as u32,
             );
             (
-                desc,
+                adapter,
                 read.is_ok() && options.UnifiedMemoryArchitecture.as_bool(),
             )
         };
-        let name = String::from_utf16_lossy(&desc.Description);
-        info.name = name.trim_end_matches('\0').to_owned();
-        (info.vendor, info.device) = (desc.VendorId, desc.DeviceId);
+        info.name = adapter.name;
+        (info.vendor, info.device) = (adapter.vendor, adapter.device);
+        (info.driver, info.driver_info) = (adapter.driver, String::new());
         info.device_type = match unified {
             true => wgpu::DeviceType::IntegratedGpu,
             false => wgpu::DeviceType::DiscreteGpu,

@@ -274,6 +274,8 @@ mod window_control_examples {}
 
 /// The GPU's adapter, presentation and faults this run, for an app's reports.
 pub use zgx_gpu::diagnostics as gpu_diagnostics;
+/// Whether windows draw with Direct3D 11, for an app to decide (Windows).
+pub use zgx_gpu::direct3d11;
 pub use zgx_gpu::text::FontData;
 /// The interface language that picks fallback faces for text (`zgx_gpu::set_text_locale`).
 pub use zgx_gpu::set_text_locale;

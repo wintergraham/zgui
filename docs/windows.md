@@ -192,8 +192,11 @@ alternation.
 ### Direct3D 11 (experimental)
 
 zgx-desktop's (and zgx-gpu's) `d3d11` feature, off by default, builds in a
-renderer path drawing with Direct3D 11; `ZGX_D3D11=1` at run time takes it,
-and without it nothing changes. No Direct3D 12 device is opened then: wgpu
+renderer path drawing with Direct3D 11. An app takes it GPU by GPU
+(`zgx_gpu::direct3d11::set_host`): asked about the adapter, its driver's
+version with it, just before the device is made, and told when Direct3D 11
+gives way and whether it failed. `ZGX_D3D11=1` takes it on any GPU, `0` on
+none; without either nothing changes. No Direct3D 12 device is opened then: wgpu
 runs on its no-op backend, keeping the renderer's handles without a driver,
 and frames, the glyph atlas and the window's swap chain (the same
 flip-sequential chain, dirty rectangles and pacing) are Direct3D 11's
@@ -255,10 +258,9 @@ A window with native views (`native_host`) has a second renderer for what it
 paints above them, and a popup window one of its own, presenting into a
 visual of the host's (`GpuRenderer::for_overlay_visual`): wgpu's swap chain
 on Direct3D 12, one of the renderer's own here. Direct3D 11 has only its own
-swap chain to present with, so two reasons Direct3D 12 has to change to
-wgpu's don't apply: a compositor that never reports a present shown, and a
-driver's filter (NVIDIA's Game Filter), which then draws over what a frame
-kept as well.
+swap chain to present with: where Direct3D 12 changes to wgpu's (a window the
+screen shows nothing of, NVIDIA's Game Filter), Direct3D 11 gives way to
+Direct3D 12 instead.
 
 What it trades, measured with the Windows suite on an RTX 4090
 ([results](results/d3d11-proof-windows-2026-10-27/)):
@@ -274,12 +276,14 @@ What it trades, measured with the Windows suite on an RTX 4090
 
 These are NVIDIA's numbers; AMD's and Intel's drivers have not been measured.
 
-Where Direct3D 11 makes no device, or loses the one it has (a driver reset, a
-GPU gone), the process draws with Direct3D 12 for the rest of its run: every
+Where Direct3D 11 makes no device, loses the one it has (a driver reset, a
+GPU gone) or presents frames the screen shows none of, and where NVIDIA's Game
+Filter draws into what it presents, the process draws with Direct3D 12 for the rest of its run: every
 window makes its renderer again, as after any lost device, and stderr and the
 diagnostics say why once. `ZGX_GPU_ADAPTER=<part of its name>` draws on one GPU
 of several, and with a name no GPU has is a start that fails;
-`ZGX_D3D11_LOSE=<presents>` loses the device after so many.
+`ZGX_D3D11_LOSE=<presents>` loses the device after so many, and
+`ZGX_DXGI_FILTERED=<seconds>` has a filter turn up.
 
 ## Presentation
 
@@ -365,7 +369,8 @@ that is also the retained frame would be filtered again at every present
 where nothing repainted it, so a window then presents through wgpu's swap
 chain: whole copies of a target the filter never sees, each filtered once.
 A window already open changes over within a second
-(`GpuRenderer::presents_filtered`).
+(`GpuRenderer::presents_filtered`). Direct3D 11 has no other swap chain, so it
+gives way to Direct3D 12 for the run.
 
 A filter inside the driver itself (Intel's Image Sharpening, say) loads no DLL
 to know it by. So while frames are presented, strips of a buffer are copied as

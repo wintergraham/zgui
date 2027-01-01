@@ -28,6 +28,7 @@ mod compile;
 mod composition;
 mod device_text;
 pub mod diagnostics;
+pub mod direct3d11;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use zgx_text::{
@@ -6276,16 +6277,10 @@ impl GpuContext {
         // Direct3D 12 has no adapter. On Linux, GL stands in where no Vulkan
         // driver is (VMs and older GPUs without one): made only then, so a
         // Vulkan system loads no EGL.
-        // `ZGX_D3D11`: frames are drawn with Direct3D 11, and wgpu runs on
+        // Direct3D 11, where wanted: frames are drawn with it, and wgpu runs on
         // its no-op backend, opening no driver (d3d11_frame.rs).
         #[cfg(d3d11)]
-        let d3d11 = match d3d11_frame::wanted().then(d3d11_frame::Device::new) {
-            Some(Err(error)) => {
-                d3d11_frame::give_up(&error.0);
-                None
-            }
-            made => made.and_then(Result::ok),
-        };
+        let d3d11 = d3d11_frame::device();
         #[cfg(d3d11)]
         let window = window.filter(|_| d3d11.is_none());
         #[cfg(d3d11)]
@@ -6460,7 +6455,11 @@ impl GpuContext {
         {
             return Err(GpuError("only software opened".into()));
         }
-        diagnostics::opened(&info);
+        #[cfg(d3d11)]
+        let with = d3d11.as_ref().map(|_| "Direct3D 11");
+        #[cfg(not(d3d11))]
+        let with = None;
+        diagnostics::opened(&info, with);
         // CPU-written vertex buffers avoid a GPU copy per frame; only worth it
         // where CPU and GPU share memory.
         let mappable = adapter
@@ -6519,7 +6518,7 @@ impl GpuContext {
             Some(format!("{name}={}", value.to_string_lossy()))
         })
         .collect();
-        system::chose(&info, mapped_uploads, vertex_ring, power, switches);
+        system::chose(&info, mapped_uploads, vertex_ring, power, switches, with);
         zgx::profile::mark("GPU adapter");
         // WARP (Direct3D 12 on the CPU) takes one device for the process:
         // renderers on threads, each with a device of its own, made WARP
@@ -23001,12 +23000,6 @@ impl GpuRenderer {
     /// could be seen and how long since the first, while the compositor has
     /// shown none of them. None once one has shown, or elsewhere.
     pub fn presents_never_shown(&mut self) -> Option<(u32, std::time::Duration)> {
-        // Direct3D 11 has no other swap chain to go to: made again and again,
-        // the window's renderer compiled its shaders and drew nothing.
-        #[cfg(d3d11)]
-        if self.d3d11.is_some() {
-            return None;
-        }
         #[cfg(windows)]
         return self.layer_present.as_mut()?.chain.as_mut()?.never_shown();
         #[cfg(not(windows))]
@@ -23027,16 +23020,19 @@ impl GpuRenderer {
         (self.layer_present.as_ref().and_then(|p| p.chain.as_ref()))
             .map_or_else(String::new, |chain| chain.statistics())
     }
+    /// Whether it draws with Direct3D 11 (`direct3d11`).
+    pub fn draws_with_d3d11(&self) -> bool {
+        #[cfg(d3d11)]
+        return self.d3d11.is_some();
+        #[cfg(not(d3d11))]
+        false
+    }
     /// Windows: presenting through a swap chain of its own while a driver's
     /// filter draws into what is presented (`dxgi_present::filtered`), which
     /// would filter the retained frame over and over. A renderer made now
-    /// presents through wgpu's instead.
+    /// presents through wgpu's instead (Direct3D 11 has none: the host ends it,
+    /// `direct3d11::end_for_filter`).
     pub fn presents_filtered(&self) -> bool {
-        // (As `presents_never_shown`.)
-        #[cfg(d3d11)]
-        if self.d3d11.is_some() {
-            return false;
-        }
         #[cfg(windows)]
         return self.layer_present.is_some() && dxgi_present::filtered();
         #[cfg(not(windows))]
@@ -23345,10 +23341,10 @@ impl GpuRenderer {
         }
         #[cfg(d3d11)]
         if let Some(reason) = self.d3d11.as_ref().and_then(|state| state.device.removed()) {
-            d3d11_frame::give_up(&format!(
-                "Direct3D 11 lost its device ({}: {reason})",
-                error.0
-            ));
+            d3d11_frame::give_up(
+                &format!("Direct3D 11 lost its device ({}: {reason})", error.0),
+                true,
+            );
         }
         if let Some(reason) = self.context.lost() {
             return GpuError::device_lost(&format!("{reason} ({})", error.0));

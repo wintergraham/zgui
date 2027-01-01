@@ -90,8 +90,18 @@ static ALTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// 32.0.16.2147): the overlay alone doesn't. A filter inside the driver
 /// itself (Intel's Image Sharpening, say) has none, and is known by what it
 /// does (`Watch`).
+///
+/// `ZGX_DXGI_FILTERED=<seconds>`: as if it turned up so long after the first
+/// look, to try what a window then does.
 pub(crate) fn filtered() -> bool {
-    if ALTERED.load(std::sync::atomic::Ordering::Relaxed) {
+    static PRETEND: std::sync::LazyLock<Option<std::time::Instant>> =
+        std::sync::LazyLock::new(|| {
+            let after = zgx::env::var("ZGX_DXGI_FILTERED").ok()?.parse().ok()?;
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(after))
+        });
+    if PRETEND.is_some_and(|from| std::time::Instant::now() >= from)
+        || ALTERED.load(std::sync::atomic::Ordering::Relaxed)
+    {
         return true;
     }
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -369,7 +379,10 @@ impl Owner {
         // The renderer made next draws with Direct3D 12.
         #[cfg(d3d11)]
         if let (true, Self::D3d11 { .. }) = (lost, self) {
-            crate::d3d11_frame::give_up(&format!("Direct3D 11 lost its device ({what}: {error})"));
+            crate::d3d11_frame::give_up(
+                &format!("Direct3D 11 lost its device ({what}: {error})"),
+                true,
+            );
         }
         if lost {
             GpuError::device_lost(&format!("{what}: {error}"))
