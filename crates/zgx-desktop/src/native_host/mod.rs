@@ -344,6 +344,22 @@ impl NativeHost {
             PlaneSplit::compute(scene, &self.natives.shown_nodes(scene), &self.split);
         (key, Rc::new(split), damage)
     }
+    /// Whether the overlay plane's renderer grew its glyph atlas.
+    pub fn atlas_grown(&self) -> bool {
+        #[cfg(any(target_os = "macos", windows))]
+        return self.overlay.as_ref().is_some_and(|overlay| overlay.atlas_grown());
+        #[cfg(not(any(target_os = "macos", windows)))]
+        false
+    }
+    /// The overlay plane's glyph atlas given back as the window's own is
+    /// (`GpuRenderer::trim_atlas`): a dialog's text grew it, and a hidden
+    /// plane draws no frame that would start it over.
+    pub fn trim_atlas(&mut self) {
+        #[cfg(any(target_os = "macos", windows))]
+        if let Some(overlay) = &mut self.overlay {
+            overlay.trim_atlas();
+        }
+    }
     /// The native views went away with the window (suspend/recreate).
     pub fn suspend(&mut self) {
         #[cfg(any(target_os = "macos", windows))]

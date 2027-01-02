@@ -9451,7 +9451,8 @@ impl Host {
                     // a frame would find it cold anyway.
                     self.rest = self.rest.after_trim(
                         std::time::Instant::now(),
-                        self.renderer.as_ref().is_some_and(|r| r.atlas_grown()),
+                        self.renderer.as_ref().is_some_and(|r| r.atlas_grown())
+                            || self.native.atlas_grown(),
                         queue_held(
                             self.renderer.is_some() && cfg!(target_os = "macos"),
                             self.queue_rested,
@@ -9482,6 +9483,7 @@ impl Host {
                         if let Some(renderer) = &mut self.renderer {
                             renderer.trim_atlas();
                         }
+                        self.native.trim_atlas();
                     }
                     if self.rest.queue && now >= self.rest.at + QUEUE_REST_DELAY {
                         self.rest.queue = false;
