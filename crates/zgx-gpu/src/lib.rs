@@ -24202,6 +24202,14 @@ impl GpuRenderer {
     #[cfg(all(target_os = "macos", zgx_wgpu_hal_patched))]
     fn renew_queue(&mut self) {
         self.finish_all_direct();
+        // A surface keeps the command buffer that last wrote it until it is
+        // next asked about, which at rest it isn't: held, that alone kept the
+        // old queue, and the driver's memory for it.
+        if let Some(present) = &self.layer_present {
+            for (buffer, _) in &present.buffers {
+                buffer.wait_gpu();
+            }
+        }
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         // SAFETY: Only the queue's handle goes; wgpu's work on it has been waited
         // for, and nothing is being encoded (`renew` looks).
@@ -24952,6 +24960,14 @@ pub struct ShownFrame {
 }
 #[cfg(target_os = "macos")]
 impl ShownFrame {
+    /// Waits for the frame's work and lets go of it: a command buffer held
+    /// keeps its Metal queue (`GpuRenderer::rest_queue`).
+    pub fn settle(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            use objc2_metal::MTLCommandBuffer;
+            pending.waitUntilCompleted();
+        }
+    }
     /// The surface it reads, to tell which layer shows it (a layer's
     /// `contents`); not to be dereferenced.
     #[doc(hidden)]

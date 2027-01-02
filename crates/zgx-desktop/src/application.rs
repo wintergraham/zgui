@@ -9465,6 +9465,8 @@ impl Host {
                     {
                         self.rest.queue = false;
                         if let Some(renderer) = &mut self.renderer {
+                            #[cfg(target_os = "macos")]
+                            settle_shown(&self.shown);
                             renderer.rest_queue();
                         }
                         self.queue_rested = Some(std::time::Instant::now());
@@ -9488,6 +9490,8 @@ impl Host {
                     if self.rest.queue && now >= self.rest.at + QUEUE_REST_DELAY {
                         self.rest.queue = false;
                         if let Some(renderer) = &mut self.renderer {
+                            #[cfg(target_os = "macos")]
+                            settle_shown(&self.shown);
                             renderer.rest_queue();
                         }
                         self.queue_rested = Some(now);
@@ -13346,6 +13350,18 @@ fn stale_pixels(partial: &[u8], fresh: &[u8], width: usize) -> Option<StalePixel
         }
     }
     stale
+}
+
+/// What a window kept for its snapshots lets go of its frame's GPU work
+/// (`zgx_gpu::ShownFrame::settle`), before the queue rests.
+#[cfg(target_os = "macos")]
+fn settle_shown(shown: &std::cell::RefCell<Option<Shown>>) {
+    if let Some(shown) = &mut *shown.borrow_mut() {
+        shown.frame.settle();
+        if let Some((frame, ..)) = &mut shown.overlay {
+            frame.settle();
+        }
+    }
 }
 
 /// Return freed heap pages to the system. glibc keeps what it frees mapped,
