@@ -13365,6 +13365,11 @@ fn release_freed_heap() {
             mi_collect(true);
         }
     }
+    // An allocator the app brings itself, as it said how its heaps rest: what
+    // this trim freed (garbage collected, rows let go of) would otherwise
+    // stay until the app next looks.
+    #[cfg(not(feature = "mimalloc"))]
+    zgx::image::rest_thread();
     // macOS's malloc, which the system's libraries use whichever allocator
     // the program has: freed pages go back (a null zone is every zone).
     #[cfg(target_os = "macos")]
