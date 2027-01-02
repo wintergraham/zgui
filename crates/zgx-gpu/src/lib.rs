@@ -9211,8 +9211,9 @@ impl GpuRenderer {
         if !self.texture_uploads.is_empty() {
             return false;
         }
-        // Live: the glyphs of the text the renderer holds, and every icon
-        // and wave tile (few, and not told apart by who shows them).
+        // Live: the glyphs of the text the renderer holds, the icons whose
+        // rasters it holds, and every wave and shadow tile (few, and not told
+        // apart by who shows them).
         let mut live: FxHashMap<AtlasKey, Option<AtlasEntry>> = FxHashMap::default();
         for shaped in self.shapes.values() {
             for glyph in &shaped.glyphs {
@@ -9226,9 +9227,11 @@ impl GpuRenderer {
             .iter()
             .filter_map(|(key, entry)| entry.map(|entry| (*key, entry)))
             .collect();
+        let gone = self.unheld_icons();
         let icons: Vec<(u64, (u32, u32, u32, u32))> = self
             .image_cells
             .iter()
+            .filter(|(id, _)| !gone.contains(id))
             .map(|(id, cell)| (*id, *cell))
             .collect();
         let sizes: Vec<(u32, u32)> = glyphs
@@ -20827,12 +20830,35 @@ impl GpuRenderer {
         }
         self.atlas_recycled_at = self.frame;
     }
-    /// The texels of the atlas's glyph cells no text the renderer holds.
+    /// The texels of the atlas's cells of glyphs no text the renderer holds,
+    /// and of icons whose raster is gone.
     fn unheld_area(&self) -> u64 {
-        self.unheld_cells(&self.held_glyphs())
+        let glyphs: u64 = self
+            .unheld_cells(&self.held_glyphs())
             .values()
             .map(AtlasEntry::texels)
-            .sum()
+            .sum();
+        let icons: u64 = self
+            .unheld_icons()
+            .iter()
+            .map(|id| {
+                let (_, _, w, h) = self.image_cells[id];
+                u64::from(w + 2) * u64::from(h + 2)
+            })
+            .sum();
+        glyphs + icons
+    }
+    /// The icons in the atlas whose raster is gone (`SvgCache::rest`, or past
+    /// its budget): shown again, an icon is rasterized anew under another id,
+    /// so nothing draws from these cells again. Kept, they filled the atlas
+    /// for good, each menu opened after a rest adding its icons once more.
+    fn unheld_icons(&self) -> FxHashSet<u64> {
+        let held: FxHashSet<u64> = self.svgs.image_ids().collect();
+        self.image_cells
+            .keys()
+            .filter(|id| *id & (WAVE_CELL | SHADOW_CELL) == 0 && !held.contains(id))
+            .copied()
+            .collect()
     }
     /// The atlas's glyph cells no glyph of `held` draws, each once, by its
     /// corner. A colour glyph's cell may be listed under every subpixel
@@ -20921,7 +20947,17 @@ impl GpuRenderer {
             Some(e) => !unheld.contains_key(&(e.x, e.y)),
             None => held.contains(key),
         });
-        let freed = !unheld.is_empty();
+        // Icons' with them, or alone once they fill it: giving cells back
+        // costs the kept frame, which a rest keeps otherwise.
+        let mut freed = !unheld.is_empty();
+        if freed || self.atlas_filling() {
+            for id in self.unheld_icons() {
+                if let Some((x, y, w, h)) = self.image_cells.remove(&id) {
+                    self.shelves.free((x - 1, y - 1), w + 2, h + 2);
+                    freed = true;
+                }
+            }
+        }
         if freed {
             // A frame still on the GPU may sample a cell given back: none
             // is written over in the texture it reads.
@@ -23940,6 +23976,8 @@ impl GpuRenderer {
     /// its last frame; the next frame recreates whatever it uses. Call when a
     /// window has stopped presenting for a while.
     pub fn trim(&mut self) {
+        // Rasters no node shows, first: their cells go with the glyphs'.
+        self.svgs.rest();
         // Glyphs no text holds any more: given up, their cells free.
         self.free_glyphs();
         // Hinted outlines, kept for a glyph rasterized again, and glyphs'
@@ -24085,7 +24123,6 @@ impl GpuRenderer {
         self.text_cache
             .borrow_mut()
             .rest(self.shapes.values().filter_map(|shaped| shaped.prepared));
-        self.svgs.rest();
         #[cfg(target_os = "macos")]
         {
             self.narrow_drawables();

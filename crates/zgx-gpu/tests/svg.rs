@@ -191,6 +191,50 @@ fn atlas_icons_survive_the_atlas_filling_up() {
         }
     }
 }
+/// A menu opened, closed and left alone, again and again: its icons' rasters
+/// go as the window rests and are made again, and so do their cells. The
+/// atlas stays its first size, and the icon that stays draws as it did.
+#[test]
+fn icons_shown_again_after_a_rest_leave_no_cells_behind() {
+    let sized = |side: f32| Style {
+        width: Some(side),
+        height: Some(side),
+        ..Default::default()
+    };
+    let mut scene = Scene::new(800., 200.);
+    scene.set_kind(scene.root(), NodeKind::Container(Layout::Column));
+    scene.append(
+        scene.root(),
+        NodeKind::Svg(Arc::new(data().tinted(Color(240, 180, 40, 255)))),
+        sized(20.),
+    );
+    let mut gpu = GpuRenderer::new(1600, 400).unwrap();
+    gpu.set_scale_factor(2.);
+    let draw = |scene: &mut Scene, gpu: &mut GpuRenderer| {
+        let report = scene.flush();
+        gpu.render(scene, &report.damage).unwrap();
+    };
+    draw(&mut scene, &mut gpu);
+    let start = gpu.readback().unwrap();
+    let mut most = 0;
+    for _ in 0..120 {
+        let menu: Vec<_> = (0..24)
+            .map(|i| scene.append(scene.root(), NodeKind::Svg(data()), sized(12. + i as f32 / 2.)))
+            .collect();
+        draw(&mut scene, &mut gpu);
+        for icon in menu {
+            scene.remove(icon);
+        }
+        draw(&mut scene, &mut gpu);
+        gpu.trim();
+        most = most.max(gpu.debug_cache_stats().atlas_bytes);
+    }
+    gpu.trim_atlas();
+    let rest = gpu.debug_cache_stats().atlas_bytes;
+    gpu.render(&scene, &[Rect::new(0., 0., 800., 200.)]).unwrap();
+    assert!(gpu.readback().unwrap() == start, "the same picture");
+    assert_eq!((most, rest), (512 * 512 * 4, 512 * 512 * 4));
+}
 #[test]
 fn atlas_icons_survive_a_change_of_scale_and_back() {
     // A window zoomed in and back (or moved to another display and back):
