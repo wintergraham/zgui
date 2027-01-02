@@ -24159,6 +24159,12 @@ impl GpuRenderer {
             self.view = self.target.create_view(&Default::default());
             self.target_copy_bind = None;
             self.fresh = true;
+            // Nor its layers: a renderer that draws no more frames never
+            // learns that a closed dialog's are gone, and one as large as the
+            // window was kept until something next opened over a page. That
+            // frame draws the whole plane (`fresh`) in any case.
+            self.kept = None;
+            self.layers.clear();
             let _ = self.device.poll(wgpu::PollType::Poll);
         }
     }

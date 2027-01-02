@@ -1392,9 +1392,64 @@ fn gradient_text_through_metal_frames_fills_its_glyphs() {
     assert!(highlight > 200, "the highlight behind: {highlight}");
 }
 
+/// A dialog over a page closes and its plane hides: nothing of it stays on
+/// the GPU, its layer neither. The plane draws no frame that would drop it.
+/// Opened again, it draws as it did.
+#[cfg(target_os = "macos")]
+fn a_hidden_overlay_keeps_none_of_its_layers() {
+    use std::rc::Rc;
+    use zgx::native_view::{Plane, PlaneSplit};
+    use zgx::scene::*;
+    let fixed = |w: f32, h: f32| Style {
+        width: Some(w),
+        height: Some(h),
+        ..Default::default()
+    };
+    let mut scene = Scene::new(400., 400.);
+    let root = scene.root();
+    scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+    let native = scene.append(
+        root,
+        NodeKind::Container(Layout::Overlay),
+        fixed(400., 400.),
+    );
+    scene.set_platform_painted(native, true);
+    let base = GpuRenderer::new(400, 400).unwrap();
+    let host = objc2_quartz_core::CALayer::new();
+    let mut overlay = GpuRenderer::for_overlay_layer(host, &base.context(), 1.).unwrap();
+    let whole = [Rect::new(0., 0., 400., 400.)];
+    let open = |scene: &mut Scene, overlay: &mut GpuRenderer| {
+        let card = scene.append(
+            root,
+            NodeKind::Container(Layout::Overlay),
+            fixed(400., 400.),
+        );
+        scene.set_isolated(card, true);
+        scene.append(card, NodeKind::Rect(Color(200, 40, 40, 255)), fixed(300., 300.));
+        scene.flush();
+        let (split, _) = PlaneSplit::compute(scene, &[native], &PlaneSplit::default());
+        let bounds = split.overlay_bounds().unwrap();
+        overlay.set_plane(Rc::new(split), Plane::Overlay);
+        overlay.set_plane_rect(bounds);
+        overlay.render(scene, &whole).unwrap();
+        (card, overlay.readback().unwrap())
+    };
+    let (card, first) = open(&mut scene, &mut overlay);
+    overlay.present().unwrap();
+    assert!(overlay.debug_cache_stats().layer_bytes > 0, "drawn as a layer");
+    scene.remove(card);
+    scene.flush();
+    overlay.drop_surfaces();
+    assert_eq!(overlay.debug_cache_stats().layer_bytes, 0);
+    let (_, again) = open(&mut scene, &mut overlay);
+    assert!(again == first, "the same picture");
+}
+
 fn main() {
     #[cfg(target_os = "macos")]
     {
+        a_hidden_overlay_keeps_none_of_its_layers();
+        println!("layer_frames: a hidden overlay keeps none of its layers");
         pixelated_images_through_metal_frames_take_the_nearest_pixel();
         println!("layer_frames: pixelated images through Metal frames take the nearest pixel");
         gradient_text_through_metal_frames_fills_its_glyphs();
