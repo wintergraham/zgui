@@ -344,19 +344,26 @@ impl NativeHost {
             PlaneSplit::compute(scene, &self.natives.shown_nodes(scene), &self.split);
         (key, Rc::new(split), damage)
     }
-    /// Whether the overlay plane's renderer grew its glyph atlas.
-    pub fn atlas_grown(&self) -> bool {
+    /// Whether the overlay plane holds what a long idle gives back
+    /// (`rest_late`): a glyph atlas it grew, or hidden, layers.
+    pub fn rests_late(&self) -> bool {
         #[cfg(any(target_os = "macos", windows))]
-        return self.overlay.as_ref().is_some_and(|overlay| overlay.atlas_grown());
+        return self.overlay.as_ref().is_some_and(|overlay| {
+            overlay.atlas_grown() || !self.overlay_live && overlay.holds_layers()
+        });
         #[cfg(not(any(target_os = "macos", windows)))]
         false
     }
     /// The overlay plane's glyph atlas given back as the window's own is
-    /// (`GpuRenderer::trim_atlas`): a dialog's text grew it, and a hidden
-    /// plane draws no frame that would start it over.
-    pub fn trim_atlas(&mut self) {
+    /// (`GpuRenderer::trim_atlas`), and while it is hidden its layers: a
+    /// closed dialog's stay otherwise, as a hidden plane draws no frame that
+    /// would drop them.
+    pub fn rest_late(&mut self) {
         #[cfg(any(target_os = "macos", windows))]
         if let Some(overlay) = &mut self.overlay {
+            if !self.overlay_live {
+                overlay.drop_layers();
+            }
             overlay.trim_atlas();
         }
     }

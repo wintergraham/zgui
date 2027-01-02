@@ -1392,11 +1392,11 @@ fn gradient_text_through_metal_frames_fills_its_glyphs() {
     assert!(highlight > 200, "the highlight behind: {highlight}");
 }
 
-/// A dialog over a page closes and its plane hides: nothing of it stays on
-/// the GPU, its layer neither. The plane draws no frame that would drop it.
-/// Opened again, it draws as it did.
+/// A dialog over a page closes and its plane hides, drawing no more frames:
+/// its layer stays for a dialog opened again soon, and a long idle gives it
+/// back. Opened after that, it draws as it did.
 #[cfg(target_os = "macos")]
-fn a_hidden_overlay_keeps_none_of_its_layers() {
+fn a_hidden_overlay_gives_its_layers_back_at_rest() {
     use std::rc::Rc;
     use zgx::native_view::{Plane, PlaneSplit};
     use zgx::scene::*;
@@ -1440,6 +1440,8 @@ fn a_hidden_overlay_keeps_none_of_its_layers() {
     scene.remove(card);
     scene.flush();
     overlay.drop_surfaces();
+    assert!(overlay.holds_layers(), "kept for a dialog opened again soon");
+    overlay.drop_layers();
     assert_eq!(overlay.debug_cache_stats().layer_bytes, 0);
     let (_, again) = open(&mut scene, &mut overlay);
     assert!(again == first, "the same picture");
@@ -1448,8 +1450,8 @@ fn a_hidden_overlay_keeps_none_of_its_layers() {
 fn main() {
     #[cfg(target_os = "macos")]
     {
-        a_hidden_overlay_keeps_none_of_its_layers();
-        println!("layer_frames: a hidden overlay keeps none of its layers");
+        a_hidden_overlay_gives_its_layers_back_at_rest();
+        println!("layer_frames: a hidden overlay gives its layers back at rest");
         pixelated_images_through_metal_frames_take_the_nearest_pixel();
         println!("layer_frames: pixelated images through Metal frames take the nearest pixel");
         gradient_text_through_metal_frames_fills_its_glyphs();

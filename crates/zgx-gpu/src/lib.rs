@@ -24159,14 +24159,23 @@ impl GpuRenderer {
             self.view = self.target.create_view(&Default::default());
             self.target_copy_bind = None;
             self.fresh = true;
-            // Nor its layers: a renderer that draws no more frames never
-            // learns that a closed dialog's are gone, and one as large as the
-            // window was kept until something next opened over a page. That
-            // frame draws the whole plane (`fresh`) in any case.
-            self.kept = None;
-            self.layers.clear();
             let _ = self.device.poll(wgpu::PollType::Poll);
         }
+    }
+    /// Whether it caches any layer.
+    pub fn holds_layers(&self) -> bool {
+        !self.layers.is_empty()
+    }
+    /// Give back the cached layers of a hidden overlay plane, for a window
+    /// idle a long while. A renderer that draws no more frames never learns
+    /// that a closed dialog's are gone: two as large as the window stayed
+    /// until something next opened over a page. Not as the plane hides: a
+    /// dialog kept built and opened again draws from its own.
+    pub fn drop_layers(&mut self) {
+        self.kept = None;
+        self.layers.clear();
+        self.fresh = true;
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
     /// Release additional GPU memory when a window has been hidden, minimized,
     /// or occluded for a grace period: trims transient buffers plus drops the
