@@ -9082,6 +9082,8 @@ impl Host {
         if let Some(renderer) = &self.renderer {
             renderer.memory(&mut report);
         }
+        #[cfg(target_os = "macos")]
+        self.native.memory(&mut report);
         self.tree.memory(&mut report);
         self.popups.memory(&mut report);
         // Popups the scene has open but no window has drawn yet (the next

@@ -655,6 +655,20 @@ impl NativeHost {
             self.diag_applies,
         )
     }
+    /// What the overlay plane's renderer holds, as areas of its own in a
+    /// memory report: the window's renderer's lines have the same names.
+    #[cfg(target_os = "macos")]
+    pub fn memory(&self, report: &mut zgx::memory::Report) {
+        let Some(overlay) = &self.overlay else { return };
+        let mut own = zgx::memory::Report::default();
+        overlay.memory(&mut own);
+        for line in own.lines {
+            // (The fonts and the device are shared, and said already.)
+            if line.area.starts_with("gpu") && line.name != "device allocated" {
+                report.add("overlay", line.name, line.entries, line.bytes);
+            }
+        }
+    }
     /// Release what an idle window does not need.
     pub fn trim(&mut self) {
         if let Some(overlay) = &mut self.overlay {
